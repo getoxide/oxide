@@ -4268,6 +4268,31 @@ impl WorkspaceShell {
                         active_tool == RightTool::Issues,
                         &palette,
                         cx,
+                        Some((
+                            self.issues_tab_focus_handle.clone(),
+                            issues_tab_focused,
+                            Box::new(move |ev: &KeyDownEvent, window, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "right" | "left" => {
+                                        prs_tab_fh_for_issues.focus(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "enter" | "space" => {
+                                        if active_tool == RightTool::Issues {
+                                            issues_view_key_reset
+                                                .update(cx, |v, cx| v.reset_to_list(cx));
+                                        } else {
+                                            model_issues_key.update(cx, |m, cx| {
+                                                m.select_tool(RightTool::Issues, cx)
+                                            });
+                                        }
+                                        issues_view_focus.update(cx, |v, cx| v.focus(window, cx));
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }),
+                        )),
                         move |cx| {
                             if active_tool == RightTool::Issues {
                                 issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -4275,36 +4300,6 @@ impl WorkspaceShell {
                                 model_issues
                                     .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
                             }
-                        },
-                        |el| {
-                            el.track_focus(&self.issues_tab_focus_handle)
-                                .tab_index(0)
-                                .tab_stop(true)
-                                .when(issues_tab_focused, |s| {
-                                    s.bg(palette.element_hover).border_color(palette.focus_ring)
-                                })
-                                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                                    match ev.keystroke.key.as_str() {
-                                        "right" | "left" => {
-                                            prs_tab_fh_for_issues.focus(window, cx);
-                                            cx.stop_propagation();
-                                        }
-                                        "enter" | "space" => {
-                                            if active_tool == RightTool::Issues {
-                                                issues_view_key_reset
-                                                    .update(cx, |v, cx| v.reset_to_list(cx));
-                                            } else {
-                                                model_issues_key.update(cx, |m, cx| {
-                                                    m.select_tool(RightTool::Issues, cx)
-                                                });
-                                            }
-                                            issues_view_focus
-                                                .update(cx, |v, cx| v.focus(window, cx));
-                                            cx.stop_propagation();
-                                        }
-                                        _ => {}
-                                    }
-                                })
                         },
                     ))
                     .child(render_tool_tab_with(
@@ -4314,6 +4309,31 @@ impl WorkspaceShell {
                         active_tool == RightTool::PullRequests,
                         &palette,
                         cx,
+                        Some((
+                            self.prs_tab_focus_handle.clone(),
+                            prs_tab_focused,
+                            Box::new(move |ev: &KeyDownEvent, window, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "left" | "right" => {
+                                        issues_tab_fh_for_prs.focus(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "enter" | "space" => {
+                                        if active_tool == RightTool::PullRequests {
+                                            prs_view_key_reset
+                                                .update(cx, |v, cx| v.reset_to_list(cx));
+                                        } else {
+                                            model_prs_key.update(cx, |m, cx| {
+                                                m.select_tool(RightTool::PullRequests, cx)
+                                            });
+                                        }
+                                        prs_view_focus.update(cx, |v, cx| v.focus(window, cx));
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }),
+                        )),
                         move |cx| {
                             if active_tool == RightTool::PullRequests {
                                 prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -4321,35 +4341,6 @@ impl WorkspaceShell {
                                 model_prs
                                     .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
                             }
-                        },
-                        |el| {
-                            el.track_focus(&self.prs_tab_focus_handle)
-                                .tab_index(0)
-                                .tab_stop(true)
-                                .when(prs_tab_focused, |s| {
-                                    s.bg(palette.element_hover).border_color(palette.focus_ring)
-                                })
-                                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                                    match ev.keystroke.key.as_str() {
-                                        "left" | "right" => {
-                                            issues_tab_fh_for_prs.focus(window, cx);
-                                            cx.stop_propagation();
-                                        }
-                                        "enter" | "space" => {
-                                            if active_tool == RightTool::PullRequests {
-                                                prs_view_key_reset
-                                                    .update(cx, |v, cx| v.reset_to_list(cx));
-                                            } else {
-                                                model_prs_key.update(cx, |m, cx| {
-                                                    m.select_tool(RightTool::PullRequests, cx)
-                                                });
-                                            }
-                                            prs_view_focus.update(cx, |v, cx| v.focus(window, cx));
-                                            cx.stop_propagation();
-                                        }
-                                        _ => {}
-                                    }
-                                })
                         },
                     )),
             )
@@ -4630,6 +4621,8 @@ impl Render for WorkspaceShell {
     }
 }
 
+type ToolTabKeyHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App) + 'static>;
+
 fn render_tool_tab(
     id: &'static str,
     icon: LucideIcon,
@@ -4639,7 +4632,7 @@ fn render_tool_tab(
     cx: &App,
     on_select: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
-    render_tool_tab_with(id, icon, label, active, palette, cx, on_select, |el| el)
+    render_tool_tab_with(id, icon, label, active, palette, cx, None, on_select)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4650,13 +4643,15 @@ fn render_tool_tab_with(
     active: bool,
     palette: &OxidePalette,
     cx: &App,
+    focus: Option<(FocusHandle, bool, ToolTabKeyHandler)>,
     on_select: impl Fn(&mut App) + 'static,
-    configure: impl FnOnce(gpui_kit::Stateful<gpui_kit::Div>) -> gpui_kit::Stateful<gpui_kit::Div>,
 ) -> impl IntoElement {
     let element_hover = palette.element_hover;
     let element_active = palette.element_active;
-    let tab = h_flex()
+    let focus_ring = palette.focus_ring;
+    h_flex()
         .id(id)
+        .test_support()
         .px_3()
         .items_center()
         .cursor_pointer()
@@ -4665,6 +4660,13 @@ fn render_tool_tab_with(
             palette.text_accent
         } else {
             cx.theme().transparent
+        })
+        .when_some(focus, |el, (fh, focused, on_key)| {
+            el.track_focus(&fh)
+                .tab_index(0)
+                .tab_stop(true)
+                .when(focused, |s| s.bg(element_hover).border_color(focus_ring))
+                .on_key_down(move |ev, window, cx| on_key(ev, window, cx))
         })
         .text_sm()
         .font_medium()
@@ -4684,8 +4686,7 @@ fn render_tool_tab_with(
                 .items_center()
                 .child(Icon::new(icon).size(px(16.0)))
                 .child(label),
-        );
-    configure(tab).test_support()
+        )
 }
 
 /// Returns whether `rel` inside `project_id` can be opened in Oxide's Code pane (text, dual-mode
