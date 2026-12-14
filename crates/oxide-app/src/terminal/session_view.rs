@@ -5787,7 +5787,7 @@ mod tests {
     ) {
         let (view, window, _) = view_reporting_running(cx);
         let seen = recorded_statuses(&view, window);
-        start_and_wait(&view, window, "git log");
+        start_and_wait(&view, window, "man ls");
         feed(&view, window, "\x1b[?1049h");
         assert_eq!(*seen.lock_recover(), [Some(TerminalStatus::Working), None]);
 
