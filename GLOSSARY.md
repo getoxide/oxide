@@ -31,7 +31,7 @@ _Avoid_: Turn, Thread, agent message
 ## Layout
 
 **Surface**:
-One of the two tools in the right dock: Issues or Pull request. They are plain GitHub tools: they list, show and create issues, and list, show, create, review and merge pull requests, through `gh`, with no action that sends anything to an agent. An issue or pull request row can be dragged onto a Terminal, which types its URL there (into the running program, or the command line at the prompt), as a dropped file types its path. Files is not a Surface: it is the **Files view** of the sidebar.
+One of the two tools in the right dock: Issues or Pull request. They are plain GitHub tools: they list, show and create issues, and list, show, create, review and merge pull requests, through `gh`, with no action of their own that sends anything to an agent. An issue or pull request row can be dragged onto a Terminal, which, as for a dropped file, only types its URL, without Enter, into whatever is there (the running program, or the command line at the prompt). Files is not a Surface: it is the **Files view** of the sidebar.
 _Avoid_: Tab, pane, widget
 
 **Terminals view**:

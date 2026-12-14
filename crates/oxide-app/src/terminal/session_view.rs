@@ -26,7 +26,7 @@ use gpui_kit::{
     ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _,
     FontWeight, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, anchored, deferred, div, img, point, prelude::FluentBuilder as _,
     px,
 };
@@ -4505,15 +4505,9 @@ impl Render for TerminalSessionView {
                     cx.notify();
                 });
             })
-            .drag_over::<DraggedFilePath>(|style, _, _, cx| {
-                style.border_2().border_color(cx.theme().primary)
-            })
-            .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                style.border_2().border_color(cx.theme().primary)
-            })
-            .drag_over::<DraggedGithubLink>(|style, _, _, cx| {
-                style.border_2().border_color(cx.theme().primary)
-            })
+            .drag_over::<DraggedFilePath>(|style, _, _, cx| drop_target_style(style, cx))
+            .drag_over::<ExternalPaths>(|style, _, _, cx| drop_target_style(style, cx))
+            .drag_over::<DraggedGithubLink>(|style, _, _, cx| drop_target_style(style, cx))
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_drop(cx.listener(Self::on_drop_sidebar_file))
             .on_drop(cx.listener(Self::on_drop_github_link))
@@ -5654,6 +5648,11 @@ fn history_popup_layout(pane_width: f32, cursor_col: u32, char_width: f32) -> (f
     let max_left = (pane_width - width - EDGE_MARGIN).max(EDGE_MARGIN);
     let left = cursor_x.clamp(EDGE_MARGIN, max_left);
     (left, width)
+}
+
+/// The border that shows the Terminal takes what is being dragged over it.
+fn drop_target_style(style: StyleRefinement, cx: &App) -> StyleRefinement {
+    style.border_2().border_color(cx.theme().primary)
 }
 
 fn format_dropped_paths_text(paths: &[PathBuf], windows: bool) -> Option<String> {
