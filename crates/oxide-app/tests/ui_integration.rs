@@ -13395,3 +13395,659 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
         );
     });
 }
+
+#[gpui_kit::test]
+fn code_workspace_file_tab_navigation_pinning_closing_and_context_menu(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("tab-nav-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("a.rs"), "fn a() {}\n").expect("write a.rs");
+    std::fs::write(repo_dir.join("b.rs"), "fn b() {}\n").expect("write b.rs");
+    std::fs::write(repo_dir.join("c.rs"), "fn c() {}\n").expect("write c.rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("a.rs".to_string(), true, win, cx);
+            view.open_file("b.rs".to_string(), false, win, cx);
+            view.open_file("c.rs".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+        wb.update(cx, |view, cx| {
+            view.focus(win, cx);
+        });
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("c.rs"));
+        assert_eq!(wb.read(cx).open_tab_count(), 3);
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+
+    // Ctrl+Tab cycles forward (wraps c.rs -> a.rs).
+    window.simulate_keystrokes("ctrl-tab");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("a.rs"));
+    });
+
+    // Ctrl+Shift+Tab cycles backward (wraps a.rs -> c.rs).
+    window.simulate_keystrokes("ctrl-shift-tab");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("c.rs"));
+    });
+
+    // Mod+2 jumps to tab 2 (b.rs, which is unpinned).
+    window.simulate_keystrokes("secondary-2");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("b.rs"));
+        assert!(!wb.read(cx).active_tab_is_pinned());
+    });
+
+    // Mod+Alt+P pins the unpinned tab.
+    window.simulate_keystrokes("alt-secondary-p");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(wb.read(cx).active_tab_is_pinned());
+    });
+
+    // Mod+W closes the active tab (b.rs).
+    window.simulate_keystrokes("secondary-w");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).open_tab_count(), 2);
+        assert_ne!(wb.read(cx).active_path(), Some("b.rs"));
+    });
+
+    // Focus CodeWorkbenchView container and Tab into the file tab strip, then test Right/Left and Shift+F10.
+    window.update(|win, cx| {
+        let wb_fh = wb.read(cx).focus_handle().clone();
+        wb_fh.focus(win, cx);
+        win.render_frame(cx);
+    });
+    window.simulate_keystrokes("tab");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find(("code-tab", 0usize)).focused(), Some(true));
+    });
+    window.simulate_keystrokes("right");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find(("code-tab", 1usize)).focused(), Some(true));
+    });
+    window.simulate_keystrokes("left");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find(("code-tab", 0usize)).focused(), Some(true));
+    });
+    window.simulate_keystrokes("shift-f10");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find(("ctx-tab-close", 0usize)).is_some(),
+            "Shift+F10 on focused file tab must open tab context menu"
+        );
+    });
+    window.simulate_keystrokes("escape");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find(("ctx-tab-close", 0usize)).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn global_quick_open_respects_terminal_priority_and_restores_focus(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("qo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("alpha.rs"), "fn alpha() {}\n").expect("write alpha.rs");
+    std::fs::write(repo_dir.join("zeta.rs"), "fn zeta() {}\n").expect("write zeta.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("init shell");
+    cx.run_until_parked();
+
+    // Terminal priority on Linux/Windows: Ctrl+P inside focused Terminal must NOT open Quick Open.
+    if !cfg!(target_os = "macos") {
+        cx.update_window(handle, |_, window, cx| {
+            let tv = shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("terminal view");
+            tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+            window.render_frame(cx);
+            assert!(tv.read(cx).has_input_focus(window, cx));
+        })
+        .expect("focus terminal");
+        cx.simulate_keystrokes(handle, "secondary-p");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !window.has_active_dialog(cx),
+                "Terminal priority: Ctrl+P must not open Quick Open while Terminal has focus"
+            );
+        })
+        .expect("check terminal priority");
+    }
+
+    // Move focus to Files view (outside Code half) and press Mod+P -> Quick Open opens.
+    cx.simulate_keystrokes(handle, "shift-secondary-e");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("focus files");
+
+    cx.simulate_keystrokes(handle, "secondary-p");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Mod+P from Files view must open Quick Open"
+        );
+    })
+    .expect("quick open opened");
+
+    // Escape closes Quick Open and restores prior focus (Files view, not Terminal).
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "Escape from Quick Open must restore focus to Files view, not Terminal"
+        );
+    })
+    .expect("escape restored files focus");
+
+    // Open Quick Open again, filter for zeta.rs, press Enter -> opens zeta.rs in Code half.
+    cx.simulate_keystrokes(handle, "secondary-p");
+    cx.run_until_parked();
+    cx.simulate_input(handle, "zeta");
+    cx.run_until_parked();
+    press_key(cx, handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert_eq!(cv.read(cx).active_path(), Some("zeta.rs"));
+    })
+    .expect("quick open opened zeta.rs");
+}
+
+#[gpui_kit::test]
+fn code_preview_split_focus_switch_and_preview_scrolling(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("split-scroll-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let mut md = String::from("# Long Document\n\n");
+    for i in 1..=120 {
+        md.push_str(&format!(
+            "Paragraph line {i} with enough text to overflow the viewport.\n\n"
+        ));
+    }
+    std::fs::write(repo_dir.join("README.md"), &md).expect("write README.md");
+    let mut csv = String::from("id,name,value\n");
+    for i in 1..=120 {
+        csv.push_str(&format!("{i},row_{i},{}\n", i * 10));
+    }
+    std::fs::write(repo_dir.join("data.csv"), &csv).expect("write data.csv");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.set_maximized_code(true, cx);
+            view.open_file("README.md".to_string(), true, win, cx);
+            view.set_active_view_mode(FileViewMode::Split, win, cx);
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| s.focus(win, cx));
+        });
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Split));
+        assert!(!wb.read(cx).split_preview_has_focus(win));
+    });
+    window.run_until_parked();
+
+    // Mod+Alt+\ switches focus from Code editor to Preview pane.
+    window.simulate_keystrokes("alt-secondary-\\");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(
+            wb.read(cx).split_preview_has_focus(win),
+            "Mod+Alt+\\ must move focus to Preview pane in Split mode"
+        );
+    });
+
+    // Down / PageDown scroll the Markdown preview.
+    let initial_y = window.update(|_, cx| wb.read(cx).active_markdown_scroll_y().unwrap_or(0.0));
+    window.simulate_keystrokes("down");
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.simulate_next_frame(cx);
+        win.render_frame(cx);
+        let after_down = wb.read(cx).active_markdown_scroll_y().unwrap_or(0.0);
+        assert!(
+            after_down < initial_y,
+            "Down arrow must scroll Markdown preview (before={initial_y}, after={after_down})"
+        );
+    });
+
+    // Mod+Alt+\ switches focus back to Code editor.
+    window.simulate_keystrokes("alt-secondary-\\");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!wb.read(cx).split_preview_has_focus(win));
+        let editor_focused = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(win);
+        assert!(
+            editor_focused,
+            "Mod+Alt+\\ must return focus to Code editor"
+        );
+    });
+
+    // CSV preview supports keyboard Down/PageDown scrolling.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("data.csv".to_string(), true, win, cx);
+            view.set_active_view_mode(FileViewMode::Preview, win, cx);
+            view.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let csv_initial_y =
+        window.update(|_, cx| wb.read(cx).active_delimited_scroll_y().unwrap_or(0.0));
+    window.simulate_keystrokes("pagedown");
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.simulate_next_frame(cx);
+        win.render_frame(cx);
+        let csv_after = wb.read(cx).active_delimited_scroll_y().unwrap_or(0.0);
+        assert!(
+            csv_after < csv_initial_y,
+            "PageDown must scroll CSV preview (before={csv_initial_y}, after={csv_after})"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn raster_preview_and_lightbox_keyboard_zoom_pan_and_escape_restore(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::button::Button;
+
+    // Part A: Raster preview zoom & arrow-key panning.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("raster-kb-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("sample.png"),
+        synthetic_raster_bytes(image::ImageFormat::Png),
+    )
+    .expect("write sample.png");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("sample.png".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let insp = wb.read(cx).active_image_inspection().expect("inspection");
+        let insp_fh = insp.read(cx).focus_handle().clone();
+        insp_fh.focus(win, cx);
+        win.render_frame(cx);
+    });
+
+    // Zoom in with '+', then pan with ArrowRight / ArrowDown.
+    window.simulate_keystrokes("=");
+    window.simulate_keystrokes("=");
+    window.simulate_keystrokes("=");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let insp = wb.read(cx).active_image_inspection().expect("inspection");
+        let pan_before = insp.read(cx).pan();
+        assert_eq!(pan_before, point(px(0.0), px(0.0)));
+    });
+    window.simulate_keystrokes("right");
+    window.simulate_keystrokes("down");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let insp = wb.read(cx).active_image_inspection().expect("inspection");
+        let pan_after = insp.read(cx).pan();
+        assert!(f32::from(pan_after.x) < 0.0, "ArrowRight must pan x");
+        assert!(f32::from(pan_after.y) < 0.0, "ArrowDown must pan y");
+    });
+    window.simulate_keystrokes("0");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let insp = wb.read(cx).active_image_inspection().expect("inspection");
+        assert_eq!(insp.read(cx).pan(), point(px(0.0), px(0.0)));
+    });
+
+    // Part B: Lightbox Escape dismissal restores focus to triggering button.
+    let bytes = synthetic_raster_bytes(image::ImageFormat::Png);
+    let image = Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        bytes,
+    ));
+
+    struct LightboxHost {
+        trigger_focus: gpui_kit::FocusHandle,
+        image: Arc<gpui_kit::Image>,
+    }
+
+    impl Render for LightboxHost {
+        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let img = self.image.clone();
+            div().size_full().child(
+                Button::new("open-lightbox-btn")
+                    .label("Inspect")
+                    .track_focus(&self.trigger_focus)
+                    .on_click(move |_, window, cx| {
+                        oxide_app_lib::shared::images::open_local_image_lightbox(
+                            img.clone(),
+                            Some((4, 4)),
+                            "Sample".to_string(),
+                            "sample.png".to_string(),
+                            window,
+                            cx,
+                        );
+                    }),
+            )
+        }
+    }
+
+    let host_slot: Rc<RefCell<Option<Entity<LightboxHost>>>> = Rc::new(RefCell::new(None));
+    let host_slot_init = Rc::clone(&host_slot);
+    let (lb_handle, _) = open_test_window(cx, 800., 600., move |window, cx| {
+        let host = cx.new(|cx| LightboxHost {
+            trigger_focus: cx.focus_handle().tab_stop(true),
+            image: image.clone(),
+        });
+        *host_slot_init.borrow_mut() = Some(host.clone());
+        cx.new(|cx| Root::new(host, window, cx))
+    });
+    let host = host_slot.borrow().clone().expect("host");
+
+    cx.update_window(lb_handle, |_, window, cx| {
+        window.render_frame(cx);
+        host.read(cx).trigger_focus.clone().focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("focus trigger");
+    press_key(cx, lb_handle, "enter");
+    cx.update_window(lb_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("github-image-lightbox").is_some());
+    })
+    .expect("lightbox opened");
+
+    cx.simulate_keystrokes(lb_handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(lb_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("github-image-lightbox").is_none());
+        assert_eq!(
+            window.find("open-lightbox-btn").focused(),
+            Some(true),
+            "Escape from image lightbox must restore focus to triggering control"
+        );
+    })
+    .expect("lightbox escape restored focus");
+}
+
+#[gpui_kit::test]
+fn status_bar_popovers_and_install_banner_keyboard_flow(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("popover-kb-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+            view.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    // Mod+Alt+L opens Language mode / LSP popover; Escape closes it and restores editor focus.
+    window.simulate_keystrokes("alt-secondary-l");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(wb.read(cx).is_language_popover_open());
+    });
+    window.simulate_keystrokes("escape");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!wb.read(cx).is_language_popover_open());
+        let editor_focused = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(win);
+        assert!(
+            editor_focused,
+            "Escape from language popover must restore editor focus"
+        );
+    });
+
+    // Re-open Language popover, Down into list, Enter selects a language and restores editor focus.
+    window.simulate_keystrokes("alt-secondary-l");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(wb.read(cx).is_language_popover_open());
+    });
+    window.simulate_keystrokes("down");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+    });
+    let enter = gpui_kit::Keystroke::parse("enter").expect("enter");
+    window.update(|win, cx| {
+        win.dispatch_event(
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke: enter.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        win.dispatch_event(
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke: enter }),
+            cx,
+        );
+    });
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!wb.read(cx).is_language_popover_open());
+        let editor_focused = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(win);
+        assert!(
+            editor_focused,
+            "Enter on language item must restore editor focus"
+        );
+    });
+
+    // Mod+Alt+E opens Indentation popover; Escape closes it and restores editor focus.
+    window.simulate_keystrokes("alt-secondary-e");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(wb.read(cx).is_indentation_popover_open());
+    });
+    window.simulate_keystrokes("escape");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!wb.read(cx).is_indentation_popover_open());
+        let editor_focused = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(win);
+        assert!(
+            editor_focused,
+            "Escape from indentation popover must restore editor focus"
+        );
+    });
+
+    // Language-support install banner: trust project, Tab from Install to Dismiss, Enter dismisses without stranding focus.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.trust_project(cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let has_banner = window.update(|win, cx| {
+        win.render_frame(cx);
+        win.try_find("lsp-install-notice-btn").is_some()
+    });
+    if has_banner {
+        for _ in 0..20 {
+            let focused = window.update(|win, cx| {
+                win.render_frame(cx);
+                win.find("lsp-install-notice-btn").focused() == Some(true)
+            });
+            if focused {
+                break;
+            }
+            window.simulate_keystrokes("shift-tab");
+        }
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert_eq!(win.find("lsp-install-notice-btn").focused(), Some(true));
+        });
+        window.simulate_keystrokes("tab");
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert_eq!(win.find("lsp-dismiss-notice-btn").focused(), Some(true));
+        });
+        let enter_dismiss = gpui_kit::Keystroke::parse("enter").expect("enter");
+        window.update(|win, cx| {
+            win.dispatch_event(
+                gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                    keystroke: enter_dismiss.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            win.dispatch_event(
+                gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent {
+                    keystroke: enter_dismiss,
+                }),
+                cx,
+            );
+        });
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("lsp-dismiss-notice-btn").is_none());
+            let editor_focused = wb
+                .read(cx)
+                .active_editor_state()
+                .expect("editor")
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(win);
+            assert!(
+                editor_focused,
+                "Dismissing language-support install banner must restore focus to editor"
+            );
+        });
+    }
+}
