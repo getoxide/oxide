@@ -186,12 +186,17 @@ impl WorkspaceShell {
         let files_view = cx.new(|cx| {
             FilesView::new(
                 Rc::new(move |target, pin, window, cx| {
-                    let _updated = shell_weak.update(cx, |shell, cx| match target {
-                        oxide_core::TerminalFileTarget::Project { project_id, path } => {
-                            shell.open_file_in_project(project_id, path, pin, window, cx);
+                    let _updated = shell_weak.update(cx, |shell, cx| {
+                        match target {
+                            oxide_core::TerminalFileTarget::Project { project_id, path } => {
+                                shell.open_file_in_project(project_id, path, pin, window, cx);
+                            }
+                            oxide_core::TerminalFileTarget::Folder { root, path } => {
+                                shell.open_file_in_folder(root, path, pin, window, cx);
+                            }
                         }
-                        oxide_core::TerminalFileTarget::Folder { root, path } => {
-                            shell.open_file_in_folder(root, path, pin, window, cx);
+                        if pin {
+                            shell.focus_landmark(FocusLandmark::CodeHalf, window, cx);
                         }
                     });
                 }),
