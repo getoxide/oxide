@@ -11311,7 +11311,8 @@ fn terminal_rename_starts_from_the_title_the_row_shows(cx: &mut TestAppContext) 
             let tab_id = model.read(cx).tabs.first().expect("initial tab").id;
             model.update(cx, |m, cx| {
                 let running = RunningProgram {
-                    command: "claude".into(),
+                    // A composer command can span lines; the single-line input drops the break.
+                    command: "clau\nde".into(),
                     agent: None,
                     session: None,
                 };
@@ -11340,8 +11341,14 @@ fn terminal_rename_starts_from_the_title_the_row_shows(cx: &mut TestAppContext) 
     };
 
     // Confirming the untouched title keeps the row following the running program.
+    // The cursor moves first: Enter over a full selection empties the field.
     start_rename(cx);
-    cx.simulate_keystrokes(handle, "enter");
+    cx.simulate_keystrokes(handle, "right enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-rename-input").is_none());
+    })
+    .expect("update window");
     assert!(!tab(cx).custom_name);
 
     // Editing starts from the shown title, not from the stored "Terminal <n>".

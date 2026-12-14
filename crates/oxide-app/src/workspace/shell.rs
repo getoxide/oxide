@@ -767,22 +767,24 @@ impl WorkspaceShell {
         else {
             return;
         };
-        let len = shown_title.len();
         let input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("Terminal name");
-            s.set_value(shown_title.clone(), window, cx);
+            s.set_value(shown_title, window, cx);
+            let len = s.value().len();
             s.set_selected_range(0..len, cx);
             s.focus(window, cx);
             s
         });
+        // The single-line input strips line breaks, so compare with what it holds.
+        let prefilled = input.read(cx).value();
         let sub = cx.subscribe_in(
             &input,
             window,
             move |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => {
-                    let next = state.read(cx).value().to_string();
+                    let next = state.read(cx).value();
                     // An untouched title is no rename: the row keeps following its program.
-                    if next != shown_title {
+                    if next != prefilled {
                         this.model
                             .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
                     }
