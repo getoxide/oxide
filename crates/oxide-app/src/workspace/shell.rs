@@ -163,7 +163,7 @@ pub struct WorkspaceShell {
     _subscriptions: Vec<Subscription>,
 }
 
-type FocusCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+type FocusCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 impl WorkspaceShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -924,7 +924,7 @@ impl WorkspaceShell {
 
     fn restore_terminal_focus_callback(&self, cx: &Context<Self>) -> FocusCallback {
         let shell_weak = cx.entity().downgrade();
-        Arc::new(move |window: &mut Window, cx: &mut App| {
+        Rc::new(move |window: &mut Window, cx: &mut App| {
             if let Some(shell) = shell_weak.upgrade() {
                 shell.update(cx, |shell, cx| {
                     if !shell.focus_active_terminal(window, cx) && window.focused(cx).is_none() {
@@ -946,8 +946,8 @@ impl WorkspaceShell {
         let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
         let restore_on_cancel: FocusCallback = {
             let confirmed = Arc::clone(&confirmed);
-            let restore_terminal = Arc::clone(&restore_terminal_focus);
-            Arc::new(move |window: &mut Window, cx: &mut App| {
+            let restore_terminal = Rc::clone(&restore_terminal_focus);
+            Rc::new(move |window: &mut Window, cx: &mut App| {
                 if confirmed.load(Ordering::Relaxed) {
                     restore_terminal(window, cx);
                 } else if let Some(fh) = &prior_focus {
@@ -960,26 +960,26 @@ impl WorkspaceShell {
         let confirmed_home = Arc::clone(&confirmed);
         let confirmed_proj = Arc::clone(&confirmed);
         let callbacks = PickerCallbacks {
-            on_open_home: Arc::new(move |_, cx| {
+            on_open_home: Rc::new(move |_, cx| {
                 confirmed_home.store(true, Ordering::Relaxed);
                 model_home.update(cx, |m, cx| m.open_terminal(None, cx));
             }),
-            on_open_project: Arc::new(move |project, _, cx| {
+            on_open_project: Rc::new(move |project, _, cx| {
                 confirmed_proj.store(true, Ordering::Relaxed);
                 model_proj.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
             }),
-            on_cancel: Arc::clone(&restore_on_cancel),
+            on_cancel: Rc::clone(&restore_on_cancel),
         };
         let picker =
             cx.new(|cx| NewTerminalPicker::new(projects, current_project, callbacks, window, cx));
         let picker_for_dialog = picker.clone();
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
-            let on_close_restore = Arc::clone(&restore_on_cancel);
+            let on_close_restore = Rc::clone(&restore_on_cancel);
             dialog
                 .title("New Terminal")
                 .w(px(520.0))
                 .on_close(move |_, window, cx| {
-                    let restore = Arc::clone(&on_close_restore);
+                    let restore = Rc::clone(&on_close_restore);
                     window.defer(cx, move |window, cx| restore(window, cx));
                 })
                 .child(picker_for_dialog.clone())

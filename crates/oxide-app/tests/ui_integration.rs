@@ -11213,7 +11213,7 @@ fn new_terminal_picker_clone_url_keyboard_flow(cx: &mut TestAppContext) {
     let upstream = temp.path().join("cloned-repo");
     std::fs::create_dir_all(&upstream).expect("create upstream");
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = oxide_platform::command::os_command("git")
             .args(args)
             .current_dir(&upstream)
             .output()

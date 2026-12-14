@@ -36,9 +36,9 @@ enum PickerStep {
     CloneGithub,
 }
 
-type HomeCallback = Arc<dyn Fn(&mut Window, &mut App)>;
-type ProjectCallback = Arc<dyn Fn(ProjectSummary, &mut Window, &mut App)>;
-type CancelCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+type HomeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+type ProjectCallback = Rc<dyn Fn(ProjectSummary, &mut Window, &mut App)>;
+type CancelCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone)]
 pub struct PickerCallbacks {
@@ -252,13 +252,13 @@ impl NewTerminalPicker {
         if ix < rows.len() {
             match &rows[ix] {
                 PickerRow::Home => {
-                    let cb = Arc::clone(&self.callbacks.on_open_home);
+                    let cb = Rc::clone(&self.callbacks.on_open_home);
                     self.close_self(window, cx);
                     cb(window, cx);
                 }
                 PickerRow::Project(project) => {
                     let project = project.clone();
-                    let cb = Arc::clone(&self.callbacks.on_open_project);
+                    let cb = Rc::clone(&self.callbacks.on_open_project);
                     self.close_self(window, cx);
                     cb(project, window, cx);
                 }
@@ -331,7 +331,7 @@ impl NewTerminalPicker {
             |this, path, window, cx| {
                 this.busy = true;
                 cx.notify();
-                let cb = Arc::clone(&this.callbacks.on_open_project);
+                let cb = Rc::clone(&this.callbacks.on_open_project);
                 let window_handle = window.window_handle();
                 let dialog_id = Rc::clone(&this.dialog_id);
                 run_core(
@@ -369,7 +369,7 @@ impl NewTerminalPicker {
         self.busy = true;
         self.error = None;
         cx.notify();
-        let cb = Arc::clone(&self.callbacks.on_open_project);
+        let cb = Rc::clone(&self.callbacks.on_open_project);
         let window_handle = window.window_handle();
         let dialog_id = Rc::clone(&self.dialog_id);
         run_core(
@@ -409,7 +409,7 @@ impl NewTerminalPicker {
         self.busy = true;
         self.error = None;
         cx.notify();
-        let cb = Arc::clone(&self.callbacks.on_open_project);
+        let cb = Rc::clone(&self.callbacks.on_open_project);
         let window_handle = window.window_handle();
         let dialog_id = Rc::clone(&self.dialog_id);
         run_core(
@@ -501,7 +501,7 @@ impl NewTerminalPicker {
         self.busy = true;
         self.error = None;
         cx.notify();
-        let cb = Arc::clone(&self.callbacks.on_open_project);
+        let cb = Rc::clone(&self.callbacks.on_open_project);
         let dialog_id = Rc::clone(&self.dialog_id);
         run_core_in(
             window,
@@ -795,7 +795,7 @@ impl Render for NewTerminalPicker {
                                         .when(row_focused, |el| el.focus_ring_style(window, cx))
                                         .active(|s| s.bg(cx.theme().list_active))
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let cb = Arc::clone(&this.callbacks.on_open_home);
+                                            let cb = Rc::clone(&this.callbacks.on_open_home);
                                             this.close_self(window, cx);
                                             cb(window, cx);
                                         }))
@@ -836,8 +836,7 @@ impl Render for NewTerminalPicker {
                                             .when(row_focused, |el| el.focus_ring_style(window, cx))
                                             .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                let cb =
-                                                    Arc::clone(&this.callbacks.on_open_project);
+                                                let cb = Rc::clone(&this.callbacks.on_open_project);
                                                 this.close_self(window, cx);
                                                 cb(project_click.clone(), window, cx);
                                             }))
