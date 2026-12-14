@@ -13420,7 +13420,7 @@ fn split_button_keyboard_operation(cx: &mut TestAppContext) {
             let entity = cx.entity();
             let e_main = entity.clone();
             let e_open = entity.clone();
-            let e_menu = entity.clone();
+            let e_menu = entity;
 
             div()
                 .size_full()
@@ -13568,13 +13568,32 @@ fn split_button_keyboard_operation(cx: &mut TestAppContext) {
     })
     .expect("option selected");
 
-    // Re-open with Space, then Escape dismisses and restores focus to toggle.
+    // Re-open with Space, test Space on first option, then re-open and Escape dismisses.
     press_key(cx, handle, "space");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(view.read(cx).menu_open);
     })
     .expect("reopened");
+    cx.simulate_keystrokes(handle, "down");
+    press_key(cx, handle, "space");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).selected_option, Some(0));
+        assert!(!view.read(cx).menu_open);
+    })
+    .expect("option selected via space");
+
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).menu_open);
+    })
+    .expect("reopened for escape");
     cx.simulate_keystrokes(handle, "escape");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -17543,7 +17562,7 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
         window.render_frame(cx);
         assert!(
             window.try_find("pr-row-101").is_some(),
-            "Escape must clear search (list_focused={}, search_focused={:?}, has_103={})",
+            "First Escape must clear search (list_focused={}, search_focused={:?}, has_103={})",
             shell
                 .read(cx)
                 .prs_view()
@@ -17553,6 +17572,17 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
             window.find("prs-search").focused(),
             window.try_find("pr-row-103").is_some(),
         );
+        assert_eq!(
+            window.find("prs-search").focused(),
+            Some(true),
+            "First Escape with non-empty query must keep focus in prs-search"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         assert!(
             shell
                 .read(cx)
@@ -17560,7 +17590,7 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
                 .read(cx)
                 .focus_handle()
                 .is_focused(window),
-            "Escape from search must return focus to prs-surface"
+            "Second Escape with empty search must return focus to prs-surface"
         );
     })
     .unwrap();
@@ -18703,14 +18733,14 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    // Tab from shortcut_search -> sc-bind-Navigation-0, then Down -> sc-bind-Navigation-1 (FocusNextRegion).
-    cx.simulate_keystrokes(handle, "tab down");
+    // Tab from shortcut_search -> sc-bind-Navigation-0, then Down x2 -> sc-bind-Navigation-2 (FocusNextRegion).
+    cx.simulate_keystrokes(handle, "tab down down");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            window.find("sc-bind-Navigation-1").focused(),
+            window.find("sc-bind-Navigation-2").focused(),
             Some(true),
-            "Tab + Down must focus sc-bind-Navigation-1"
+            "Tab + Down x2 must focus sc-bind-Navigation-2"
         );
     })
     .expect("update window");
@@ -18725,7 +18755,7 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
             "Escape while recording must not close Settings"
         );
         assert_eq!(
-            window.find("sc-bind-Navigation-1").focused(),
+            window.find("sc-bind-Navigation-2").focused(),
             Some(true),
             "Escape from recording must restore focus to the shortcut row"
         );
@@ -18764,7 +18794,7 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
             "Mod+Shift+Y"
         );
         assert_eq!(
-            window.find("sc-bind-Navigation-1").focused(),
+            window.find("sc-bind-Navigation-2").focused(),
             Some(true),
             "Saving a shortcut must restore focus to the shortcut row"
         );
@@ -18776,9 +18806,9 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            window.find("sc-reset-Navigation-1").focused(),
+            window.find("sc-reset-Navigation-2").focused(),
             Some(true),
-            "Tab from customized shortcut must reach sc-reset-Navigation-1"
+            "Tab from customized shortcut must reach sc-reset-Navigation-2"
         );
     })
     .expect("update window");
@@ -18794,10 +18824,10 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    // 4. Focus is already restored on sc-bind-Navigation-1; Enter starts recording and Backspace unbinds it.
+    // 4. Focus is already restored on sc-bind-Navigation-2; Enter starts recording and Backspace unbinds it.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find("sc-bind-Navigation-1").focused(), Some(true));
+        assert_eq!(window.find("sc-bind-Navigation-2").focused(), Some(true));
     })
     .expect("update window");
 
@@ -18809,12 +18839,12 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
                 .binding(ShortcutActionId::FocusNextRegion),
             ""
         );
-        assert_eq!(window.find("sc-bind-Navigation-1").focused(), Some(true));
+        assert_eq!(window.find("sc-bind-Navigation-2").focused(), Some(true));
     })
     .expect("update window");
 
     // 5. Shift+Tab back to shortcuts-reset-all and press Enter to reset all overrides.
-    cx.simulate_keystrokes(handle, "shift-tab shift-tab");
+    cx.simulate_keystrokes(handle, "shift-tab shift-tab shift-tab");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
@@ -19079,7 +19109,7 @@ fn command_palette_fuzzy_search_lists_all_categories_with_live_shortcut_override
             "settings shortcuts",
             "command-palette-row-settings-section-shortcuts",
         ),
-        ("toggle theme", "command-palette-row-toggle-theme"),
+        ("check for updates", "command-palette-row-check-for-updates"),
     ] {
         cx.update_window(handle, |_, window, cx| {
             // Clear and type query via keyboard simulation after clearing
@@ -19107,7 +19137,6 @@ fn command_palette_fuzzy_search_lists_all_categories_with_live_shortcut_override
 #[gpui_kit::test]
 fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut TestAppContext) {
     use oxide_app_lib::settings::view::SettingsSectionId;
-    use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let repo_dir = temp.path().join("repo");
@@ -19167,15 +19196,20 @@ fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut Te
     })
     .expect("update window");
 
-    // End jumps to the bottom item (Toggle Theme) and scrolls it into view; Enter executes it!
+    // End jumps to the bottom item (Check for Updates…) and scrolls it into view; Enter executes it!
     cx.simulate_keystrokes(handle, "down up pagedown pageup end enter");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("command-palette").is_none());
-        assert_eq!(
-            OxideTheme::read(cx).appearance.theme_name,
-            THEME_OXIDE_LIGHT,
-            "Executing Toggle Theme from End must switch to Oxide Light"
+        assert!(shell.read(cx).model().read(cx).show_settings);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Updates as usize
+                ))
+                .is_some(),
+            "Executing Check for Updates from End must open Settings on Updates"
         );
     })
     .expect("update window");

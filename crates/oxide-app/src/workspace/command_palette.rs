@@ -207,14 +207,9 @@ impl CommandPalette {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.filtered.is_empty() {
+        let Some(next) = crate::shared::step_list_index(self.selected, self.filtered.len(), delta)
+        else {
             return;
-        }
-        let max_idx = self.filtered.len() - 1;
-        let next = if delta >= 0 {
-            self.selected.saturating_add(delta as usize).min(max_idx)
-        } else {
-            self.selected.saturating_sub((-delta) as usize)
         };
         if next != self.selected {
             self.selected = next;

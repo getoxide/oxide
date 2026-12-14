@@ -1384,7 +1384,9 @@ impl PullRequestsSurface {
             .highlighted_pr
             .and_then(|cur| numbers.iter().position(|&n| n == cur))
             .unwrap_or(0);
-        let next_ix = (cur_ix as isize + delta).clamp(0, (numbers.len() - 1) as isize) as usize;
+        let Some(next_ix) = crate::shared::step_list_index(cur_ix, numbers.len(), delta) else {
+            return;
+        };
         self.highlighted_pr = Some(numbers[next_ix]);
         self.scroll_highlighted_into_view();
         if !self.focus_handle.is_focused(window) {
@@ -1436,8 +1438,9 @@ impl PullRequestsSurface {
                         self.search_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         self.load_list(cx);
+                    } else {
+                        self.focus_handle.focus(window, cx);
                     }
-                    self.focus_handle.focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1608,11 +1611,7 @@ impl PullRequestsSurface {
         cx: &mut Context<Self>,
     ) {
         let mods = &ev.keystroke.modifiers;
-        let is_mod = if cfg!(target_os = "macos") {
-            mods.platform && !mods.control
-        } else {
-            mods.control && !mods.platform
-        };
+        let is_mod = crate::shared::is_mod_key(mods);
         if ev.keystroke.key == "enter" && is_mod && !mods.alt {
             self.submit_create(cx);
             cx.stop_propagation();
@@ -1641,11 +1640,7 @@ impl PullRequestsSurface {
             return;
         }
         let mods = &ev.keystroke.modifiers;
-        let is_mod = if cfg!(target_os = "macos") {
-            mods.platform && !mods.control
-        } else {
-            mods.control && !mods.platform
-        };
+        let is_mod = crate::shared::is_mod_key(mods);
         let plain = !mods.control && !mods.platform && !mods.alt && !mods.shift;
         if (ev.keystroke.key == "/" && plain)
             || (ev.keystroke.key == "f" && is_mod && !mods.alt && !mods.shift)
@@ -2636,9 +2631,11 @@ impl Render for PullRequestsSurface {
                                                         s.set_value("", window, cx)
                                                     });
                                                     this.load_list(cx);
+                                                } else {
+                                                    this.focus_handle.focus(window, cx);
                                                 }
-                                                this.focus_handle.focus(window, cx);
                                                 cx.stop_propagation();
+                                                cx.notify();
                                             } else if ev.keystroke.key == "down" && plain {
                                                 this.ensure_highlighted_pr();
                                                 this.scroll_highlighted_into_view();
@@ -5144,24 +5141,25 @@ mod tests {
     fn merge_split_button_shows_material_spinner_while_merging(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
         let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let pid = 999_999;
 
         cx.update_window(handle, |_, window, cx| {
             GithubProjectCache::try_entity(cx)
                 .expect("cache global")
                 .update(cx, |cache, _| {
                     cache.put_state(
-                        1,
+                        pid,
                         IssuesState {
                             availability: GithubAvailability::Ready,
                             guidance: None,
                         },
                     );
-                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
-                    cache.put_pr_detail(1, 10, d1);
+                    cache.put_prs_list(pid, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                    cache.put_pr_detail(pid, 10, d1);
                 });
 
             surface.update(cx, |s, cx| {
-                s.set_project(Some(1), cx);
+                s.set_project(Some(pid), cx);
                 s.open_detail(10, cx);
             });
             window.render_frame(cx);
@@ -5184,24 +5182,25 @@ mod tests {
     ) {
         let (_temp, handle, surface) = setup_surface(cx);
         let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let pid = 999_999;
 
         cx.update_window(handle, |_, window, cx| {
             GithubProjectCache::try_entity(cx)
                 .expect("cache global")
                 .update(cx, |cache, _| {
                     cache.put_state(
-                        1,
+                        pid,
                         IssuesState {
                             availability: GithubAvailability::Ready,
                             guidance: None,
                         },
                     );
-                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
-                    cache.put_pr_detail(1, 10, d1);
+                    cache.put_prs_list(pid, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                    cache.put_pr_detail(pid, 10, d1);
                 });
 
             surface.update(cx, |s, cx| {
-                s.set_project(Some(1), cx);
+                s.set_project(Some(pid), cx);
                 s.open_detail(10, cx);
             });
             window.render_frame(cx);
@@ -5231,6 +5230,7 @@ mod tests {
         .unwrap();
 
         // Advance past the default 5-second linger duration and verify the card disappears.
+        cx.run_until_parked();
         cx.background_executor.advance_clock(
             Duration::from_secs(super::super::DEFAULT_MERGED_PR_LINGER_SECS)
                 + Duration::from_millis(50),

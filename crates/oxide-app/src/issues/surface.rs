@@ -571,12 +571,11 @@ impl IssuesSurface {
         }
         let next = match self.highlighted_issue_ix {
             Some(cur) => {
-                if delta >= 0 {
-                    cur.saturating_add(delta as usize)
-                        .min(self.issues.len() - 1)
-                } else {
-                    cur.saturating_sub(delta.unsigned_abs())
-                }
+                let Some(next) = crate::shared::step_list_index(cur, self.issues.len(), delta)
+                else {
+                    return;
+                };
+                next
             }
             None => 0,
         };
@@ -711,7 +710,7 @@ impl IssuesSurface {
         let key = ev.keystroke.key.as_str();
 
         // Mod+F focuses search from anywhere in list mode.
-        if key == "f" && (m.platform || m.control) && !m.alt && !m.shift {
+        if key == "f" && crate::shared::is_mod_key(m) && !m.alt && !m.shift {
             self.search_input.update(cx, |s, cx| s.focus(window, cx));
             cx.stop_propagation();
             return;
@@ -3182,7 +3181,7 @@ impl IssuesSurface {
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let m = &ev.keystroke.modifiers;
-                if ev.keystroke.key == "enter" && (m.platform || m.control) && !m.alt {
+                if ev.keystroke.key == "enter" && crate::shared::is_mod_key(m) && !m.alt {
                     this.submit_create(cx);
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"

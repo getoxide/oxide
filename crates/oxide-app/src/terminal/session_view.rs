@@ -3009,11 +3009,10 @@ impl TerminalSessionView {
 
     fn step_branch_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.filtered_branch_choices(cx).len();
-        if len == 0 {
+        let Some(next) = crate::shared::step_list_index(self.branch_highlight_ix, len, delta)
+        else {
             return;
-        }
-        let cur = self.branch_highlight_ix.min(len - 1) as isize;
-        let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
+        };
         if next != self.branch_highlight_ix {
             self.branch_highlight_ix = next;
             self.branch_scroll_handle.scroll_to_item(next);

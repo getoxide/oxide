@@ -5270,33 +5270,18 @@ impl CodeWorkbenchView {
         }
     }
 
-    fn on_select_file_tab_1(&mut self, _: &SelectFileTab1, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(0, w, cx);
-    }
-    fn on_select_file_tab_2(&mut self, _: &SelectFileTab2, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(1, w, cx);
-    }
-    fn on_select_file_tab_3(&mut self, _: &SelectFileTab3, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(2, w, cx);
-    }
-    fn on_select_file_tab_4(&mut self, _: &SelectFileTab4, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(3, w, cx);
-    }
-    fn on_select_file_tab_5(&mut self, _: &SelectFileTab5, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(4, w, cx);
-    }
-    fn on_select_file_tab_6(&mut self, _: &SelectFileTab6, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(5, w, cx);
-    }
-    fn on_select_file_tab_7(&mut self, _: &SelectFileTab7, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(6, w, cx);
-    }
-    fn on_select_file_tab_8(&mut self, _: &SelectFileTab8, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(7, w, cx);
-    }
-    fn on_select_file_tab_9(&mut self, _: &SelectFileTab9, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_by_index(8, w, cx);
-    }
+    crate::shared::numbered_selection_handlers!(
+        activate_tab_by_index,
+        (on_select_file_tab_1, SelectFileTab1, 0),
+        (on_select_file_tab_2, SelectFileTab2, 1),
+        (on_select_file_tab_3, SelectFileTab3, 2),
+        (on_select_file_tab_4, SelectFileTab4, 3),
+        (on_select_file_tab_5, SelectFileTab5, 4),
+        (on_select_file_tab_6, SelectFileTab6, 5),
+        (on_select_file_tab_7, SelectFileTab7, 6),
+        (on_select_file_tab_8, SelectFileTab8, 7),
+        (on_select_file_tab_9, SelectFileTab9, 8),
+    );
 
     fn on_toggle_split_focus_action(
         &mut self,

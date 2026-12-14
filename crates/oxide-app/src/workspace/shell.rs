@@ -1818,6 +1818,61 @@ impl WorkspaceShell {
                 }),
             ));
         }
+        let model = self.model.read(cx);
+        if model.open_error.is_some() {
+            entries.push(shell_cmd(
+                "dismiss-titlebar-error",
+                "Titlebar",
+                "Dismiss Error Banner",
+                None,
+                Rc::new(|s, _, cx| {
+                    s.model.update(cx, |m, cx| m.dismiss_open_error(cx));
+                }),
+            ));
+        }
+        let update_state = UpdatesGlobal::read(cx).model.read(cx).state();
+        let update_installing = matches!(
+            update_state.operation,
+            oxide_core::UpdateOperation::Downloading { .. }
+                | oxide_core::UpdateOperation::Installing
+        );
+        let update_restart_ready = matches!(
+            update_state.operation,
+            oxide_core::UpdateOperation::Installed { .. }
+        );
+        if let Some(available) = update_state.available.as_ref()
+            && !update_installing
+        {
+            let label = if update_restart_ready {
+                "Restart to Update".to_string()
+            } else {
+                format!("Update to {}", available.version)
+            };
+            entries.push(shell_cmd(
+                "apply-titlebar-update",
+                "Oxide",
+                &label,
+                None,
+                Rc::new(|s, w, cx| s.activate_titlebar_update(w, cx)),
+            ));
+        }
+        if !self.active_ssh_uploads(cx).is_empty() {
+            let label = if self.ssh_upload_popover_open {
+                "Hide Active SSH Uploads"
+            } else {
+                "Show Active SSH Uploads"
+            };
+            entries.push(shell_cmd(
+                "toggle-ssh-upload-popover",
+                "SSH",
+                label,
+                None,
+                Rc::new(|s, _, cx| {
+                    s.ssh_upload_popover_open = !s.ssh_upload_popover_open;
+                    cx.notify();
+                }),
+            ));
+        }
         entries.push(shell_cmd(
             "check-for-updates",
             "Oxide",
@@ -1825,27 +1880,34 @@ impl WorkspaceShell {
             None,
             Rc::new(|s, w, cx| s.on_check_for_updates(&CheckForUpdates, w, cx)),
         ));
-        entries.push(CommandEntry {
-            id: "toggle-theme".to_string(),
-            category: "Appearance",
-            label: "Toggle Theme (Light / Dark)".to_string(),
-            subtitle: None,
-            shortcut: None,
-            on_execute: Rc::new(|_, cx: &mut App| {
-                let mut next = OxideTheme::read(cx).appearance.clone();
-                next.theme_name = if next.theme_name == crate::theme::THEME_OXIDE_LIGHT {
-                    crate::theme::THEME_OXIDE_DARK.to_string()
-                } else {
-                    crate::theme::THEME_OXIDE_LIGHT.to_string()
-                };
-                let storage = crate::bridge::CoreGlobal::read(cx).storage.clone();
-                if next.save(&storage).is_ok() {
-                    crate::theme::apply_theme(next, cx);
-                }
-            }),
-        });
 
         entries
+    }
+
+    fn activate_titlebar_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let update_state = UpdatesGlobal::read(cx).model.read(cx).state();
+        let update_restart_ready = matches!(
+            update_state.operation,
+            oxide_core::UpdateOperation::Installed { .. }
+        );
+        let update_in_app_allowed = update_state.channel == oxide_core::InstallChannel::InApp
+            && update_state.install_location == oxide_core::InstallLocation::Allowed;
+        if update_restart_ready {
+            updates::restart_to_apply(cx);
+        } else if update_in_app_allowed {
+            updates::install_now(cx);
+        } else {
+            self.settings_view.update(cx, |settings, cx| {
+                settings.select_section(SettingsSectionId::Updates, window, cx);
+            });
+            self.model.update(cx, |model, cx| {
+                if !model.show_settings {
+                    model.toggle_settings(cx);
+                }
+            });
+            self.settings_view
+                .update(cx, |settings, cx| settings.focus(window, cx));
+        }
     }
 
     fn on_new_terminal(&mut self, _: &NewTerminal, _: &mut Window, cx: &mut Context<Self>) {
@@ -1925,78 +1987,18 @@ impl WorkspaceShell {
         }
     }
 
-    fn on_select_terminal_1(
-        &mut self,
-        _: &SelectTerminal1,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(0, window, cx);
-    }
-    fn on_select_terminal_2(
-        &mut self,
-        _: &SelectTerminal2,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(1, window, cx);
-    }
-    fn on_select_terminal_3(
-        &mut self,
-        _: &SelectTerminal3,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(2, window, cx);
-    }
-    fn on_select_terminal_4(
-        &mut self,
-        _: &SelectTerminal4,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(3, window, cx);
-    }
-    fn on_select_terminal_5(
-        &mut self,
-        _: &SelectTerminal5,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(4, window, cx);
-    }
-    fn on_select_terminal_6(
-        &mut self,
-        _: &SelectTerminal6,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(5, window, cx);
-    }
-    fn on_select_terminal_7(
-        &mut self,
-        _: &SelectTerminal7,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(6, window, cx);
-    }
-    fn on_select_terminal_8(
-        &mut self,
-        _: &SelectTerminal8,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(7, window, cx);
-    }
-    fn on_select_terminal_9(
-        &mut self,
-        _: &SelectTerminal9,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_terminal_at(8, window, cx);
-    }
+    crate::shared::numbered_selection_handlers!(
+        select_terminal_at,
+        (on_select_terminal_1, SelectTerminal1, 0),
+        (on_select_terminal_2, SelectTerminal2, 1),
+        (on_select_terminal_3, SelectTerminal3, 2),
+        (on_select_terminal_4, SelectTerminal4, 3),
+        (on_select_terminal_5, SelectTerminal5, 4),
+        (on_select_terminal_6, SelectTerminal6, 5),
+        (on_select_terminal_7, SelectTerminal7, 6),
+        (on_select_terminal_8, SelectTerminal8, 7),
+        (on_select_terminal_9, SelectTerminal9, 8),
+    );
 
     fn on_open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| {
@@ -4492,8 +4494,7 @@ impl Render for WorkspaceShell {
         } else {
             "View update instructions in Settings"
         };
-        let settings_view_for_update = self.settings_view.clone();
-        let model_for_update = self.model.clone();
+        let shell_for_update = cx.entity().downgrade();
 
         let ssh_uploads = self.active_ssh_uploads(cx);
         let ssh_upload_popover_open = self.ssh_upload_popover_open && !ssh_uploads.is_empty();
@@ -4633,22 +4634,9 @@ impl Render for WorkspaceShell {
                         });
                     }),
                     on_click_update: Box::new(move |window, cx| {
-                        if update_restart_ready {
-                            updates::restart_to_apply(cx);
-                        } else if update_in_app_allowed {
-                            updates::install_now(cx);
-                        } else {
-                            settings_view_for_update.update(cx, |settings, cx| {
-                                settings.select_section(SettingsSectionId::Updates, window, cx);
-                            });
-                            model_for_update.update(cx, |m, cx| {
-                                if !m.show_settings {
-                                    m.toggle_settings(cx);
-                                }
-                            });
-                            settings_view_for_update
-                                .update(cx, |settings, cx| settings.focus(window, cx));
-                        }
+                        let _updated = shell_for_update.update(cx, |shell, cx| {
+                            shell.activate_titlebar_update(window, cx);
+                        });
                     }),
                     on_dismiss_error: Box::new(move |_, cx| {
                         model_dismiss.update(cx, |m, cx| m.dismiss_open_error(cx));

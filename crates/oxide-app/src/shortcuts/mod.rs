@@ -1485,9 +1485,9 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
     }
 
     let quick_open_context = if cfg!(target_os = "macos") {
-        WORKSPACE_CONTEXT.to_string()
+        format!("{WORKSPACE_CONTEXT} || {CODE_CONTEXT}")
     } else {
-        format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
+        format!("({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT}")
     };
     let quick_open_predicate = KeyBindingContextPredicate::parse(&quick_open_context)
         .ok()
@@ -2344,9 +2344,9 @@ mod tests {
                 .expect("QuickOpen keybinding registered");
             let qo_predicate = quick_open.predicate().expect("QuickOpen predicate");
             let expected_qo = if cfg!(target_os = "macos") {
-                WORKSPACE_CONTEXT.to_string()
+                format!("{WORKSPACE_CONTEXT} || {CODE_CONTEXT}")
             } else {
-                format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
+                format!("({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT}")
             };
             assert_eq!(qo_predicate.to_string(), expected_qo);
         });

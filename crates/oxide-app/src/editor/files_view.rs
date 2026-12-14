@@ -1039,11 +1039,7 @@ impl Render for FilesView {
                     return;
                 }
                 let mods = &ev.keystroke.modifiers;
-                let is_mod = if cfg!(target_os = "macos") {
-                    mods.platform && !mods.control
-                } else {
-                    mods.control && !mods.platform
-                };
+                let is_mod = crate::shared::is_mod_key(mods);
                 if is_mod && !mods.alt {
                     match (ev.keystroke.key.as_str(), mods.shift) {
                         ("c", false) => {

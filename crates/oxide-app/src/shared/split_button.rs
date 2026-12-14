@@ -13,7 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, InteractiveElement as _, IntoElement as _, KeyDownEvent,
+    Anchor, AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement as _, KeyDownEvent,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, div, px,
 };
@@ -116,19 +116,14 @@ pub fn render_split_button(
         .text_color(fg_col)
         .when(main_disabled, |el| el.opacity(0.55))
         .when(!main_disabled, |el| {
-            let on_click_key = Rc::clone(&on_click);
-            el.track_focus(&main_focus)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_col))
-                .active(move |s| s.bg(active_col))
-                .when(main_focused, |el| el.focus_ring_style(window, cx))
-                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                        on_click_key(window, cx);
-                        cx.stop_propagation();
-                    }
-                })
-                .on_click(move |_, window, cx| on_click(window, cx))
+            wire_activatable(
+                el.track_focus(&main_focus)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_col))
+                    .active(move |s| s.bg(active_col))
+                    .when(main_focused, |el| el.focus_ring_style(window, cx)),
+                Rc::clone(&on_click),
+            )
         })
         .when_some(props.tooltip, |el, tip| {
             el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -270,14 +265,16 @@ pub fn render_split_menu_item(
             } else {
                 palette.element_active
             };
-            el.track_focus(&item_focus)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_bg))
-                .when(item_focused, |el| {
-                    el.bg(hover_bg).focus_ring_style(window, cx)
-                })
-                .on_click(move |_, window, cx| on_select(window, cx))
+            wire_activatable(
+                el.track_focus(&item_focus)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .when(item_focused, |el| {
+                        el.bg(hover_bg).focus_ring_style(window, cx)
+                    }),
+                on_select,
+            )
         })
         .child(
             div()
@@ -316,4 +313,24 @@ pub fn render_split_menu_item(
                 ),
         )
         .into_any_element()
+}
+
+fn wire_activatable<E: gpui_kit::StatefulInteractiveElement>(
+    el: E,
+    action: SplitButtonAction,
+) -> E {
+    let on_key = Rc::clone(&action);
+    el.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+        let m = &ev.keystroke.modifiers;
+        let plain = !m.control && !m.platform && !m.alt && !m.shift;
+        if plain && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+            on_key(window, cx);
+            cx.stop_propagation();
+        }
+    })
+    .on_click(move |ev, window, cx| {
+        if matches!(ev, ClickEvent::Mouse(_)) {
+            action(window, cx);
+        }
+    })
 }
