@@ -39,6 +39,7 @@ pub fn classify_ssh_command(command: &str) -> SshClassification {
         "ssh" | "slogin" => classify_openssh(args),
         "mosh" => classify_mosh(args),
         "et" => classify_et(args),
+        "scp" | "rsync" | "ssh-copy-id" => SshClassification::OneShot,
         _ => SshClassification::NotSsh,
     }
 }
@@ -48,6 +49,22 @@ pub fn is_ssh_process(program: &str) -> bool {
     matches!(
         normalize_command_token(program).as_str(),
         "ssh" | "slogin" | "mosh" | "mosh-client" | "et"
+    )
+}
+
+/// Returns `true` if a foreground process group indicates an interactive SSH session
+/// (contains an SSH client and no non-interactive transport caller like `scp` or `git`).
+pub fn is_interactive_ssh_programs(programs: &[String]) -> bool {
+    programs.iter().any(|program| is_ssh_process(program))
+        && !programs
+            .iter()
+            .any(|program| is_ssh_transport_caller(program))
+}
+
+fn is_ssh_transport_caller(program: &str) -> bool {
+    matches!(
+        normalize_command_token(program).as_str(),
+        "scp" | "rsync" | "git" | "git-remote-ssh" | "ssh-copy-id" | "sshfs"
     )
 }
 
@@ -423,6 +440,18 @@ mod tests {
                 target: "bastion".into()
             }
         );
+        assert_eq!(
+            classify_ssh_command("scp local.txt user@host:/tmp/"),
+            SshClassification::OneShot
+        );
+        assert_eq!(
+            classify_ssh_command("env FOO=1 scp -r dir prod:/var/www"),
+            SshClassification::OneShot
+        );
+        assert_eq!(
+            classify_ssh_command("rsync -avz src/ prod:/dst/"),
+            SshClassification::OneShot
+        );
     }
 
     #[test]
@@ -463,5 +492,14 @@ mod tests {
         assert!(is_ssh_process("et"));
         assert!(!is_ssh_process("bash"));
         assert!(!is_ssh_process("sshd"));
+
+        assert!(is_interactive_ssh_programs(&["ssh".into()]));
+        assert!(is_interactive_ssh_programs(&["bash".into(), "ssh".into()]));
+        assert!(!is_interactive_ssh_programs(&["scp".into(), "ssh".into()]));
+        assert!(!is_interactive_ssh_programs(&[
+            "/usr/bin/rsync".into(),
+            "ssh".into()
+        ]));
+        assert!(!is_interactive_ssh_programs(&["git".into(), "ssh".into()]));
     }
 }
