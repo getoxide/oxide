@@ -3456,10 +3456,11 @@ impl PullRequestsSurface {
             .border_b_1()
             .border_color(palette.border)
             .selected_index(selected)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
                 if let Some(&tab) = PrDetailTab::ALL.get(*ix) {
                     this.set_detail_tab(tab, cx);
                 }
+                this.focus_handle.focus(window, cx);
             }))
             .children(PrDetailTab::ALL.map(|tab| {
                 let name = if tab == PrDetailTab::Conversation && count > 0 {
@@ -4297,16 +4298,26 @@ impl PullRequestsSurface {
                     .when(tinted, |r| r.bg(palette.tint(color, 0.06)))
                     .when_some(row_focus, |r, fh| {
                         r.track_focus(&fh).when(row_focused, |r| {
-                            r.bg(palette.tint(color, 0.12))
-                                .border_color(palette.focus_ring)
+                            r.border_1().border_color(palette.focus_ring)
                         })
                     })
                     .when(expandable, |r| {
                         r.cursor_pointer()
                             .hover(|s| s.bg(palette.tint(color, 0.12)))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_checks(window, cx)),
-                            )
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                let m = &ev.keystroke.modifiers;
+                                let plain = !m.control && !m.platform && !m.alt && !m.shift;
+                                if plain && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    this.toggle_checks(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .on_click(cx.listener(|this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                this.toggle_checks(window, cx);
+                                if matches!(ev, gpui_kit::ClickEvent::Mouse(_)) {
+                                    this.focus_handle.focus(window, cx);
+                                }
+                            }))
                     })
                     .child(
                         div()
@@ -4881,6 +4892,8 @@ impl PullRequestsSurface {
             "Copy branch name"
         };
         let id_for_click = pill_id.clone();
+        let id_for_key = pill_id.clone();
+        let branch_for_key = branch_owned.clone();
         let pill_focus = copyable.then(|| {
             window
                 .use_keyed_state(
@@ -4927,10 +4940,23 @@ impl PullRequestsSurface {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.copy_branch(id_for_click.clone(), &branch_owned, cx);
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let m = &ev.keystroke.modifiers;
+                        let plain = !m.control && !m.platform && !m.alt && !m.shift;
+                        if plain && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            this.copy_branch(id_for_key.clone(), &branch_for_key, cx);
+                        }
                     }))
+                    .on_click(
+                        cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.copy_branch(id_for_click.clone(), &branch_owned, cx);
+                            if matches!(ev, gpui_kit::ClickEvent::Mouse(_)) {
+                                this.focus_handle.focus(window, cx);
+                            }
+                        }),
+                    )
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             })
             .child(branch.to_string())

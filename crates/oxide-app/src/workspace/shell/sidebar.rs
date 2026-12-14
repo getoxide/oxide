@@ -362,6 +362,7 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_focused_item = Some(item);
+        self.sidebar_keyboard_focus_visible = true;
         let fh = self
             .sidebar_row_focus_handles
             .entry(item)
@@ -719,8 +720,9 @@ impl WorkspaceShell {
         let row_focus_handle = self
             .sidebar_row_focus_handles
             .get(&SidebarFocusItem::Terminal(tab_id));
-        let is_row_focused =
-            !is_renaming && row_focus_handle.is_some_and(|fh| fh.is_focused(window));
+        let is_row_focused = !is_renaming
+            && self.sidebar_keyboard_focus_visible
+            && row_focus_handle.is_some_and(|fh| fh.is_focused(window));
         let row_bounds_cache = Rc::clone(&self.sidebar_row_bounds);
 
         let rename_input_el = is_renaming
@@ -819,12 +821,25 @@ impl WorkspaceShell {
                     cx.new(|_| SidebarDragGhost::new(payload))
                 })
             })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.sidebar_keyboard_focus_visible {
+                        this.sidebar_keyboard_focus_visible = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_click(
                 cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
                         this.start_rename_tab(tab_id, window, cx);
                     } else {
                         model_select.update(cx, |m, cx| m.select_terminal(tab_id, cx));
+                        if matches!(ev, gpui_kit::ClickEvent::Mouse(_)) {
+                            this.sidebar_keyboard_focus_visible = false;
+                            this.focus_active_terminal(window, cx);
+                        }
                     }
                 }),
             )
@@ -1215,8 +1230,8 @@ impl WorkspaceShell {
                             let group_focus_handle = self
                                 .sidebar_row_focus_handles
                                 .get(&SidebarFocusItem::ProjectGroup(pid));
-                            let is_group_focused =
-                                group_focus_handle.is_some_and(|fh| fh.is_focused(window));
+                            let is_group_focused = self.sidebar_keyboard_focus_visible
+                                && group_focus_handle.is_some_and(|fh| fh.is_focused(window));
                             let group_new_fh = self.group_new_focus_handles.get(&pid);
                             let is_group_new_focused =
                                 group_new_fh.is_some_and(|fh| fh.is_focused(window));
@@ -1265,6 +1280,15 @@ impl WorkspaceShell {
                                             let payload = drag.clone();
                                             cx.new(|_| SidebarDragGhost::new(payload))
                                         })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.sidebar_keyboard_focus_visible {
+                                                    this.sidebar_keyboard_focus_visible = false;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
                                         .on_click(move |_, _, cx| {
                                             model_fold.update(cx, |m, cx| {
                                                 m.toggle_project_fold(pid, cx);

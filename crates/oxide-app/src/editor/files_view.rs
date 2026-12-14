@@ -1346,6 +1346,7 @@ impl Render for FilesView {
                                         let is_expanded = is_dir && this.expanded.contains(&path);
                                         let is_selected =
                                             this.selected_path.as_deref() == Some(path.as_str());
+                                        let is_row_highlighted = is_focused && is_selected;
                                         let is_copied =
                                             this.copied_path.as_deref() == Some(path.as_str());
                                         let indent = px(8.0 + (row.depth as f32) * 14.0);
@@ -1375,14 +1376,14 @@ impl Render for FilesView {
                                             .justify_between()
                                             .rounded(theme.radius)
                                             .border_1()
-                                            .border_color(if is_focused && is_selected {
+                                            .border_color(if is_row_highlighted {
                                                 theme.ring
                                             } else {
                                                 theme.transparent
                                             })
                                             .cursor_pointer()
-                                            .when(is_selected, |el| el.bg(theme.list_active))
-                                            .when(!is_selected, |el| {
+                                            .when(is_row_highlighted, |el| el.bg(theme.list_active))
+                                            .when(!is_row_highlighted, |el| {
                                                 el.hover(|el| el.bg(theme.list_hover))
                                             })
                                             .active(|el| el.bg(palette.element_active))
@@ -1461,7 +1462,7 @@ impl Render for FilesView {
                                                             .child(SharedString::from(name)),
                                                     ),
                                             )
-                                            .when(is_selected, |el| {
+                                            .when(is_row_highlighted, |el| {
                                                 el.child(
                                                     Button::new(copy_btn_id)
                                                         .ghost()
