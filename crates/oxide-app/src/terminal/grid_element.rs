@@ -2519,12 +2519,10 @@ fn link_target_at_cell(
     check_file: bool,
 ) -> Option<TerminalLinkTarget> {
     if check_url {
+        let mut guard = screen.borrow_mut();
         let url = osc8_links
-            .and_then(|links| links.url_at_cell(row, col))
-            .or_else(|| {
-                let mut guard = screen.borrow_mut();
-                url_at_cell(&mut guard, row, col)
-            });
+            .and_then(|links| links.url_at_cell_on_screen(&mut guard, row, col))
+            .or_else(|| url_at_cell(&mut guard, row, col));
         if let Some(url) = url {
             return Some(TerminalLinkTarget::Url(url));
         }
@@ -2554,10 +2552,7 @@ pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<Str
         let raw_end = start + url_end_offset(&joined[start..]);
         let candidate = trim_trailing_url_punctuation(&joined[start..raw_end]);
         let end = start + candidate.len();
-        if target >= start
-            && target < end
-            && (candidate.starts_with("https://") || candidate.starts_with("http://"))
-        {
+        if target >= start && target < end && oxide_core::validate_terminal_url(candidate).is_ok() {
             return Some(candidate.to_string());
         }
         search_from = raw_end.max(start + 1);
@@ -2588,7 +2583,7 @@ pub fn file_path_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Opti
     let trimmed = raw
         .trim_end_matches([',', ';', '.', ':'])
         .trim_matches(['"', '\'', '`', '(', ')', '[', ']', '<', '>']);
-    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.is_empty() || trimmed.contains("://") {
         return None;
     }
     let stripped = strip_line_col_suffix(trimmed);
@@ -2663,6 +2658,107 @@ pub fn validate_osc8_url(raw: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Maximum number of terminal rows a single OSC 8 span may cover.
+const MAX_OSC8_SPAN_ROWS: u64 = 16;
+
+fn append_osc8_row_slice(
+    screen: &vt100::Screen,
+    grid_row: u16,
+    col_start: u16,
+    col_end: u16,
+    out: &mut String,
+) {
+    for c in col_start..col_end {
+        if let Some(cell) = screen.cell(grid_row, c) {
+            if !cell.is_wide_continuation() {
+                if cell.has_contents() {
+                    out.push_str(cell.contents());
+                } else {
+                    out.push(' ');
+                }
+            }
+        } else {
+            out.push(' ');
+        }
+    }
+}
+
+fn read_osc8_span_text_visible(
+    screen: &vt100::Screen,
+    scrolled_off: u64,
+    start_abs_row: u64,
+    start_col: u16,
+    end_abs_row: u64,
+    end_col: u16,
+) -> Option<String> {
+    if end_abs_row.saturating_sub(start_abs_row) > MAX_OSC8_SPAN_ROWS {
+        return None;
+    }
+    let scrollback_len = u64::try_from(screen.scrollback_len()).unwrap_or(0);
+    let (screen_rows, screen_cols) = screen.size();
+    let cols = screen_cols.get();
+    let visible_start = scrolled_off.saturating_add(scrollback_len);
+    let visible_end = visible_start.saturating_add(u64::from(screen_rows.get()));
+    if start_abs_row < visible_start || end_abs_row >= visible_end {
+        return None;
+    }
+
+    let mut out = String::new();
+    for abs_r in start_abs_row..=end_abs_row {
+        if abs_r > start_abs_row {
+            out.push('\n');
+        }
+        let grid_row = u16::try_from(abs_r - visible_start).ok()?;
+        let col_start = if abs_r == start_abs_row { start_col } else { 0 };
+        let col_end = if abs_r == end_abs_row {
+            end_col.min(cols)
+        } else {
+            cols
+        };
+        append_osc8_row_slice(screen, grid_row, col_start, col_end, &mut out);
+    }
+    Some(out)
+}
+
+fn read_osc8_span_text_mut(
+    screen: &mut vt100::Screen,
+    scrolled_off: u64,
+    start_abs_row: u64,
+    start_col: u16,
+    end_abs_row: u64,
+    end_col: u16,
+) -> Option<String> {
+    if end_abs_row.saturating_sub(start_abs_row) > MAX_OSC8_SPAN_ROWS {
+        return None;
+    }
+    let start_row = u32::try_from(start_abs_row.checked_sub(scrolled_off)?).ok()?;
+    let end_row = u32::try_from(end_abs_row.checked_sub(scrolled_off)?).ok()?;
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let (screen_rows, screen_cols) = screen.size();
+    let cols = screen_cols.get();
+    let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
+    if end_row >= total_rows {
+        return None;
+    }
+
+    let mut out = String::new();
+    for r in start_row..=end_row {
+        if r > start_row {
+            out.push('\n');
+        }
+        let grid_row = logical_row_grid_index(screen, r, scrollback_len);
+        let col_start = if r == start_row { start_col } else { 0 };
+        let col_end = if r == end_row {
+            end_col.min(cols)
+        } else {
+            cols
+        };
+        append_osc8_row_slice(screen, grid_row, col_start, col_end, &mut out);
+    }
+    screen.set_scrollback(0);
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Osc8Span {
     pub url: String,
@@ -2671,6 +2767,7 @@ pub struct Osc8Span {
     pub start_col: u16,
     pub end_abs_row: u64,
     pub end_col: u16,
+    pub expected_text: Option<String>,
 }
 
 impl Osc8Span {
@@ -2719,6 +2816,40 @@ impl Osc8Snapshot {
             .find(|span| span.contains(self.alt_screen, abs_row, col))
             .map(|span| span.url.clone())
     }
+
+    /// Returns the validated OSC 8 URL at logical `(row, col)`, ignoring spans whose underlying
+    /// screen cells have been overwritten, cleared, or scrolled by a TUI sub-region.
+    pub fn url_at_cell_on_screen(
+        &self,
+        screen: &mut vt100::Screen,
+        row: u32,
+        col: u16,
+    ) -> Option<String> {
+        let abs_row = self.scrolled_off.saturating_add(u64::from(row));
+        for span in self.spans.iter().rev() {
+            if !span.contains(self.alt_screen, abs_row, col) {
+                continue;
+            }
+            if let Some(expected) = &span.expected_text {
+                if expected.trim().is_empty() {
+                    continue;
+                }
+                let current = read_osc8_span_text_mut(
+                    screen,
+                    self.scrolled_off,
+                    span.start_abs_row,
+                    span.start_col,
+                    span.end_abs_row,
+                    span.end_col,
+                );
+                if current.as_deref() != Some(expected.as_str()) {
+                    continue;
+                }
+            }
+            return Some(span.url.clone());
+        }
+        None
+    }
 }
 
 /// Tracks OSC 8 hyperlink spans across primary/alternate screens and scrollback eviction.
@@ -2749,7 +2880,7 @@ impl Osc8Tracker {
     }
 
     /// Processes an OSC 8 sequence (`\x1b]8;params;url\x07` or `\x1b]8;;\x07`).
-    pub fn handle_osc8(&mut self, screen: &vt100::Screen, params: &[&[u8]]) {
+    pub fn handle_osc8(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         let alt_screen = screen.alternate_screen();
         let end_abs_row = self.current_abs_row(screen);
         let end_col = screen.cursor_position().1;
@@ -2758,17 +2889,32 @@ impl Osc8Tracker {
             && open.alt_screen == alt_screen
             && (end_abs_row, end_col) > (open.start_abs_row, open.start_col)
         {
-            if self.spans.len() >= MAX_OSC8_SPANS {
-                self.spans.pop_front();
-            }
-            self.spans.push_back(Osc8Span {
-                url: open.url,
-                alt_screen: open.alt_screen,
-                start_abs_row: open.start_abs_row,
-                start_col: open.start_col,
+            let scrolled_off = self.scrolled_off_for(alt_screen);
+            let expected_text = read_osc8_span_text_mut(
+                screen,
+                scrolled_off,
+                open.start_abs_row,
+                open.start_col,
                 end_abs_row,
                 end_col,
-            });
+            );
+            if expected_text
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+            {
+                if self.spans.len() >= MAX_OSC8_SPANS {
+                    self.spans.pop_front();
+                }
+                self.spans.push_back(Osc8Span {
+                    url: open.url,
+                    alt_screen: open.alt_screen,
+                    start_abs_row: open.start_abs_row,
+                    start_col: open.start_col,
+                    end_abs_row,
+                    end_col,
+                    expected_text,
+                });
+            }
         }
 
         let [_tag, _link_params, url_parts @ ..] = params else {
@@ -2809,7 +2955,17 @@ impl Osc8Tracker {
         {
             let end_abs_row = self.current_abs_row(screen);
             let end_col = screen.cursor_position().1;
-            if (end_abs_row, end_col) > (open.start_abs_row, open.start_col) {
+            if (end_abs_row, end_col) > (open.start_abs_row, open.start_col)
+                && let Some(expected_text) = read_osc8_span_text_visible(
+                    screen,
+                    scrolled_off,
+                    open.start_abs_row,
+                    open.start_col,
+                    end_abs_row,
+                    end_col,
+                )
+                && !expected_text.trim().is_empty()
+            {
                 spans.push(Osc8Span {
                     url: open.url.clone(),
                     alt_screen,
@@ -2817,6 +2973,7 @@ impl Osc8Tracker {
                     start_col: open.start_col,
                     end_abs_row,
                     end_col,
+                    expected_text: Some(expected_text),
                 });
             }
         }
@@ -3220,6 +3377,63 @@ mod tests {
     }
 
     #[test]
+    fn osc8_snapshot_ignores_stale_spans_after_clear_or_tui_redraw() {
+        struct TrackerCallbacks(Osc8Tracker);
+        impl vt100::Callbacks for TrackerCallbacks {
+            fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+                if params.first().copied() == Some(b"8") {
+                    self.0.handle_osc8(screen, params);
+                }
+            }
+            fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+                self.0.on_scroll(alternate_screen);
+            }
+        }
+
+        let mut parser = vt100::Parser::new_with_callbacks(
+            nz(6),
+            nz(40),
+            10,
+            TrackerCallbacks(Osc8Tracker::default()),
+        );
+
+        // Emit an OSC 8 link on row 2 in alternate screen (like a TUI).
+        parser.process(
+            b"\x1b[?1049h\x1b[3;1H\x1b]8;;https://example.com/pr/1\x07Open PR #1\x1b]8;;\x07",
+        );
+        let snap = parser.callbacks().0.snapshot(parser.screen());
+        assert_eq!(
+            snap.url_at_cell_on_screen(parser.screen_mut(), 2, 3)
+                .as_deref(),
+            Some("https://example.com/pr/1")
+        );
+
+        // TUI scrolls a sub-region or redraws plain text on row 2 while moving the link elsewhere.
+        parser.process(b"\x1b[3;1Hplain text here");
+        let snap_after = parser.callbacks().0.snapshot(parser.screen());
+        assert_eq!(
+            snap_after.url_at_cell_on_screen(parser.screen_mut(), 2, 3),
+            None
+        );
+
+        // Clearing the screen also invalidates stale OSC 8 spans.
+        parser.process(b"\x1b[1;1H\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07");
+        let snap_docs = parser.callbacks().0.snapshot(parser.screen());
+        assert_eq!(
+            snap_docs
+                .url_at_cell_on_screen(parser.screen_mut(), 0, 1)
+                .as_deref(),
+            Some("https://example.com/docs")
+        );
+        parser.process(b"\x1b[2J\x1b[1;1Hunrelated");
+        let snap_cleared = parser.callbacks().0.snapshot(parser.screen());
+        assert_eq!(
+            snap_cleared.url_at_cell_on_screen(parser.screen_mut(), 0, 1),
+            None
+        );
+    }
+
+    #[test]
     fn osc8_validate_rejects_non_http_schemes_and_oversized_or_malformed_payloads() {
         assert_eq!(
             validate_osc8_url(b"https://oxide.dev/docs?a=1;b=2").as_deref(),
@@ -3370,6 +3584,7 @@ mod tests {
         let mut parser = vt100::Parser::new(nz(6), nz(60), 0);
         parser.process(b"error at ./src/main.rs:42:10 in \"crates/app/lib.rs\",\r\n");
         parser.process(b"see https://oxide.dev or just hello\r\n");
+        parser.process(b"empty https:// http:// file:// ftp://example.com\r\n");
         let mut screen = parser.screen().clone();
 
         assert_eq!(
@@ -3382,6 +3597,13 @@ mod tests {
         );
         assert_eq!(file_path_at_cell(&mut screen, 1, 8), None);
         assert_eq!(file_path_at_cell(&mut screen, 1, 31), None);
+        assert_eq!(file_path_at_cell(&mut screen, 2, 8), None);
+        assert_eq!(file_path_at_cell(&mut screen, 2, 17), None);
+        assert_eq!(file_path_at_cell(&mut screen, 2, 25), None);
+        assert_eq!(file_path_at_cell(&mut screen, 2, 34), None);
+        assert_eq!(url_at_cell(&mut screen, 2, 8), None);
+        assert_eq!(url_at_cell(&mut screen, 2, 17), None);
+        assert_eq!(url_at_cell(&mut screen, 2, 25), None);
     }
 
     #[test]
