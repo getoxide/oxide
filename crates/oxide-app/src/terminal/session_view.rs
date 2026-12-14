@@ -12,14 +12,14 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Copy as InputCopy, Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent,
     InputState, MoveDown, MoveRight, MoveUp, OutdentInline, Paste as InputPaste, Position,
-    Textarea, TextareaState,
+    SelectToEndOfLine, SelectToStartOfLine, Textarea, TextareaState,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
-    StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    StyledExt as _, ThemeStyled as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry,
@@ -80,8 +80,8 @@ use crate::editor::files_view::DraggedFilePath;
 use crate::shared::menu::context_menu_item;
 use crate::shared::smooth_scroll::SmoothPixelEase;
 use crate::shortcuts::{
-    ParsedShortcut, ShortcutActionId, ShortcutsGlobal, TERMINAL_CONTEXT, TerminalTab,
-    TerminalTabPrev,
+    ParsedShortcut, ShortcutActionId, ShortcutsGlobal, SwitchTerminalBranch, TERMINAL_CONTEXT,
+    TerminalTab, TerminalTabPrev,
 };
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
@@ -765,6 +765,11 @@ pub struct TerminalSessionView {
     branch_loading: bool,
     branch_error: Option<String>,
     branch_popover_open: bool,
+    branch_popover_focus: FocusHandle,
+    branch_highlight_ix: usize,
+    branch_scroll_handle: ScrollHandle,
+    restore_focus_on_branch_close: bool,
+    branch_focus_filter_on_load: bool,
     branch_filter: Entity<InputState>,
     fullscreen_parser: vt100::Parser<TerminalQueryHandler>,
     /// The full-screen parser's screen as last drawn; cleared when it changes.
@@ -1130,11 +1135,24 @@ impl TerminalSessionView {
                     _ => {}
                 },
             ),
-            cx.subscribe(&branch_filter, |_, _, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(
+                &branch_filter,
+                window,
+                |this, _, ev: &InputEvent, _, cx| match ev {
+                    InputEvent::Change => {
+                        this.branch_highlight_ix = 0;
+                        this.branch_scroll_handle.scroll_to_item(0);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    } => {
+                        this.confirm_highlighted_branch(cx);
+                    }
+                    _ => {}
+                },
+            ),
         ];
 
         let remote_task = auto_start.then(|| {
@@ -1184,6 +1202,11 @@ impl TerminalSessionView {
             branch_loading: false,
             branch_error: None,
             branch_popover_open: false,
+            branch_popover_focus: cx.focus_handle(),
+            branch_highlight_ix: 0,
+            branch_scroll_handle: ScrollHandle::new(),
+            restore_focus_on_branch_close: false,
+            branch_focus_filter_on_load: false,
             branch_filter,
             fullscreen_parser: vt100::Parser::new_with_callbacks(
                 nz(pty_rows),
@@ -1265,6 +1288,22 @@ impl TerminalSessionView {
 
     pub fn shell_id(&self) -> Option<u32> {
         self.shell_id
+    }
+
+    pub fn is_branch_popover_open(&self) -> bool {
+        self.branch_popover_open
+    }
+
+    #[doc(hidden)]
+    pub fn attach_shell_branch_for_test(
+        &mut self,
+        shell_id: u32,
+        branch: TerminalBranch,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_id = Some(shell_id);
+        self.branch = Some(branch);
+        cx.notify();
     }
 
     pub fn start_shell(&mut self, cx: &mut Context<Self>) {
@@ -2908,11 +2947,105 @@ impl TerminalSessionView {
                     this.branch_error = Some(err.to_string());
                 } else {
                     this.branch_popover_open = false;
+                    this.restore_focus_on_branch_close = true;
                 }
                 cx.notify();
             },
         )
         .detach();
+    }
+
+    fn filtered_branch_choices(&self, cx: &App) -> Vec<BranchChoice> {
+        let query = self
+            .branch_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        self.branch_choices
+            .iter()
+            .filter(|c| query.is_empty() || c.name.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect()
+    }
+
+    /// Opens the Branch chip popover and moves keyboard focus into it when in a Git repository.
+    pub fn open_branch_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.branch.is_none() || self.running || self.closed || self.shell_id.is_none() {
+            return;
+        }
+        self.branch_popover_open = true;
+        self.branch_highlight_ix = 0;
+        self.restore_focus_on_branch_close = false;
+        self.branch_focus_filter_on_load = true;
+        self.branch_filter.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.load_branches(cx);
+        self.focus_branch_popover(window, cx);
+        cx.notify();
+    }
+
+    fn close_branch_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.branch_popover_open {
+            self.branch_popover_open = false;
+            self.restore_focus_on_branch_close = false;
+            self.branch_focus_filter_on_load = false;
+            self.focus_for_input(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn focus_branch_popover(&self, window: &mut Window, cx: &mut App) {
+        if !self.branch_loading && self.branch_choices.len() > BRANCH_FILTER_FROM {
+            self.branch_filter
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else {
+            self.branch_popover_focus.focus(window, cx);
+        }
+    }
+
+    fn step_branch_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.filtered_branch_choices(cx).len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.branch_highlight_ix.min(len - 1) as isize;
+        let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
+        if next != self.branch_highlight_ix {
+            self.branch_highlight_ix = next;
+            self.branch_scroll_handle.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
+    fn jump_branch_highlight(&mut self, to_end: bool, cx: &mut Context<Self>) {
+        let len = self.filtered_branch_choices(cx).len();
+        if len == 0 {
+            return;
+        }
+        let next = if to_end { len - 1 } else { 0 };
+        self.branch_highlight_ix = next;
+        self.branch_scroll_handle.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn confirm_highlighted_branch(&mut self, cx: &mut Context<Self>) {
+        let shown = self.filtered_branch_choices(cx);
+        if shown.is_empty() || self.branch_loading || self.running {
+            return;
+        }
+        let ix = self.branch_highlight_ix.min(shown.len() - 1);
+        let Some(choice) = shown.get(ix) else {
+            return;
+        };
+        let st = choice_state(choice, self.branch.as_ref());
+        if st.blocked.is_some() {
+            return;
+        }
+        self.switch_branch(choice.name.clone(), cx);
     }
 
     fn persist_terminal_state(&self, cx: &App) {
@@ -3338,9 +3471,7 @@ impl TerminalSessionView {
 
     fn close_history_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.history_modal.take().is_some() {
-            if !self.running {
-                self.focus_composer(window, cx);
-            }
+            self.focus_for_input(window, cx);
             cx.notify();
         }
     }
@@ -3570,47 +3701,42 @@ impl TerminalSessionView {
             return;
         }
 
-        // Let active Terminal zoom shortcuts reach GPUI's keybinding dispatcher instead of
-        // `translate_pty_key` (on Windows/Linux Ctrl+- would otherwise be swallowed as 0x1f).
+        // Let active Global/Terminal shortcuts (e.g. F6, Mod+Shift+..., Terminal zoom, New
+        // Terminal) reach GPUI's keybinding dispatcher instead of `translate_pty_key`.
         if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>() {
             let is_mac = cfg!(target_os = "macos");
-            let matches_zoom = [
-                ShortcutActionId::TerminalZoomIn,
-                ShortcutActionId::TerminalZoomOut,
-                ShortcutActionId::TerminalZoomReset,
-            ]
-            .into_iter()
-            .any(|id| {
-                ParsedShortcut::parse(shortcuts.binding(id)).is_some_and(|mut parsed| {
-                    if parsed.matches_keystroke(&event.keystroke, is_mac) {
-                        return true;
-                    }
-                    if id == ShortcutActionId::TerminalZoomIn && parsed.key == "+" && !parsed.shift
-                    {
-                        for (alt_key, alt_shift) in [("=", false), ("=", true), ("+", true)] {
-                            parsed.key = alt_key.to_string();
-                            parsed.shift = alt_shift;
-                            if parsed.matches_keystroke(&event.keystroke, is_mac) {
-                                return true;
+            let matches_shortcut = crate::shortcuts::SHORTCUT_SPECS
+                .iter()
+                .filter(|spec| spec.scope != crate::shortcuts::ShortcutScope::Code)
+                .any(|spec| {
+                    ParsedShortcut::parse(shortcuts.binding(spec.id)).is_some_and(|mut parsed| {
+                        let allowed_in_terminal = !parsed.is_terminal_conflict(is_mac)
+                            || shortcuts.is_explicit_override(spec.id)
+                            || spec.id == ShortcutActionId::NewTerminalPicker;
+                        if !allowed_in_terminal {
+                            return false;
+                        }
+                        if parsed.matches_keystroke(&event.keystroke, is_mac) {
+                            return true;
+                        }
+                        if spec.id == ShortcutActionId::TerminalZoomIn
+                            && parsed.key == "+"
+                            && !parsed.shift
+                        {
+                            for (alt_key, alt_shift) in [("=", false), ("=", true), ("+", true)] {
+                                parsed.key = alt_key.to_string();
+                                parsed.shift = alt_shift;
+                                if parsed.matches_keystroke(&event.keystroke, is_mac) {
+                                    return true;
+                                }
                             }
                         }
-                    }
-                    false
-                })
-            });
-            if matches_zoom {
+                        false
+                    })
+                });
+            if matches_shortcut {
                 return;
             }
-        }
-
-        // Let the New Terminal shortcut reach GPUI's keybinding dispatcher instead of
-        // `translate_pty_key` (on Windows/Linux Ctrl+N would otherwise be swallowed as 0x0e).
-        if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>()
-            && let Some(parsed) =
-                ParsedShortcut::parse(shortcuts.binding(ShortcutActionId::NewTerminalPicker))
-            && parsed.matches_keystroke(&event.keystroke, cfg!(target_os = "macos"))
-        {
-            return;
         }
 
         if (self.running || parser_active)
@@ -3760,6 +3886,9 @@ impl TerminalSessionView {
         let trigger_disabled = self.running || self.closed || self.shell_id.is_none();
         let filter_state = self.branch_filter.clone();
         let popover_open = self.branch_popover_open;
+        let popover_focus = self.branch_popover_focus.clone();
+        let branch_highlight_ix = self.branch_highlight_ix;
+        let branch_scroll_handle = self.branch_scroll_handle.clone();
 
         h_flex()
             .w_full()
@@ -3798,15 +3927,25 @@ impl TerminalSessionView {
                 let is_gone = chip.state.tone == BranchTone::Gone;
                 let view_for_switch = view_entity.clone();
                 let view_for_toggle = view_entity.clone();
+                let view_for_keys = view_entity.clone();
+                let popover_focus_content = popover_focus.clone();
                 let mono_menu = mono.clone();
                 row.child(
                     Popover::new("terminal-branch-popover")
+                        .track_focus(&popover_focus)
                         .open(popover_open)
-                        .on_open_change(move |open, _, cx| {
+                        .on_open_change(move |open, window, cx| {
                             view_for_toggle.update(cx, |this, cx| {
                                 this.branch_popover_open = *open;
                                 if *open {
+                                    this.branch_highlight_ix = 0;
+                                    this.restore_focus_on_branch_close = false;
+                                    this.branch_focus_filter_on_load = true;
                                     this.load_branches(cx);
+                                    this.focus_branch_popover(window, cx);
+                                } else {
+                                    this.branch_focus_filter_on_load = false;
+                                    this.focus_for_input(window, cx);
                                 }
                                 cx.notify();
                             });
@@ -3864,7 +4003,7 @@ impl TerminalSessionView {
                                         })),
                                 ),
                         )
-                        .content(move |_, _, cx| {
+                        .content(move |_, window, cx| {
                             let query = filter_state.read(cx).value().trim().to_ascii_lowercase();
                             let shown: Vec<&BranchChoice> = choices
                                 .iter()
@@ -3873,12 +4012,18 @@ impl TerminalSessionView {
                                 })
                                 .collect();
                             let nothing_shown = shown.is_empty();
+                            let active_highlight_ix = if nothing_shown {
+                                0
+                            } else {
+                                branch_highlight_ix.min(shown.len() - 1)
+                            };
                             let rows = shown.into_iter().enumerate().map(|(ix, choice)| {
                                 let st = choice_state(choice, current_branch.as_ref());
                                 let blocked = is_running || st.blocked.is_some();
                                 let selected = current_branch.as_ref().is_some_and(|b| {
                                     b.name.as_deref() == Some(choice.name.as_str())
                                 });
+                                let highlighted = !branch_loading && ix == active_highlight_ix;
                                 let tone = branch_tone_color(st.tone, &palette);
                                 let name_color = match tone {
                                     Some(t) => t,
@@ -3889,6 +4034,7 @@ impl TerminalSessionView {
                                 let view_sw = view_for_switch.clone();
                                 h_flex()
                                     .id(("branch-choice", ix))
+                                    .test_support()
                                     .w_full()
                                     .min_w_0()
                                     .min_h(px(28.))
@@ -3897,6 +4043,9 @@ impl TerminalSessionView {
                                     .items_center()
                                     .rounded(px(6.))
                                     .when(selected, |el| el.bg(palette.element))
+                                    .when(highlighted, |el| {
+                                        el.bg(palette.element_hover).focus_ring_style(window, cx)
+                                    })
                                     .when(!blocked, |el| {
                                         el.cursor_pointer()
                                             .hover(|s| s.bg(palette.element_hover))
@@ -3937,10 +4086,96 @@ impl TerminalSessionView {
                                             .child(st.text),
                                     )
                             });
+                            let v_up = view_for_keys.clone();
+                            let v_down = view_for_keys.clone();
+                            let v_enter = view_for_keys.clone();
+                            let v_esc = view_for_keys.clone();
+                            let v_key = view_for_keys.clone();
+                            let filter_for_keys = filter_state.clone();
                             v_flex()
                                 .w_full()
                                 .min_w_0()
                                 .gap(px(8.))
+                                .track_focus(&popover_focus_content)
+                                .capture_action(move |_: &MoveUp, _, cx| {
+                                    v_up.update(cx, |this, cx| this.step_branch_highlight(-1, cx));
+                                    cx.stop_propagation();
+                                })
+                                .capture_action(move |_: &MoveDown, _, cx| {
+                                    v_down.update(cx, |this, cx| this.step_branch_highlight(1, cx));
+                                    cx.stop_propagation();
+                                })
+                                .capture_action(move |_: &InputEnter, _, cx| {
+                                    v_enter.update(cx, |this, cx| {
+                                        this.confirm_highlighted_branch(cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .capture_action(move |_: &InputEscape, window, cx| {
+                                    v_esc.update(cx, |this, cx| {
+                                        this.close_branch_popover(window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                                    let m = &ev.keystroke.modifiers;
+                                    if m.control || m.alt || m.platform {
+                                        return;
+                                    }
+                                    match ev.keystroke.key.as_str() {
+                                        "up" => {
+                                            v_key.update(cx, |this, cx| {
+                                                this.step_branch_highlight(-1, cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }
+                                        "down" => {
+                                            v_key.update(cx, |this, cx| {
+                                                this.step_branch_highlight(1, cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }
+                                        "home" => {
+                                            let filter_has_text = filter_for_keys
+                                                .read(cx)
+                                                .focus_handle(cx)
+                                                .is_focused(window)
+                                                && !filter_for_keys.read(cx).value().is_empty();
+                                            if !filter_has_text {
+                                                v_key.update(cx, |this, cx| {
+                                                    this.jump_branch_highlight(false, cx);
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        }
+                                        "end" => {
+                                            let filter_has_text = filter_for_keys
+                                                .read(cx)
+                                                .focus_handle(cx)
+                                                .is_focused(window)
+                                                && !filter_for_keys.read(cx).value().is_empty();
+                                            if !filter_has_text {
+                                                v_key.update(cx, |this, cx| {
+                                                    this.jump_branch_highlight(true, cx);
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        }
+                                        "enter" => {
+                                            v_key.update(cx, |this, cx| {
+                                                this.confirm_highlighted_branch(cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }
+                                        "escape" => {
+                                            v_key.update(cx, |this, cx| {
+                                                this.close_branch_popover(window, cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }
+                                        _ => {}
+                                    }
+                                })
                                 .when_some(branch_error.as_ref(), |col, err| {
                                     col.child(
                                         h_flex()
@@ -3988,7 +4223,9 @@ impl TerminalSessionView {
                                     })
                                     .child(
                                         v_flex()
+                                            .id("terminal-branch-choices")
                                             .max_h(px(260.))
+                                            .track_scroll(&branch_scroll_handle)
                                             .overflow_y_scrollbar()
                                             .gap(px(1.))
                                             .children(rows),
@@ -4339,6 +4576,19 @@ impl Render for TerminalSessionView {
         {
             self.focus_composer(window, cx);
         }
+        if self.restore_focus_on_branch_close && !self.branch_popover_open {
+            self.restore_focus_on_branch_close = false;
+            self.focus_for_input(window, cx);
+        }
+        if self.branch_focus_filter_on_load && self.branch_popover_open && !self.branch_loading {
+            self.branch_focus_filter_on_load = false;
+            if self.branch_choices.len() > BRANCH_FILTER_FROM {
+                self.branch_filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }
+        }
         let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let line_strong = palette.element_border;
         let failed_text = mix_hsla(palette.text_bright, palette.error, 0.85);
@@ -4349,6 +4599,25 @@ impl Render for TerminalSessionView {
             .test_support()
             .key_context(TERMINAL_CONTEXT)
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let m = &event.keystroke.modifiers;
+                let key = event.keystroke.key.as_str();
+                if !this.branch_popover_open
+                    && this.history_modal.is_none()
+                    && this.has_input_focus(window, cx)
+                    && m.shift
+                    && !m.control
+                    && !m.alt
+                    && !m.platform
+                    && matches!(key, "pageup" | "pagedown" | "home" | "end")
+                {
+                    let fullscreen = this.is_fullscreen_viewport();
+                    if !fullscreen || !this.fullscreen_parser.screen().alternate_screen() {
+                        this.handle_scroll_jump_key(key, fullscreen, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             // The command line's own Tab binding (indent) and the window's (focus traversal)
             // would take Tab before the Terminal sees it.
@@ -4456,11 +4725,39 @@ impl Render for TerminalSessionView {
                     cx.stop_propagation();
                 }
             }))
+            .capture_action(cx.listener(|this, _: &SelectToStartOfLine, window, cx| {
+                if !this.branch_popover_open
+                    && this.history_modal.is_none()
+                    && this.has_input_focus(window, cx)
+                {
+                    let fullscreen = this.is_fullscreen_viewport();
+                    if !fullscreen || !this.fullscreen_parser.screen().alternate_screen() {
+                        this.handle_scroll_jump_key("home", fullscreen, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToEndOfLine, window, cx| {
+                if !this.branch_popover_open
+                    && this.history_modal.is_none()
+                    && this.has_input_focus(window, cx)
+                {
+                    let fullscreen = this.is_fullscreen_viewport();
+                    if !fullscreen || !this.fullscreen_parser.screen().alternate_screen() {
+                        this.handle_scroll_jump_key("end", fullscreen, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_action(cx.listener(|this, _: &TerminalTab, window, cx| {
                 this.on_tab(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &TerminalTabPrev, window, cx| {
                 this.on_tab(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTerminalBranch, window, cx| {
+                this.open_branch_popover(window, cx);
+                cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &InputCopy, _, cx| {
                 if this.copy_selection(cx) {
@@ -9819,6 +10116,163 @@ mod tests {
         assert!(
             end_row < anchor_row,
             "inline selection end row ({end_row}) should extend above anchor ({anchor_row})"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn inline_scrollback_keys_work_when_composer_focused_and_typing_snaps_back(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update_in(window, |v, _, cx| {
+            start_block(v, "seq 1 80", cx);
+        });
+        let mut out = String::new();
+        for i in 0..80 {
+            out.push_str(&format!("inline-scroll-{i:02}\r\n"));
+        }
+        feed(&view, window, &out);
+        view.update_in(window, |v, window, cx| {
+            v.set_running(false, String::new(), cx);
+            v.focus_for_input(window, cx);
+        });
+        window.run_until_parked();
+
+        let (bottom_y, max_y) = view.update_in(window, |v, win, cx| {
+            assert!(v.has_input_focus(win, cx));
+            (
+                f32::from(v.scroll_handle.offset().y),
+                f32::from(v.scroll_handle.max_offset().y),
+            )
+        });
+        assert!(bottom_y < -10.0 && max_y > 10.0);
+
+        let advance_scroll = |window: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..30 {
+                window.executor().advance_clock(Duration::from_millis(16));
+                window.update(|w, cx| w.simulate_next_frame(cx));
+                window.run_until_parked();
+            }
+        };
+
+        window.simulate_keystrokes("shift-pageup");
+        advance_scroll(window);
+        let after_pageup = view.read_with(window, |v, _| f32::from(v.scroll_handle.offset().y));
+        assert!(
+            after_pageup > bottom_y,
+            "Shift+PageUp must scroll up ({after_pageup} > {bottom_y})"
+        );
+
+        window.simulate_keystrokes("shift-pagedown");
+        advance_scroll(window);
+        let after_pagedown = view.read_with(window, |v, _| f32::from(v.scroll_handle.offset().y));
+        assert!(
+            after_pagedown < after_pageup,
+            "Shift+PageDown must scroll down ({after_pagedown} < {after_pageup})"
+        );
+
+        window.simulate_keystrokes("shift-home");
+        advance_scroll(window);
+        let after_home = view.read_with(window, |v, _| f32::from(v.scroll_handle.offset().y));
+        assert!(
+            after_home.abs() < 1.0,
+            "Shift+Home must jump to top of scrollback (got {after_home})"
+        );
+
+        window.simulate_keystrokes("shift-end");
+        advance_scroll(window);
+        let after_end = view.read_with(window, |v, _| f32::from(v.scroll_handle.offset().y));
+        assert!(
+            (after_end + max_y).abs() < 1.0,
+            "Shift+End must jump to bottom (got {after_end}, max {max_y})"
+        );
+
+        // Scroll up again, then type in composer -> snaps back to bottom.
+        window.simulate_keystrokes("shift-home");
+        advance_scroll(window);
+        window.simulate_input("echo hi");
+        window.run_until_parked();
+        let after_type = view.read_with(window, |v, _| f32::from(v.scroll_handle.offset().y));
+        assert!(
+            (after_type + max_y).abs() < 1.0,
+            "typing at prompt must snap scrollback back to bottom (got {after_type}, max {max_y})"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn pty_terminal_priority_delivers_tab_escape_arrows_and_ctrl_letters(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "cat", cx);
+            v.focus_for_input(window, cx);
+        });
+        window.run_until_parked();
+
+        window.simulate_keystrokes(
+            "tab shift-tab escape up down left right ctrl-a ctrl-b ctrl-c ctrl-d",
+        );
+        window.run_until_parked();
+
+        let captured: Vec<u8> = writes.lock_recover().concat();
+        let expected: Vec<u8> = [
+            b"\t".as_slice(),
+            b"\x1b[Z".as_slice(),
+            b"\x1b".as_slice(),
+            b"\x1b[A".as_slice(),
+            b"\x1b[B".as_slice(),
+            b"\x1b[D".as_slice(),
+            b"\x1b[C".as_slice(),
+            &[0x01],
+            &[0x02],
+            &[0x03],
+            &[0x04],
+        ]
+        .concat();
+        assert_eq!(captured, expected);
+    }
+
+    #[gpui_kit::test]
+    async fn terminal_priority_delivers_navigation_and_control_bytes_with_global_shortcuts_active(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        window.update(|_, cx| {
+            crate::shortcuts::apply_keybindings_and_menus(cx);
+        });
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "vim", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        window.run_until_parked();
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // Tab, Shift+Tab, Escape, arrows, and bare Ctrl+<letter> reach the PTY directly.
+        window.simulate_keystrokes("tab shift-tab escape up down left right ctrl-a ctrl-c ctrl-e");
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\t\x1b[Z\x1b\x1b[A\x1b[B\x1b[D\x1b[C\x01\x03\x05"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // F6 / Shift+F6 / Mod+Shift+J do not leak bytes into the PTY.
+        let mod_shift = if cfg!(target_os = "macos") {
+            "cmd-shift"
+        } else {
+            "ctrl-shift"
+        };
+        window.simulate_keystrokes(&format!("f6 shift-f6 {mod_shift}-j"));
+        window.run_until_parked();
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+            "landmark navigation shortcuts must not write bytes to the PTY"
         );
     }
 }
