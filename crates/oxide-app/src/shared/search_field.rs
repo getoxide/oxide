@@ -1,12 +1,12 @@
 //! The search field at the top of the Issues and Pull Request lists.
 
 use gpui_kit::component::{
-    Icon, IconName, Sizable as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _,
     input::{Input, InputState},
 };
 use gpui_kit::{
     App, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
 use crate::theme::OxideTheme;
@@ -25,7 +25,7 @@ pub fn render_search_field(
         .items_center()
         .w_full()
         .h_8()
-        .rounded(px(8.0))
+        .rounded(cx.theme().radius_lg)
         .border_1()
         .bg(palette.background)
         .map(|field| {
@@ -40,6 +40,7 @@ pub fn render_search_field(
         .child(
             Input::new(input)
                 .small()
+                .h_full()
                 .appearance(false)
                 .cleanable(true)
                 .prefix(

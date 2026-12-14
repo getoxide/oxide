@@ -1159,65 +1159,79 @@ pub fn create_pull_request(gh: &Gh, cwd: &Path, input: &PullRequestInput) -> Res
     gh.pull_request(cwd, number)
 }
 
-/// Qualifiers that make a search GitHub's to answer rather than a title match.
-const SEARCH_QUALIFIERS: [&str; 10] = [
-    "assignee",
-    "author",
-    "base",
-    "head",
-    "involves",
-    "is",
-    "label",
-    "mentions",
-    "milestone",
-    "review",
-];
-
-fn has_qualifier(search: &str) -> bool {
-    search.split_whitespace().any(|word| {
-        word.split_once(':').is_some_and(|(key, value)| {
-            !value.is_empty() && SEARCH_QUALIFIERS.contains(&key.trim_start_matches('-'))
+/// The words of a search, keeping a quoted phrase (`label:"good first issue"`) together.
+fn search_terms(search: &str) -> Vec<&str> {
+    let mut quoted = false;
+    search
+        .split(|c: char| {
+            quoted ^= c == '"';
+            c.is_whitespace() && !quoted
         })
+        .filter(|term| !term.is_empty())
+        .collect()
+}
+
+/// A GitHub qualifier such as `label:bug` or `-no:assignee`; `chore(ci):` is title text.
+fn is_qualifier(term: &str) -> bool {
+    term.split_once(':').is_some_and(|(key, value)| {
+        let key = key.strip_prefix('-').unwrap_or(key);
+        !key.is_empty()
+            && !value.is_empty()
+            && key.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
     })
 }
 
-/// Every word of the search is part of the title or of `#number`, ignoring case.
-fn matches_search(row: &serde_json::Value, search: &str) -> bool {
+/// Every word is part of the title, or is the row's number, ignoring case.
+fn matches_words(row: &serde_json::Value, words: &[&str]) -> bool {
     let title = row["title"].as_str().unwrap_or_default().to_lowercase();
-    let number = format!("#{}", row["number"].as_u64().unwrap_or_default());
-    search
-        .to_lowercase()
-        .split_whitespace()
-        .all(|word| title.contains(word) || number.contains(word))
+    let number = row["number"].as_u64().unwrap_or_default().to_string();
+    words.iter().all(|word| {
+        let word = word.replace('"', "").to_lowercase();
+        title.contains(&word) || word.strip_prefix('#').unwrap_or(&word) == number
+    })
 }
 
 /// The rows of a `gh` list that answer `search`. GitHub's own search matches whole words in
-/// bodies and comments, so plain text is matched here against what a row shows. `list` takes
-/// the query handed to GitHub, if any.
+/// bodies and comments, so it only gets the qualifiers, and plain words are matched here
+/// against what a row shows. `list` takes the query handed to GitHub, if any.
 fn search_rows(
     search: &str,
     list: impl Fn(Option<&str>) -> Result<serde_json::Value>,
 ) -> Result<Vec<serde_json::Value>> {
-    let rows = |query| -> Result<Vec<serde_json::Value>> {
+    let rows = |query: &str| -> Result<Vec<serde_json::Value>> {
+        let query = (!query.is_empty()).then_some(query);
         Ok(list(query)?.as_array().cloned().unwrap_or_default())
     };
-    let search = search.trim();
-    if search.is_empty() {
-        return rows(None);
+    let (qualifiers, words): (Vec<_>, Vec<_>) = search_terms(search)
+        .into_iter()
+        .partition(|term| is_qualifier(term));
+    // `in:body` and the like ask GitHub to look beyond the title: leave all of it to GitHub.
+    if qualifiers.iter().any(|q| q.starts_with("in:")) {
+        return rows(search.trim());
     }
-    if has_qualifier(search) {
-        return rows(Some(search));
+    let qualifiers = qualifiers.join(" ");
+    let mut found = rows(&qualifiers)?;
+    if words.is_empty() {
+        return Ok(found);
     }
-    let mut found = rows(None)?;
-    // A full list leaves older rows out: GitHub can still find those by whole title words.
+    // A full list leaves older rows out: ask GitHub for those, by whole words. A number is
+    // not part of a title, so it is not limited to titles.
     if found.len().to_string() == MAX_LISTED {
-        for row in rows(Some(&format!("{search} in:title")))? {
+        let by_number = words
+            .iter()
+            .any(|w| w.trim_start_matches('#').parse::<u32>().is_ok());
+        let mut query = format!("{qualifiers} {}", words.join(" "));
+        if !by_number {
+            query.push_str(" in:title");
+        }
+        // The extra rows are a bonus: when this query fails the listed ones still answer.
+        for row in rows(query.trim()).unwrap_or_default() {
             if !found.iter().any(|known| known["number"] == row["number"]) {
                 found.push(row);
             }
         }
     }
-    found.retain(|row| matches_search(row, search));
+    found.retain(|row| matches_words(row, &words));
     Ok(found)
 }
 

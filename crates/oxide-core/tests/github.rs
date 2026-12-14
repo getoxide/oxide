@@ -1174,6 +1174,37 @@ fn list_search_matches_the_title_or_number_ignoring_case() {
 }
 
 #[test]
+fn list_search_sends_github_only_the_qualifiers() {
+    let f = fixture();
+    install_gh(
+        &f,
+        &state_with_prs(&[pr_json(11, "chore(ci): bump actions", "bump", "me")]),
+    );
+    // The fake filters titles by whatever `--search` carries, so only the call is of interest.
+    for query in [
+        "no:assignee CH",
+        "-label:\"good first issue\" CH",
+        "draft:false",
+    ] {
+        f.core
+            .list_pull_requests(f.project.id, false, query)
+            .unwrap();
+    }
+    let sent: Vec<String> = f
+        .gh_calls()
+        .iter()
+        .filter_map(|call| {
+            let at = call.iter().position(|arg| arg == "--search")?;
+            call.get(at + 1).cloned()
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        ["no:assignee", "-label:\"good first issue\"", "draft:false"]
+    );
+}
+
+#[test]
 fn list_without_gh_explains_how_to_get_it() {
     let f = fixture();
     let err = f
@@ -2169,6 +2200,15 @@ fn a_search_finds_issues_past_the_listed_ones() {
         .unwrap();
 
     assert_eq!(found.iter().map(|i| i.number).collect::<Vec<_>>(), [101]);
+    f.core
+        .list_issues(f.project.id, false, false, "#101")
+        .unwrap();
+    assert!(
+        f.gh_calls()
+            .iter()
+            .any(|call| call.contains(&"#101".to_string())),
+        "a number is asked of GitHub without `in:title`"
+    );
 }
 
 #[test]
