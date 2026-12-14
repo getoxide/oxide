@@ -1062,33 +1062,38 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(current_name) = self
+        let Some(shown_title) = self
             .model
             .read(cx)
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .map(|t| t.name.clone())
+            .map(terminal_display_title)
         else {
             return;
         };
         self.rename_from_sidebar = from_sidebar;
         self.rename_was_focused = false;
-        let len = current_name.len();
         let input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("Terminal name");
-            s.set_value(current_name, window, cx);
+            s.set_value(shown_title, window, cx);
+            let len = s.value().len();
             s.set_selected_range(0..len, cx);
             s
         });
+        // The single-line input strips line breaks, so compare with what it holds.
+        let prefilled = input.read(cx).value();
         let sub = cx.subscribe_in(
             &input,
             window,
             move |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => {
-                    let next = state.read(cx).value().to_string();
-                    this.model
-                        .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
+                    let next = state.read(cx).value();
+                    // An untouched title is no rename: the row keeps following its program.
+                    if next != prefilled {
+                        this.model
+                            .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
+                    }
                     let return_to_sidebar = this.rename_from_sidebar;
                     this.renaming_tab = None;
                     this.rename_from_sidebar = false;
@@ -4108,7 +4113,7 @@ impl WorkspaceShell {
                             .bg(cx.theme().tab_bar)
                             .border_b_1()
                             .border_color(cx.theme().border)
-                            .child(render_narrow_half_tab(
+                            .child(render_tool_tab(
                                 "narrow-half-terminal",
                                 LucideIcon::SquareTerminal,
                                 "Terminal",
@@ -4119,7 +4124,7 @@ impl WorkspaceShell {
                                     m_term.update(cx, |m, cx| m.set_last_half(Half::Terminal, cx))
                                 },
                             ))
-                            .child(render_narrow_half_tab(
+                            .child(render_tool_tab(
                                 "narrow-half-code",
                                 LucideIcon::Code,
                                 "Code",
@@ -4251,161 +4256,102 @@ impl WorkspaceShell {
                 h_flex()
                     .w_full()
                     .h(px(36.0))
-                    .px_3()
-                    .gap_4()
+                    .gap_1()
                     .items_stretch()
                     .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .border_b_2()
-                            .border_color(if active_tool == RightTool::Issues {
-                                palette.text_accent
+                    .child(render_tool_tab_with(
+                        "dock-tab-issues",
+                        LucideIcon::CircleDot,
+                        RightTool::Issues.label(),
+                        active_tool == RightTool::Issues,
+                        &palette,
+                        cx,
+                        move |cx| {
+                            if active_tool == RightTool::Issues {
+                                issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
                             } else {
-                                cx.theme().transparent
-                            })
-                            .child(
-                                h_flex()
-                                    .id("dock-tab-issues")
-                                    .test_support()
-                                    .track_focus(&self.issues_tab_focus_handle)
-                                    .tab_index(0)
-                                    .tab_stop(true)
-                                    .px_1p5()
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(if issues_tab_focused {
-                                        palette.focus_ring
-                                    } else {
-                                        cx.theme().transparent
-                                    })
-                                    .gap_1p5()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(if active_tool == RightTool::Issues {
-                                        palette.text_bright
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
-                                    .hover(|s| s.text_color(cx.theme().foreground))
-                                    .active(|s| s.opacity(0.7))
-                                    .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                                        match ev.keystroke.key.as_str() {
-                                            "right" | "left" => {
-                                                prs_tab_fh_for_issues.focus(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                            "enter" | "space" => {
-                                                if active_tool == RightTool::Issues {
-                                                    issues_view_key_reset
-                                                        .update(cx, |v, cx| v.reset_to_list(cx));
-                                                } else {
-                                                    model_issues_key.update(cx, |m, cx| {
-                                                        m.select_tool(RightTool::Issues, cx)
-                                                    });
-                                                }
-                                                issues_view_focus
-                                                    .update(cx, |v, cx| v.focus(window, cx));
-                                                cx.stop_propagation();
-                                            }
-                                            _ => {}
+                                model_issues
+                                    .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+                            }
+                        },
+                        |el| {
+                            el.track_focus(&self.issues_tab_focus_handle)
+                                .tab_index(0)
+                                .tab_stop(true)
+                                .when(issues_tab_focused, |s| {
+                                    s.bg(palette.element_hover).border_color(palette.focus_ring)
+                                })
+                                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                                    match ev.keystroke.key.as_str() {
+                                        "right" | "left" => {
+                                            prs_tab_fh_for_issues.focus(window, cx);
+                                            cx.stop_propagation();
                                         }
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        if active_tool == RightTool::Issues {
-                                            issues_view_reset
-                                                .update(cx, |v, cx| v.reset_to_list(cx));
-                                        } else {
-                                            model_issues.update(cx, |m, cx| {
-                                                m.select_tool(RightTool::Issues, cx)
-                                            });
+                                        "enter" | "space" => {
+                                            if active_tool == RightTool::Issues {
+                                                issues_view_key_reset
+                                                    .update(cx, |v, cx| v.reset_to_list(cx));
+                                            } else {
+                                                model_issues_key.update(cx, |m, cx| {
+                                                    m.select_tool(RightTool::Issues, cx)
+                                                });
+                                            }
+                                            issues_view_focus
+                                                .update(cx, |v, cx| v.focus(window, cx));
+                                            cx.stop_propagation();
                                         }
-                                    })
-                                    .child(Icon::new(LucideIcon::CircleDot).size(px(16.0)))
-                                    .child(RightTool::Issues.label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .border_b_2()
-                            .border_color(if active_tool == RightTool::PullRequests {
-                                palette.text_accent
+                                        _ => {}
+                                    }
+                                })
+                        },
+                    ))
+                    .child(render_tool_tab_with(
+                        "dock-tab-prs",
+                        LucideIcon::GitPullRequest,
+                        RightTool::PullRequests.label(),
+                        active_tool == RightTool::PullRequests,
+                        &palette,
+                        cx,
+                        move |cx| {
+                            if active_tool == RightTool::PullRequests {
+                                prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
                             } else {
-                                cx.theme().transparent
-                            })
-                            .child(
-                                h_flex()
-                                    .id("dock-tab-prs")
-                                    .test_support()
-                                    .track_focus(&self.prs_tab_focus_handle)
-                                    .tab_index(0)
-                                    .tab_stop(true)
-                                    .px_1p5()
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(if prs_tab_focused {
-                                        palette.focus_ring
-                                    } else {
-                                        cx.theme().transparent
-                                    })
-                                    .gap_1p5()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(if active_tool == RightTool::PullRequests {
-                                        palette.text_bright
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
-                                    .hover(|s| s.text_color(cx.theme().foreground))
-                                    .active(|s| s.opacity(0.7))
-                                    .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                                        match ev.keystroke.key.as_str() {
-                                            "left" | "right" => {
-                                                issues_tab_fh_for_prs.focus(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                            "enter" | "space" => {
-                                                if active_tool == RightTool::PullRequests {
-                                                    prs_view_key_reset
-                                                        .update(cx, |v, cx| v.reset_to_list(cx));
-                                                } else {
-                                                    model_prs_key.update(cx, |m, cx| {
-                                                        m.select_tool(RightTool::PullRequests, cx)
-                                                    });
-                                                }
-                                                prs_view_focus
-                                                    .update(cx, |v, cx| v.focus(window, cx));
-                                                cx.stop_propagation();
-                                            }
-                                            _ => {}
+                                model_prs
+                                    .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+                            }
+                        },
+                        |el| {
+                            el.track_focus(&self.prs_tab_focus_handle)
+                                .tab_index(0)
+                                .tab_stop(true)
+                                .when(prs_tab_focused, |s| {
+                                    s.bg(palette.element_hover).border_color(palette.focus_ring)
+                                })
+                                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                                    match ev.keystroke.key.as_str() {
+                                        "left" | "right" => {
+                                            issues_tab_fh_for_prs.focus(window, cx);
+                                            cx.stop_propagation();
                                         }
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        if active_tool == RightTool::PullRequests {
-                                            prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
-                                        } else {
-                                            model_prs.update(cx, |m, cx| {
-                                                m.select_tool(RightTool::PullRequests, cx)
-                                            });
+                                        "enter" | "space" => {
+                                            if active_tool == RightTool::PullRequests {
+                                                prs_view_key_reset
+                                                    .update(cx, |v, cx| v.reset_to_list(cx));
+                                            } else {
+                                                model_prs_key.update(cx, |m, cx| {
+                                                    m.select_tool(RightTool::PullRequests, cx)
+                                                });
+                                            }
+                                            prs_view_focus.update(cx, |v, cx| v.focus(window, cx));
+                                            cx.stop_propagation();
                                         }
-                                    })
-                                    .child(Icon::new(LucideIcon::GitPullRequest).size(px(16.0)))
-                                    .child(RightTool::PullRequests.label()),
-                            ),
-                    ),
+                                        _ => {}
+                                    }
+                                })
+                        },
+                    )),
             )
             .child(
                 div().flex_1().min_h_0().w_full().child(match active_tool {
@@ -4684,7 +4630,7 @@ impl Render for WorkspaceShell {
     }
 }
 
-fn render_narrow_half_tab(
+fn render_tool_tab(
     id: &'static str,
     icon: LucideIcon,
     label: &'static str,
@@ -4693,13 +4639,25 @@ fn render_narrow_half_tab(
     cx: &App,
     on_select: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
+    render_tool_tab_with(id, icon, label, active, palette, cx, on_select, |el| el)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_tab_with(
+    id: &'static str,
+    icon: LucideIcon,
+    label: &'static str,
+    active: bool,
+    palette: &OxidePalette,
+    cx: &App,
+    on_select: impl Fn(&mut App) + 'static,
+    configure: impl FnOnce(gpui_kit::Stateful<gpui_kit::Div>) -> gpui_kit::Stateful<gpui_kit::Div>,
+) -> impl IntoElement {
     let element_hover = palette.element_hover;
     let element_active = palette.element_active;
-    h_flex()
+    let tab = h_flex()
         .id(id)
-        .test_support()
         .px_3()
-        .gap_1p5()
         .items_center()
         .cursor_pointer()
         .border_b_2()
@@ -4718,8 +4676,16 @@ fn render_narrow_half_tab(
         .hover(move |s| s.bg(element_hover).text_color(cx.theme().foreground))
         .active(move |s| s.bg(element_active))
         .on_click(move |_, _, cx| on_select(cx))
-        .child(Icon::new(icon).size(px(16.0)))
-        .child(label)
+        .child(
+            h_flex()
+                .id(gpui_kit::SharedString::from(format!("{id}-content")))
+                .test_support()
+                .gap_1p5()
+                .items_center()
+                .child(Icon::new(icon).size(px(16.0)))
+                .child(label),
+        );
+    configure(tab).test_support()
 }
 
 /// Returns whether `rel` inside `project_id` can be opened in Oxide's Code pane (text, dual-mode
