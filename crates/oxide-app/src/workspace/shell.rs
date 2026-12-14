@@ -2485,8 +2485,8 @@ impl WorkspaceShell {
                 h_flex()
                     .w_full()
                     .h(px(36.0))
-                    .px_2()
-                    .gap_1()
+                    .px_3()
+                    .gap_4()
                     .items_stretch()
                     .bg(cx.theme().tab_bar)
                     .border_b_1()
@@ -2495,7 +2495,6 @@ impl WorkspaceShell {
                         h_flex()
                             .id("dock-tab-issues")
                             .test_support()
-                            .px_3()
                             .gap_1p5()
                             .items_center()
                             .cursor_pointer()
@@ -2512,11 +2511,7 @@ impl WorkspaceShell {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .hover(|s| {
-                                s.bg(palette.element_hover)
-                                    .text_color(cx.theme().foreground)
-                            })
-                            .active(|s| s.bg(palette.element_active))
+                            .hover(|s| s.text_color(cx.theme().foreground))
                             .on_click(move |_, _, cx| {
                                 if active_tool == RightTool::Issues {
                                     issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -2532,7 +2527,6 @@ impl WorkspaceShell {
                         h_flex()
                             .id("dock-tab-prs")
                             .test_support()
-                            .px_3()
                             .gap_1p5()
                             .items_center()
                             .cursor_pointer()
@@ -2549,11 +2543,7 @@ impl WorkspaceShell {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .hover(|s| {
-                                s.bg(palette.element_hover)
-                                    .text_color(cx.theme().foreground)
-                            })
-                            .active(|s| s.bg(palette.element_active))
+                            .hover(|s| s.text_color(cx.theme().foreground))
                             .on_click(move |_, _, cx| {
                                 if active_tool == RightTool::PullRequests {
                                     prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
