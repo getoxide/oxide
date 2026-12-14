@@ -3,8 +3,9 @@
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement, Styled as _, Window, div, px,
+    AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Point, Render, SharedString, StatefulInteractiveElement, Styled as _, TestSupportExt as _,
+    Window, div, px,
 };
 
 use crate::assets::LucideIcon;
@@ -42,17 +43,24 @@ impl DraggedGithubLink {
 }
 
 /// What follows the pointer while the row is dragged.
-struct DraggedGithubLinkGhost(DraggedGithubLink);
+struct DraggedGithubLinkGhost {
+    link: DraggedGithubLink,
+    /// Where in the row it was grabbed. GPUI draws the ghost that far up and left of the pointer,
+    /// which on a card as wide as the panel would leave the pointer well away from it.
+    grab: Point<Pixels>,
+}
 
 impl Render for DraggedGithubLinkGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let icon = if self.0.is_pull_request {
+        let icon = if self.link.is_pull_request {
             LucideIcon::GitPullRequest
         } else {
             LucideIcon::CircleDot
         };
-        h_flex()
+        let ghost = h_flex()
+            .id("github-link-ghost")
+            .test_support()
             .max_w(px(280.))
             .px_2p5()
             .py_1()
@@ -66,8 +74,9 @@ impl Render for DraggedGithubLinkGhost {
             .shadow_md()
             .text_xs()
             .child(Icon::new(icon).size_3p5().flex_none())
-            .child(div().flex_none().child(format!("#{}", self.0.number)))
-            .child(div().min_w_0().truncate().child(self.0.title.clone()))
+            .child(div().flex_none().child(format!("#{}", self.link.number)))
+            .child(div().min_w_0().truncate().child(self.link.title.clone()));
+        div().pl(self.grab.x).pt(self.grab.y).child(ghost)
     }
 }
 
@@ -78,8 +87,11 @@ pub(crate) trait GithubLinkDragExt:
     /// drop, so its element stays put.
     fn draggable_github_link(self, link: DraggedGithubLink) -> Self {
         self.when(!link.url.is_empty(), |element| {
-            element.on_drag(link, |link, _, _, cx| {
-                cx.new(|_| DraggedGithubLinkGhost(link.clone()))
+            element.on_drag(link, |link, grab, _, cx| {
+                cx.new(|_| DraggedGithubLinkGhost {
+                    link: link.clone(),
+                    grab,
+                })
             })
         })
     }
@@ -141,5 +153,48 @@ pub(crate) mod test_support {
         window.replace_root(cx, |_, _| probe);
         window.drag_to(id, "drop-probe", cx);
         dropped.borrow_mut().take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Modifiers, MouseButton, TestAppContext, point};
+
+    use super::*;
+
+    /// A row as wide as the cards of the Issues and Pull request Surfaces.
+    struct WideRow;
+
+    impl Render for WideRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("wide-row")
+                .w(px(600.))
+                .h(px(80.))
+                .draggable_github_link(DraggedGithubLink::issue(
+                    1,
+                    "Crash",
+                    "https://github.com/o/r/issues/1",
+                ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_ghost_stays_at_the_pointer_wherever_the_row_is_grabbed(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        cx.update(gpui_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| WideRow);
+        let grab = point(px(500.), px(60.));
+        let pointer = point(px(550.), px(200.));
+
+        window.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+        window.simulate_mouse_move(pointer, MouseButton::Left, Modifiers::default());
+
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            let ghost = window.find("github-link-ghost").bounds();
+            assert_eq!(ghost.origin, pointer);
+        });
     }
 }
