@@ -23,6 +23,8 @@ actions!(
         ToggleSidebar,
         ToggleTools,
         NewTerminalPicker,
+        PickerGithubHome,
+        PickerGithubEnd,
         NewTerminal,
         CloseTerminal,
         PreviousTerminal,
@@ -81,6 +83,7 @@ actions!(
         TerminalZoomIn,
         TerminalZoomOut,
         TerminalZoomReset,
+        SwitchTerminalBranch,
     ]
 );
 
@@ -146,6 +149,7 @@ pub enum ShortcutActionId {
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
+    SwitchTerminalBranch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +313,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         label: "Reset terminal zoom",
         default_binding: "Mod+0",
         scope: ShortcutScope::Terminal,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SwitchTerminalBranch,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Switch branch",
+        default_binding: "Mod+Alt+B",
+        scope: ShortcutScope::Global,
     },
     ShortcutSpec {
         id: ShortcutActionId::OpenFiles,
@@ -1007,6 +1018,7 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
+        ShortcutActionId::SwitchTerminalBranch => Box::new(SwitchTerminalBranch),
     }
 }
 
@@ -1188,6 +1200,9 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
+    bindings.push(KeyBinding::new("home", PickerGithubHome, Some("Input")));
+    bindings.push(KeyBinding::new("end", PickerGithubEnd, Some("Input")));
+
     let quit_predicate = if cfg!(target_os = "macos") {
         None
     } else {
@@ -1318,6 +1333,7 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Previous Terminal", PreviousTerminal),
                 MenuItem::action("Next Terminal", NextTerminal),
+                MenuItem::action("Switch Branch…", SwitchTerminalBranch),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", TerminalZoomIn),
                 MenuItem::action("Zoom Out", TerminalZoomOut),
@@ -1761,6 +1777,44 @@ mod tests {
         let ctrl_h = ParsedShortcut::parse("Ctrl+H").expect("Ctrl+H");
         assert!(mod_h.same_on_os(&ctrl_h, false));
         assert!(!mod_h.same_on_os(&ctrl_h, true));
+    }
+
+    #[gpui_kit::test]
+    fn switch_terminal_branch_shortcut_is_terminal_priority_safe_and_in_menu(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::SwitchTerminalBranch)
+            .expect("SwitchTerminalBranch spec registered");
+        assert_eq!(spec.category, ShortcutCategory::ProjectsAndTerminals);
+        assert_eq!(spec.scope, ShortcutScope::Global);
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid default binding");
+        assert!(!parsed.is_terminal_conflict(true));
+        assert!(!parsed.is_terminal_conflict(false));
+
+        let terminal_menu = build_menus()
+            .into_iter()
+            .find(|m| m.name.as_ref() == "Terminal")
+            .expect("Terminal menu");
+        assert!(terminal_menu.items.iter().any(|item| {
+            matches!(item, MenuItem::Action { action, .. } if action.name() == SwitchTerminalBranch.name())
+        }));
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let binding = key_bindings
+                .bindings()
+                .find(|b| b.action().name() == SwitchTerminalBranch.name())
+                .expect("SwitchTerminalBranch keybinding registered");
+            let predicate = binding.predicate().expect("workspace predicate");
+            assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+        });
     }
 
     #[gpui_kit::test]
