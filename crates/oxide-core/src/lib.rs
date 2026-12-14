@@ -453,6 +453,10 @@ impl Core {
         &self.home
     }
 
+    pub fn user_home(&self) -> &Path {
+        &self.user_home
+    }
+
     /// Shows the Project's folder in Finder.
     pub fn reveal_in_finder(&self, project_id: u32) -> Result<()> {
         let path = self.checkout_path(project_id)?;

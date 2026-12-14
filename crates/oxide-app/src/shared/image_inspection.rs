@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, h_flex,
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, ThemeStyled as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,6 +25,7 @@ use crate::theme::OxideTheme;
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
+const PAN_STEP_PX: f32 = 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ImageZoomMode {
@@ -146,6 +147,14 @@ impl ImageInspectionState {
         let (canvas_w, canvas_h) = self.measured_canvas_size();
         let scale = self.effective_scale(canvas_w, canvas_h);
         (scale * 100.0).round() as u32
+    }
+
+    pub fn pan(&self) -> Point<Pixels> {
+        self.pan
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     /// Uses the exact measured viewport after layout; the fallback only covers the first frame.
@@ -278,6 +287,9 @@ impl Render for ImageInspectionState {
         v_flex()
             .id(self.control_id("inspection"))
             .track_focus(&self.focus_handle)
+            .when(self.focus_handle.is_focused(window), |el| {
+                el.focus_ring_style(window, cx)
+            })
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -298,6 +310,22 @@ impl Render for ImageInspectionState {
                     "1" => {
                         this.set_actual_size(cx);
                         cx.stop_propagation();
+                    }
+                    key @ ("left" | "right" | "up" | "down") => {
+                        let (cw, ch) = this.measured_canvas_size();
+                        let is_zoomed =
+                            this.effective_scale(cw, ch) > this.compute_fit_scale(cw, ch) + 0.01;
+                        if is_zoomed {
+                            match key {
+                                "left" => this.pan.x += px(PAN_STEP_PX),
+                                "right" => this.pan.x -= px(PAN_STEP_PX),
+                                "up" => this.pan.y += px(PAN_STEP_PX),
+                                "down" => this.pan.y -= px(PAN_STEP_PX),
+                                _ => {}
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
                     }
                     _ => {}
                 }
