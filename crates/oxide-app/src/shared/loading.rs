@@ -329,8 +329,12 @@ pub fn render_github_list_skeleton(
                             .child(skeleton_circle(16.0, subtle))
                             .child(skeleton_px(meta_w, 10.0, 4.0, subtle)),
                     )
-                    .child(skeleton_block(title_w, 14.0, skel))
-                    .child(skeleton_px(28.0, 10.0, 4.0, subtle))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(skeleton_block(title_w, 14.0, skel))
+                            .child(skeleton_px(28.0, 10.0, 4.0, subtle)),
+                    )
                     .child(
                         h_flex()
                             .gap_1()

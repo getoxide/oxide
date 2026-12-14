@@ -2399,7 +2399,7 @@ impl Render for PullRequestsSurface {
                             {
                                 self.pr_list_synced_generation = self.pr_list_generation;
                                 self.pr_list_state
-                                    .reset_with_uniform_height(total_rows, px(84.0));
+                                    .reset_with_uniform_height(total_rows, px(136.0));
                             }
                             let list_state = self.pr_list_state.clone();
                             let surface = cx.entity();
@@ -2459,8 +2459,8 @@ impl PullRequestsSurface {
             return div()
                 .id("pr-list-outcome")
                 .w_full()
-                .px_2p5()
-                .pt_2p5()
+                .px_3()
+                .pt_3()
                 .pb_2()
                 .child(
                     div()
@@ -2497,7 +2497,12 @@ impl PullRequestsSurface {
         } else {
             palette.border
         };
-        let badge = render_state_badge(format!("pr-row-{number}-state").into(), phase, cx);
+        let badge_id = if is_merged {
+            format!("pr-row-merged-badge-{number}")
+        } else {
+            format!("pr-row-{number}-state")
+        };
+        let badge = render_state_badge(badge_id.into(), phase, cx);
 
         // Laid out like the detail header: state, author and age, then the title, then the branches.
         let row_body = v_flex()
@@ -2512,19 +2517,7 @@ impl PullRequestsSurface {
                     .items_center()
                     .text_xs()
                     .text_color(palette.text_muted)
-                    .map(|row| {
-                        if is_merged {
-                            row.child(
-                                div()
-                                    .id(SharedString::from(format!("pr-row-merged-badge-{number}")))
-                                    .test_support()
-                                    .flex_shrink_0()
-                                    .child(badge),
-                            )
-                        } else {
-                            row.child(badge)
-                        }
-                    })
+                    .child(badge)
                     .child(
                         h_flex()
                             .flex_1()
@@ -2600,7 +2593,7 @@ impl PullRequestsSurface {
             .w_full()
             .px_3()
             .when(is_first, |d| d.pt_3())
-            .pb(if is_last { px(12.0) } else { px(8.0) })
+            .map(|d| if is_last { d.pb_3() } else { d.pb_2() })
             .child(
                 v_flex()
                     .id(SharedString::from(format!("pr-row-{number}")))
