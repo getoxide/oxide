@@ -1529,6 +1529,7 @@ impl CodeWorkbenchView {
         if let Some(tab) = self.active_tab()
             && tab.has_text_buffer()
             && tab.view_mode != FileViewMode::Preview
+            && !tab.loading
         {
             tab.editor_state.read(cx).focus_handle(cx).focus(window, cx);
         } else {
@@ -1918,6 +1919,7 @@ impl CodeWorkbenchView {
                         tab.refresh_delimited_table();
                         tab.dirty = false;
                         tab.externally_modified = false;
+                        let is_preview = tab.view_mode == FileViewMode::Preview;
                         let editor_state = tab.editor_state.clone();
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
@@ -1931,13 +1933,22 @@ impl CodeWorkbenchView {
                         } else {
                             None
                         };
+                        let should_focus_editor = !fc.binary
+                            && !fc.truncated
+                            && !is_preview
+                            && this.active_path.as_deref() == Some(rel_path.as_str());
+                        let workbench_focus_handle = this.focus_handle.clone();
                         let _updated = window_handle.update(cx, |_, window, cx| {
+                            let focus_in_workbench =
+                                should_focus_editor && workbench_focus_handle.is_focused(window);
                             editor_state.update(cx, |s, cx| {
                                 s.set_value(content_for_editor, window, cx);
                                 if let Some(jump) = pending {
                                     let pos = EditorPosition::new(jump.line, jump.col);
                                     s.unfold_at(pos, cx);
                                     s.set_cursor_position(pos, window, cx);
+                                    s.focus(window, cx);
+                                } else if focus_in_workbench {
                                     s.focus(window, cx);
                                 }
                             });

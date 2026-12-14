@@ -15117,3 +15117,486 @@ fn terminal_history_modal_restores_focus_in_workspace_shell(cx: &mut TestAppCont
     })
     .expect("modal escape restored focus");
 }
+#[gpui_kit::test]
+fn files_view_tree_traversal_and_scroll_into_view(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("alpha")).expect("create alpha dir");
+    std::fs::write(repo_dir.join("alpha/a.rs"), "pub fn a() {}\n").expect("write a.rs");
+    std::fs::write(repo_dir.join("alpha/b.rs"), "pub fn b() {}\n").expect("write b.rs");
+    std::fs::create_dir_all(repo_dir.join("beta")).expect("create beta dir");
+    for i in 0..25 {
+        std::fs::write(repo_dir.join(format!("f{i:02}.txt")), "x\n").expect("write file");
+    }
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 600., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let term = core
+        .start_block_terminal(Some(project.id))
+        .expect("start terminal");
+
+    cx.update_window(handle, |_, _, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_at_folder(term.cwd.clone(), cx);
+            let tab_id = m.selected_tab().expect("tab").id;
+            m.set_terminal_shell_id(tab_id, term.id, cx);
+        });
+    })
+    .expect("open terminal");
+    cx.run_until_parked();
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // Focus Files view via keyboard only.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+        assert!(
+            window.try_find("file-row-alpha").is_some(),
+            "alpha row must be rendered before pressing down"
+        );
+    })
+    .expect("focus files view");
+
+    // Down selects first visible entry (`alpha`).
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha")
+        );
+    })
+    .expect("select alpha");
+
+    // Right expands `alpha`; Right again moves to its first child `alpha/a.rs`.
+    cx.simulate_keystrokes(handle, "right");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("file-row-alpha/a.rs").is_some());
+    })
+    .expect("expand alpha");
+
+    cx.simulate_keystrokes(handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha/a.rs")
+        );
+    })
+    .expect("enter first child");
+
+    // Down moves to `alpha/b.rs`; Left jumps to parent `alpha`; Left again collapses `alpha`.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha/b.rs")
+        );
+    })
+    .expect("move to alpha/b.rs");
+
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha")
+        );
+    })
+    .expect("jump to parent alpha");
+
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("file-row-alpha/a.rs").is_none(),
+            "Left on expanded folder must collapse it"
+        );
+    })
+    .expect("collapse alpha");
+
+    // End jumps to last visible row and scrolls it into view; Home jumps back to first.
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("f24.txt")
+        );
+        assert!(
+            window.try_find("file-row-f24.txt").is_some(),
+            "End must scroll last item into view"
+        );
+    })
+    .expect("end key");
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha")
+        );
+        assert!(
+            window.try_find("file-row-alpha").is_some(),
+            "Home must scroll first item into view"
+        );
+    })
+    .expect("home key");
+
+    // PageDown and PageUp move by a page.
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let sel = shell
+            .read(cx)
+            .files_view()
+            .read(cx)
+            .selected_path()
+            .expect("selected");
+        assert_ne!(sel, "alpha", "PageDown must advance selection");
+    })
+    .expect("pagedown");
+
+    cx.simulate_keystrokes(handle, "pageup");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha")
+        );
+    })
+    .expect("pageup");
+}
+
+#[gpui_kit::test]
+fn files_view_preview_open_type_ahead_and_escape(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("alpha.rs"), "pub fn alpha() {}\n").expect("write alpha.rs");
+    std::fs::write(repo_dir.join("notes.md"), "# Notes\n").expect("write notes.md");
+    std::fs::write(repo_dir.join("readme.md"), "# Readme\n").expect("write readme.md");
+    std::fs::write(repo_dir.join("zeta.rs"), "pub fn zeta() {}\n").expect("write zeta.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1400., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let term = core
+        .start_block_terminal(Some(project.id))
+        .expect("start terminal");
+    let place = core.terminal_place(term.id).expect("terminal place");
+    cx.update_window(handle, |_, _, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            let tab_id = m.selected_tab().expect("tab").id;
+            m.set_terminal_shell_id(tab_id, term.id, cx);
+            m.update_terminal_place(tab_id, place, cx);
+        });
+    })
+    .expect("open terminal");
+    cx.run_until_parked();
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // Focus Files view via keyboard only.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("focus files view");
+
+    // Type-ahead "rea" jumps to `readme.md`.
+    cx.simulate_keystrokes(handle, "r e a");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("readme.md")
+        );
+    })
+    .expect("type-ahead readme.md");
+
+    // Space previews `readme.md` (unpinned) while keeping keyboard focus in Files view.
+    cx.simulate_keystrokes(handle, "space");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert_eq!(cv.read(cx).active_path(), Some("readme.md"));
+        assert!(
+            !cv.read(cx).active_tab_is_pinned(),
+            "Space must open file unpinned"
+        );
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "Space must keep keyboard focus in Files view"
+        );
+    })
+    .expect("space preview");
+
+    // Down moves to `zeta.rs`; Enter opens it pinned and transfers focus to Code half.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("zeta.rs")
+        );
+    })
+    .expect("select zeta.rs");
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert_eq!(cv.read(cx).active_path(), Some("zeta.rs"));
+        assert!(
+            cv.read(cx).active_tab_is_pinned(),
+            "Enter must open file pinned"
+        );
+        assert!(
+            cv.read(cx).has_focus(window, cx),
+            "Enter must transfer keyboard focus to Code half"
+        );
+    })
+    .expect("enter open pinned");
+
+    // Focus Files view again, then Escape returns focus directly to active Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("refocus files view");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from Files view must return focus to active Terminal"
+        );
+    })
+    .expect("escape to terminal");
+}
+
+#[gpui_kit::test]
+fn files_view_keyboard_actions_and_context_menu(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("src")).expect("create src dir");
+    std::fs::write(repo_dir.join("src/lib.rs"), "pub fn lib() {}\n").expect("write lib.rs");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1400., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let term = core
+        .start_block_terminal(Some(project.id))
+        .expect("start terminal");
+    let place = core.terminal_place(term.id).expect("terminal place");
+    cx.update_window(handle, |_, _, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            let tab_id = m.selected_tab().expect("tab").id;
+            m.set_terminal_shell_id(tab_id, term.id, cx);
+            m.update_terminal_place(tab_id, place, cx);
+        });
+    })
+    .expect("open terminal");
+    cx.run_until_parked();
+
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let mod_shift = format!("{mod_key}-shift");
+
+    // Focus Files view and select `main.rs` (second row, after `src`).
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.simulate_keystrokes(handle, "down down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("main.rs")
+        );
+    })
+    .expect("select main.rs");
+
+    // Shift+F10 opens the context menu for `main.rs` with keyboard focus.
+    cx.simulate_keystrokes(handle, "shift-f10");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ctx-file-copy-main.rs").is_some(),
+            "Shift+F10 must open context menu for selected row"
+        );
+        assert!(
+            window.try_find("ctx-file-reveal-main.rs").is_some(),
+            "Context menu must include Reveal action"
+        );
+    })
+    .expect("shift-f10 opens context menu");
+
+    // Escape closes the context menu and restores focus to Files view.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("ctx-file-copy-main.rs").is_none());
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("escape closes context menu");
+
+    // Mod+C copies full path of `main.rs` to clipboard.
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-c"));
+    cx.update_window(handle, |_, _, cx| {
+        let clip = cx.read_from_clipboard().expect("clipboard");
+        let text = clip.text().expect("clipboard text");
+        assert!(
+            text.ends_with("main.rs") && text.contains("repo"),
+            "Mod+C must copy full path, got: {text}"
+        );
+    })
+    .expect("copy path");
+
+    // Mod+Shift+C copies relative path of `main.rs` to clipboard.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-c"));
+    cx.update_window(handle, |_, _, cx| {
+        let clip = cx.read_from_clipboard().expect("clipboard");
+        assert_eq!(clip.text().as_deref(), Some("main.rs"));
+    })
+    .expect("copy relative path");
+
+    // Shift+F10 -> navigate to "New File…" -> type name -> Escape cancels back to tree.
+    cx.simulate_keystrokes(handle, "shift-f10");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("ctx-file-new-file-main.rs").is_some());
+    })
+    .expect("menu open");
+    cx.simulate_keystrokes(handle, "down down enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("files-new-file-input").is_some(),
+            "Selecting New File from Shift+F10 menu must open inline input"
+        );
+    })
+    .expect("new file input open");
+
+    cx.simulate_input(handle, "cancelled.txt");
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("files-new-file-input").is_none());
+        assert!(!repo_dir.join("cancelled.txt").exists());
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "Escape from inline new-file input must return focus to Files view"
+        );
+    })
+    .expect("escape cancels new file");
+
+    // Alt+N creates a new file on Enter and opens it in Code workspace.
+    cx.simulate_keystrokes(handle, "alt-n");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("files-new-file-input").is_some());
+    })
+    .expect("alt-n opens new file input");
+
+    cx.simulate_input(handle, "created.txt");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(repo_dir.join("created.txt").exists());
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert_eq!(cv.read(cx).active_path(), Some("created.txt"));
+    })
+    .expect("enter creates file");
+
+    // Refocus Files view, Alt+Shift+N creates a new folder on Enter and returns focus to tree.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.simulate_keystrokes(handle, "alt-shift-n");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("files-new-file-input").is_some());
+    })
+    .expect("alt-shift-n opens new folder input");
+
+    cx.simulate_input(handle, "newdir");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(repo_dir.join("newdir").is_dir());
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "Creating a folder must return focus to Files view"
+        );
+    })
+    .expect("enter creates folder");
+}
