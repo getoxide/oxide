@@ -13395,3 +13395,397 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
         );
     });
 }
+
+#[gpui_kit::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture initializes a temporary git repository"
+)]
+fn terminal_branch_popover_keyboard_flow_and_escape_restore(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+    run_git(&["branch", "alpha"]);
+    run_git(&["branch", "zeta"]);
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let summary = core
+        .start_block_terminal(Some(project.id))
+        .expect("start block terminal");
+    wait_until(cx, "core terminal_branches ready", |_| {
+        core.terminal_branches(summary.id).is_ok()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        tv.update(cx, |tv, cx| {
+            tv.attach_shell_branch_for_test(
+                summary.id,
+                oxide_core::TerminalBranch {
+                    name: Some("main".to_string()),
+                    commit: None,
+                    default_branch: Some("main".to_string()),
+                    upstream: None,
+                    upstream_gone: false,
+                    ahead: 0,
+                    behind: 0,
+                    behind_default: 0,
+                    dirty: false,
+                    added: 0,
+                    removed: 0,
+                    operation: None,
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .expect("attach shell branch");
+
+    wait_until(cx, "terminal branch chip ready", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("terminal-branch-chip").is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must start focused"
+        );
+    })
+    .expect("initial terminal focus");
+
+    let branch_shortcut = if cfg!(target_os = "macos") {
+        "cmd-alt-b"
+    } else {
+        "ctrl-alt-b"
+    };
+    cx.simulate_keystrokes(handle, branch_shortcut);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).is_branch_popover_open(),
+            "shortcut {branch_shortcut} must open branch popover"
+        );
+    })
+    .expect("branch popover opened");
+
+    wait_until(cx, "branch popover opens with choices", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("branch-choice", 0usize)).is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "opening branch popover must move focus out of terminal"
+        );
+    })
+    .expect("popover took focus");
+
+    // Navigate with Down/End/Home and dismiss with Escape -> restores terminal focus.
+    cx.simulate_keystrokes(handle, "down end home escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("branch-choice", 0usize)).is_none(),
+            "Escape must close branch popover"
+        );
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from branch popover must restore focus to terminal"
+        );
+    })
+    .expect("escape restored terminal focus");
+
+    // Re-open with shortcut, navigate to "alpha" (or "zeta") with End and press Enter to checkout.
+    cx.simulate_keystrokes(handle, branch_shortcut);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).is_branch_popover_open(),
+            "shortcut {branch_shortcut} must open branch popover"
+        );
+    })
+    .expect("branch popover opened");
+    wait_until(cx, "branch popover reopens", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("branch-choice", 0usize)).is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    cx.simulate_keystrokes(handle, "end enter");
+    wait_until(cx, "branch switched to zeta and popover closed", |cx| {
+        let head = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        let closed = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("branch-choice", 0usize)).is_none()
+            })
+            .unwrap_or(false);
+        head == "zeta" && closed
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "executing branch switch must restore focus to terminal"
+        );
+    })
+    .expect("branch switch restored focus");
+}
+
+#[gpui_kit::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture initializes a temporary git repository"
+)]
+fn terminal_branch_popover_filter_input_keyboard_flow(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+    for i in 1..=9 {
+        run_git(&["branch", &format!("topic-{i:02}")]);
+    }
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let summary = core
+        .start_block_terminal(Some(project.id))
+        .expect("start block terminal");
+    wait_until(cx, "core terminal_branches ready", |_| {
+        core.terminal_branches(summary.id).is_ok()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        tv.update(cx, |tv, cx| {
+            tv.attach_shell_branch_for_test(
+                summary.id,
+                oxide_core::TerminalBranch {
+                    name: Some("main".to_string()),
+                    commit: None,
+                    default_branch: Some("main".to_string()),
+                    upstream: None,
+                    upstream_gone: false,
+                    ahead: 0,
+                    behind: 0,
+                    behind_default: 0,
+                    dirty: false,
+                    added: 0,
+                    removed: 0,
+                    operation: None,
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .expect("attach shell branch");
+
+    let branch_shortcut = if cfg!(target_os = "macos") {
+        "cmd-alt-b"
+    } else {
+        "ctrl-alt-b"
+    };
+    cx.simulate_keystrokes(handle, branch_shortcut);
+    wait_until(cx, "branch popover opens with >8 branches", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("branch-choice", 0usize)).is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    // Filter input is focused: typing filters choices, Enter checks out topic-07.
+    cx.simulate_input(handle, "topic-07");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "enter");
+
+    wait_until(
+        cx,
+        "filtered branch switched to topic-07 and closed",
+        |cx| {
+            let head = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+            let closed = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find(("branch-choice", 0usize)).is_none()
+                })
+                .unwrap_or(false);
+            head == "topic-07" && closed
+        },
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "filtered branch switch must restore focus to terminal"
+        );
+    })
+    .expect("focus restored");
+}
+
+#[gpui_kit::test]
+fn terminal_history_modal_restores_focus_in_workspace_shell(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("initial focus");
+
+    let history_key = if cfg!(target_os = "macos") {
+        "cmd-r"
+    } else {
+        "ctrl-r"
+    };
+    cx.simulate_keystrokes(handle, history_key);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "Ctrl+R modal must take focus from terminal"
+        );
+    })
+    .expect("modal took focus");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from Ctrl+R modal must restore terminal focus"
+        );
+    })
+    .expect("modal escape restored focus");
+}

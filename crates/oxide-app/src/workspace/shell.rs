@@ -43,8 +43,9 @@ use crate::shortcuts::{
     FocusTerminalHalf, FocusTerminalsView, NewTerminal,
     NewTerminalPicker as NewTerminalPickerAction, NextTerminal, OpenFiles, OpenIssues,
     OpenPullRequests, OpenSettings, PreviousTerminal, QuickOpen, Quit, SaveAllFiles, SaveFile,
-    ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
-    ToggleCentreHalf, ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
+    ShortcutActionId, ShortcutsGlobal, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut,
+    TerminalZoomReset, ToggleCentreHalf, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
+    WORKSPACE_CONTEXT,
 };
 use crate::terminal::session_view::{
     GhPrCommandFinished, SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView,
@@ -1306,6 +1307,17 @@ impl WorkspaceShell {
     ) {
         crate::theme::zoom_terminal_font(None, cx);
         cx.notify();
+    }
+
+    fn on_switch_terminal_branch(
+        &mut self,
+        _: &SwitchTerminalBranch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.active_terminal_view(cx) {
+            view.update(cx, |tv, cx| tv.open_branch_popover(window, cx));
+        }
     }
 
     fn begin_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
@@ -3130,6 +3142,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_terminal_zoom_in))
             .on_action(cx.listener(Self::on_terminal_zoom_out))
             .on_action(cx.listener(Self::on_terminal_zoom_reset))
+            .on_action(cx.listener(Self::on_switch_terminal_branch))
             .on_action(
                 cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
                     let terminal_focused = this
