@@ -1878,7 +1878,11 @@ impl TerminalSessionView {
 
     fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let before = self.running_program();
+        let was_full_screen = self.fullscreen_parser.screen().alternate_screen();
         self.feed_pty_bytes(bytes, cx);
+        if self.fullscreen_parser.screen().alternate_screen() != was_full_screen {
+            self.publish_status(cx);
+        }
         self.report_running_change(before.as_ref(), cx);
     }
 
@@ -2352,7 +2356,10 @@ impl TerminalSessionView {
         } else {
             let agent = self.running_program().and_then(|program| program.agent);
             let quiet_ssh = self.ssh_session.is_some();
-            (self.show_running && agent.is_none() && !quiet_ssh).then_some(TerminalStatus::Working)
+            // An editor, pager or multiplexer on a screen of its own is waiting for the user.
+            let full_screen = self.fullscreen_parser.screen().alternate_screen();
+            (self.show_running && agent.is_none() && !quiet_ssh && !full_screen)
+                .then_some(TerminalStatus::Working)
         };
         if status != self.status {
             self.status = status;
@@ -5756,6 +5763,49 @@ mod tests {
         );
         // `/clear` starts a new session.
         assert_eq!(title("\x1b]0;\u{2733} Claude Code\x07"), None);
+    }
+
+    #[gpui_kit::test]
+    async fn a_full_screen_program_is_not_working_while_it_is_open(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_statuses(&view, window);
+        view.update(window, |v, cx| start_block(v, "nvim", cx));
+        feed(&view, window, "\x1b[?1049h");
+        window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
+        window.run_until_parked();
+        assert_eq!(*seen.lock_recover(), []);
+
+        end_block(&view, window, "nvim", 0);
+        assert_eq!(*seen.lock_recover(), [Some(TerminalStatus::Done)]);
+    }
+
+    #[gpui_kit::test]
+    async fn a_program_that_takes_the_screen_later_stops_counting_as_working(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_statuses(&view, window);
+        start_and_wait(&view, window, "git log");
+        feed(&view, window, "\x1b[?1049h");
+        assert_eq!(*seen.lock_recover(), [Some(TerminalStatus::Working), None]);
+
+        // It gives the screen back and keeps running.
+        feed(&view, window, "\x1b[?1049l");
+        // A full-screen program that reports is still believed.
+        feed(&view, window, "\x1b[?1049h");
+        feed(&view, window, &report("working"));
+        assert_eq!(
+            *seen.lock_recover(),
+            [
+                Some(TerminalStatus::Working),
+                None,
+                Some(TerminalStatus::Working),
+                None,
+                Some(TerminalStatus::Working),
+            ]
+        );
     }
 
     #[gpui_kit::test]
