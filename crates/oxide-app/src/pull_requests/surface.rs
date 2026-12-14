@@ -58,6 +58,7 @@ use crate::shared::markdown::{
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
+use crate::shared::search_field::render_search_field;
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
@@ -2170,7 +2171,7 @@ impl PullRequestsSurface {
 }
 
 impl Render for PullRequestsSurface {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
         let surfaces_font: SharedString = theme_state
@@ -2267,9 +2268,9 @@ impl Render for PullRequestsSurface {
                     .child(
                         h_flex()
                             .w_full()
-                            .min_h(px(42.0))
+                            .min_h(px(48.0))
                             .px_3()
-                            .py_1p5()
+                            .py_2()
                             .gap_2()
                             .items_center()
                             .bg(palette.surface)
@@ -2292,14 +2293,7 @@ impl Render for PullRequestsSurface {
                                         },
                                     ))
                                     .child(
-                                        Input::new(&self.search_input)
-                                            .small()
-                                            .cleanable(true)
-                                            .prefix(
-                                                Icon::new(IconName::Search)
-                                                    .small()
-                                                    .text_color(palette.text_disabled),
-                                            ),
+                                        render_search_field(&self.search_input, window, cx),
                                     ),
                             )
                             .when(self.loading && self.visible_pr_count() > 0, |row| {
@@ -2314,7 +2308,7 @@ impl Render for PullRequestsSurface {
                             .child(
                                 Button::new("prs-filter-mine")
                                     .outline()
-                                    .small()
+                                    .small().h_8().px_3()
                                     .selected(self.mine_filter)
                                     .label("Mine")
                                     .tooltip("Only pull requests you opened")
@@ -2327,7 +2321,7 @@ impl Render for PullRequestsSurface {
                                 div().id("prs-new-btn").test_support().child(
                                     Button::new("prs-new-btn-inner")
                                         .primary()
-                                        .small()
+                                        .small().h_8().px_3()
                                         .icon(LucideIcon::GitPullRequest)
                                         .label("New pull request")
                                         .on_click(cx.listener(|this, _, window, cx| {

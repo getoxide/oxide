@@ -13,6 +13,7 @@ pub mod menu;
 pub mod people;
 pub mod reactions;
 pub mod resize_handle;
+pub mod search_field;
 pub mod smooth_scroll;
 pub mod split_button;
 pub mod timeline;

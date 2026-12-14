@@ -1159,8 +1159,84 @@ pub fn create_pull_request(gh: &Gh, cwd: &Path, input: &PullRequestInput) -> Res
     gh.pull_request(cwd, number)
 }
 
+/// The words of a search, keeping a quoted phrase (`label:"good first issue"`) together.
+fn search_terms(search: &str) -> Vec<&str> {
+    let mut quoted = false;
+    search
+        .split(|c: char| {
+            quoted ^= c == '"';
+            c.is_whitespace() && !quoted
+        })
+        .filter(|term| !term.is_empty())
+        .collect()
+}
+
+/// A GitHub qualifier such as `label:bug` or `-no:assignee`; `chore(ci):` is title text.
+fn is_qualifier(term: &str) -> bool {
+    term.split_once(':').is_some_and(|(key, value)| {
+        let key = key.strip_prefix('-').unwrap_or(key);
+        !key.is_empty()
+            && !value.is_empty()
+            && key.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+    })
+}
+
+/// Every word is part of the title, or is the row's number, ignoring case.
+fn matches_words(row: &serde_json::Value, words: &[&str]) -> bool {
+    let title = row["title"].as_str().unwrap_or_default().to_lowercase();
+    let number = row["number"].as_u64().unwrap_or_default().to_string();
+    words.iter().all(|word| {
+        let word = word.replace('"', "").to_lowercase();
+        title.contains(&word) || word.strip_prefix('#').unwrap_or(&word) == number
+    })
+}
+
+/// The rows of a `gh` list that answer `search`. GitHub's own search matches whole words in
+/// bodies and comments, so it only gets the qualifiers, and plain words are matched here
+/// against what a row shows. `list` takes the query handed to GitHub, if any.
+fn search_rows(
+    search: &str,
+    list: impl Fn(Option<&str>) -> Result<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>> {
+    let rows = |query: &str| -> Result<Vec<serde_json::Value>> {
+        let query = (!query.is_empty()).then_some(query);
+        Ok(list(query)?.as_array().cloned().unwrap_or_default())
+    };
+    let (qualifiers, words): (Vec<_>, Vec<_>) = search_terms(search)
+        .into_iter()
+        .partition(|term| is_qualifier(term));
+    // `in:body` and the like ask GitHub to look beyond the title: leave all of it to GitHub.
+    if qualifiers.iter().any(|q| q.starts_with("in:")) {
+        return rows(search.trim());
+    }
+    let qualifiers = qualifiers.join(" ");
+    let mut found = rows(&qualifiers)?;
+    if words.is_empty() {
+        return Ok(found);
+    }
+    // A full list leaves older rows out: ask GitHub for those, by whole words. A number is
+    // not part of a title, so it is not limited to titles.
+    if found.len().to_string() == MAX_LISTED {
+        let by_number = words
+            .iter()
+            .any(|w| w.trim_start_matches('#').parse::<u32>().is_ok());
+        let mut query = format!("{qualifiers} {}", words.join(" "));
+        if !by_number {
+            query.push_str(" in:title");
+        }
+        // The extra rows are a bonus: when this query fails the listed ones still answer.
+        for row in rows(query.trim()).unwrap_or_default() {
+            if !found.iter().any(|known| known["number"] == row["number"]) {
+                found.push(row);
+            }
+        }
+    }
+    found.retain(|row| matches_words(row, &words));
+    Ok(found)
+}
+
 /// Open pull requests of the repository, optionally only the user's own and
-/// narrowed by a GitHub search query.
+/// narrowed by a search (see [`search_rows`]).
 pub fn list_pull_requests(
     gh: &Gh,
     cwd: &Path,
@@ -1175,38 +1251,36 @@ pub fn list_pull_requests(
     if mine {
         args.extend(["--author", "@me"]);
     }
-    let search = search.trim();
-    if !search.is_empty() {
-        args.extend(["--search", search]);
-    }
-    // On a large repository GitHub can time out computing CI and conflicts for 100 pull
-    // requests; the list then comes without them rather than not at all.
-    let list = match gh.run(cwd, &args) {
-        Ok(out) => parse(&out)?,
-        Err(_) => {
-            let args = args
-                .iter()
-                .map(|a| if *a == fields { PR_FIELDS } else { a })
-                .collect::<Vec<_>>();
-            parse(&gh.run(cwd, &args)?)?
+    let list = search_rows(search, |query| {
+        let mut args = args.clone();
+        if let Some(query) = query {
+            args.extend(["--search", query]);
         }
-    };
+        // On a large repository GitHub can time out computing CI and conflicts for 100 pull
+        // requests; the list then comes without them rather than not at all.
+        match gh.run(cwd, &args) {
+            Ok(out) => parse(&out),
+            Err(_) => {
+                let args = args
+                    .iter()
+                    .map(|a| if *a == fields { PR_FIELDS } else { a })
+                    .collect::<Vec<_>>();
+                parse(&gh.run(cwd, &args)?)
+            }
+        }
+    })?;
     // The settings are cached per checkout; when they cannot be read the viewer counts as a non-admin.
     let viewer_is_admin = merge_settings(gh, cwd).is_ok_and(|s| s.viewer_is_admin);
     Ok(list
-        .as_array()
-        .map(|prs| {
-            prs.iter()
-                .map(|v| {
-                    let mut pr = pull_request_from(v);
-                    if let Some(status) = pr.status.as_mut() {
-                        status.viewer_is_admin = viewer_is_admin;
-                    }
-                    pr
-                })
-                .collect()
+        .iter()
+        .map(|v| {
+            let mut pr = pull_request_from(v);
+            if let Some(status) = pr.status.as_mut() {
+                status.viewer_is_admin = viewer_is_admin;
+            }
+            pr
         })
-        .unwrap_or_default())
+        .collect())
 }
 
 /// The value of a scoped thread, re-raising its panic on the caller.
@@ -2243,7 +2317,7 @@ pub fn issues_state(gh: &Gh, cwd: &Path) -> IssuesState {
 }
 
 /// Issues of the repository, open or closed, optionally only those the user opened and
-/// narrowed by a search query.
+/// narrowed by a search (see [`search_rows`]).
 pub fn list_issues(
     gh: &Gh,
     cwd: &Path,
@@ -2252,7 +2326,6 @@ pub fn list_issues(
     search: &str,
 ) -> Result<Vec<IssueSummary>> {
     gh.require_ready(cwd)?;
-    let search = search.trim();
     let mut args = vec![
         "issue",
         "list",
@@ -2266,14 +2339,14 @@ pub fn list_issues(
     if mine {
         args.extend(["--author", "@me"]);
     }
-    if !search.is_empty() {
-        args.extend(["--search", search]);
-    }
-    let list = parse(&gh.run(cwd, &args)?)?;
-    let mut summaries: Vec<IssueSummary> = list
-        .as_array()
-        .map(|issues| issues.iter().map(issue_summary_from).collect())
-        .unwrap_or_default();
+    let list = search_rows(search, |query| {
+        let mut args = args.clone();
+        if let Some(query) = query {
+            args.extend(["--search", query]);
+        }
+        parse(&gh.run(cwd, &args)?)
+    })?;
+    let mut summaries: Vec<IssueSummary> = list.iter().map(issue_summary_from).collect();
     enrich_issue_list_relationships(gh, cwd, &mut summaries);
     Ok(summaries)
 }

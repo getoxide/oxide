@@ -26,14 +26,16 @@ Each row lists every field name Oxide asks for. A test (`every_json_field_asked_
 
 | Command | Fields requested | Used for |
 | --- | --- | --- |
-| `gh pr list --state open --limit 100 --json …` (`--author @me`, `--search` when set) | `PR_FIELDS`: `number`, `title`, `url`, `state`, `isDraft`, `baseRefName`, `headRefName`, `isCrossRepository`, `author`, `createdAt`, `mergedAt`, plus `PR_LIST_EXTRA_FIELDS`: `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request list |
+| `gh pr list --state open --limit 100 --json …` (`--author @me`; `--search` as below) | `PR_FIELDS`: `number`, `title`, `url`, `state`, `isDraft`, `baseRefName`, `headRefName`, `isCrossRepository`, `author`, `createdAt`, `mergedAt`, plus `PR_LIST_EXTRA_FIELDS`: `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request list |
 | `gh pr view <n> --json …` | `PR_FIELDS`, plus `PR_DETAIL_EXTRA_FIELDS`: `body`, `headRefOid`, `comments`, `reviews`, `latestReviews`, `reviewRequests`, `assignees`, `labels`, `additions`, `deletions`, `changedFiles`, `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request detail; `PR_FIELDS` alone for one summary |
-| `gh issue list --limit 100 --state open\|closed --json …` (`--author @me`, `--search` when set) | `ISSUE_FIELDS`: `number`, `title`, `state`, `stateReason`, `author`, `url`, `createdAt`, `comments`, `labels`, `assignees` | Issue list |
+| `gh issue list --limit 100 --state open\|closed --json …` (`--author @me`; `--search` as below) | `ISSUE_FIELDS`: `number`, `title`, `state`, `stateReason`, `author`, `url`, `createdAt`, `comments`, `labels`, `assignees` | Issue list |
 | `gh issue view <n> --json …` | `ISSUE_DETAIL_FIELDS`: `ISSUE_FIELDS` with `body` | Issue detail |
 | `gh repo view --json …` | `defaultBranchRef` (the name is read); `REPO_SETTINGS_FIELDS`: `mergeCommitAllowed`, `squashMergeAllowed`, `rebaseMergeAllowed`, `deleteBranchOnMerge`, `viewerPermission`; `REPO_PEOPLE_FIELDS`: `assignableUsers`, `labels` | Default branch, allowed merge methods, viewer permission, the assignee and label pickers |
 | `gh repo list --limit 200 --json …` | `REPO_LIST_FIELDS`: `nameWithOwner`, `description`, `isPrivate` | Repository picker (clone) |
 
 Without `--json`, Oxide runs `gh auth status`, `gh repo clone`, `gh pr create` (the printed URL is read), `pr ready`, `pr update-branch`, `pr edit`, `pr comment`, `pr merge`, `pr close`, `issue create`, `issue comment`, `issue close`, `issue reopen` and `issue edit`, and reads only the exit status and, for `create`, the URL. It reads through `gh api`: `user` and `users/<slug>[bot]` (login, avatar), `repos/{owner}/{repo}/branches` (base branches, paginated), `repos/{owner}/{repo}/contents/.github/ISSUE_TEMPLATE` (issue templates; a 404 means none) and raw files of private repositories (images, capped by `MAX_IMAGE_BYTES`). GraphQL through `gh api graphql` carries the Activity Timeline and its reactions (`github/timeline.rs`, `github/reactions.rs`), the parent, sub-issue and blocking links of listed issues, the required check names, the user's default merge method, and the edit and delete of a comment. Each query's field list is in the code that builds it.
+
+A list search is split in two. Qualifiers (`key:value`, such as `label:bug` or `no:assignee`) go to GitHub as `--search`; the other words are matched by Core against each row's title and number, ignoring case. A full list (100 rows) may miss older rows, so a second `--search` carries the words too, limited to titles (`in:title`) unless one is a number; if it fails, the listed rows still answer. With an `in:` qualifier the whole text goes to GitHub.
 
 ### When the answer is short or wrong
 

@@ -452,7 +452,10 @@ if args[:2] == ["issue", "list"]:
         issues = [i for i in issues if i.get("author", {}).get("login") == login]
     query = flag("--search")
     if query:
-        issues = [i for i in issues if query.lower() in i.get("title", "").lower() or query.lower() in i.get("body", "").lower()]
+        words = query.removesuffix(" in:title").lower()
+        fields = ("title",) if query.endswith(" in:title") else ("title", "body")
+        issues = [i for i in issues if any(words in i.get(field, "").lower() for field in fields)]
+    issues = issues[: int(flag("--limit") or len(issues))]
     print(json.dumps(issues))
     sys.exit(0)
 
