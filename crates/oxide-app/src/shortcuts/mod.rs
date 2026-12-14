@@ -78,6 +78,8 @@ actions!(
         Quit,
         TerminalTab,
         TerminalTabPrev,
+        SettingsTab,
+        SettingsTabPrev,
         TerminalZoomIn,
         TerminalZoomOut,
         TerminalZoomReset,
@@ -87,6 +89,8 @@ actions!(
 pub const WORKSPACE_CONTEXT: &str = "OxideWorkspace";
 pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
 pub const CODE_CONTEXT: &str = "OxideCode";
+pub const SETTINGS_CONTEXT: &str = "OxideSettings";
+pub const SHORTCUT_RECORDER_CONTEXT: &str = "OxideShortcutRecorder";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1072,6 +1076,23 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
+    // Settings intercepts Tab / Shift+Tab so section rail entry and exit stay deterministic.
+    let settings_ctx = KeyBindingContextPredicate::parse(&format!(
+        "{SETTINGS_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+    ))
+    .ok()
+    .map(Rc::new);
+    for (keystroke, action) in [
+        ("tab", Box::new(SettingsTab) as Box<dyn Action>),
+        ("shift-tab", Box::new(SettingsTabPrev)),
+    ] {
+        if let Ok(binding) =
+            KeyBinding::load(keystroke, action, settings_ctx.clone(), false, None, cx)
+        {
+            bindings.push(binding);
+        }
+    }
+
     // `gpui-kit` binds `enter` on `PopupMenu` to `Confirm`; also allow `space` to activate items.
     let popup_menu = KeyBindingContextPredicate::parse("PopupMenu")
         .ok()
@@ -1080,6 +1101,22 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         "space",
         Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
         popup_menu,
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+
+    // Inside a searchable `Select`, `Input` binds `escape` to `input::Escape`; route it to
+    // `Cancel` so Escape closes the dropdown and restores trigger focus.
+    let select_input = KeyBindingContextPredicate::parse("Select && Input")
+        .ok()
+        .map(Rc::new);
+    if let Ok(binding) = KeyBinding::load(
+        "escape",
+        Box::new(gpui_kit::base::actions::Cancel),
+        select_input,
         false,
         None,
         cx,
@@ -1100,9 +1137,11 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
                     && !shortcuts.is_explicit_override(spec.id)
                     && spec.id != ShortcutActionId::NewTerminalPicker
                 {
-                    format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
+                    format!(
+                        "{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+                    )
                 } else {
-                    WORKSPACE_CONTEXT.to_string()
+                    format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
                 }
             }
             ShortcutScope::Code => CODE_CONTEXT.to_string(),
@@ -1711,7 +1750,10 @@ mod tests {
             let predicate = new_terminal_binding
                 .predicate()
                 .expect("workspace predicate");
-            assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+            assert_eq!(
+                predicate.to_string(),
+                format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+            );
         });
     }
 
@@ -1837,7 +1879,10 @@ mod tests {
                     .find(|b| b.action().name() == action_name)
                     .expect("navigation keybinding registered");
                 let predicate = binding.predicate().expect("workspace predicate");
-                assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+                assert_eq!(
+                    predicate.to_string(),
+                    format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+                );
             }
         });
     }
