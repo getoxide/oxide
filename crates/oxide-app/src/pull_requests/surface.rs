@@ -2114,7 +2114,7 @@ impl PullRequestsSurface {
 }
 
 impl Render for PullRequestsSurface {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
         let surfaces_font: SharedString = theme_state
@@ -2402,7 +2402,7 @@ impl Render for PullRequestsSurface {
 
             PrMode::Create => self.render_create(cx),
 
-            PrMode::Detail(number) => self.render_detail(number, cx),
+            PrMode::Detail(number) => self.render_detail(number, window, cx),
         }
     }
 }
@@ -3000,7 +3000,12 @@ impl PullRequestsSurface {
             .into_any_element()
     }
 
-    fn render_detail(&mut self, number: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_detail(
+        &mut self,
+        number: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
@@ -3176,7 +3181,7 @@ impl PullRequestsSurface {
                 .child(Scrollbar::vertical(&list_state));
 
             // Sticky footer (.pr-merge)
-            let footer = self.render_merge_footer(number, &d, verdict, cx);
+            let footer = self.render_merge_footer(number, &d, verdict, window, cx);
 
             let detail_el = v_flex()
                 .id("pr-detail-loaded")
@@ -3852,6 +3857,7 @@ impl PullRequestsSurface {
         number: u32,
         d: &PullRequestDetail,
         verdict: Verdict,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
@@ -4067,7 +4073,7 @@ impl PullRequestsSurface {
                                             }
                                         });
                                     }),
-                                    menu_content: Rc::new(move |_, cx| {
+                                    menu_content: Rc::new(move |window, cx| {
                                         let mut col = v_flex().w_full().gap_1().child(
                                             div()
                                                 .px_2()
@@ -4094,6 +4100,7 @@ impl PullRequestsSurface {
                                                         cx.notify();
                                                     });
                                                 }),
+                                                window,
                                                 cx,
                                             ));
                                         }
@@ -4114,6 +4121,7 @@ impl PullRequestsSurface {
                                                         cx.notify();
                                                     });
                                                 }),
+                                                window,
                                                 cx,
                                             ));
                                         }
@@ -4167,6 +4175,7 @@ impl PullRequestsSurface {
                                         col.into_any_element()
                                     }),
                                 },
+                                window,
                                 cx,
                             )),
                     ),

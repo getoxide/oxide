@@ -1778,7 +1778,7 @@ impl IssuesSurface {
 }
 
 impl Render for IssuesSurface {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
         let surfaces_font: SharedString = theme_state
@@ -1927,8 +1927,16 @@ impl Render for IssuesSurface {
                                         .child(render_compact_spinner(cx)),
                                 )
                             })
-                            .child(
+                            .child({
+                                let filter_popover_focus = window
+                                    .use_keyed_state("issues-filter-popover-focus", cx, |_, cx| {
+                                        cx.focus_handle()
+                                    })
+                                    .read(cx)
+                                    .clone();
+                                let filter_popover_focus_content = filter_popover_focus.clone();
                                 Popover::new("issues-filter-popover")
+                                    .track_focus(&filter_popover_focus)
                                     .trigger(
                                         Button::new("issues-filter-trigger")
                                             .outline()
@@ -1950,6 +1958,20 @@ impl Render for IssuesSurface {
                                         v_flex()
                                             .w(px(160.0))
                                             .gap_1()
+                                            .track_focus(&filter_popover_focus_content)
+                                            .on_key_down(|ev, window, cx| {
+                                                match ev.keystroke.key.as_str() {
+                                                    "down" => {
+                                                        window.focus_next(cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                    "up" => {
+                                                        window.focus_prev(cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                    _ => {}
+                                                }
+                                            })
                                             .child(
                                                 Button::new("issues-filter-open-btn")
                                                     .ghost()
@@ -1992,8 +2014,8 @@ impl Render for IssuesSurface {
                                                         });
                                                     }),
                                             )
-                                    }),
-                            )
+                                    })
+                            })
                             .child(
                                 div().id("issues-new-btn").test_support().child(
                                     Button::new("issues-new-btn-inner")
@@ -2118,7 +2140,7 @@ impl Render for IssuesSurface {
 
             IssuesMode::Create => self.render_create(cx),
 
-            IssuesMode::Detail(number) => self.render_detail(number, cx),
+            IssuesMode::Detail(number) => self.render_detail(number, window, cx),
         }
     }
 }
@@ -3139,7 +3161,12 @@ impl IssuesSurface {
             .into_any_element()
     }
 
-    fn render_detail(&mut self, number: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_detail(
+        &mut self,
+        number: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
@@ -3411,7 +3438,7 @@ impl IssuesSurface {
                                     this.close_or_reopen(number, false, current_reason, window, cx);
                                 });
                             }),
-                            menu_content: Rc::new(move |_, cx| {
+                            menu_content: Rc::new(move |window, cx| {
                                 let e1 = entity_menu.clone();
                                 let e2 = entity_menu.clone();
                                 v_flex()
@@ -3444,6 +3471,7 @@ impl IssuesSurface {
                                                 );
                                             });
                                         }),
+                                        window,
                                         cx,
                                     ))
                                     .child(render_split_menu_item(
@@ -3465,11 +3493,13 @@ impl IssuesSurface {
                                                 );
                                             });
                                         }),
+                                        window,
                                         cx,
                                     ))
                                     .into_any_element()
                             }),
                         },
+                        window,
                         cx,
                     ))
                     .into_any_element()
