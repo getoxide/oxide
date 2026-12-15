@@ -26,7 +26,7 @@ pub fn render_state_badge(
         .id(id)
         .test_support()
         .flex_shrink_0()
-        .h(px(22.0))
+        .h(px(CARD_ROW_HEIGHT))
         .px_2()
         .gap_1()
         .items_center()

@@ -17123,6 +17123,14 @@ fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut T
         "Mod+Enter must submit comment via gh, log was:\n{log}"
     );
 
+    // End brings the composer back after scrolling away.
+    cx.simulate_keystrokes(handle, "escape home end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("issue-comment-submit").is_some());
+    })
+    .unwrap();
+
     // 3. Escape from comment composer returns focus to detail surface.
     cx.simulate_keystrokes(handle, "c");
     cx.update_window(handle, |_, win, cx| {

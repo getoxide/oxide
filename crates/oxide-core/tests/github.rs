@@ -2212,6 +2212,25 @@ fn a_search_finds_issues_past_the_listed_ones() {
 }
 
 #[test]
+fn a_host_without_statuses_still_lists_sub_issue_counts() {
+    let f = fixture();
+    install_gh(
+        &f,
+        &serde_json::json!({
+            "auth": "ok",
+            "default_branch": "main",
+            "status_unsupported": true,
+            "issues": [{"number": 7, "title": "Seven", "body": "", "state": "OPEN", "subIssuesSummary": {"total": 2, "completed": 1}}],
+        }),
+    );
+
+    let listed = f.core.list_issues(f.project.id, false, false, "").unwrap();
+
+    assert!(listed[0].status.is_none());
+    assert_eq!(listed[0].sub_issues_total, 2);
+}
+
+#[test]
 fn issue_statuses_are_listed_offered_and_set() {
     let f = fixture();
     let review = serde_json::json!({"id": "IS_review", "name": "In review"});

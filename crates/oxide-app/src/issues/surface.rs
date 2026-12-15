@@ -125,6 +125,7 @@ fn issue_status_look(
     let arc = |path: &'static str| Icon::default().path(path);
     let (icon, (bg, fg)) = match name {
         Some("Draft") => (Icon::new(LucideIcon::CircleDashed), neutral),
+        Some("Backlog") => (arc("status-icons/issue-backlog.svg"), neutral),
         Some("Todo") => (arc("status-icons/issue-todo.svg"), green),
         Some("In progress") => (arc("status-icons/issue-in-progress.svg"), green),
         Some("In review") => (arc("status-icons/issue-in-review.svg"), green),
@@ -356,6 +357,9 @@ pub struct IssuesSurface {
     status_menu_open: bool,
     /// The status menu is asking which issue this one duplicates.
     duplicate_prompt_open: bool,
+    /// The last Enter in the duplicate prompt did not name another issue.
+    duplicate_invalid: bool,
+    status_menu_focus: FocusHandle,
     duplicate_input: Entity<InputState>,
     detail_tab: IssueDetailTab,
     /// The tab strip is too narrow for the icons, as measured on the last frame.
@@ -543,6 +547,8 @@ impl IssuesSurface {
             candidates: None,
             status_menu_open: false,
             duplicate_prompt_open: false,
+            duplicate_invalid: false,
+            status_menu_focus: cx.focus_handle(),
             duplicate_input,
             detail_tab: IssueDetailTab::Details,
             detail_tabs_compact: false,
@@ -666,6 +672,11 @@ impl IssuesSurface {
                 .is_focused(window)
             || self
                 .edit_comment_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .duplicate_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -3894,7 +3905,7 @@ impl IssuesSurface {
         let state_control = if statuses.is_empty() {
             state_badge
         } else {
-            self.render_status_menu(number, state_badge, status, statuses, cx)
+            self.render_status_menu(number, phase, state_badge, status, statuses, cx)
         };
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
@@ -4076,6 +4087,7 @@ impl IssuesSurface {
     fn render_status_menu(
         &self,
         number: u32,
+        phase: IssuePhase,
         badge: AnyElement,
         status: Option<&IssueStatus>,
         statuses: &[IssueStatus],
@@ -4083,12 +4095,26 @@ impl IssuesSurface {
     ) -> AnyElement {
         let surface = cx.entity();
         let open_surface = cx.entity();
-        let current = status.map(|s| s.id.clone());
+        // A closed issue without a status is checked by why it was closed.
+        let current_name = match (status, phase) {
+            (Some(status), _) => Some(status.name.clone()),
+            (None, IssuePhase::Completed) => Some("Done".to_string()),
+            (None, IssuePhase::NotPlanned) => Some("Not planned".to_string()),
+            (None, IssuePhase::Open) => None,
+        };
+        let current = statuses
+            .iter()
+            .find(|s| Some(&s.name) == current_name.as_ref())
+            .map(|s| s.id.clone());
+        let duplicate_invalid = self.duplicate_invalid;
+        let menu_focus = self.status_menu_focus.clone();
+        let content_focus = menu_focus.clone();
         let statuses = statuses.to_vec();
         let duplicate_input = self.duplicate_input.clone();
         let duplicate_prompt_open = self.duplicate_prompt_open;
 
         Popover::new("issue-status-popover")
+            .track_focus(&menu_focus)
             .open(self.status_menu_open)
             .on_open_change(move |open, _, cx| {
                 open_surface.update(cx, |this, cx| {
@@ -4139,8 +4165,11 @@ impl IssuesSurface {
                             surface.update(cx, |this, cx| {
                                 if duplicate {
                                     this.duplicate_prompt_open = true;
-                                    this.duplicate_input
-                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    this.duplicate_invalid = false;
+                                    this.duplicate_input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                        input.focus(window, cx);
+                                    });
                                     cx.notify();
                                 } else {
                                     this.set_status(number, id.clone(), None, cx);
@@ -4156,55 +4185,71 @@ impl IssuesSurface {
                     .find(|status| status.name == "Duplicate")
                     .map(|status| status.id.clone());
                 let surface_for_input = surface.clone();
-                v_flex()
-                    .w(px(220.0))
-                    .gap(px(2.0))
-                    .children(open.iter().map(|status| row(status, cx)))
-                    .when(!closing.is_empty(), |menu| {
+                crate::shared::wire_vertical_arrow_focus_nav(
+                    v_flex()
+                        .w(px(220.0))
+                        .gap(px(2.0))
+                        .track_focus(&content_focus),
+                )
+                .children(open.iter().map(|status| row(status, cx)))
+                .when(!closing.is_empty(), |menu| {
+                    menu.child(
+                        div()
+                            .mt_1()
+                            .pt_2()
+                            .px_2()
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .child("Close issue as"),
+                    )
+                    .children(closing.iter().map(|status| row(status, cx)))
+                })
+                .when_some(
+                    duplicate_id.filter(|_| duplicate_prompt_open),
+                    |menu, status_id| {
                         menu.child(
                             div()
-                                .mt_1()
-                                .pt_2()
                                 .px_2()
-                                .border_t_1()
-                                .border_color(palette.border)
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text_muted)
-                                .child("Close issue as"),
-                        )
-                        .children(closing.iter().map(|status| row(status, cx)))
-                    })
-                    .when_some(
-                        duplicate_id.filter(|_| duplicate_prompt_open),
-                        |menu, status_id| {
-                            menu.child(
-                                div()
-                                    .px_2()
-                                    .pt_1()
-                                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                                        if event.keystroke.key != "enter" {
-                                            return;
-                                        }
-                                        surface_for_input.update(cx, |this, cx| {
-                                            let text = this.duplicate_input.read(cx).value();
-                                            let other = text.trim().trim_start_matches('#').parse();
-                                            if let Ok(other) = other
-                                                && other != number
-                                            {
-                                                this.set_status(
-                                                    number,
-                                                    status_id.clone(),
-                                                    Some(other),
-                                                    cx,
-                                                );
+                                .pt_1()
+                                .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                                    if event.keystroke.key != "enter" {
+                                        return;
+                                    }
+                                    surface_for_input.update(cx, |this, cx| {
+                                        let text = this.duplicate_input.read(cx).value();
+                                        let other = text.trim().trim_start_matches('#').parse();
+                                        match other {
+                                            Ok(other) if other != number => this.set_status(
+                                                number,
+                                                status_id.clone(),
+                                                Some(other),
+                                                cx,
+                                            ),
+                                            _ => {
+                                                this.duplicate_invalid = true;
+                                                cx.notify();
                                             }
-                                        });
-                                    })
-                                    .child(Input::new(&duplicate_input).small()),
-                            )
-                        },
-                    )
+                                        }
+                                    });
+                                })
+                                .child(Input::new(&duplicate_input).small())
+                                .when(duplicate_invalid, |prompt| {
+                                    prompt.child(
+                                        div()
+                                            .id("issue-duplicate-error")
+                                            .test_support()
+                                            .pt_1()
+                                            .text_xs()
+                                            .text_color(palette.error)
+                                            .child("Enter another issue's number"),
+                                    )
+                                }),
+                        )
+                    },
+                )
             })
             .into_any_element()
     }
@@ -5483,9 +5528,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn issue_detail_opens_on_description_and_tabs_split_the_content(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn issue_detail_opens_on_details_and_tabs_split_the_content(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
         cx.update_window(handle, |_, window, cx| {
             open_cached_detail(&surface, sample_detail(1, "Issue One", "Body"), cx);
@@ -5507,6 +5550,46 @@ mod tests {
             window.click("issue-tab-details", cx);
             window.render_frame(cx);
             assert!(window.try_find("issue-comment-submit").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_duplicate_prompt_keeps_typed_keys_and_rejects_a_bad_number(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        cx.update_window(handle, |_, _, cx| {
+            open_cached_detail(&surface, sample_detail(1, "Issue One", "Body"), cx);
+        })
+        .unwrap();
+        // Let the background fetch of the detail finish before giving it statuses.
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            let mut detail = sample_detail(1, "Issue One", "Body");
+            detail.statuses = vec![IssueStatus {
+                id: "dup".into(),
+                name: "Duplicate".into(),
+            }];
+            surface.update(cx, |s, cx| {
+                s.set_detail(detail);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("issue-status-trigger", cx);
+            window.render_frame(cx);
+            window.click("issue-status-dup", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(handle, "c enter");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let state = surface.read(cx);
+            assert_eq!(state.duplicate_input.read(cx).value(), "c");
+            assert_eq!(state.detail_tab, IssueDetailTab::Details);
+            assert!(window.try_find("issue-duplicate-error").is_some());
         })
         .unwrap();
     }

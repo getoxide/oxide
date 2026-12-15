@@ -208,6 +208,9 @@ if args[:2] == ["api", "graphql"]:
         print(json.dumps({alias or "issue": {"id": "I_%s" % num} for alias, num in found}))
         sys.exit(0)
     if any("subIssuesSummary" in a for a in args):
+        if state.get("status_unsupported") and any("status{id name}" in a for a in args):
+            sys.stderr.write("GraphQL: Field 'status' doesn't exist on type 'Issue'\n")
+            sys.exit(1)
         if state.get("relationships_error"):
             sys.stderr.write(state["relationships_error"] + "\n")
             sys.exit(1)

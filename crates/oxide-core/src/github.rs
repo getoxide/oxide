@@ -2406,7 +2406,15 @@ fn enrich_issue_list_relationships(gh: &Gh, cwd: &Path, summaries: &mut [IssueSu
         )?;
         parse(&out)
     };
-    let repo = match query("status{id name}").or_else(|_| query("")) {
+    // Only a host that has no statuses is asked again; other failures are not retried.
+    let listed = query("status{id name}").or_else(|err| {
+        if err.to_string().contains("doesn't exist on type") {
+            query("")
+        } else {
+            Err(err)
+        }
+    });
+    let repo = match listed {
         Ok(repo) => repo,
         Err(err) => {
             oxide_platform::diag::best_effort("enrich_issue_list_relationships", Err::<(), _>(err));

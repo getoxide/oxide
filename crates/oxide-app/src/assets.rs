@@ -173,6 +173,10 @@ const STATUS_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/status-icons/arc.svg"),
     ),
     (
+        "status-icons/issue-backlog.svg",
+        include_bytes!("../assets/status-icons/issue-backlog.svg"),
+    ),
+    (
         "status-icons/issue-todo.svg",
         include_bytes!("../assets/status-icons/issue-todo.svg"),
     ),
