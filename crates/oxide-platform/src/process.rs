@@ -17,6 +17,31 @@ pub struct ProcessIdentity {
     pub creation_time: u64,
 }
 
+/// One running process, as the process table shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    /// The process that started it, which may have ended since (0 when the OS names none).
+    pub parent: u32,
+    /// The session it is in. `None` on Windows, which has none.
+    pub session: Option<u32>,
+    /// The process group it is in. `None` on Windows, which has none.
+    pub group: Option<u32>,
+    /// The program's name, without its folder (and without `.exe` on Windows). Linux keeps only
+    /// its first 15 characters.
+    pub name: String,
+    /// Resident memory in bytes (the working set on Windows).
+    pub memory: u64,
+}
+
+/// The processes of the current user, this one included (ADR-0031): `ps` on macOS, which is left
+/// out of its own answer, procfs on Linux and ToolHelp with the process memory API on Windows. A
+/// process that ends while the table is read may be missing. It can take tens of milliseconds, so
+/// call it off the UI thread.
+pub fn process_table() -> io::Result<Vec<ProcessRow>> {
+    imp::process_table()
+}
+
 /// Keeps a background CLI call from opening a console window. Only Windows shows one; elsewhere
 /// `command` is returned unchanged.
 pub fn hide_console(command: &mut Command) -> &mut Command {

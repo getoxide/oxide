@@ -1,6 +1,6 @@
 //! Process supervision on Windows: Job Objects instead of process groups.
 
-use crate::ProcessIdentity;
+use crate::{ProcessIdentity, ProcessRow};
 use std::io;
 use std::process::Command;
 use std::time::Duration;
@@ -86,6 +86,11 @@ pub(crate) fn descendant_programs(root_pids: &[u32]) -> io::Result<Vec<String>> 
     job::descendant_programs(root_pids)
 }
 
+/// The current user's processes from one ToolHelp snapshot, with each one's working set.
+pub fn process_table() -> io::Result<Vec<ProcessRow>> {
+    job::user_processes()
+}
+
 /// The image a process runs and when it started, which tell a reused pid from the original.
 pub fn process_identity(pid: i32) -> Option<ProcessIdentity> {
     job::process_identity(pid)
@@ -98,15 +103,20 @@ pub fn leader_runs(pid: i32, executable: &str, identity: Option<&ProcessIdentity
 }
 
 mod job {
-    use crate::ProcessIdentity;
     use crate::sync::LockExt as _;
+    use crate::{ProcessIdentity, ProcessRow};
     use std::collections::HashMap;
     use std::collections::HashSet;
     use std::io;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -118,10 +128,14 @@ mod job {
         JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-        ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+        GetProcessTimes, OpenProcess, OpenProcessToken, OpenThread,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME,
+        WaitForSingleObject,
     };
 
     static JOBS: OnceLock<Mutex<HashMap<i32, usize>>> = OnceLock::new();
@@ -227,6 +241,130 @@ mod job {
         Ok(table)
     }
 
+    /// The snapshot narrowed to the current user's processes, with their memory. A process that
+    /// Oxide may not query (another user's, a protected one) is left out. Windows keeps the pid of
+    /// a parent that ended, which a later process can get, so a parent that started after its
+    /// child is none.
+    pub(super) fn user_processes() -> io::Result<Vec<ProcessRow>> {
+        let user = user_of(std::process::id())
+            .ok_or_else(|| io::Error::other("the current user is unknown"))?;
+        let found: Vec<(u32, u32, String, u64, u64)> = process_table()?
+            .into_iter()
+            .filter_map(|(pid, parent, name)| {
+                let owner = user_of(pid)?;
+                // SAFETY: both buffers hold a `TOKEN_USER` the system filled, whose SID points
+                // into the same buffer, which lives for this call.
+                let same = unsafe { EqualSid(owner.sid(), user.sid()) } != 0;
+                let (memory, created) = same.then(|| memory_and_start(pid))??;
+                Some((pid, parent, without_exe(name), memory, created))
+            })
+            .collect();
+        let started: HashMap<u32, u64> = found
+            .iter()
+            .map(|&(pid, .., created)| (pid, created))
+            .collect();
+        Ok(found
+            .into_iter()
+            .map(|(pid, parent, name, memory, created)| ProcessRow {
+                pid,
+                parent: if started.get(&parent).is_some_and(|&start| start > created) {
+                    0
+                } else {
+                    parent
+                },
+                session: None,
+                group: None,
+                name,
+                memory,
+            })
+            .collect())
+    }
+
+    /// The `TOKEN_USER` of a process, kept in an 8-byte aligned buffer.
+    struct User(Vec<u64>);
+
+    impl User {
+        fn sid(&self) -> PSID {
+            // SAFETY: the buffer was filled by `GetTokenInformation(TokenUser)`, so it starts
+            // with a `TOKEN_USER`, and `u64` alignment satisfies it.
+            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+    }
+
+    fn user_of(pid: u32) -> Option<User> {
+        // SAFETY: `OpenProcess` takes plain values; a null result is handled.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        let mut token: HANDLE = null_mut();
+        // SAFETY: `process` is a valid handle and `token` receives a new one on success.
+        let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } != 0;
+        // SAFETY: `process` is a valid handle that is closed exactly once.
+        unsafe { CloseHandle(process) };
+        if !opened {
+            return None;
+        }
+        // A `TOKEN_USER` and the largest SID fit well inside 256 bytes.
+        let mut buffer = vec![0_u64; 32];
+        let mut length = 0;
+        // SAFETY: `token` is valid and the buffer is as long as the size passed.
+        let read = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * size_of::<u64>()) as u32,
+                &mut length,
+            )
+        } != 0;
+        // SAFETY: `token` is a valid handle that is closed exactly once.
+        unsafe { CloseHandle(token) };
+        read.then_some(User(buffer))
+    }
+
+    /// The working set of `pid` in bytes and when it started.
+    fn memory_and_start(pid: u32) -> Option<(u64, u64)> {
+        // SAFETY: `OpenProcess` takes plain values; a null result is handled.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        // SAFETY: `PROCESS_MEMORY_COUNTERS` and `FILETIME` are plain C data for which all-zero
+        // is valid, `process` is a valid handle and the size passed is the struct's.
+        let read = unsafe {
+            let mut counters: PROCESS_MEMORY_COUNTERS = zeroed();
+            let mut created: FILETIME = zeroed();
+            let mut unused: [FILETIME; 3] = zeroed();
+            let [exit, kernel, user] = &mut unused;
+            (K32GetProcessMemoryInfo(
+                process,
+                &mut counters,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ) != 0
+                && GetProcessTimes(process, &mut created, exit, kernel, user) != 0)
+                .then(|| {
+                    let created = (u64::from(created.dwHighDateTime) << 32)
+                        | u64::from(created.dwLowDateTime);
+                    (counters.WorkingSetSize as u64, created)
+                })
+        };
+        // SAFETY: `process` is a valid handle that is closed exactly once.
+        unsafe { CloseHandle(process) };
+        read
+    }
+
+    fn without_exe(name: String) -> String {
+        match name
+            .len()
+            .checked_sub(4)
+            .and_then(|at| name.split_at_checked(at))
+        {
+            Some((stem, suffix)) if suffix.eq_ignore_ascii_case(".exe") => stem.to_string(),
+            _ => name,
+        }
+    }
+
     fn descendants_in(table: &[(u32, u32, String)], root_pid: u32) -> HashSet<u32> {
         let mut descendants = HashSet::new();
         loop {
@@ -256,13 +394,7 @@ mod job {
         Ok(table
             .into_iter()
             .filter(|(pid, _, _)| descendants.contains(pid))
-            .map(|(_, _, name)| {
-                if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
-                    name[..name.len() - 4].to_string()
-                } else {
-                    name
-                }
-            })
+            .map(|(_, _, name)| without_exe(name))
             .collect())
     }
 
