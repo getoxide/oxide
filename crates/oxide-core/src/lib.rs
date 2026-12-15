@@ -17,6 +17,7 @@ mod github;
 mod language_install;
 mod language_pins;
 mod language_server;
+mod memory;
 mod place;
 mod private;
 mod project_setup;
@@ -66,6 +67,8 @@ pub use github::{
     TimelineReference, TimelineRename, TimelineReview,
 };
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
+pub use memory::{MemoryUsage, TerminalMemory};
+pub use oxide_platform::ProcessRow;
 pub use oxide_platform::{AvailableShell, ShellKind};
 pub use place::TerminalPlace;
 pub use ssh_upload::{
@@ -779,6 +782,23 @@ impl Core {
         let cwd = self.main_checkout(project_id)?;
         self.git
             .mutate(&cwd, || github::create_pull_request(&self.gh, &cwd, input))
+    }
+
+    /// The resident memory of Oxide and everything under it, split by running Terminal
+    /// (ADR-0031). Reads the process table (`ps` on macOS), so call it off the UI thread.
+    pub fn memory_usage(&self) -> Result<MemoryUsage> {
+        let shells: Vec<(u32, u32)> = self
+            .terminals
+            .lock_recover()
+            .iter()
+            .filter(|(_, session)| !session.output_ended())
+            .map(|(&id, session)| (id, session.summary.pid))
+            .collect();
+        let table = self
+            .system()
+            .process_table()
+            .map_err(|error| Error::Terminal(format!("cannot read the processes: {error}")))?;
+        Ok(memory::attribute(&table, std::process::id(), &shells))
     }
 
     /// The programs still running in the Terminals `terminal_ids` besides their shells, sorted and
