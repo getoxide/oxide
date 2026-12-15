@@ -64,6 +64,7 @@ icon_assets!(
         Download,
         Check,
         MessageSquareWarning,
+        MemoryStick,
     ]
 );
 
