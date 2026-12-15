@@ -57,12 +57,12 @@ pub enum TerminalFileTarget {
 pub use git::FETCH_INTERVAL;
 pub use github::{
     CheckState, GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason,
-    IssueDetail, IssueEdit, IssueSummary, IssueTemplateFile, IssuesState, LinkedIssue, MergeMethod,
-    MergeState, PullRequest, PullRequestCandidates, PullRequestCheck, PullRequestDetail,
-    PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel, PullRequestListStatus,
-    PullRequestPhase, PullRequestReviewer, ReactionContent, ReactionGroup, ReviewDecision,
-    ReviewState, SignedImage, TimelineAction, TimelineClosed, TimelineComment, TimelineCommit,
-    TimelineForcePush, TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson,
+    IssueDetail, IssueEdit, IssueStatus, IssueSummary, IssueTemplateFile, IssuesState, LinkedIssue,
+    MergeMethod, MergeState, PullRequest, PullRequestCandidates, PullRequestCheck,
+    PullRequestDetail, PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel,
+    PullRequestListStatus, PullRequestPhase, PullRequestReviewer, ReactionContent, ReactionGroup,
+    ReviewDecision, ReviewState, SignedImage, TimelineAction, TimelineClosed, TimelineComment,
+    TimelineCommit, TimelineForcePush, TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson,
     TimelineReference, TimelineRename, TimelineReview,
 };
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
@@ -1580,6 +1580,24 @@ impl Core {
     /// Reopens a closed issue.
     pub fn reopen_issue(&self, project_id: u32, number: u32) -> Result<()> {
         github::reopen_issue(&self.gh, &self.main_checkout(project_id)?, number)
+    }
+
+    /// Sets an issue's status; a closing status closes it. `duplicate_of` names the issue a
+    /// duplicate repeats.
+    pub fn set_issue_status(
+        &self,
+        project_id: u32,
+        number: u32,
+        status_id: &str,
+        duplicate_of: Option<u32>,
+    ) -> Result<()> {
+        github::set_issue_status(
+            &self.gh,
+            &self.main_checkout(project_id)?,
+            number,
+            status_id,
+            duplicate_of,
+        )
     }
 
     /// Changes an issue's title, description, assignees and labels.

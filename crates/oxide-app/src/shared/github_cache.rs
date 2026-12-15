@@ -412,6 +412,8 @@ mod tests {
                     blocked_by_count: 0,
                     blocked_by: vec![],
                     blocking: vec![],
+                    status: None,
+                    statuses: vec![],
                 },
             );
             cache.put_pr_detail(

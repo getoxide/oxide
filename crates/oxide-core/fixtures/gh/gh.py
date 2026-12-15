@@ -180,6 +180,33 @@ if args[:2] == ["api", "graphql"]:
         })
         print(json.dumps(node))
         sys.exit(0)
+    if any("planningStatuses" in a for a in args):
+        # The statuses of the repository and of one issue; `state["statuses"]` unset refuses them.
+        if "statuses" not in state:
+            sys.stderr.write("GraphQL: Field 'planningStatuses' doesn't exist on type 'Repository'\n")
+            sys.exit(1)
+        number = next(a[len("number="):] for a in args if a.startswith("number="))
+        issue = next((i for i in state.get("issues", []) if str(i.get("number")) == number), {})
+        print(json.dumps({
+            "planningStatuses": {"nodes": state["statuses"]},
+            "issue": {"viewerCanSetStatus": True, "status": issue.get("status")},
+        }))
+        sys.exit(0)
+    if any("setIssueStatus" in a for a in args):
+        field = lambda name: next((a[len(name) + 1:] for a in args if a.startswith(name + "=")), None)
+        state.setdefault("status_changes", []).append(
+            {"issue": field("issue"), "status": field("status"), "duplicate": field("duplicate")}
+        )
+        save()
+        print("{}")
+        sys.exit(0)
+    if any("{id}" in a and "repository(" in a for a in args):
+        # The node ids of an issue and, for a duplicate, of the one it repeats.
+        query_arg = next(a for a in args if "repository(" in a)
+        import re
+        found = re.findall(r"(?:(duplicate):)?issue\(number:(\d+)\)\{id\}", query_arg)
+        print(json.dumps({alias or "issue": {"id": "I_%s" % num} for alias, num in found}))
+        sys.exit(0)
     if any("subIssuesSummary" in a for a in args):
         if state.get("relationships_error"):
             sys.stderr.write(state["relationships_error"] + "\n")
@@ -194,6 +221,7 @@ if args[:2] == ["api", "graphql"]:
                 "parent": issue.get("parent"),
                 "subIssuesSummary": issue.get("subIssuesSummary"),
                 "issueDependenciesSummary": issue.get("issueDependenciesSummary"),
+                "status": issue.get("status"),
             }
         print(json.dumps(result))
         sys.exit(0)

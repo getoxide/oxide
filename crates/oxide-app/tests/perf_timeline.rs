@@ -124,6 +124,8 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
         blocked_by_count: 0,
         blocked_by: vec![],
         blocking: vec![],
+        status: None,
+        statuses: vec![],
     };
 
     let pr_detail = PullRequestDetail {
@@ -194,6 +196,7 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
                         sub_issues_total: 0,
                         sub_issues_completed: 0,
                         blocked_by_count: 0,
+                        status: None,
                     }],
                 );
                 cache.put_issue_detail(1, 1, issue_detail);
@@ -205,6 +208,8 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
             s.set_project(Some(1), cx);
             s.open_detail(1, cx);
         });
+        window.render_frame(cx);
+        window.click("issue-tab-conversation", cx);
         window.render_frame(cx);
 
         let mut issue_steady = Vec::new();
@@ -405,6 +410,8 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
         sub_issues_completed: 0,
         blocked_by: vec![],
         blocking: vec![],
+        status: None,
+        statuses: vec![],
         blocked_by_count: 0,
         timeline: timeline.clone(),
         timeline_truncated: false,
@@ -477,6 +484,7 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
                         sub_issues_total: 0,
                         sub_issues_completed: 0,
                         blocked_by_count: 0,
+                        status: None,
                     }],
                 );
                 cache.put_issue_detail(1, 724, issue_detail);
@@ -488,6 +496,8 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
             s.set_project(Some(1), cx);
             s.open_detail(724, cx);
         });
+        window.render_frame(cx);
+        window.click("issue-tab-description", cx);
         window.render_frame(cx);
         let scroll_pos = window
             .try_find("issue-detail-loaded")
