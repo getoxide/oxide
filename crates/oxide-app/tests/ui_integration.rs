@@ -3910,24 +3910,34 @@ sys.exit(0)
                 .try_find("issue-detail-header-meta")
                 .expect("issue 1 header meta");
             let top_y = header.bounds().top();
-            let scroll_pos = header.bounds().center();
+            window.click("issue-tab-description", cx);
+            window.render_frame(cx);
+            let body = window
+                .try_find("issue-detail-description")
+                .expect("issue 1 description");
+            let body_y = body.bounds().top();
             window.dispatch_event(
                 gpui_kit::PlatformInput::Scroll(ScrollEvent {
-                    position: scroll_pos,
-                    delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                    position: body.bounds().center(),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-10.))),
                     ..Default::default()
                 }),
                 cx,
             );
             window.render_frame(cx);
             let scrolled_y = window
-                .try_find("issue-detail-header-meta")
-                .expect("issue 1 header meta after scroll")
+                .try_find("issue-detail-description")
+                .expect("issue 1 description after scroll")
                 .bounds()
                 .top();
             assert!(
-                scrolled_y < top_y,
-                "expected issue 1 detail to scroll down (top {top_y:?} -> {scrolled_y:?})"
+                scrolled_y < body_y,
+                "expected issue 1 detail to scroll down (top {body_y:?} -> {scrolled_y:?})"
+            );
+            assert_eq!(
+                window.find("issue-detail-header-meta").bounds().top(),
+                top_y,
+                "the header stays in place"
             );
 
             // Navigate back to list and click uncached Issue #2 (held by barrier).
@@ -3943,7 +3953,7 @@ sys.exit(0)
             assert!(window.try_find("issue-detail-loaded").is_none());
             assert!(window.try_find("issue-detail-description").is_none());
             assert!(window.try_find("issue-detail-skeleton").is_some());
-            assert!(window.try_find("issue-detail-nav-title").is_some());
+            assert!(window.try_find("issue-detail-title").is_some());
             let loading_header_y = window
                 .try_find("issue-detail-header-meta")
                 .expect("issue 2 summary header meta")
@@ -17026,42 +17036,48 @@ fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut T
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(200));
     cx.run_until_parked();
-    let initial_header_y = cx
-        .update_window(handle, |_, win, cx| {
-            win.render_frame(cx);
-            assert_eq!(
-                shell.read(cx).issues_view().read(cx).active_detail_number(),
-                Some(1)
-            );
-            assert_eq!(
-                win.find("issues-surface").focused(),
-                Some(true),
-                "opening detail must keep focus on issues-surface"
-            );
-            win.find("issue-detail-header-meta").bounds().top()
-        })
-        .unwrap();
-
-    // 1. Keyboard scrolling: Down, PageDown, End, PageUp, Up, Home.
-    cx.simulate_keystrokes(handle, "down pagedown");
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
-        let top_after = win
-            .try_find("issue-detail-header-meta")
-            .map(|el| el.bounds().top());
-        assert!(
-            top_after.is_none_or(|y| y < initial_header_y),
-            "Down/PageDown must scroll detail down (initial={initial_header_y:?}, after={top_after:?})"
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(1)
+        );
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "opening detail must keep focus on issues-surface"
         );
     })
     .unwrap();
 
-    cx.simulate_keystrokes(handle, "end");
+    // 1. Keyboard scrolling of the long description: Down, PageDown, Home.
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
+        win.click("issue-tab-description", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let description_y = cx
+        .update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert_eq!(
+                win.find("issues-surface").focused(),
+                Some(true),
+                "clicking a tab must keep focus on issues-surface"
+            );
+            win.find("issue-detail-description").bounds().top()
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(handle, "down pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let top_after = win
+            .try_find("issue-detail-description")
+            .map(|el| el.bounds().top());
         assert!(
-            win.try_find("issue-comment-submit").is_some(),
-            "End must scroll comment composer into view"
+            top_after.is_none_or(|y| y < description_y),
+            "Down/PageDown must scroll detail down (initial={description_y:?}, after={top_after:?})"
         );
     })
     .unwrap();
@@ -17070,14 +17086,14 @@ fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut T
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert_eq!(
-            win.find("issue-detail-header-meta").bounds().top(),
-            initial_header_y,
+            win.find("issue-detail-description").bounds().top(),
+            description_y,
             "Home must scroll detail back to top"
         );
     })
     .unwrap();
 
-    // 2. Pressing `c` focuses comment composer; Mod+Enter submits comment.
+    // 2. Pressing `c` opens the Conversation tab and focuses the composer; Mod+Enter submits.
     cx.simulate_keystrokes(handle, "c");
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
@@ -17088,6 +17104,10 @@ fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut T
                 .read(cx)
                 .is_comment_focused(win, cx),
             "`c` must focus comment composer"
+        );
+        assert!(
+            win.try_find("issue-comment-submit").is_some(),
+            "`c` must bring the comment composer into view"
         );
     })
     .unwrap();
@@ -17102,6 +17122,14 @@ fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut T
         log.contains("issue comment 1 --body Hi"),
         "Mod+Enter must submit comment via gh, log was:\n{log}"
     );
+
+    // End brings the composer back after scrolling away.
+    cx.simulate_keystrokes(handle, "escape home end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("issue-comment-submit").is_some());
+    })
+    .unwrap();
 
     // 3. Escape from comment composer returns focus to detail surface.
     cx.simulate_keystrokes(handle, "c");

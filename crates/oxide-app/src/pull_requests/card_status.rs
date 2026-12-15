@@ -35,7 +35,6 @@ pub fn status_box(pr: &PullRequest) -> Option<MergeBox> {
 pub fn glyph_strip(number: u32, mb: &MergeBox, palette: &OxidePalette) -> AnyElement {
     h_flex()
         .gap(px(6.0))
-        .pt(px(2.0))
         .flex_shrink_0()
         .children(mb.rows.iter().map(|row| {
             let color = tone_color(row.state.tone(), palette);

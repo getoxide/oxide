@@ -2141,6 +2141,14 @@ pub struct LinkedIssue {
     pub blocked_by_count: u32,
 }
 
+/// One of the statuses GitHub gives an issue, such as "In review" or "Not planned".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueStatus {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueSummary {
@@ -2160,6 +2168,8 @@ pub struct IssueSummary {
     pub sub_issues_total: u32,
     pub sub_issues_completed: u32,
     pub blocked_by_count: u32,
+    /// `None` when GitHub does not offer issue statuses for the repository.
+    pub status: Option<IssueStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2207,6 +2217,10 @@ pub struct IssueDetail {
     pub blocked_by: Vec<LinkedIssue>,
     /// Issues blocked by this issue (up to 50).
     pub blocking: Vec<LinkedIssue>,
+    /// `None` when GitHub does not offer issue statuses for the repository.
+    pub status: Option<IssueStatus>,
+    /// The statuses the signed-in user can set; empty when they cannot.
+    pub statuses: Vec<IssueStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2260,6 +2274,7 @@ fn issue_summary_from(v: &serde_json::Value) -> IssueSummary {
         sub_issues_total: 0,
         sub_issues_completed: 0,
         blocked_by_count: 0,
+        status: None,
     }
 }
 
@@ -2351,29 +2366,30 @@ pub fn list_issues(
     Ok(summaries)
 }
 
-/// Best-effort GraphQL enrichment of `parent`, `subIssuesSummary`, and open `blockedBy` count
-/// for the listed issues in a single round trip; leaves fields empty/zero if unavailable.
+/// Best-effort GraphQL enrichment of `parent`, `subIssuesSummary`, open `blockedBy` count and
+/// status for the listed issues in a single round trip; leaves fields empty/zero if unavailable.
+/// A host without issue statuses refuses the whole query, which is then asked without them.
 fn enrich_issue_list_relationships(gh: &Gh, cwd: &Path, summaries: &mut [IssueSummary]) {
     if summaries.is_empty() {
         return;
     }
-    let fields = summaries
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            format!(
-                "i{i}:issue(number:{}){{{}}}",
-                s.number,
-                timeline::ISSUE_LIST_RELATIONSHIP_FIELDS
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let query = format!(
-        "query=query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{fields}}}}}"
-    );
-    let result = gh
-        .run(
+    let query = |status: &str| -> Result<serde_json::Value> {
+        let fields = summaries
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                format!(
+                    "i{i}:issue(number:{}){{{} {status}}}",
+                    s.number,
+                    timeline::ISSUE_LIST_RELATIONSHIP_FIELDS
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = format!(
+            "query=query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{fields}}}}}"
+        );
+        let out = gh.run(
             cwd,
             &[
                 "api",
@@ -2387,10 +2403,18 @@ fn enrich_issue_list_relationships(gh: &Gh, cwd: &Path, summaries: &mut [IssueSu
                 "--jq",
                 ".data.repository",
             ],
-        )
-        .map_err(Error::from)
-        .and_then(|out| parse(&out));
-    let repo = match result {
+        )?;
+        parse(&out)
+    };
+    // Only a host that has no statuses is asked again; other failures are not retried.
+    let listed = query("status{id name}").or_else(|err| {
+        if err.to_string().contains("doesn't exist on type") {
+            query("")
+        } else {
+            Err(err)
+        }
+    });
+    let repo = match listed {
         Ok(repo) => repo,
         Err(err) => {
             oxide_platform::diag::best_effort("enrich_issue_list_relationships", Err::<(), _>(err));
@@ -2409,7 +2433,111 @@ fn enrich_issue_list_relationships(gh: &Gh, cwd: &Path, summaries: &mut [IssueSu
         summary.sub_issues_total = sub_issues_total;
         summary.sub_issues_completed = sub_issues_completed;
         summary.blocked_by_count = blocked_by_count;
+        summary.status = issue_status_from(&node["status"]);
     }
+}
+
+fn issue_status_from(v: &serde_json::Value) -> Option<IssueStatus> {
+    let status = IssueStatus {
+        id: text(&v["id"]),
+        name: text(&v["name"]),
+    };
+    (!status.id.is_empty()).then_some(status)
+}
+
+/// The status of an issue and, when the signed-in user can change it, the ones to choose from.
+/// Best effort: a host without issue statuses gives neither.
+fn issue_statuses(gh: &Gh, cwd: &Path, number: u32) -> (Option<IssueStatus>, Vec<IssueStatus>) {
+    const QUERY: &str = "query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){planningStatuses(first:50){nodes{id name}} issue(number:$number){viewerCanSetStatus status{id name}}}}";
+    let number = format!("number={number}");
+    let result = gh
+        .run(
+            cwd,
+            &[
+                "api",
+                "graphql",
+                "-F",
+                "owner={owner}",
+                "-F",
+                "name={repo}",
+                "-F",
+                &number,
+                "-f",
+                QUERY,
+                "--jq",
+                ".data.repository",
+            ],
+        )
+        .map_err(Error::from)
+        .and_then(|out| parse(&out));
+    let repo = match result {
+        Ok(repo) => repo,
+        Err(err) => {
+            oxide_platform::diag::best_effort("issue_statuses", Err::<(), _>(err));
+            return (None, Vec::new());
+        }
+    };
+    let issue = &repo["issue"];
+    let statuses = if issue["viewerCanSetStatus"].as_bool() == Some(true) {
+        repo["planningStatuses"]["nodes"]
+            .as_array()
+            .map(|nodes| nodes.iter().filter_map(issue_status_from).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    (issue_status_from(&issue["status"]), statuses)
+}
+
+/// Sets the status of an issue; a closing status closes it. `duplicate_of` names the issue a
+/// duplicate repeats.
+pub fn set_issue_status(
+    gh: &Gh,
+    cwd: &Path,
+    number: u32,
+    status_id: &str,
+    duplicate_of: Option<u32>,
+) -> Result<()> {
+    gh.require_ready(cwd)?;
+    let ids = format!(
+        "query=query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{issue(number:{number}){{id}}{}}}}}",
+        duplicate_of
+            .map(|other| format!(" duplicate:issue(number:{other}){{id}}"))
+            .unwrap_or_default()
+    );
+    let repo = parse(&gh.run(
+        cwd,
+        &[
+            "api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "name={repo}",
+            "-f",
+            &ids,
+            "--jq",
+            ".data.repository",
+        ],
+    )?)?;
+    let issue = format!("issue={}", text(&repo["issue"]["id"]));
+    let status = format!("status={status_id}");
+    let duplicate = duplicate_of.map(|_| format!("duplicate={}", text(&repo["duplicate"]["id"])));
+    let mutation = match duplicate {
+        Some(_) => {
+            "query=mutation($issue:ID!,$status:ID!,$duplicate:ID!){setIssueStatus(input:{issueId:$issue,statusId:$status,duplicateIssueId:$duplicate}){clientMutationId}}"
+        }
+        None => {
+            "query=mutation($issue:ID!,$status:ID!){setIssueStatus(input:{issueId:$issue,statusId:$status}){clientMutationId}}"
+        }
+    };
+    let mut args = vec!["api", "graphql", "-f", &issue, "-f", &status];
+    if let Some(duplicate) = &duplicate {
+        args.extend(["-f", duplicate]);
+    }
+    args.extend(["-f", mutation]);
+    gh.run(cwd, &args)?;
+    Ok(())
 }
 
 /// The issue templates the repository offers on GitHub, as the files they are written in.
@@ -2485,13 +2613,15 @@ pub fn issue_templates(gh: &Gh, cwd: &Path) -> Result<Vec<IssueTemplateFile>> {
 pub fn issue_detail(gh: &Gh, cwd: &Path, number: u32, poll: bool) -> Result<IssueDetail> {
     gh.require_ready(cwd)?;
     let n = number.to_string();
-    let (view, viewer, timeline) = std::thread::scope(|scope| {
+    let (view, viewer, timeline, statuses) = std::thread::scope(|scope| {
         let viewer = scope.spawn(|| viewer_login(gh, cwd));
+        let statuses = scope.spawn(|| issue_statuses(gh, cwd, number));
         let timeline = scope.spawn(|| timeline::timeline(gh, cwd, Subject::Issue, number, poll));
         let view = gh.run(cwd, &["issue", "view", &n, "--json", ISSUE_DETAIL_FIELDS]);
-        (view, join(viewer), join(timeline))
+        (view, join(viewer), join(timeline), join(statuses))
     });
     let v = parse(&view?)?;
+    let (status, statuses) = statuses;
     let Timeline {
         node_id,
         participants,
@@ -2533,6 +2663,8 @@ pub fn issue_detail(gh: &Gh, cwd: &Path, number: u32, poll: bool) -> Result<Issu
         blocked_by_count,
         blocked_by,
         blocking,
+        status,
+        statuses,
     })
 }
 
@@ -2581,6 +2713,7 @@ pub fn create_issue(
         sub_issues_total: detail.sub_issues_total,
         sub_issues_completed: detail.sub_issues_completed,
         blocked_by_count: detail.blocked_by_count,
+        status: detail.status,
     })
 }
 

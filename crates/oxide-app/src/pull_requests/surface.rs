@@ -16,7 +16,6 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
     Size, StyledExt as _, h_flex,
     scroll::{ScrollableElement as _, Scrollbar},
-    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -44,6 +43,7 @@ use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::avatar::render_avatar;
+use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::github_link_drag::{DraggedGithubLink, GithubLinkDragExt as _};
 use crate::shared::images::GithubImageCache;
@@ -60,6 +60,7 @@ use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
 use crate::shared::search_field::render_search_field_with_id;
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
+use crate::shared::state_badge::{self, CARD_ROW_HEIGHT};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
@@ -163,22 +164,14 @@ fn render_state_badge(id: SharedString, phase: PullRequestPhase, cx: &App) -> An
             LucideIcon::GitPullRequestClosed,
         ),
     };
-    h_flex()
-        .id(id)
-        .test_support()
-        .flex_shrink_0()
-        .h(px(22.0))
-        .px_2()
-        .gap_1()
-        .items_center()
-        .rounded_md()
-        .bg(bg)
-        .text_xs()
-        .font_semibold()
-        .text_color(fg)
-        .child(Icon::new(icon).size(px(13.0)))
-        .child(phase_label(phase))
-        .into_any_element()
+    state_badge::render_state_badge(
+        id,
+        Icon::new(icon),
+        phase_label(phase).into(),
+        bg,
+        fg,
+        false,
+    )
 }
 
 pub(super) fn tone_color(tone: Tone, palette: &crate::theme::OxidePalette) -> Hsla {
@@ -299,9 +292,6 @@ struct PrHeaderProps<'a> {
 
 /// Right-dock GitHub Pull Requests surface.
 type OpenIssueCallback = Arc<dyn Fn(u32, &mut App) + Send + Sync>;
-
-/// Below this width, in rems, the detail tabs drop their icons so none is clipped.
-const DETAIL_TAB_ICONS_MIN_REMS: f32 = 23.0;
 
 /// The tabs under the header of the pull request detail, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2995,6 +2985,7 @@ impl PullRequestsSurface {
                 h_flex()
                     .w_full()
                     .min_w_0()
+                    .h(px(CARD_ROW_HEIGHT))
                     .gap_2()
                     .items_center()
                     .text_xs()
@@ -3057,6 +3048,8 @@ impl PullRequestsSurface {
                     )))
                     .w_full()
                     .min_w_0()
+                    .h(px(CARD_ROW_HEIGHT))
+                    .items_center()
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .child(self.render_branch_pair(
@@ -3362,6 +3355,7 @@ impl PullRequestsSurface {
                 h_flex()
                     .w_full()
                     .min_w_0()
+                    .h(px(CARD_ROW_HEIGHT))
                     .gap_2()
                     .items_center()
                     .child(render_state_badge("pr-detail-state".into(), phase, cx))
@@ -3430,6 +3424,8 @@ impl PullRequestsSurface {
                     .id(("pr-detail-branches", self.detail_scroll_generation))
                     .w_full()
                     .min_w_0()
+                    .h(px(CARD_ROW_HEIGHT))
+                    .items_center()
                     .overflow_x_scroll()
                     .child(self.render_branch_pair("pr-detail", head, base, true, window, cx)),
             )
@@ -3437,130 +3433,49 @@ impl PullRequestsSurface {
     }
 
     fn render_pr_detail_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let palette = OxideTheme::read(cx).palette;
         let count = self
             .detail_cache
             .as_ref()
             .map_or(0, |c| c.conversation_count);
-        let selected = PrDetailTab::ALL
-            .iter()
-            .position(|&tab| tab == self.detail_tab)
-            .unwrap_or_default();
-        let tabs_focused = crate::shared::is_keyboard_focus_visible(cx)
-            && self.detail_tabs_focus.is_focused(window);
-        let show_icons = !self.detail_tabs_compact;
         let surface = cx.entity();
-
-        let tabs = TabBar::new("pr-detail-tabs-bar")
-            .underline()
-            .small()
-            .w_full()
-            .px_3()
-            .border_b_1()
-            .border_color(palette.border)
-            .selected_index(selected)
-            .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                if let Some(&tab) = PrDetailTab::ALL.get(*ix) {
-                    this.set_detail_tab(tab, cx);
-                }
-                this.focus_handle.focus(window, cx);
-            }))
-            .children(PrDetailTab::ALL.map(|tab| {
-                let name = if tab == PrDetailTab::Conversation && count > 0 {
-                    format!("{} ({count})", tab.label())
-                } else {
-                    tab.label().to_string()
-                };
-                Tab::new().aria_label(name).child(
-                    h_flex()
-                        .id(tab.id())
-                        .test_support()
-                        .gap_1p5()
-                        .items_center()
-                        .when(show_icons, |row| {
-                            row.child(
-                                div()
-                                    .id(tab.icon_id())
-                                    .test_support()
-                                    .child(Icon::new(tab.icon()).size_3p5()),
-                            )
-                        })
-                        .child(tab.label())
-                        .when(tab == PrDetailTab::Conversation && count > 0, |row| {
-                            row.child(
-                                div()
-                                    .id("pr-conversation-count")
-                                    .test_support()
-                                    .h(px(16.0))
-                                    .px(px(5.0))
-                                    .rounded_full()
-                                    .bg(palette.element)
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.0))
-                                    .font_medium()
-                                    .text_color(palette.text_muted)
-                                    .child(count.to_string()),
-                            )
-                        }),
-                )
-            }));
-
-        div()
-            .id("pr-detail-tabs")
-            .test_support()
-            .w_full()
-            .flex_shrink_0()
-            .track_focus(&self.detail_tabs_focus)
-            .tab_stop(true)
-            .border_1()
-            .border_color(if tabs_focused {
-                palette.focus_ring
-            } else {
-                cx.theme().transparent
-            })
-            .rounded(cx.theme().radius)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                let mods = &ev.keystroke.modifiers;
-                if mods.control || mods.platform || mods.alt || mods.shift {
-                    return;
-                }
-                let len = PrDetailTab::ALL.len();
-                let cur = PrDetailTab::ALL
-                    .iter()
-                    .position(|&t| t == this.detail_tab)
-                    .unwrap_or(0);
-                let next = match ev.keystroke.key.as_str() {
-                    "left" => Some((cur + len - 1) % len),
-                    "right" => Some((cur + 1) % len),
-                    _ => None,
-                };
-                if let Some(ix) = next {
-                    this.set_detail_tab(PrDetailTab::ALL[ix], cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .on_children_prepainted(move |bounds, window, cx| {
-                        let min = window.rem_size() * DETAIL_TAB_ICONS_MIN_REMS;
-                        let compact = bounds.first().is_some_and(|tabs| tabs.size.width < min);
-                        let surface = surface.clone();
-                        // A notify during prepaint schedules no frame, so apply it after the draw.
-                        cx.defer(move |cx| {
-                            surface.update(cx, |this, cx| {
-                                if this.detail_tabs_compact != compact {
-                                    this.detail_tabs_compact = compact;
-                                    cx.notify();
-                                }
-                            });
-                        });
+        let compact_surface = cx.entity();
+        render_detail_tabs(
+            DetailTabsProps {
+                id: "pr-detail-tabs",
+                tabs: PrDetailTab::ALL
+                    .map(|tab| DetailTab {
+                        id: tab.id(),
+                        icon_id: tab.icon_id(),
+                        icon: tab.icon(),
+                        label: tab.label(),
+                        count: (tab == PrDetailTab::Conversation)
+                            .then_some(("pr-conversation-count", count)),
                     })
-                    .child(tabs),
-            )
-            .into_any_element()
+                    .into(),
+                focus: self.detail_tabs_focus.clone(),
+                surface_focus: self.focus_handle.clone(),
+                selected: PrDetailTab::ALL
+                    .iter()
+                    .position(|&tab| tab == self.detail_tab)
+                    .unwrap_or_default(),
+                compact: self.detail_tabs_compact,
+                on_select: Rc::new(move |ix, cx| {
+                    if let Some(&tab) = PrDetailTab::ALL.get(ix) {
+                        surface.update(cx, |this, cx| this.set_detail_tab(tab, cx));
+                    }
+                }),
+                on_compact_change: Rc::new(move |compact, cx| {
+                    compact_surface.update(cx, |this, cx| {
+                        if this.detail_tabs_compact != compact {
+                            this.detail_tabs_compact = compact;
+                            cx.notify();
+                        }
+                    });
+                }),
+            },
+            window,
+            cx,
+        )
     }
 
     fn render_detail(

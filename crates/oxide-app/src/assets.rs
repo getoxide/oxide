@@ -24,6 +24,8 @@ icon_assets!(
         Clock,
         TriangleAlert,
         Ban,
+        OctagonMinus,
+        CircleDashed,
         BadgeCheck,
         Eye,
         EyeOff,
@@ -165,10 +167,28 @@ const AGENT_ICONS: &[(&str, &[u8])] = &[
 ];
 
 /// The rotating arc of the working spinner of a Terminal's row.
-const STATUS_ICONS: &[(&str, &[u8])] = &[(
-    "status-icons/arc.svg",
-    include_bytes!("../assets/status-icons/arc.svg"),
-)];
+const STATUS_ICONS: &[(&str, &[u8])] = &[
+    (
+        "status-icons/arc.svg",
+        include_bytes!("../assets/status-icons/arc.svg"),
+    ),
+    (
+        "status-icons/issue-backlog.svg",
+        include_bytes!("../assets/status-icons/issue-backlog.svg"),
+    ),
+    (
+        "status-icons/issue-todo.svg",
+        include_bytes!("../assets/status-icons/issue-todo.svg"),
+    ),
+    (
+        "status-icons/issue-in-progress.svg",
+        include_bytes!("../assets/status-icons/issue-in-progress.svg"),
+    ),
+    (
+        "status-icons/issue-in-review.svg",
+        include_bytes!("../assets/status-icons/issue-in-review.svg"),
+    ),
+];
 
 /// GPUI [`AssetSource`] serving Oxide's embedded icons and delegating standard UI icons to `gpui-kit`.
 #[derive(Default, Clone, Copy)]

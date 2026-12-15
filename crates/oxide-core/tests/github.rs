@@ -2212,6 +2212,63 @@ fn a_search_finds_issues_past_the_listed_ones() {
 }
 
 #[test]
+fn a_host_without_statuses_still_lists_sub_issue_counts() {
+    let f = fixture();
+    install_gh(
+        &f,
+        &serde_json::json!({
+            "auth": "ok",
+            "default_branch": "main",
+            "status_unsupported": true,
+            "issues": [{"number": 7, "title": "Seven", "body": "", "state": "OPEN", "subIssuesSummary": {"total": 2, "completed": 1}}],
+        }),
+    );
+
+    let listed = f.core.list_issues(f.project.id, false, false, "").unwrap();
+
+    assert!(listed[0].status.is_none());
+    assert_eq!(listed[0].sub_issues_total, 2);
+}
+
+#[test]
+fn issue_statuses_are_listed_offered_and_set() {
+    let f = fixture();
+    let review = serde_json::json!({"id": "IS_review", "name": "In review"});
+    let duplicate = serde_json::json!({"id": "IS_duplicate", "name": "Duplicate"});
+    install_gh(
+        &f,
+        &serde_json::json!({
+            "auth": "ok",
+            "default_branch": "main",
+            "statuses": [review, duplicate],
+            "issues": [{"number": 7, "title": "Seven", "body": "", "state": "OPEN", "status": {"id": "IS_review", "name": "In review"}}],
+        }),
+    );
+
+    let listed = f.core.list_issues(f.project.id, false, false, "").unwrap();
+    assert_eq!(listed[0].status.as_ref().unwrap().name, "In review");
+
+    let detail = f.core.issue_detail(f.project.id, 7).unwrap();
+    assert_eq!(detail.status.unwrap().id, "IS_review");
+    assert_eq!(
+        detail.statuses.iter().map(|s| &s.name).collect::<Vec<_>>(),
+        ["In review", "Duplicate"]
+    );
+
+    f.core
+        .set_issue_status(f.project.id, 7, "IS_duplicate", Some(3))
+        .unwrap();
+    let change = f
+        .gh_calls()
+        .into_iter()
+        .find(|call| call.iter().any(|a| a.contains("setIssueStatus")))
+        .expect("status mutation");
+    for arg in ["issue=I_7", "status=IS_duplicate", "duplicate=I_3"] {
+        assert!(change.iter().any(|a| a == arg), "{arg} in {change:?}");
+    }
+}
+
+#[test]
 fn view_issue_detail_with_comments() {
     let f = fixture();
     install_gh(
@@ -3019,11 +3076,13 @@ fn issue_detail_reads_parent_subissues_and_dependencies() {
     assert_eq!(detail.blocking.len(), 1);
     assert_eq!(detail.blocking[0].number, 20);
 
-    // Only one GraphQL round trip was made for issue_detail.
+    // One GraphQL round trip reads the links, beside the one for the statuses, which stays apart
+    // so that a host without them still answers this one.
     let graphql_calls = f
         .gh_calls()
         .into_iter()
         .filter(|args| args.starts_with(&["api".into(), "graphql".into()]))
+        .filter(|args| !args.iter().any(|a| a.contains("planningStatuses")))
         .count();
     assert_eq!(graphql_calls, 1);
 }

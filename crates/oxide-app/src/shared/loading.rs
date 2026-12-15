@@ -5,9 +5,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Duration;
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable, Size, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, Div, ElementId, Hsla,
@@ -16,7 +14,6 @@ use gpui_kit::{
     Window, bounce, canvas, div, ease_in_out, point, px, relative,
 };
 
-use super::avatar::render_avatar;
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
 
@@ -308,95 +305,45 @@ pub fn render_github_list_skeleton(
     let title_widths = [0.78_f32, 0.90, 0.64, 0.84, 0.72];
     let meta_widths = [96.0_f32, 120.0, 84.0, 112.0, 92.0];
 
-    if kind == GithubListSkeletonKind::PullRequests {
-        let cards = title_widths
-            .into_iter()
-            .zip(meta_widths)
-            .map(|(title_w, meta_w)| {
-                v_flex()
-                    .w_full()
-                    .p_3()
-                    .gap_2()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(skeleton_px(58.0, 22.0, 6.0, skel))
-                            .child(skeleton_circle(16.0, subtle))
-                            .child(skeleton_px(meta_w, 10.0, 4.0, subtle)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(skeleton_block(title_w, 14.0, skel))
-                            .child(skeleton_px(28.0, 10.0, 4.0, subtle)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(skeleton_px(120.0, 18.0, 4.0, subtle))
-                            .child(skeleton_px(10.0, 8.0, 2.0, subtle))
-                            .child(skeleton_px(44.0, 18.0, 4.0, subtle)),
-                    )
-            });
-        return list_skeleton(id_prefix, v_flex().w_full().gap_2().children(cards));
-    }
-
-    let rows =
-        title_widths
-            .into_iter()
-            .zip(meta_widths)
-            .enumerate()
-            .map(|(idx, (title_w, meta_w))| {
-                let show_labels = kind == GithubListSkeletonKind::Issues && idx.is_multiple_of(2);
-                let show_assignee = kind == GithubListSkeletonKind::Issues && idx % 3 == 1;
-
-                h_flex()
-                    .w_full()
-                    .px_3()
-                    .py_2p5()
-                    .gap_2p5()
-                    .items_start()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface)
-                    .child(div().pt(px(2.0)).child(skeleton_circle(16.0, skel)))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1p5()
-                            .child(skeleton_block(title_w, 13.0, skel))
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(skeleton_px(28.0, 10.0, 4.0, subtle))
-                                    .child(skeleton_circle(16.0, subtle))
-                                    .child(skeleton_px(meta_w, 10.0, 4.0, subtle)),
-                            )
-                            .when(show_labels, |col| {
-                                col.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(skeleton_px(54.0, 18.0, 9.0, subtle))
-                                        .child(skeleton_px(68.0, 18.0, 9.0, subtle)),
-                                )
-                            }),
-                    )
-                    .when(show_assignee, |row| {
-                        row.child(div().pt(px(2.0)).child(skeleton_circle(18.0, subtle)))
-                    })
-            });
-
-    list_skeleton(id_prefix, v_flex().w_full().gap_2().children(rows))
+    // Both lists show the same three rows; only the last differs: branches or labels.
+    let cards = title_widths
+        .into_iter()
+        .zip(meta_widths)
+        .map(|(title_w, meta_w)| {
+            let last_row = h_flex().gap_1().items_center();
+            v_flex()
+                .w_full()
+                .p_3()
+                .gap_2()
+                .rounded(radius)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(skeleton_px(58.0, 22.0, 6.0, skel))
+                        .child(skeleton_circle(16.0, subtle))
+                        .child(skeleton_px(meta_w, 10.0, 4.0, subtle)),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(skeleton_block(title_w, 14.0, skel))
+                        .child(skeleton_px(28.0, 10.0, 4.0, subtle)),
+                )
+                .child(match kind {
+                    GithubListSkeletonKind::PullRequests => last_row
+                        .child(skeleton_px(120.0, 18.0, 4.0, subtle))
+                        .child(skeleton_px(10.0, 8.0, 2.0, subtle))
+                        .child(skeleton_px(44.0, 18.0, 4.0, subtle)),
+                    GithubListSkeletonKind::Issues => last_row
+                        .child(skeleton_px(54.0, 18.0, 9.0, subtle))
+                        .child(skeleton_px(68.0, 18.0, 9.0, subtle)),
+                })
+        });
+    list_skeleton(id_prefix, v_flex().w_full().gap_2().children(cards))
 }
 
 fn list_skeleton(id_prefix: &str, rows: Div) -> AnyElement {
@@ -457,125 +404,40 @@ pub fn render_templates_skeleton(id_prefix: &str, cx: &App) -> AnyElement {
 pub fn render_issue_detail_skeleton(
     id_prefix: &str,
     show_hero_skeleton: bool,
-    author: Option<&str>,
-    project_id: Option<u32>,
-    cx: &mut App,
+    cx: &App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let skel = cx.theme().skeleton;
     let subtle = palette.element;
-    let radius_lg = cx.theme().radius_lg;
-
-    let avatar_el = match author.filter(|a| !a.is_empty()) {
-        Some(login) => render_avatar(login, 24.0, project_id, cx),
-        None => skeleton_circle(24.0, skel).into_any_element(),
-    };
-
-    let desc_card = h_flex()
-        .w_full()
-        .gap_2p5()
-        .items_start()
-        .child(div().mt(px(4.0)).flex_shrink_0().child(avatar_el))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .rounded(radius_lg)
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.surface)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_1p5()
-                        .items_center()
-                        .bg(palette.elevated)
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .when_some(author.filter(|a| !a.is_empty()), |row, login| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child(login.to_string()),
-                            )
-                            .child(super::timeline::author_pill(cx))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child("wrote"),
-                            )
-                        })
-                        .when(author.is_none_or(str::is_empty), |row| {
-                            row.child(skeleton_px(88.0, 11.0, 4.0, subtle))
-                                .child(skeleton_px(44.0, 16.0, 8.0, subtle))
-                        }),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .px_2p5()
-                        .py_2p5()
-                        .gap_2()
-                        .child(skeleton_block(0.92, 11.0, skel))
-                        .child(skeleton_block(1.0, 11.0, skel))
-                        .child(skeleton_block(0.78, 11.0, skel))
-                        .child(skeleton_block(0.54, 11.0, subtle)),
-                ),
-        );
-
-    let details_card = v_flex()
-        .w_full()
-        .rounded(radius_lg)
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .p_3()
-        .gap_2p5()
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(skeleton_px(64.0, 11.0, 4.0, skel))
-                .child(skeleton_circle(18.0, subtle)),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(skeleton_px(48.0, 11.0, 4.0, skel))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(skeleton_px(56.0, 18.0, 9.0, subtle))
-                        .child(skeleton_px(44.0, 18.0, 9.0, subtle)),
-                ),
-        );
 
     let content = v_flex()
         .w_full()
         .gap_3()
         .when(show_hero_skeleton, |col| {
             col.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(skeleton_px(64.0, 22.0, 11.0, skel))
-                    .child(skeleton_circle(20.0, subtle))
-                    .child(skeleton_px(136.0, 12.0, 4.0, skel)),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(skeleton_px(64.0, 22.0, 6.0, skel))
+                            .child(skeleton_circle(16.0, subtle))
+                            .child(skeleton_px(136.0, 12.0, 4.0, skel)),
+                    )
+                    .child(skeleton_block(0.72, 14.0, skel))
+                    .child(skeleton_px(54.0, 18.0, 9.0, subtle)),
             )
         })
-        .child(desc_card)
-        .child(details_card)
-        .child(render_timeline_skeleton(cx));
+        .child(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(skeleton_block(0.92, 11.0, skel))
+                .child(skeleton_block(1.0, 11.0, skel))
+                .child(skeleton_block(0.78, 11.0, skel))
+                .child(skeleton_block(0.54, 11.0, subtle)),
+        );
 
     v_flex()
         .id(SharedString::from(format!("{id_prefix}-detail-skeleton")))
@@ -588,7 +450,6 @@ pub fn render_issue_detail_skeleton(
         .into_any_element()
 }
 
-/// Animated skeleton for the Pull Request detail's Overview cards.
 pub fn render_pr_detail_skeleton(
     id_prefix: &str,
     show_hero_skeleton: bool,
@@ -704,121 +565,6 @@ pub fn render_pr_detail_skeleton(
             SharedString::from(format!("{id_prefix}-detail-skeleton-pulse")),
             content,
         ))
-        .into_any_element()
-}
-
-fn render_timeline_skeleton(cx: &App) -> AnyElement {
-    let palette = OxideTheme::read(cx).palette;
-    let skel = cx.theme().skeleton;
-    let subtle = palette.element;
-    let radius_lg = cx.theme().radius_lg;
-
-    let activity = h_flex()
-        .relative()
-        .w_full()
-        .py(px(6.0))
-        .gap_2p5()
-        .items_center()
-        .child(
-            div()
-                .size(px(24.0))
-                .rounded_full()
-                .border_2()
-                .border_color(palette.background)
-                .bg(palette.elevated)
-                .flex_shrink_0(),
-        )
-        .child(skeleton_block(0.55, 10.0, subtle));
-
-    let comment = |line_a: f32, line_b: f32| {
-        h_flex()
-            .relative()
-            .w_full()
-            .py_2()
-            .gap_2p5()
-            .items_start()
-            .child(
-                div()
-                    .mt(px(4.0))
-                    .size(px(24.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(palette.background)
-                    .bg(skel)
-                    .flex_shrink_0(),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(radius_lg)
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface)
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_1p5()
-                            .items_center()
-                            .bg(palette.elevated)
-                            .border_b_1()
-                            .border_color(palette.border)
-                            .child(skeleton_px(76.0, 10.0, 4.0, subtle))
-                            .child(div().flex_1())
-                            .child(skeleton_px(38.0, 10.0, 4.0, subtle)),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .px_2p5()
-                            .py_2()
-                            .gap_1p5()
-                            .child(skeleton_block(line_a, 10.0, skel))
-                            .child(skeleton_block(line_b, 10.0, subtle)),
-                    ),
-            )
-    };
-
-    v_flex()
-        .w_full()
-        .gap_2()
-        .child(
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .child(
-                    Icon::new(LucideIcon::MessageSquare)
-                        .xsmall()
-                        .text_color(palette.text_disabled),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(palette.text_bright)
-                        .child("Conversation"),
-                ),
-        )
-        .child(
-            v_flex()
-                .relative()
-                .w_full()
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(12.0))
-                        .bottom(px(16.0))
-                        .left(px(11.0))
-                        .w(px(2.0))
-                        .bg(palette.border),
-                )
-                .child(activity)
-                .child(comment(0.88, 0.62))
-                .child(comment(0.74, 0.48)),
-        )
         .into_any_element()
 }
 

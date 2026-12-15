@@ -2,6 +2,7 @@
 //! composer, reactions, split button, people/labels card, and Activity Timeline.
 
 pub mod avatar;
+pub mod detail_tabs;
 pub mod github_cache;
 pub mod github_link_drag;
 pub mod image_inspection;
@@ -16,6 +17,7 @@ pub mod resize_handle;
 pub mod search_field;
 pub mod smooth_scroll;
 pub mod split_button;
+pub mod state_badge;
 pub mod timeline;
 
 /// Returns `true` when the platform primary modifier (`Cmd` on macOS, `Ctrl` elsewhere)
