@@ -5563,7 +5563,8 @@ mod tests {
             open_cached_detail(&surface, sample_detail(1, "Issue One", "Body"), cx);
         })
         .unwrap();
-        // Let the background fetch of the detail finish before giving it statuses.
+        // Let the background fetch finish before giving the detail statuses: what it finds
+        // depends on the machine's `gh`, signed in or not.
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             let mut detail = sample_detail(1, "Issue One", "Body");
@@ -5572,6 +5573,10 @@ mod tests {
                 name: "Duplicate".into(),
             }];
             surface.update(cx, |s, cx| {
+                s.state = Some(IssuesState {
+                    availability: GithubAvailability::Ready,
+                    guidance: None,
+                });
                 s.set_detail(detail);
                 cx.notify();
             });
