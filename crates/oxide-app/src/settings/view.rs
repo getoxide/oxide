@@ -1770,7 +1770,7 @@ impl SettingsView {
             ),
         );
 
-        let mut rows = vec![theme_row, footer_row, fonts_row];
+        let mut rows = vec![theme_row, fonts_row];
         for (title, sample, index, role) in roles {
             let selects = &self.font_selects[index];
             let family = appearance.font_family(role).to_string();
@@ -1803,6 +1803,7 @@ impl SettingsView {
                     .child(select_box(&selects.size, 80.0)),
             ));
         }
+        rows.push(footer_row);
         let footer = h_flex()
             .w_full()
             .items_center()

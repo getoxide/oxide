@@ -181,10 +181,7 @@ fn the_footer_runs_below_the_window_and_shows_memory_refreshed_every_three_secon
         assert!(footer.size.height < px(oxide_app_lib::workspace::WORKSPACE_FOOTER_HEIGHT));
         assert!(window.find("workspace-sidebar").bounds().bottom() <= footer.top());
         assert!(window.find("workspace-centre").bounds().bottom() <= footer.top());
-        assert_eq!(
-            window.find("footer-memory").label().as_deref(),
-            Some("200 MB")
-        );
+        assert_eq!(window.find("footer-memory").label(), Some("200 MB"));
     });
 
     harness.processes.set(&[(std::process::id(), 0, 1536)]);
@@ -192,10 +189,7 @@ fn the_footer_runs_below_the_window_and_shows_memory_refreshed_every_three_secon
     cx.run_until_parked();
 
     harness.update(cx, |window, _| {
-        assert_eq!(
-            window.find("footer-memory").label().as_deref(),
-            Some("1.5 GB")
-        );
+        assert_eq!(window.find("footer-memory").label(), Some("1.5 GB"));
     });
 }
 
@@ -245,19 +239,16 @@ fn the_memory_breakdown_lists_oxide_then_terminals_and_a_click_selects_one(
     assert_eq!(harness.selected(cx), Some(1));
 
     harness.update(cx, |window, cx| {
-        assert_eq!(
-            window.find("footer-memory").label().as_deref(),
-            Some("1.1 GB")
-        );
+        assert_eq!(window.find("footer-memory").label(), Some("1.1 GB"));
         window.click("footer-memory", cx);
     });
     harness.update(cx, |window, cx| {
         let oxide = window.find("footer-memory-oxide");
         let first = window.find(("footer-memory-terminal", 2u32));
         let second = window.find(("footer-memory-terminal", 1u32));
-        assert_eq!(oxide.label().as_deref(), Some("Oxide, 200 MB"));
-        assert_eq!(first.label().as_deref(), Some("Terminal 2, 800 MB"));
-        assert_eq!(second.label().as_deref(), Some("Terminal 1, 100 MB"));
+        assert_eq!(oxide.label(), Some("Oxide, 200 MB"));
+        assert_eq!(first.label(), Some("Terminal 2, 800 MB"));
+        assert_eq!(second.label(), Some("Terminal 1, 100 MB"));
         assert!(oxide.bounds().bottom() <= first.bounds().top());
         assert!(first.bounds().bottom() <= second.bounds().top());
         window.click(("footer-memory-terminal", 2u32), cx);

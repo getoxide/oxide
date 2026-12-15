@@ -631,7 +631,7 @@ mod job {
             if !image_ok || !times_ok {
                 return None;
             }
-            let created: windows_sys::Win32::Foundation::FILETIME = created;
+            let created: FILETIME = created;
             let created = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
             Some(ProcessIdentity {
                 image: String::from_utf16_lossy(&image[..length as usize]),

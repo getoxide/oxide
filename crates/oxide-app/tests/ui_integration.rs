@@ -12888,7 +12888,7 @@ fn f6_and_shift_f6_cycle_across_visible_working_regions(cx: &mut TestAppContext)
     })
     .expect("update window");
 
-    // F6: Terminal -> Code -> Issues -> Terminals -> Files -> Terminal.
+    // F6: Terminal -> Code -> Issues -> Footer -> Terminals -> Files -> Terminal.
     cx.simulate_keystrokes(handle, "f6");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -12915,9 +12915,20 @@ fn f6_and_shift_f6_cycle_across_visible_working_regions(cx: &mut TestAppContext)
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
+            window.find("footer-memory").focused(),
+            Some(true),
+            "F6 from Right dock must focus the Footer"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
             window.find("sidebar-terminals").focused(),
             Some(true),
-            "F6 from Right dock must focus Terminals view"
+            "F6 from the Footer must focus Terminals view"
         );
     })
     .expect("update window");
@@ -12947,7 +12958,7 @@ fn f6_and_shift_f6_cycle_across_visible_working_regions(cx: &mut TestAppContext)
     })
     .expect("update window");
 
-    // Shift+F6 reverses: Terminal -> Files -> Terminals -> Issues -> Code -> Terminal.
+    // Shift+F6 reverses: Terminal -> Files -> Terminals -> Footer -> Issues -> Code -> Terminal.
     cx.simulate_keystrokes(handle, "shift-f6");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -12959,6 +12970,13 @@ fn f6_and_shift_f6_cycle_across_visible_working_regions(cx: &mut TestAppContext)
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find("sidebar-terminals").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("footer-memory").focused(), Some(true));
     })
     .expect("update window");
 
