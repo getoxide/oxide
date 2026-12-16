@@ -3277,10 +3277,31 @@ fn without_a_link_the_branch_of_the_folder_names_the_new_pull_request() {
 
     let found = f
         .core
-        .new_pull_request_on_branch(&f.work, turn_start())
+        .new_pull_request_on_branch(f.project.id, &f.work, turn_start())
         .unwrap()
         .expect("the branch has a new pull request");
 
     assert_eq!(found.number, 7);
     assert_eq!(found.url, "https://github.com/octo/repo/pull/7");
+}
+
+#[test]
+fn the_branch_of_another_repository_names_nothing() {
+    let f = fixture();
+    // A repository of its own inside the Project's folder, on a branch of the same name.
+    let nested = f.work.join("vendor");
+    std::fs::create_dir_all(&nested).unwrap();
+    let branch = f.core.folder_branch(&f.work).expect("a branch");
+    git(&nested, &["init", "-q", "-b", &branch]);
+    install_gh(
+        &f,
+        &state_with(&[(12, "me", "2026-03-01T12:00:30Z", &branch)]),
+    );
+
+    let found = f
+        .core
+        .new_pull_request_on_branch(f.project.id, &nested, turn_start())
+        .unwrap();
+
+    assert_eq!(found, None);
 }

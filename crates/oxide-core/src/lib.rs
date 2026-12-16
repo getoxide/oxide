@@ -1682,12 +1682,16 @@ impl Core {
     }
 
     /// The pull request the user opened from the branch checked out in `folder`, no earlier
-    /// than `since`.
+    /// than `since`; `None` when `folder` is in another repository than the Project's.
     pub fn new_pull_request_on_branch(
         &self,
+        project_id: u32,
         folder: &Path,
         since: SystemTime,
     ) -> Result<Option<NewPullRequest>> {
+        if !branch::same_repository(folder, &self.main_checkout(project_id)?) {
+            return Ok(None);
+        }
         github::new_pull_request_on_branch(&self.gh, folder, since)
     }
 

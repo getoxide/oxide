@@ -438,7 +438,7 @@ impl WorkspaceModel {
                 if shared {
                     return Ok(None);
                 }
-                core.new_pull_request_on_branch(&folder, since)
+                core.new_pull_request_on_branch(project_id, &folder, since)
             },
             move |this, result, cx| match result {
                 Ok(Some(found)) => {

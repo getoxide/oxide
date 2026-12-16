@@ -536,6 +536,8 @@ pub struct TerminalQueryHandler {
     osc8: Osc8Tracker,
     /// Links to pull requests that clickable text hides, not yet taken by the view.
     pull_request_links: Vec<String>,
+    /// Rows of the main screen a full scrollback has dropped, so they are still counted.
+    dropped_rows: usize,
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
@@ -676,6 +678,9 @@ impl vt100::Callbacks for TerminalQueryHandler {
 
     fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
         self.osc8.on_scroll(alternate_screen);
+        if !alternate_screen {
+            self.dropped_rows = self.dropped_rows.saturating_add(1);
+        }
     }
 }
 
@@ -852,7 +857,7 @@ pub struct TerminalSessionView {
     turn_since: Option<SystemTime>,
     /// The pull request links the running command already showed.
     links_sighted: HashSet<String>,
-    /// The scrollback rows of the running block already read for links.
+    /// The rows that had left the running block's screen at the last scan for links.
     link_scan_rows: usize,
     _link_scan_task: Option<Task<()>>,
     last_output_notify: Option<Instant>,
@@ -2137,12 +2142,12 @@ impl TerminalSessionView {
         if let Some(parser) = self.active_block_parser().map(Arc::clone) {
             let mut parser = oxide_core::LockExt::lock_recover(&*parser);
             links.append(&mut parser.callbacks_mut().pull_request_links);
-            let scrolled = parser.screen().scrollback_len();
-            let from = self
-                .link_scan_rows
-                .min(scrolled)
-                .max(scrolled.saturating_sub(LINK_SCAN_ROWS));
+            let kept = parser.screen().scrollback_len();
+            // Every row that ever left the screen, so what left since the last scan is known.
+            let scrolled = kept.saturating_add(parser.callbacks().dropped_rows);
+            let unread = scrolled.saturating_sub(self.link_scan_rows);
             self.link_scan_rows = scrolled;
+            let from = kept.saturating_sub(unread.min(LINK_SCAN_ROWS));
             links.extend(urls_from_row(
                 parser.screen_mut(),
                 u32::try_from(from).unwrap_or(u32::MAX),
@@ -8358,6 +8363,25 @@ mod tests {
         start_and_wait(&view, window, "gh pr create --fill && make");
 
         let noise = "building\r\n".repeat(200);
+        show(
+            &view,
+            window,
+            &format!("https://github.com/octo/repo/pull/7\r\n{noise}"),
+        );
+
+        assert_eq!(linked(&seen), ["https://github.com/octo/repo/pull/7"]);
+    }
+
+    #[gpui_kit::test]
+    async fn a_link_scrolled_away_is_sighted_when_the_scrollback_is_full(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_sightings(&view, window);
+        start_and_wait(&view, window, "make && gh pr create --fill");
+        show(&view, window, &"building\r\n".repeat(6000));
+
+        let noise = "testing\r\n".repeat(200);
         show(
             &view,
             window,

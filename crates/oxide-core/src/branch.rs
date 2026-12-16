@@ -66,6 +66,12 @@ struct GitDirs {
     common: PathBuf,
 }
 
+/// Whether two folders are checkouts of one repository, linked worktrees included.
+pub(crate) fn same_repository(a: &Path, b: &Path) -> bool {
+    let common = |folder| dunce::canonicalize(git_dirs(folder)?.common).ok();
+    common(a).is_some_and(|dir| common(b) == Some(dir))
+}
+
 fn git_dirs(folder: &Path) -> Option<GitDirs> {
     let out = run(
         folder,
