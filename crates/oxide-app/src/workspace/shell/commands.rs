@@ -8,6 +8,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, Context, ParentElement as _, Window, px};
 
 use super::{FocusCallback, WorkspaceShell};
+use crate::footer::CaffeinateMode;
 use crate::settings::view::SettingsSectionId;
 use crate::shortcuts::{
     CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,
@@ -739,6 +740,21 @@ impl WorkspaceShell {
                     s.restore_workspace_focus(w, cx);
                     s.ssh_upload_popover_open = !s.ssh_upload_popover_open;
                     cx.notify();
+                }),
+            ));
+        }
+        for mode in CaffeinateMode::ALL {
+            let label = format!("Caffeinate: {}", mode.label());
+            let id = format!("caffeinate-{}", mode.label().to_lowercase());
+            entries.push(shell_cmd(
+                &id,
+                "View",
+                &label,
+                None,
+                Rc::new(move |s, w, cx| {
+                    s.restore_workspace_focus(w, cx);
+                    s.footer
+                        .update(cx, |footer, cx| footer.set_caffeinate(mode, cx));
                 }),
             ));
         }

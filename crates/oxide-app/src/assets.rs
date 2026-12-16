@@ -69,6 +69,7 @@ icon_assets!(
         ExternalLink,
         Copy,
         RadioTower,
+        Coffee,
     ]
 );
 

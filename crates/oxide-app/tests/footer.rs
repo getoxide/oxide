@@ -287,13 +287,17 @@ fn the_memory_item_is_reached_and_used_with_the_keyboard(cx: &mut TestAppContext
     for _ in 0..8 {
         cx.simulate_keystrokes(harness.handle, "f6");
         focused = harness.update(cx, |window, _| {
-            window.find("footer-memory").focused() == Some(true)
+            window.find("footer-caffeinate").focused() == Some(true)
         });
         if focused {
             break;
         }
     }
     assert!(focused, "F6 never reached the Footer");
+    cx.simulate_keystrokes(harness.handle, "tab");
+    harness.update(cx, |window, _| {
+        assert_eq!(window.find("footer-memory").focused(), Some(true));
+    });
 
     cx.simulate_keystrokes(harness.handle, "enter");
     harness.update(cx, |window, _| {
@@ -507,14 +511,14 @@ fn the_local_servers_item_and_its_actions_are_used_with_the_keyboard(cx: &mut Te
     for _ in 0..8 {
         press(&harness, cx, "f6");
         focused = harness.update(cx, |window, _| {
-            window.find("footer-memory").focused() == Some(true)
+            window.find("footer-caffeinate").focused() == Some(true)
         });
         if focused {
             break;
         }
     }
     assert!(focused, "F6 never reached the Footer");
-    press(&harness, cx, "tab");
+    press(&harness, cx, "tab tab");
     assert_eq!(harness.popover(cx), (false, true));
 
     press(&harness, cx, "enter");

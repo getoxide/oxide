@@ -228,13 +228,13 @@ fn the_list_is_reached_and_used_with_the_keyboard(cx: &mut TestAppContext) {
     for _ in 0..8 {
         harness.keys(cx, "f6");
         if harness.update(cx, |window, _| {
-            window.find("footer-memory").focused() == Some(true)
+            window.find("footer-caffeinate").focused() == Some(true)
         }) {
             break;
         }
     }
     let mut reached = false;
-    for _ in 0..3 {
+    for _ in 0..4 {
         harness.keys(cx, "tab");
         reached = harness.update(cx, |window, _| focused(window));
         if reached {

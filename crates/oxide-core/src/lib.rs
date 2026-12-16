@@ -79,7 +79,7 @@ pub use ssh_upload::{
     SshUploadTarget, normalize_command_token, parse_ssh_upload_target, remote_upload_command,
     safe_remote_filename, strip_command_wrappers, tokenize_first_segment,
 };
-pub use system::{System, system_fonts};
+pub use system::{SleepAssertion, System, system_fonts};
 pub use terminal::TerminalSummary;
 pub use updates::{
     AvailableUpdate, BundleKind, CHECK_INTERVAL, DebugOverride, InstallChannel, InstallLocation,
@@ -448,6 +448,16 @@ impl Core {
 
     fn system(&self) -> Arc<dyn System> {
         Arc::clone(&self.system.lock_recover())
+    }
+
+    /// Whether this computer can be kept from sleeping.
+    pub fn can_prevent_idle_sleep(&self) -> bool {
+        self.system().can_prevent_idle_sleep()
+    }
+
+    /// Keeps the computer from sleeping on idle until what it returns is dropped.
+    pub fn prevent_idle_sleep(&self) -> std::io::Result<SleepAssertion> {
+        self.system().prevent_idle_sleep()
     }
 
     /// Ends every shell, then returns.
