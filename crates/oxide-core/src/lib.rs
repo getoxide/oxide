@@ -86,6 +86,7 @@ pub use updates::{
     AvailableUpdate, BundleKind, CHECK_INTERVAL, DebugOverride, InstallChannel, InstallLocation,
     LastCheck, PRERELEASE_FEED, STABLE_FEED, STABLE_FEED_FALLBACK, UpdateError, UpdateOperation,
     UpdatePlan, UpdateState, feed_endpoints, feed_for, is_newer, resolve_prerelease_feed_url,
+    verify_update_signature,
 };
 
 use oxide_platform::registry::ProcessRegistry;

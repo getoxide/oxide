@@ -3,6 +3,9 @@
 //! code that downloads or verifies a package) and reports what it found; for pre-release builds,
 //! Core resolves the newest published release's feed URL from GitHub's releases API.
 
+mod signature;
+pub use signature::verify_update_signature;
+
 use crate::{Core, redact};
 use oxide_platform::sync::LockExt as _;
 use semver::Version;

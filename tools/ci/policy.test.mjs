@@ -36,7 +36,9 @@ describe("lanesFor", () => {
   });
 
   test("a change to the update feed reader runs automation, whose contracts test reads it", () => {
-    assert.deepEqual(lanesFor(["crates/oxide-app/src/updates.rs"], "pull_request"), { ...ALL_OFF, rust: true, automation: true });
+    for (const path of ["crates/oxide-core/src/updates/package.rs", "crates/oxide-core/src/updates/signature.rs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, automation: true }, path);
+    }
   });
 
   test("repository metadata files turn every lane off", () => {
@@ -575,7 +577,7 @@ describe("checkUpdaterSignature", () => {
   });
 
   test("a signature by another key is refused, naming both key ids", () => {
-    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-core/src/updates/signature.rs", import.meta.url)), "utf8");
     const pubkeyLine = updatesRs.match(/const UPDATE_PUBKEY_LINE:\s*&str\s*=\s*"([^"]+)"/)[1];
     const appPubkey = encoded(`untrusted comment: minisign public key\n${pubkeyLine}\n`);
     const result = checkUpdaterSignature({ pubkey: appPubkey, signature: SIGNATURE, data: DATA, name: "pkg" });
@@ -1002,13 +1004,13 @@ describe("the update pipeline", () => {
   });
 
   test("the compiled-in update public key is pinned to key id 692A8984428B953D", () => {
-    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-core/src/updates/signature.rs", import.meta.url)), "utf8");
     const extracted = extractUpdatePublicKey(updatesRs);
     assert.equal(extracted.keyId, "692A8984428B953D");
   });
 
   test("verifyUpdaterPackages fails and names any package that does not verify", () => {
-    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-core/src/updates/signature.rs", import.meta.url)), "utf8");
     const { pubkey } = extractUpdatePublicKey(updatesRs);
     const result = verifyUpdaterPackages({
       pubkey,

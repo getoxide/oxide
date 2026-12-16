@@ -57,7 +57,6 @@ gpui-kit = { version = "0.13.0", default-features = false, features = [
 ] }
 lsp-types = { workspace = true }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
-minisign-verify = "0.3.0"
 oxide-code = { path = "../oxide-code" }
 oxide-core = { path = "../oxide-core" }
 oxide-platform = { path = "../oxide-platform" }
