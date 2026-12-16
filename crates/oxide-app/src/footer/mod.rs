@@ -4,6 +4,7 @@
 
 mod local_servers;
 mod memory;
+mod ssh_hosts;
 
 use std::rc::Rc;
 
@@ -20,6 +21,7 @@ use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 use local_servers::LocalServersItem;
 use memory::MemoryItem;
+use ssh_hosts::{ConnectHost, SshHostsItem};
 
 /// Thinner than the Terminal's prompt bar and the Code workspace's status bar.
 const HEIGHT: f32 = 24.0;
@@ -68,36 +70,44 @@ pub(crate) struct FooterView {
     focus_handle: FocusHandle,
     /// From left to right.
     items: Vec<FooterItem>,
-    /// Also in `items`; the command palette opens its list.
+    /// Also in `items`; the command palette opens their lists.
     local_servers: Entity<LocalServersItem>,
+    ssh_hosts: Entity<SshHostsItem>,
 }
 
 impl FooterView {
     pub(crate) fn new(
         model: Entity<WorkspaceModel>,
         select_terminal: impl Fn(u32, &mut Window, &mut App) + 'static,
+        connect_ssh_host: impl Fn(String, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         let select_terminal: SelectTerminal = Rc::new(select_terminal);
         let memory = cx.new(|cx| MemoryItem::new(model.clone(), select_terminal.clone(), cx));
         let local_servers = cx.new(|cx| LocalServersItem::new(model, select_terminal, cx));
+        let connect_ssh_host: ConnectHost = Rc::new(connect_ssh_host);
+        let ssh_hosts = cx.new(|cx| SshHostsItem::new(connect_ssh_host, cx));
         Self {
             focus_handle: cx.focus_handle(),
             items: vec![
                 FooterItem::new(memory, cx),
                 FooterItem::new(local_servers.clone(), cx),
+                FooterItem::new(ssh_hosts.clone(), cx),
             ],
             local_servers,
+            ssh_hosts,
         }
     }
 
-    /// Opens the Local servers list, showing the Footer first if it was hidden.
+    /// Opens the Local servers list, the Footer shown or not.
     pub(crate) fn show_local_servers(&self, window: &mut Window, cx: &mut App) {
-        if !footer_shown(cx) {
-            set_footer_shown(true, cx);
-        }
         self.local_servers
             .update(cx, |item, cx| item.show(window, cx));
+    }
+
+    /// Opens the list of SSH hosts, the Footer shown or not.
+    pub(crate) fn open_ssh_hosts(&self, window: &mut Window, cx: &mut App) {
+        self.ssh_hosts.update(cx, |item, cx| item.open(window, cx));
     }
 
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {

@@ -24,6 +24,7 @@ mod private;
 mod project_setup;
 mod redact;
 mod ssh_config;
+mod ssh_hosts;
 mod ssh_upload;
 mod system;
 mod terminal;

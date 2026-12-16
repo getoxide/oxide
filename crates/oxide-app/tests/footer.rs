@@ -579,14 +579,40 @@ fn show_local_servers_in_the_command_palette_opens_the_popover(cx: &mut TestAppC
         press(&harness, cx, palette);
         cx.simulate_input(harness.handle, "Show local servers");
         press(&harness, cx, "enter");
-        assert!(harness.popover(cx).0, "hidden footer: {hidden}");
+        let listed = harness.update(cx, |window, _| {
+            window.try_find("footer-local-servers-list").is_some()
+        });
+        assert!(listed, "hidden footer: {hidden}");
+        // A hidden Footer stays hidden: the list comes in a dialog.
+        harness.update(cx, |window, _| {
+            assert_eq!(window.try_find("workspace-footer").is_none(), hidden);
+        });
 
-        // The list has the focus, and Esc hands it to the item.
+        // The list has the focus, and Esc hands it back.
         press(&harness, cx, "enter");
         assert_eq!(harness.processes.opened(), ["http://localhost:8123"]);
         press(&harness, cx, palette);
         cx.simulate_input(harness.handle, "Show local servers");
         press(&harness, cx, "enter escape");
-        assert_eq!(harness.popover(cx), (false, true));
+        if !hidden {
+            assert_eq!(harness.popover(cx), (false, true));
+            continue;
+        }
+        harness.update(cx, |window, _| {
+            assert!(window.try_find("footer-local-servers-list").is_none());
+        });
+        // Nothing is read once the dialog is closed.
+        let reads = harness.processes.reads();
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        assert_eq!(harness.processes.reads(), reads, "read while hidden");
+        // Go to Terminal from the dialog leaves the focus on the Terminal.
+        press(&harness, cx, palette);
+        cx.simulate_input(harness.handle, "Show local servers");
+        press(&harness, cx, "enter down enter");
+        assert_eq!(harness.selected(cx), Some(2));
+        harness.update(cx, |window, _| {
+            assert!(window.try_find("footer-local-servers-list").is_none());
+        });
     }
 }

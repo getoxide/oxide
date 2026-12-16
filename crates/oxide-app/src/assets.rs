@@ -68,6 +68,7 @@ icon_assets!(
         Server,
         ExternalLink,
         Copy,
+        RadioTower,
     ]
 );
 

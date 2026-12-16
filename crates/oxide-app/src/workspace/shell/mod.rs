@@ -3,6 +3,7 @@
 mod commands;
 mod navigation;
 mod sidebar;
+mod ssh_hosts;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -247,14 +248,20 @@ impl WorkspaceShell {
 
         let footer = {
             let shell = cx.entity().downgrade();
+            let connect_shell = shell.clone();
             let model = model.clone();
             cx.new(|cx| {
+                let connect_ssh_host = move |alias, window: &mut Window, cx: &mut App| {
+                    let _updated = connect_shell.update(cx, |shell, cx| {
+                        shell.connect_ssh_host(alias, window, cx);
+                    });
+                };
                 let select_terminal = move |tab_id, window: &mut Window, cx: &mut App| {
                     let _updated = shell.update(cx, |shell, cx| {
                         shell.show_terminal(tab_id, window, cx);
                     });
                 };
-                FooterView::new(model, select_terminal, cx)
+                FooterView::new(model, select_terminal, connect_ssh_host, cx)
             })
         };
 

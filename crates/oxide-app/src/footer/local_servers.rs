@@ -1,12 +1,14 @@
 //! The Footer's Local servers item: the ports listening on the machine, what runs in each
 //! Terminal and what was started outside Oxide (ADR-0031).
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{Confirm, DialogId};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -92,7 +94,9 @@ pub(super) struct LocalServersItem {
     /// The highlighted action of that entry.
     column: usize,
     servers: Option<LocalServers>,
-    /// Reads while the Footer is shown; dropping it stops the reads.
+    /// The dialog that holds the list while the Footer is hidden.
+    dialog: Option<DialogId>,
+    /// Reads while the list or its item is shown; dropping it stops the reads.
     reading: Option<Task<()>>,
     _subscriptions: [Subscription; 2],
 }
@@ -124,6 +128,7 @@ impl LocalServersItem {
             highlighted: (None, 0),
             column: 0,
             servers: None,
+            dialog: None,
             reading: None,
             _subscriptions,
         };
@@ -131,17 +136,43 @@ impl LocalServersItem {
         item
     }
 
-    /// Opens the list as the item itself would, so closing it gives the item the focus.
+    /// Opens the list, from the command palette: in the item's popover, or in a dialog while the
+    /// Footer is hidden.
     pub(super) fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_handle.focus(window, cx);
-        self.set_open(true, cx);
+        if footer_shown(cx) {
+            // Closing the popover gives the focus back to what had it.
+            self.focus_handle.focus(window, cx);
+            self.set_open(true, cx);
+            return;
+        }
+        self.set_open(false, cx);
+        let item = cx.entity();
+        let id = window.open_dialog(cx, move |dialog, _, cx| {
+            let closed = item.downgrade();
+            dialog
+                .title("Local servers")
+                .w(px(360.0))
+                .on_close(move |_, _, cx| {
+                    let _updated = closed.update(cx, |this, cx| {
+                        this.dialog = None;
+                        this.sync_reading(cx);
+                    });
+                })
+                .child(Self::list(&item, cx))
+        });
+        self.dialog = Some(id);
+        self.sync_reading(cx);
+        self.popover_focus.focus(window, cx);
     }
 
     fn sync_reading(&mut self, cx: &mut Context<Self>) {
-        if !footer_shown(cx) {
+        let shown = footer_shown(cx);
+        if !shown {
+            self.open = false;
+        }
+        if !shown && self.dialog.is_none() {
             self.reading = None;
             self.servers = None;
-            self.open = false;
             cx.notify();
         } else if self.reading.is_none() {
             self.reading = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
@@ -224,16 +255,28 @@ impl LocalServersItem {
 
     fn run(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.set_open(false, cx);
+        if let Some(id) = self.dialog.take() {
+            window.close_dialog_by_id(id, cx);
+            self.sync_reading(cx);
+        }
         match action {
             Action::Open(port) => CoreGlobal::read(cx).core.open_local_server(port),
             Action::Copy(port) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(local_server_url(port)));
             }
-            Action::GoToTerminal(tab_id) => (self.select_terminal)(tab_id, window, cx),
+            Action::GoToTerminal(tab_id) => {
+                let select = Rc::clone(&self.select_terminal);
+                // After a closing dialog has given its focus back.
+                window.defer(cx, move |window, cx| select(tab_id, window, cx));
+            }
         }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_key(event.keystroke.key.as_str(), window, cx);
+    }
+
+    fn on_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let lines = self.lines(cx);
         let entries: Vec<&Entry> = lines
             .iter()
@@ -247,8 +290,8 @@ impl LocalServersItem {
             return;
         };
         let column = self.column.min(entry.actions.len().saturating_sub(1));
-        match event.keystroke.key.as_str() {
-            key @ ("up" | "down") => {
+        match key {
+            "up" | "down" => {
                 let delta = if key == "up" { -1 } else { 1 };
                 if let Some(next) = step_list_index(index, entries.len(), delta) {
                     self.highlighted = (Some(entries[next].key), next);
@@ -259,7 +302,7 @@ impl LocalServersItem {
                     }
                 }
             }
-            key @ ("left" | "right") => {
+            "left" | "right" => {
                 let delta = if key == "left" { -1 } else { 1 };
                 if let Some(next) = step_list_index(column, entry.actions.len(), delta) {
                     self.column = next;
@@ -274,6 +317,85 @@ impl LocalServersItem {
         }
         cx.notify();
         cx.stop_propagation();
+    }
+
+    /// The list itself, in the popover or the dialog.
+    fn list(item: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
+        let this = item.read(cx);
+        let scroll = this.scroll.clone();
+        let popover_focus = this.popover_focus.clone();
+        let lines = this.lines(cx);
+        let entries: Vec<&Entry> = lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Entry(entry) => Some(entry),
+                _ => None,
+            })
+            .collect();
+        let highlighted = entries
+            .get(this.highlighted_index(&entries))
+            .map(|entry| (entry.key, this.column.min(entry.actions.len() - 1)));
+        let empty = match this.servers {
+            None => Some("Reading ports…"),
+            Some(_) if lines.is_empty() => Some("Nothing is running or listening"),
+            Some(_) => None,
+        };
+        let palette = OxideTheme::read(cx).palette;
+        let keys = item.clone();
+        let confirm = item.clone();
+        v_flex()
+            .id("footer-local-servers-list")
+            .test_support()
+            .track_focus(&popover_focus)
+            .track_scroll(&scroll)
+            .overflow_y_scroll()
+            .max_h(px(360.0))
+            .w_full()
+            .text_size(px(12.0))
+            .on_key_down(move |event, window, cx| {
+                keys.update(cx, |this, cx| this.on_key_down(event, window, cx));
+            })
+            // In a dialog, Enter arrives as its Confirm action and would only close it.
+            .on_action(move |_: &Confirm, window, cx| {
+                confirm.update(cx, |this, cx| this.on_key("enter", window, cx));
+            })
+            .children(empty.map(|text| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_color(palette.text_muted)
+                    .child(text)
+            }))
+            .children(lines.iter().map(|line| {
+                match line {
+                    Line::Section(id, title) => div()
+                        .id(*id)
+                        .test_support()
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(*title)
+                        .into_any_element(),
+                    Line::Terminal { tab_id, title } => div()
+                        .id(SharedString::from(format!(
+                            "footer-local-servers-terminal-{tab_id}"
+                        )))
+                        .test_support()
+                        .flex_none()
+                        .px_2()
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(title.clone())
+                        .into_any_element(),
+                    Line::Entry(entry) => Self::render_entry(
+                        entry,
+                        highlighted.and_then(|(key, column)| (key == entry.key).then_some(column)),
+                        &item,
+                        cx,
+                    ),
+                }
+            }))
     }
 
     fn render_entry(
@@ -359,10 +481,8 @@ impl Render for LocalServersItem {
             _ => format!("Local servers: {count} ports listening"),
         };
         let muted = OxideTheme::read(cx).palette.text_muted;
-        let icon = Icon::new(LucideIcon::Server)
+        let icon = Icon::new(LucideIcon::RadioTower)
             .when(count == 0, |icon| icon.text_color(muted.opacity(0.5)));
-        let scroll = self.scroll.clone();
-        let popover_focus = self.popover_focus.clone();
         let item = cx.entity();
         let toggled = item.clone();
 
@@ -385,76 +505,6 @@ impl Render for LocalServersItem {
                     .accessibility_label(description)
                     .track_focus(&self.focus_handle),
             )
-            .content(move |_, _, cx| {
-                let this = item.read(cx);
-                let lines = this.lines(cx);
-                let entries: Vec<&Entry> = lines
-                    .iter()
-                    .filter_map(|line| match line {
-                        Line::Entry(entry) => Some(entry),
-                        _ => None,
-                    })
-                    .collect();
-                let highlighted = entries
-                    .get(this.highlighted_index(&entries))
-                    .map(|entry| (entry.key, this.column.min(entry.actions.len() - 1)));
-                let empty = match this.servers {
-                    None => Some("Reading ports…"),
-                    Some(_) if lines.is_empty() => Some("Nothing is running or listening"),
-                    Some(_) => None,
-                };
-                let palette = OxideTheme::read(cx).palette;
-                let keys = item.clone();
-                v_flex()
-                    .id("footer-local-servers-list")
-                    .test_support()
-                    .track_focus(&popover_focus)
-                    .track_scroll(&scroll)
-                    .overflow_y_scroll()
-                    .max_h(px(360.0))
-                    .w_full()
-                    .text_size(px(12.0))
-                    .on_key_down(move |event, window, cx| {
-                        keys.update(cx, |this, cx| this.on_key_down(event, window, cx));
-                    })
-                    .children(empty.map(|text| {
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_color(palette.text_muted)
-                            .child(text)
-                    }))
-                    .children(lines.iter().map(|line| {
-                        match line {
-                            Line::Section(id, title) => div()
-                                .id(*id)
-                                .test_support()
-                                .flex_none()
-                                .px_2()
-                                .py_1()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(*title)
-                                .into_any_element(),
-                            Line::Terminal { tab_id, title } => div()
-                                .id(SharedString::from(format!(
-                                    "footer-local-servers-terminal-{tab_id}"
-                                )))
-                                .test_support()
-                                .flex_none()
-                                .px_2()
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(title.clone())
-                                .into_any_element(),
-                            Line::Entry(entry) => Self::render_entry(
-                                entry,
-                                highlighted
-                                    .and_then(|(key, column)| (key == entry.key).then_some(column)),
-                                &item,
-                                cx,
-                            ),
-                        }
-                    }))
-            })
+            .content(move |_, _, cx| Self::list(&item, cx))
     }
 }
