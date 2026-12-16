@@ -8,7 +8,7 @@ flowchart LR
     UI["oxide-app<br/>GPUI UI"]
     Core["oxide-core<br/>Core, in-process"]
     UI -- "bridge::run_core, bridge_channel (1)" --> Core
-    Code["oxide-code<br/>editing rules, no UI"]
+    Code["oxide-code<br/>editing rules and LSP client, no UI"]
     UI --> Code
     Code --> Core
   end
@@ -37,7 +37,7 @@ All child processes (shells, `git`, `gh`, language servers) are started through 
 | 2 | Terminal I/O | Core ↔ the Terminal's shell | PTY bytes; shell hooks emit integration markers (a block's end, the prompt, each with the folder) | Run commands in Command blocks, follow the folder, complete with Tab | [docs/workbench.md](workbench.md) for behaviour. Markers: contract in the module docs of [`crates/oxide-platform/src/terminal.rs`](../crates/oxide-platform/src/terminal.rs) |
 | 3 | Git | Core → `git` | Child process, argument array, text on stdout | Repository status and changes for a Project's folder | Security rules (filters, hooks, home): [ADR-0016](adr/0016-security-boundaries.md). Output read: defined by the code (`git.rs`, `git_command.rs`) |
 | 4 | GitHub | Core → `gh` → GitHub | Child process, argument array, JSON on stdout; HTTPS from `gh` | Issues and Pull Requests | Invocation: [ADR-0016](adr/0016-security-boundaries.md). Subcommands, JSON fields and what happens when `gh` is missing or logged out: [docs/contracts.md](contracts.md#the-gh-cli) (fake `gh` in `crates/oxide-core/fixtures/gh/gh.py`) |
-| 5 | Language servers | Core ↔ server | LSP over stdio | Editor diagnostics, completion | The LSP standard. Which servers and how they start: [docs/workbench.md](workbench.md) "First-use language support"; `crates/oxide-core/src/language_server.rs` |
+| 5 | Language servers | Core ↔ server | LSP over stdio | Editor diagnostics, completion | The LSP standard. Which servers and how they start: [docs/workbench.md](workbench.md) "First-use language support"; processes: `crates/oxide-core/src/language_server.rs`; the client: `crates/oxide-code/src/lsp.rs` |
 | 6 | Update check | app → update feeds | HTTPS GET of `latest.json` (stable: `updates.getoxide.dev`; pre-release: GitHub releases API) | Offer an in-app update | Addresses, redirects, signing key: [docs/devops.md](devops.md) "The update feeds", [ADR-0021](adr/0021-update-channels-per-platform.md). Manifest fields and the signature check: [docs/contracts.md](contracts.md#the-update-feeds) |
 | 7 | Language support download | Core → GitHub releases, nodejs.org, npm | HTTPS GET, SHA-256 checked against pins | Install a language server on first use | Behaviour: [docs/workbench.md](workbench.md) "First-use language support". Sources, pins and checksum rules: [docs/contracts.md](contracts.md#language-support-downloads) |
 | 8 | Linux package install and upgrade | APT and DNF repositories → the user's package manager | Signed APT flat repository and DNF metadata over HTTPS | Install and upgrade the `.deb` and `.rpm` | [ADR-0021](adr/0021-update-channels-per-platform.md); addresses, key and checks: [docs/devops.md](devops.md) |
