@@ -43,6 +43,7 @@ use crate::projects::picker_search::empty_state_projects;
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
 use crate::shared::links::open_external_link;
+use crate::shared::paths::readable_path;
 use crate::shortcuts::{
     CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
     NextAttentionTerminal, NextTerminal, OpenSettings, PreviousTerminal, QuickOpen, Quit,
@@ -57,7 +58,7 @@ use crate::terminal::session_view::{
 };
 use crate::terminal::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
 use crate::terminal::sidebar_entries::{
-    SidebarFocusItem, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
+    SidebarFocusItem, sidebar_entries, sidebar_order, terminal_display_title,
 };
 use crate::terminal::tab::TerminalTab;
 use crate::theme::{OxidePalette, OxideTheme};

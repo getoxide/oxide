@@ -71,7 +71,6 @@ use super::saved_session::{
     SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
     TerminalSessionBlock, restore_session_enabled,
 };
-use super::sidebar_entries::readable_path;
 use super::ssh::{
     SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_interactive_ssh_programs,
     sanitize_ssh_label, sanitize_ssh_title,
@@ -80,9 +79,10 @@ use super::status::{self, Report, Reports, TerminalStatus};
 use super::tab::RunningProgram;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
-use crate::editor::files_view::DraggedFilePath;
+use crate::shared::file_path_drag::DraggedFilePath;
 use crate::shared::github_link_drag::DraggedGithubLink;
 use crate::shared::menu::context_menu_item;
+use crate::shared::paths::readable_path;
 use crate::shared::smooth_scroll::SmoothPixelEase;
 use crate::shortcuts::{
     ParsedShortcut, ShortcutActionId, ShortcutsGlobal, SwitchTerminalBranch, TERMINAL_CONTEXT,
