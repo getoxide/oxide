@@ -146,7 +146,11 @@ impl BackSwipeGesture {
                 let timed_out = self
                     .last_event_at
                     .is_some_and(|prev| now.saturating_duration_since(prev) >= GESTURE_GAP);
-                if (timed_out && !matches!(self.phase, GesturePhase::Dismissing { .. }))
+                if (timed_out
+                    && matches!(
+                        self.phase,
+                        GesturePhase::Detecting { .. } | GesturePhase::LockedOut
+                    ))
                     || matches!(
                         self.phase,
                         GesturePhase::Idle | GesturePhase::Dismissing { .. }
@@ -534,5 +538,28 @@ mod tests {
             g.visual_state(t0 + Duration::from_millis(200), false)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pausing_and_reversing_finger_tracks_gradually_without_vanishing() {
+        let mut g = BackSwipeGesture::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            g.handle_scroll(70.0, 0.0, TouchPhase::Started, t0),
+            BackSwipeOutcome::Active
+        );
+        let p1 = g.visual_state(t0, false).expect("visible").progress;
+
+        // Pause longer than GESTURE_GAP while fingers rest on trackpad, then move back left.
+        let t1 = t0 + Duration::from_millis(250);
+        assert_eq!(
+            g.handle_scroll(-30.0, 0.0, TouchPhase::Moved, t1),
+            BackSwipeOutcome::Active
+        );
+        let p2 = g
+            .visual_state(t1, false)
+            .expect("still visible while reversing")
+            .progress;
+        assert!(p2 > 0.0 && p2 < p1, "expected gradual retreat: {p2} < {p1}");
     }
 }
