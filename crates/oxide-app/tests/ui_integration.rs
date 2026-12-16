@@ -4179,6 +4179,47 @@ fn opening_terminal_and_activating_window_focuses_terminal_composer(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn a_maximized_code_half_with_no_open_file_does_not_keep_focus_off_a_new_terminal(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let model = window.read_entity(&shell, |s, _| s.model().clone());
+    let folder = temp.path().to_string_lossy().into_owned();
+    model.update(window, |m, cx| {
+        m.open_terminal_at_folder(folder.clone(), cx)
+    });
+    window.run_until_parked();
+
+    // What the layout keeps after the Code half was maximized and its last file closed: the
+    // Code half is not on screen, so the Terminal is.
+    model.update(window, |m, cx| m.toggle_maximize_half(Half::Code, cx));
+    window.run_until_parked();
+    model.read_with(window, |m, _| {
+        let target = m.active_code_target().expect("code target");
+        assert_eq!(m.layout_for_target(&target).maximized, Some(Half::Code));
+    });
+    model.update(window, |m, cx| {
+        m.open_terminal_at_folder(folder.clone(), cx)
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "a new terminal that is on screen should be ready to type in"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn a_terminal_status_stays_in_the_sidebar_until_the_terminal_is_seen(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
