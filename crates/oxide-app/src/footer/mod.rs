@@ -6,6 +6,7 @@ mod local_servers;
 mod memory;
 mod oxygen;
 mod panel;
+mod reading;
 mod ssh_host_form;
 mod ssh_hosts;
 
@@ -26,6 +27,7 @@ use local_servers::LocalServersItem;
 use memory::MemoryItem;
 use oxygen::OxygenItem;
 pub(crate) use oxygen::OxygenMode;
+use reading::MachineReading;
 pub(crate) use ssh_hosts::SshHostRef;
 use ssh_hosts::{ConnectHost, SshHostsItem};
 
@@ -92,8 +94,12 @@ impl FooterView {
     ) -> Self {
         let oxygen = cx.new(|cx| OxygenItem::new(model.clone(), cx));
         let select_terminal: SelectTerminal = Rc::new(select_terminal);
-        let memory = cx.new(|cx| MemoryItem::new(model.clone(), select_terminal.clone(), cx));
-        let local_servers = cx.new(|cx| LocalServersItem::new(model, select_terminal, cx));
+        // One reading of the machine for both items.
+        let machine = cx.new(MachineReading::new);
+        let memory =
+            cx.new(|cx| MemoryItem::new(model.clone(), select_terminal.clone(), &machine, cx));
+        let local_servers =
+            cx.new(|cx| LocalServersItem::new(model, select_terminal, machine.clone(), cx));
         let connect_ssh_host: ConnectHost = Rc::new(connect_ssh_host);
         let ssh_hosts = cx.new(|cx| SshHostsItem::new(connect_ssh_host, cx));
         Self {

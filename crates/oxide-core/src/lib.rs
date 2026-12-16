@@ -806,6 +806,25 @@ impl Core {
         Ok(memory::attribute(&table, std::process::id(), &shells))
     }
 
+    /// What the Footer shows, from one reading of the process table and of the listening ports
+    /// (ADR-0031): the memory, and the local servers unless the ports could not be read. Reads
+    /// `ps` and `lsof` on macOS, so call it off the UI thread.
+    pub fn footer_reading(&self) -> Result<(MemoryUsage, Option<LocalServers>)> {
+        let shells = self.running_shells();
+        let ports = self.system().listening_ports();
+        let table = self.process_table()?;
+        let own = std::process::id();
+        let memory = memory::attribute(&table, own, &shells);
+        let servers = match ports {
+            Ok(ports) => Some(local_servers::collect(&table, &ports, own, &shells)),
+            Err(error) => {
+                diag::best_effort::<(), _>("read the listening ports", Err(error));
+                None
+            }
+        };
+        Ok((memory, servers))
+    }
+
     /// Every program running in a Terminal with the ports it listens on, and the listening programs
     /// started outside Oxide (ADR-0031). Reads the process table and the listening ports (`ps` and
     /// `lsof` on macOS), so call it off the UI thread.

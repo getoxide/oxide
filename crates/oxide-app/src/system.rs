@@ -17,7 +17,8 @@ impl System for HostSystem {
     }
 
     fn open_url(&self, url: &str) {
-        // Core passes only links it has checked: https GitHub pages and https links to other hosts the user confirmed.
+        // Core passes only links it has checked: https GitHub pages, https links to other hosts the user
+        // confirmed, and `http://localhost:PORT` for a local server.
         os::open_url(url);
     }
 

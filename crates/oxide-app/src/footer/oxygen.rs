@@ -173,7 +173,11 @@ impl OxygenItem {
             self.taking = None;
             self.refused = false;
             self.lit_since = None;
-            if self.assertion.take().is_some() {
+            if let Some(assertion) = self.assertion.take() {
+                // Releasing it can wait on the OS (a child to end on Linux, a thread on Windows).
+                cx.background_executor()
+                    .spawn(async move { drop(assertion) })
+                    .detach();
                 cx.notify();
             }
         } else if !self.unsupported

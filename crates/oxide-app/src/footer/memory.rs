@@ -1,30 +1,24 @@
 //! The Footer's Memory item: what Oxide and everything running in it uses, and its breakdown.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AsyncApp, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight,
+    Anchor, App, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px, relative,
 };
 use oxide_core::MemoryUsage;
 
+use super::reading::MachineReading;
 use super::{FooterShown, SelectTerminal, footer_shown, panel};
 use crate::assets::LucideIcon;
-use crate::bridge::CoreGlobal;
 use crate::shared::step_list_index;
 use crate::terminal::sidebar_entries::terminal_display_title;
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
-
-/// How long after one reading of the process table the next one starts.
-const REFRESH: Duration = Duration::from_secs(3);
 
 /// One line of the breakdown; `terminal` is the tab it selects, and Oxide's own has none.
 struct Row {
@@ -41,10 +35,9 @@ pub(super) struct MemoryItem {
     scroll: ScrollHandle,
     open: bool,
     highlighted: usize,
+    /// The last reading of the Footer's shared [`MachineReading`].
     usage: Option<MemoryUsage>,
-    /// Reads while the Footer is shown; dropping it stops the reads.
-    reading: Option<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Focusable for MemoryItem {
@@ -57,14 +50,19 @@ impl MemoryItem {
     pub(super) fn new(
         model: Entity<WorkspaceModel>,
         select_terminal: SelectTerminal,
+        machine: &Entity<MachineReading>,
         cx: &mut Context<Self>,
     ) -> Self {
         let _subscriptions = [
             // Terminal names change under an open breakdown.
             cx.observe(&model, |_, _, cx| cx.notify()),
-            cx.observe_global::<FooterShown>(|this, cx| this.sync_reading(cx)),
+            cx.observe_global::<FooterShown>(|this, cx| this.sync_shown(cx)),
+            cx.observe(machine, |this, machine, cx| {
+                this.usage = machine.read(cx).memory.clone();
+                cx.notify();
+            }),
         ];
-        let mut item = Self {
+        Self {
             model,
             select_terminal,
             focus_handle: cx.focus_handle().tab_stop(true),
@@ -72,43 +70,16 @@ impl MemoryItem {
             scroll: ScrollHandle::new(),
             open: false,
             highlighted: 0,
-            usage: None,
-            reading: None,
+            usage: machine.read(cx).memory.clone(),
             _subscriptions,
-        };
-        item.sync_reading(cx);
-        item
+        }
     }
 
-    fn sync_reading(&mut self, cx: &mut Context<Self>) {
+    /// A hidden Footer closes the breakdown.
+    fn sync_shown(&mut self, cx: &mut Context<Self>) {
         if !footer_shown(cx) {
-            self.reading = None;
-            self.usage = None;
             self.open = false;
             cx.notify();
-        } else if self.reading.is_none() {
-            self.reading = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
-                loop {
-                    let core = cx.update(|cx| Arc::clone(&CoreGlobal::read(cx).core));
-                    let usage = cx
-                        .background_executor()
-                        .spawn(async move { core.memory_usage() })
-                        .await;
-                    let updated = this.update(cx, |this, cx| {
-                        // A failed reading keeps the last figure; the next one may succeed.
-                        if let Ok(usage) = usage
-                            && this.usage.as_ref() != Some(&usage)
-                        {
-                            this.usage = Some(usage);
-                            cx.notify();
-                        }
-                    });
-                    if updated.is_err() {
-                        break;
-                    }
-                    cx.background_executor().timer(REFRESH).await;
-                }
-            }));
         }
     }
 

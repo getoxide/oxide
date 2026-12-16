@@ -484,12 +484,34 @@ mod job {
         }
     }
 
-    fn descendants_in(table: &[(u32, u32, String)], root_pid: u32) -> HashSet<u32> {
+    /// When `pid` started, or `None` when it cannot be asked (gone, or another user's).
+    fn start_of(pid: u32) -> Option<u64> {
+        memory_and_start(pid).map(|(_, started)| started)
+    }
+
+    /// The processes under `root_pid` in `table`. A process counts as a child only if it started
+    /// after the parent it names: Windows keeps the parent pid of an orphan, so a reused pid would
+    /// otherwise adopt every older orphan of the process that had it before. `started` tells when
+    /// a process started; one it cannot tell is left out.
+    fn descendants_in(
+        table: &[(u32, u32, String)],
+        root_pid: u32,
+        started: impl Fn(u32) -> Option<u64>,
+    ) -> HashSet<u32> {
+        let mut starts: HashMap<u32, Option<u64>> = HashMap::new();
+        let mut start = |pid: u32| *starts.entry(pid).or_insert_with(|| started(pid));
         let mut descendants = HashSet::new();
         loop {
             let before = descendants.len();
             for &(pid, parent, _) in table {
-                if pid != root_pid && (parent == root_pid || descendants.contains(&parent)) {
+                if pid == root_pid
+                    || descendants.contains(&pid)
+                    || (parent != root_pid && !descendants.contains(&parent))
+                {
+                    continue;
+                }
+                let (child, parent) = (start(pid), start(parent));
+                if matches!((child, parent), (Some(child), Some(parent)) if child >= parent) {
                     descendants.insert(pid);
                 }
             }
@@ -501,14 +523,14 @@ mod job {
     }
 
     fn descendants_of(root_pid: u32) -> io::Result<HashSet<u32>> {
-        Ok(descendants_in(&process_table()?, root_pid))
+        Ok(descendants_in(&process_table()?, root_pid, start_of))
     }
 
     pub(super) fn descendant_programs(root_pids: &[u32]) -> io::Result<Vec<String>> {
         let table = process_table()?;
         let descendants: HashSet<u32> = root_pids
             .iter()
-            .flat_map(|&root| descendants_in(&table, root))
+            .flat_map(|&root| descendants_in(&table, root, start_of))
             .collect();
         Ok(table
             .into_iter()
@@ -548,8 +570,13 @@ mod job {
                     Ok(())
                 };
             }
-            windows_sys::Win32::System::Threading::TerminateProcess(process, 1);
+            let terminated = windows_sys::Win32::System::Threading::TerminateProcess(process, 1);
+            let error = io::Error::last_os_error();
             CloseHandle(process);
+            // A process that ended meanwhile needs no ending.
+            if terminated == 0 && process_alive(pid.cast_signed()) {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -778,6 +805,41 @@ mod job {
                 image: String::from_utf16_lossy(&image[..length as usize]),
                 creation_time: created,
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::HashSet;
+
+        use super::descendants_in;
+
+        #[test]
+        fn an_orphan_older_than_a_reused_pid_is_not_its_child() {
+            // 30 names 10 as its parent, but started before 10: its parent was an older process
+            // whose pid 10 now has.
+            let table = [
+                (10, 1, "root".to_string()),
+                (20, 10, "child".to_string()),
+                (30, 10, "orphan".to_string()),
+                (40, 20, "grandchild".to_string()),
+                (50, 30, "orphan's child".to_string()),
+            ];
+            let started = |pid| match pid {
+                10 => Some(100),
+                20 => Some(110),
+                30 => Some(50),
+                40 => Some(120),
+                50 => Some(130),
+                _ => None,
+            };
+            assert_eq!(descendants_in(&table, 10, started), HashSet::from([20, 40]));
+        }
+
+        #[test]
+        fn a_process_whose_start_is_unknown_is_left_out() {
+            let table = [(10, 1, "root".to_string()), (20, 10, "child".to_string())];
+            assert!(descendants_in(&table, 10, |pid| (pid == 10).then_some(100)).is_empty());
         }
     }
 }

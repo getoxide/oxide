@@ -2,8 +2,6 @@
 //! Terminal and what was started outside Oxide (ADR-0031).
 
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{Confirm, DialogId};
@@ -12,13 +10,14 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, TestSupportExt as _, Window, div, px,
+    Anchor, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 use oxide_core::{LocalProgram, LocalServers, local_server_url};
 
+use super::reading::MachineReading;
 use super::{FooterShown, SelectTerminal, footer_shown, panel};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core_in};
@@ -27,9 +26,6 @@ use crate::storage::keys;
 use crate::terminal::sidebar_entries::terminal_display_title;
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
-
-/// How long after one reading of the ports the next one starts.
-const REFRESH: Duration = Duration::from_secs(3);
 
 /// Something to do with an entry, in the order its buttons are shown.
 #[derive(Clone, Copy)]
@@ -133,14 +129,14 @@ pub(super) struct LocalServersItem {
     highlighted: (Option<EntryKey>, usize),
     /// The highlighted action of that entry.
     column: usize,
+    /// The last reading of the Footer's shared [`MachineReading`].
     servers: Option<LocalServers>,
+    machine: Entity<MachineReading>,
     /// Whether the servers started outside Oxide are listed; remembered across launches.
     show_others: bool,
     /// The dialog that holds the list while the Footer is hidden.
     dialog: Option<DialogId>,
-    /// Reads while the list or its item is shown; dropping it stops the reads.
-    reading: Option<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Focusable for LocalServersItem {
@@ -153,14 +149,19 @@ impl LocalServersItem {
     pub(super) fn new(
         model: Entity<WorkspaceModel>,
         select_terminal: SelectTerminal,
+        machine: Entity<MachineReading>,
         cx: &mut Context<Self>,
     ) -> Self {
         let _subscriptions = [
             // Terminal names change under an open list.
             cx.observe(&model, |_, _, cx| cx.notify()),
-            cx.observe_global::<FooterShown>(|this, cx| this.sync_reading(cx)),
+            cx.observe_global::<FooterShown>(|this, cx| this.sync_shown(cx)),
+            cx.observe(&machine, |this, machine, cx| {
+                this.servers = machine.read(cx).servers.clone();
+                cx.notify();
+            }),
         ];
-        let mut item = Self {
+        Self {
             model,
             select_terminal,
             focus_handle: cx.focus_handle().tab_stop(true),
@@ -169,17 +170,15 @@ impl LocalServersItem {
             open: false,
             highlighted: (None, 0),
             column: 0,
-            servers: None,
+            servers: machine.read(cx).servers.clone(),
+            machine,
             show_others: CoreGlobal::read(cx)
                 .storage
                 .read::<bool>(keys::LOCAL_SERVERS_OTHERS)
                 .unwrap_or(false),
             dialog: None,
-            reading: None,
             _subscriptions,
-        };
-        item.sync_reading(cx);
-        item
+        }
     }
 
     /// Opens the list, from the command palette: in the item's popover, or in a dialog while the
@@ -192,6 +191,10 @@ impl LocalServersItem {
             return;
         }
         self.set_open(false, cx);
+        if self.dialog.is_some() {
+            self.popover_focus.focus(window, cx);
+            return;
+        }
         let item = cx.entity();
         let id = window.open_dialog(cx, move |dialog, _, cx| {
             let closed = item.downgrade();
@@ -200,49 +203,31 @@ impl LocalServersItem {
                 .w(px(360.0))
                 .on_close(move |_, _, cx| {
                     let _updated = closed.update(cx, |this, cx| {
-                        this.dialog = None;
-                        this.sync_reading(cx);
+                        if this.dialog.take().is_some() {
+                            this.machine.update(cx, |machine, cx| machine.release(cx));
+                        }
                     });
                 })
                 .child(Self::list(&item, cx))
         });
         self.dialog = Some(id);
-        self.sync_reading(cx);
+        self.machine.update(cx, |machine, cx| machine.hold(cx));
         self.popover_focus.focus(window, cx);
     }
 
-    fn sync_reading(&mut self, cx: &mut Context<Self>) {
-        let shown = footer_shown(cx);
-        if !shown {
+    /// A hidden Footer closes the popover.
+    fn sync_shown(&mut self, cx: &mut Context<Self>) {
+        if !footer_shown(cx) {
             self.open = false;
-        }
-        if !shown && self.dialog.is_none() {
-            self.reading = None;
-            self.servers = None;
             cx.notify();
-        } else if self.reading.is_none() {
-            self.reading = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
-                loop {
-                    let core = cx.update(|cx| Arc::clone(&CoreGlobal::read(cx).core));
-                    let servers = cx
-                        .background_executor()
-                        .spawn(async move { core.local_servers() })
-                        .await;
-                    let updated = this.update(cx, |this, cx| {
-                        // A failed reading keeps the last list; the next one may succeed.
-                        if let Ok(servers) = servers
-                            && this.servers.as_ref() != Some(&servers)
-                        {
-                            this.servers = Some(servers);
-                            cx.notify();
-                        }
-                    });
-                    if updated.is_err() {
-                        break;
-                    }
-                    cx.background_executor().timer(REFRESH).await;
-                }
-            }));
+        }
+    }
+
+    /// Closes the list's dialog, which no longer needs readings while the Footer is hidden.
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.dialog.take() {
+            window.close_dialog_by_id(id, cx);
+            self.machine.update(cx, |machine, cx| machine.release(cx));
         }
     }
 
@@ -435,10 +420,7 @@ impl LocalServersItem {
             self.confirm_stop(terminal_id, pid, window, cx);
         }
         self.set_open(false, cx);
-        if let Some(id) = self.dialog.take() {
-            window.close_dialog_by_id(id, cx);
-            self.sync_reading(cx);
-        }
+        self.close_dialog(window, cx);
         match action {
             Action::Stop(..) | Action::ShowOthers => {}
             Action::Open(port) => CoreGlobal::read(cx).core.open_local_server(port),

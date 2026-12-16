@@ -533,6 +533,24 @@ fn the_local_servers_popover_lists_both_sections_and_runs_their_actions(cx: &mut
 }
 
 #[gpui_kit::test]
+fn memory_and_local_servers_share_one_reading_every_three_seconds(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.local_servers(cx);
+    let before = harness.processes.reads();
+
+    harness.refresh(cx);
+
+    assert_eq!(harness.processes.reads(), before + 1);
+    harness.update(cx, |window, _| {
+        assert_eq!(
+            window.find("footer-local-servers").label(),
+            Some("Local servers: 1 port listening in Oxide")
+        );
+        assert!(window.find("footer-memory").label().is_some());
+    });
+}
+
+#[gpui_kit::test]
 fn the_choice_to_show_servers_outside_oxide_is_remembered(cx: &mut TestAppContext) {
     let harness = harness(cx);
     harness.local_servers(cx);
