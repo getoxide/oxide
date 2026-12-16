@@ -10892,7 +10892,10 @@ fn new_terminal_picker_browse_tab_traversal_and_focus_restoration(cx: &mut TestA
     let temp = tempfile::tempdir().expect("tempdir");
     let proj_dir = temp.path().join("alpha-proj");
     std::fs::create_dir_all(&proj_dir).expect("create project dir");
-    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    // Loading Projects scans the user home for repositories: keep the developer's own out.
+    let user_home = temp.path().join("user_home");
+    std::fs::create_dir_all(&user_home).expect("create user_home");
+    let core = Arc::new(Core::open_with_user_home(temp.path(), &user_home).expect("open core"));
     let project = core
         .add_project(proj_dir.to_str().expect("utf8"))
         .expect("add project");
