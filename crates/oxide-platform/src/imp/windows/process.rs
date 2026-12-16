@@ -81,6 +81,15 @@ pub(crate) fn terminate_descendants(root_pid: u32) -> io::Result<()> {
     job::terminate_descendants(root_pid)
 }
 
+/// Ends the program `pid` and everything it started: Windows has no interrupt to send it. It is
+/// never the shell, which Core has checked, and Windows has no process groups.
+pub fn interrupt_program(pid: u32, _group: Option<u32>, shell_pid: u32) -> io::Result<()> {
+    if pid == shell_pid {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    job::terminate_tree(pid)
+}
+
 /// The executable names of every descendant process of `root_pids`, from one process snapshot.
 pub(crate) fn descendant_programs(root_pids: &[u32]) -> io::Result<Vec<String>> {
     job::descendant_programs(root_pids)
@@ -519,6 +528,28 @@ mod job {
                     CloseHandle(process);
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn terminate_tree(pid: u32) -> io::Result<()> {
+        // The descendants first, found while their parent still names them.
+        terminate_descendants(pid)?;
+        // SAFETY: `OpenProcess` takes plain values; a null handle is reported and a valid one
+        // is terminated and closed once.
+        unsafe {
+            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if process.is_null() {
+                let error = io::Error::last_os_error();
+                // A process that already ended needs no ending.
+                return if process_alive(pid.cast_signed()) {
+                    Err(error)
+                } else {
+                    Ok(())
+                };
+            }
+            windows_sys::Win32::System::Threading::TerminateProcess(process, 1);
+            CloseHandle(process);
         }
         Ok(())
     }

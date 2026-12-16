@@ -46,6 +46,22 @@ pub fn local_server_url(port: u16) -> String {
     format!("http://localhost:{port}")
 }
 
+/// The process `pid` when it is a program of the Terminal whose shell is `shell_pid`: it belongs
+/// to the Terminal, as for Memory, and is not the shell. `own` is Oxide's process.
+pub(crate) fn program_of(
+    table: &[ProcessRow],
+    pid: u32,
+    own: u32,
+    shell_pid: u32,
+) -> Option<&ProcessRow> {
+    let rows: HashMap<u32, &ProcessRow> = table.iter().map(|row| (row.pid, row)).collect();
+    // The one Terminal asked about; its id is only a marker here.
+    let terminal_of = HashMap::from([(shell_pid, 0)]);
+    let row = rows.get(&pid).copied()?;
+    let in_terminal = owner(row, &rows, own, &terminal_of) == Some(Owner::Terminal(0));
+    (pid != shell_pid && in_terminal).then_some(row)
+}
+
 /// Splits the processes of `table` and the ports they listen on into the Terminals of `shells`,
 /// given as (Terminal id, shell pid), and everything outside Oxide (the process `own`). A process
 /// belongs to a Terminal as for Memory; the rest of Oxide's own tree is in neither section.
