@@ -4,21 +4,24 @@ use gpui_kit::{Context, Window};
 
 use super::WorkspaceShell;
 use crate::bridge::run_core_in;
+use crate::footer::SshHostRef;
 
 impl WorkspaceShell {
-    /// Opens a new Terminal in the home folder, named after `alias`, that connects to it.
+    /// Opens a new Terminal in the home folder, named after the host, that connects to it.
     pub(super) fn connect_ssh_host(
         &mut self,
-        alias: String,
+        host: SshHostRef,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let host = alias.clone();
         run_core_in(
             window,
             cx,
-            move |core| core.ssh_command(&host),
-            move |this, command, window, cx| match command {
+            move |core| match host {
+                SshHostRef::Config(alias) => (core.ssh_command(&alias), alias),
+                SshHostRef::Oxide(alias) => (core.oxide_ssh_command(&alias), alias),
+            },
+            |this, (command, alias), window, cx| match command {
                 Ok(command) => this.open_terminal_running(None, &alias, command, window, cx),
                 Err(error) => this.model.update(cx, |model, cx| {
                     model.open_error = Some(error.to_string());
@@ -57,6 +60,21 @@ impl WorkspaceShell {
         // The palette is still closing: what it restores must not take the focus back.
         window.defer(cx, move |window, cx| {
             footer.update(cx, |footer, cx| footer.open_ssh_hosts(window, cx));
+        });
+    }
+
+    /// Opens the form that adds an SSH host, from the command palette.
+    pub(super) fn add_ssh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = cx.entity();
+        // The palette is still closing: what it restores must not take the focus back.
+        window.defer(cx, move |window, cx| {
+            shell.update(cx, |shell, cx| {
+                // Where the form gives the focus back when the Footer is hidden.
+                shell.focus_active_terminal(window, cx);
+                shell
+                    .footer
+                    .update(cx, |footer, cx| footer.add_ssh_host(window, cx));
+            });
         });
     }
 }

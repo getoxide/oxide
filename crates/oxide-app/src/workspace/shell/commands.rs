@@ -256,6 +256,13 @@ impl WorkspaceShell {
             Rc::new(|s, w, cx| s.open_ssh_hosts(w, cx)),
         ));
         entries.push(shell_cmd(
+            "add-ssh-host",
+            "Terminal",
+            "Add SSH host…",
+            None,
+            Rc::new(|s, w, cx| s.add_ssh_host(w, cx)),
+        ));
+        entries.push(shell_cmd(
             "new-terminal-here",
             "Terminal",
             "New Terminal Here",
