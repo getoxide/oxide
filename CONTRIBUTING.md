@@ -58,6 +58,10 @@ OXIDE_UPDATE_CHANNEL=in-app OXIDE_UPDATE_FEED=http://127.0.0.1:8099/latest.json 
 
 Use a version equal to the running one to see no button, and stop the server to see that a failed check shows nothing in the window. The real update key is a `release` environment secret and never leaves it.
 
+### Build times
+
+`node tools/build-times.mjs` times a clean development build of the app and the rebuild after a change to one Surface's drawing code, the Terminal's drawing code and Core (median of three), and prints a Markdown table row with the date and commit. Run it on an idle machine; [issue #880](https://github.com/getoxide/oxide/issues/880) tracks the results. It builds in `target/build-times/`, removed at the end, so your build cache is untouched. The files it changes, and puts back, are listed in `SCENARIOS` at the top of the script: a pull request that moves one updates it.
+
 ### Local build disk usage
 
 Development builds and tests omit debug information and enable incremental
