@@ -14,6 +14,9 @@
 //! - [`navigation`]: Go to Line, Go to Symbol and breadcrumbs over document symbols;
 //! - [`workspace_edit`]: applying a language server's `WorkspaceEdit` to text and to unopened
 //!   files, contained to the Project folder (ADR-0016);
+//! - [`lsp`]: the language server protocol client, with no I/O of its own: request ids and
+//!   answers, server states and capabilities, document synchronisation, diagnostics, and the
+//!   requests and results of each editor feature;
 //! - [`languages`]: which editor language and language server a path belongs to.
 //!
 //! It does not own drawing, input handling, focus, colours or the editor buffer, which stay in the
@@ -25,6 +28,7 @@ pub mod editing;
 pub mod indentation;
 pub mod language_rules;
 pub mod languages;
+pub mod lsp;
 pub mod navigation;
 pub mod occurrences;
 pub mod snippets;

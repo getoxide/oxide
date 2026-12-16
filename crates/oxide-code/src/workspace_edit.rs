@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
+use crate::lsp::simplify_verbatim_path;
 use lsp_types::{
     DocumentChangeOperation, DocumentChanges, OneOf, Position, Range, TextEdit, Uri, WorkspaceEdit,
 };
@@ -49,6 +50,33 @@ pub fn resolve_project_uri(root_path: &str, uri: &Uri) -> Result<String, String>
         .strip_prefix(&canonical_root)
         .map_err(|e| format!("Failed to strip Project root prefix: {e}"))?;
     relative_path_to_forward_slash(rel)
+}
+
+/// The path to list a server's file under: relative to the Project when it lies inside it,
+/// forward slashes either way, and `uri` itself when it is not a file.
+pub fn diagnostic_path(root_path: &str, uri: &str) -> String {
+    uri.parse::<Uri>()
+        .ok()
+        .and_then(|parsed| resolve_project_uri(root_path, &parsed).ok())
+        .unwrap_or_else(|| {
+            let canonical_root = std::fs::canonicalize(root_path);
+            url::Url::parse(uri)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .map(|p| {
+                    let simplified_p = simplify_verbatim_path(&p);
+                    let rel = canonical_root
+                        .as_ref()
+                        .ok()
+                        .and_then(|root| {
+                            simplified_p.strip_prefix(simplify_verbatim_path(root)).ok()
+                        })
+                        .or_else(|| simplified_p.strip_prefix(root_path).ok())
+                        .unwrap_or(&simplified_p);
+                    rel.to_string_lossy().replace('\\', "/")
+                })
+                .unwrap_or_else(|| uri.to_string())
+        })
 }
 
 fn relative_path_to_forward_slash(rel: &Path) -> Result<String, String> {
@@ -482,5 +510,27 @@ mod tests {
             "let concurrent_b = 99;\n",
             "second file must preserve concurrent on-disk content"
         );
+    }
+
+    #[test]
+    fn diagnostic_path_is_relative_inside_the_project_and_whole_outside() {
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = project.path().to_str().unwrap();
+        let uri = |path: &Path| url::Url::from_file_path(path).unwrap().to_string();
+
+        std::fs::write(project.path().join("a.rs"), "").unwrap();
+        assert_eq!(
+            diagnostic_path(root, &uri(&project.path().join("a.rs"))),
+            "a.rs"
+        );
+        // Not on disk yet: still listed relative to the Project.
+        assert_eq!(
+            diagnostic_path(root, &uri(&project.path().join("src").join("new.rs"))),
+            "src/new.rs"
+        );
+        let outside = elsewhere.path().join("b.rs");
+        assert!(diagnostic_path(root, &uri(&outside)).ends_with("/b.rs"));
+        assert_eq!(diagnostic_path(root, "untitled:one"), "untitled:one");
     }
 }

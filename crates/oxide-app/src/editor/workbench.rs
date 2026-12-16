@@ -1930,7 +1930,7 @@ impl CodeWorkbenchView {
         if !pin && let Some(unpinned_ix) = self.tabs.iter().position(|t| t.unpinned && !t.dirty) {
             let removed = self.tabs.remove(unpinned_ix);
             let srv = self.server_language_for(&removed.effective_language());
-            self.lsp.did_close(&removed.path, srv.as_deref(), cx);
+            self.lsp.did_close(&removed.path, srv.as_deref());
             self.tabs.insert(unpinned_ix, new_tab);
         } else {
             self.tabs.push(new_tab);
@@ -2560,7 +2560,7 @@ impl CodeWorkbenchView {
         run_core_in(
             window,
             cx,
-            move |_core| LspManager::resolve_project_file_uri(&root_path, &uri),
+            move |_core| workspace_edit::resolve_project_uri(&root_path, &uri),
             move |this, result, window, cx| match result {
                 Ok(rel_path) => {
                     this.jump_to(&rel_path, pos.line, pos.character, window, cx);
@@ -3358,7 +3358,7 @@ impl CodeWorkbenchView {
                         tab.externally_modified = false;
                         let effective_lang = tab.effective_language();
                         let srv = this.server_language_for(&effective_lang);
-                        this.lsp.did_save(&path_owned, srv.as_deref(), &current, cx);
+                        this.lsp.did_save(&path_owned, srv.as_deref(), &current);
                     }
                     this.save_error = None;
                     if close_after_save {
@@ -3466,7 +3466,7 @@ impl CodeWorkbenchView {
         let key = self.dirty_key(rel_path);
         CoreGlobal::read(cx).core.set_editor_dirty(key, false);
         let srv = self.server_language_for(&removed.effective_language());
-        self.lsp.did_close(rel_path, srv.as_deref(), cx);
+        self.lsp.did_close(rel_path, srv.as_deref());
 
         if self.active_path.as_deref() == Some(rel_path) {
             self.active_path = if self.tabs.is_empty() {
