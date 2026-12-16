@@ -13,11 +13,11 @@ use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     InsertTextFormat, Range as LspRange, TextEdit,
 };
+use oxide_code::indentation::is_html_void_tag;
+use oxide_code::snippets::{ParsedSnippet, parse_snippet};
 use oxide_core::LockExt as _;
 
-use super::indentation::is_html_void_tag;
 use super::lsp::OxideLspProvider;
-use super::snippets::{ParsedSnippet, parse_snippet};
 
 const MAX_COMPLETION_ITEMS: usize = 80;
 const MAX_FALLBACK_ITEMS: usize = 60;

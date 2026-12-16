@@ -42,6 +42,31 @@ use gpui_kit::{
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
 };
+use oxide_code::brackets::{
+    BracketPairInfo, find_matching_bracket, find_matching_bracket_in_pairs, scan_brackets,
+};
+use oxide_code::editing::{
+    TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
+    compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
+    compute_toggle_block_comment, compute_toggle_line_comment, word_range_at,
+};
+use oxide_code::indentation::{
+    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,
+    compute_html_auto_close_tag, compute_html_enter_between_tags, compute_outdent,
+    compute_surround_edit, is_rust_lifetime_context, reindent_pasted_text,
+    soft_tab_backspace_range, surround_pair_for,
+};
+use oxide_code::languages::{
+    ALL_EDITOR_LANGUAGES, editor_language, effective_server_language, has_builtin_installer,
+    language_display_label,
+};
+use oxide_code::navigation::{
+    DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
+    parse_line_col_input, path_segments, symbol_kind_label,
+};
+use oxide_code::occurrences::find_word_occurrences;
+use oxide_code::snippets::{SnippetSession, detect_inserted_snippet};
+use oxide_code::workspace_edit;
 use oxide_core::{BinaryFileRead, FolderWatcher, ProjectTrustState, diag};
 
 use super::completions::{
@@ -52,31 +77,12 @@ use super::diagnostics::{
     format_diagnostic_metadata, format_hover_diagnostic_message, next_problem_target,
     sort_file_diagnostics, syntax_diagnostics_for_text,
 };
-use super::editing::{
-    TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
-    compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
-    compute_toggle_block_comment, compute_toggle_line_comment, word_range_at,
-};
-use super::indentation::{
-    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,
-    compute_html_auto_close_tag, compute_html_enter_between_tags, compute_outdent,
-    compute_surround_edit, is_rust_lifetime_context, reindent_pasted_text,
-    soft_tab_backspace_range, surround_pair_for,
-};
-use super::languages::{
-    ALL_EDITOR_LANGUAGES, editor_language, effective_server_language, has_builtin_installer,
-    language_display_label,
-};
 use super::lsp::{
     FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, LspManager,
     SignatureHelpRequest, WorkspaceEditApplier, active_parameter_byte_range,
     server_binary_display_name, server_language_display_name, should_trigger_signature_help,
 };
 use super::mermaid::{MermaidCacheKey, cache_key, render_cached};
-use super::navigation::{
-    DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
-    parse_line_col_input, path_segments, symbol_kind_label,
-};
 use super::preview::{
     FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, find_markdown_heading,
     markdown_image_format, normalize_markdown_image, normalize_markdown_link, preview_capability,
@@ -94,11 +100,7 @@ use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
     TAB_SIZE_OPTIONS, WordWrapOption,
 };
-use super::snippets::{SnippetSession, detect_inserted_snippet};
-use super::visuals::{
-    bracket_pair_colors, find_matching_bracket, find_word_occurrences, scan_brackets,
-};
-use super::workspace_edit;
+use super::visuals::bracket_pair_colors;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::image_inspection::ImageInspectionState;
@@ -171,7 +173,7 @@ struct EditorTab {
     bracket_color_decorations: TextDecorationCollection,
     word_occurrence_decorations: RangeDecorationCollection,
     last_selection: Range<usize>,
-    cached_bracket_pairs: Vec<super::visuals::BracketPairInfo>,
+    cached_bracket_pairs: Vec<BracketPairInfo>,
     last_bracket_match_ranges: Vec<Range<usize>>,
     last_word_occurrence_ranges: Vec<Range<usize>>,
     symbols: Vec<DocumentSymbolItem>,
@@ -2779,12 +2781,9 @@ impl CodeWorkbenchView {
         }
 
         let match_ranges = if sel.is_empty() {
-            super::visuals::find_matching_bracket_in_pairs(
-                &self.tabs[tab_idx].cached_bracket_pairs,
-                sel.start,
-            )
-            .map(|m| vec![m.bracket, m.matching])
-            .unwrap_or_default()
+            find_matching_bracket_in_pairs(&self.tabs[tab_idx].cached_bracket_pairs, sel.start)
+                .map(|m| vec![m.bracket, m.matching])
+                .unwrap_or_default()
         } else {
             Vec::new()
         };

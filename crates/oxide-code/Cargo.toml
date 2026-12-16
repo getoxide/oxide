@@ -1,0 +1,18 @@
+[package]
+name = "oxide-code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lsp-types = { workspace = true }
+oxide-core = { path = "../oxide-core" }
+regex = "1"
+url = "2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

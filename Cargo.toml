@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/oxide-platform", "crates/oxide-core", "crates/oxide-app"]
+members = ["crates/oxide-platform", "crates/oxide-core", "crates/oxide-code", "crates/oxide-app"]
 
 [workspace.package]
 version = "1.0.6"
@@ -31,6 +31,7 @@ unused_result_ok = "deny"
 base64 = "0.23.1"
 crossbeam-channel = "0.5.17"
 libc = "0.2.191"
+lsp-types = { version = "0.97.0", features = ["proposed"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"

@@ -5293,10 +5293,10 @@ dependencies = [
  "lsp-types",
  "mermaid-rs-renderer",
  "minisign-verify",
+ "oxide-code",
  "oxide-core",
  "oxide-platform",
  "percent-encoding",
- "regex",
  "reqwest",
  "roxmltree 0.21.2",
  "semver",
@@ -5307,6 +5307,17 @@ dependencies = [
  "tree-sitter",
  "url",
  "vt100",
+]
+
+[[package]]
+name = "oxide-code"
+version = "1.0.6"
+dependencies = [
+ "lsp-types",
+ "oxide-core",
+ "regex",
+ "tempfile",
+ "url",
 ]
 
 [[package]]
