@@ -7,6 +7,7 @@ pub mod completion_menu;
 pub mod grid_element;
 pub mod history;
 pub mod history_modal;
+mod model;
 pub mod saved_session;
 pub mod session_view;
 pub mod sidebar_drag;

@@ -1,0 +1,582 @@
+//! The shell's output: the block lifecycle it drives, what the running command reports about
+//! itself and the Terminal's status.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use oxide_core::{AltScreenFilter, BlockEvent, LockExt as _, pull_request_link};
+
+use super::block::{OUTPUT_LIMIT, build_finished_block_screen, compact_finished_block, nz};
+use super::history::update_shared_history_exit_code;
+use super::query::{TerminalColors, feed_parser_with_callbacks};
+use super::ssh::ActiveSshSession;
+use super::{Effect, PullRequestSighting, TerminalModel, is_gh_pr_mutation, now_ms};
+use crate::shared::paths::readable_path;
+use crate::terminal::agent_icons::{
+    CliAgent, detect_cli_agent, detect_cli_agent_in_output, detect_cli_agent_process, session_name,
+};
+use crate::terminal::grid_element::{has_visible_content, urls_from_row};
+use crate::terminal::ssh::{
+    SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_interactive_ssh_programs,
+    sanitize_ssh_label, sanitize_ssh_title,
+};
+use crate::terminal::status::{Reports, TerminalStatus};
+use crate::terminal::tab::RunningProgram;
+
+/// How much earlier output agent detection looks back over, for a title split across reads.
+const AGENT_LOOKBACK: usize = 4096;
+/// The most scrollback rows one scan reads.
+const LINK_SCAN_ROWS: usize = 500;
+
+impl TerminalModel {
+    /// Reads what the shell printed and tells what it changed.
+    pub(in crate::terminal) fn process_output(
+        &mut self,
+        bytes: &[u8],
+        colors: TerminalColors,
+    ) -> bool {
+        let before = self.running_program();
+        let was_full_screen = self.fullscreen_parser.screen().alternate_screen();
+        let force_notify = self.feed(bytes, colors);
+        if self.fullscreen_parser.screen().alternate_screen() != was_full_screen {
+            self.publish_status();
+        }
+        self.report_running_change(before.as_ref());
+        force_notify
+    }
+
+    /// Reads what the running command showed since the last scan for links to pull requests.
+    pub(in crate::terminal) fn scan_links(&mut self) {
+        self.emit(Effect::LinksScanned);
+        let mut links =
+            std::mem::take(&mut self.fullscreen_parser.callbacks_mut().pull_request_links);
+        if let Some(parser) = self.active_block_parser().map(Arc::clone) {
+            let mut parser = parser.lock_recover();
+            links.append(&mut parser.callbacks_mut().pull_request_links);
+            let kept = parser.screen().scrollback_len();
+            // Every row that ever left the screen, so what left since the last scan is known.
+            let scrolled = kept.saturating_add(parser.callbacks().dropped_rows);
+            // A taller window takes rows back from the scrollback: read it again then.
+            let unread = scrolled
+                .checked_sub(self.link_scan_rows)
+                .unwrap_or(LINK_SCAN_ROWS);
+            self.link_scan_rows = scrolled;
+            let from = kept.saturating_sub(unread.min(LINK_SCAN_ROWS));
+            links.extend(urls_from_row(
+                parser.screen_mut(),
+                u32::try_from(from).unwrap_or(u32::MAX),
+            ));
+        }
+        if self.fullscreen_parser.screen().alternate_screen() {
+            links.extend(urls_from_row(self.fullscreen_parser.screen_mut(), 0));
+        }
+        for link in links {
+            self.sight_link(&link);
+        }
+    }
+
+    /// Tells of a pull request link the first time the running command shows it. What a remote
+    /// shell shows says nothing about this machine's Projects.
+    fn sight_link(&mut self, url: &str) {
+        if !self.running || self.ssh_session.is_some() {
+            return;
+        }
+        if let Some(url) = pull_request_link(url)
+            && self.links_sighted.insert(url.clone())
+        {
+            let since = self.turn_since.unwrap_or(self.command_since);
+            self.emit(Effect::PullRequest(PullRequestSighting::Link {
+                url,
+                since,
+            }));
+        }
+    }
+
+    /// Tells the sidebar row what changed since `before`: the agent CLI, recognised only once a
+    /// command started through an alias prints something, or the session it is in.
+    fn report_running_change(&mut self, before: Option<&RunningProgram>) {
+        let now = self.running_program();
+        if self.show_running && now.is_some() && now.as_ref() != before {
+            self.emit(Effect::RunningChanged(now));
+            // Once recognised as an agent, running alone no longer means working.
+            self.publish_status();
+        }
+    }
+
+    /// A process that is an agent CLI outranks what the output suggested: a session about one
+    /// agent may name it in another agent's title.
+    ///
+    /// `true` when the processes showed that the command is an SSH session.
+    pub(in crate::terminal) fn learn_foreground_programs(
+        &mut self,
+        token: &str,
+        programs: &[String],
+        colors: TerminalColors,
+    ) -> bool {
+        if self.active_token.as_deref() != Some(token) {
+            return false;
+        }
+        let mut entered_ssh = false;
+        let found: Vec<CliAgent> = programs
+            .iter()
+            .filter_map(|program| detect_cli_agent_process(program))
+            .collect();
+        let before = self.running_program();
+        // Two different agents decide nothing.
+        if let Some(&first) = found.first()
+            && let Some(block) = self.blocks.iter_mut().find(|b| b.token == token)
+            && found.iter().all(|&agent| agent == first)
+        {
+            block.agent = Some(first);
+        }
+        if self.ssh_session.is_none()
+            && matches!(
+                classify_ssh_command(&self.running_command),
+                SshClassification::NotSsh
+            )
+            && is_interactive_ssh_programs(programs)
+        {
+            let target = sanitize_ssh_label(&self.running_command, SSH_TARGET_LIMIT);
+            let target = if target.is_empty() {
+                "ssh".to_string()
+            } else {
+                target
+            };
+            let early_output = self
+                .blocks
+                .iter()
+                .find(|b| b.token == token)
+                .map(|b| b.output.clone())
+                .unwrap_or_default();
+            let started_at = Instant::now();
+            if !early_output.is_empty() && !self.fullscreen_parser.screen().alternate_screen() {
+                self.feed_fullscreen_parser(early_output.as_bytes(), colors);
+            }
+            let title = self
+                .fullscreen_parser
+                .callbacks_mut()
+                .window_title
+                .take()
+                .and_then(|t| sanitize_ssh_title(&t));
+            let used_alt_screen = self.fullscreen_parser.screen().alternate_screen();
+            self.ssh_session = Some(ActiveSshSession {
+                target,
+                title,
+                started_at,
+                user_interacted: false,
+                used_alt_screen,
+            });
+            self.ssh_peek_blocks = false;
+            self.publish_status();
+            entered_ssh = true;
+        }
+        self.report_running_change(before.as_ref());
+        entered_ssh
+    }
+
+    /// What the sidebar row shows while a command runs.
+    pub(in crate::terminal) fn running_program(&self) -> Option<RunningProgram> {
+        let block = self
+            .active_token
+            .as_deref()
+            .and_then(|token| self.blocks.iter().find(|b| b.token == token));
+        let agent = block.and_then(|b| b.agent);
+        let session = block
+            .and_then(|b| b.window_title.as_deref())
+            .zip(agent)
+            .and_then(|(title, agent)| session_name(agent.id, title));
+        let command = self
+            .ssh_session
+            .as_ref()
+            .map_or_else(|| self.running_command.clone(), |ssh| ssh.target.clone());
+        self.running.then_some(RunningProgram {
+            command,
+            agent,
+            session,
+        })
+    }
+
+    /// Reads one chunk of the shell's output. `true` when what it showed must be drawn at once.
+    fn feed(&mut self, bytes: &[u8], colors: TerminalColors) -> bool {
+        let mut force_notify = false;
+
+        let decoded = String::from_utf8_lossy(bytes);
+        let events = self.block_parser.push(&decoded);
+
+        for event in events {
+            match event {
+                BlockEvent::Output(text) => {
+                    let has_active_block = self.active_token.as_ref().is_some_and(|token| {
+                        self.blocks
+                            .iter()
+                            .any(|b| &b.token == token && b.started && !b.ended)
+                    });
+                    if !has_active_block {
+                        self.feed_fullscreen_parser(text.as_bytes(), colors);
+                        // No command is running to report for: don't let reports pile up.
+                        self.fullscreen_parser.callbacks_mut().reports.clear();
+                        continue;
+                    }
+
+                    if self.ssh_session.is_some() {
+                        self.feed_fullscreen_parser(text.as_bytes(), colors);
+                        let raw_title = self.fullscreen_parser.callbacks_mut().window_title.take();
+                        let ssh_title = raw_title.as_deref().and_then(sanitize_ssh_title);
+                        let used_alt = self.fullscreen_parser.screen().alternate_screen();
+                        if let Some(ssh) = &mut self.ssh_session {
+                            if let Some(title) = ssh_title {
+                                ssh.title = Some(title);
+                            }
+                            if used_alt {
+                                ssh.used_alt_screen = true;
+                            }
+                        }
+                        let mut running_changed = false;
+                        if let Some(token) = &self.active_token
+                            && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
+                            && block.started
+                            && !block.ended
+                        {
+                            if let Some(title) = raw_title {
+                                running_changed |= block.window_title.as_ref() != Some(&title);
+                                block.window_title = Some(title);
+                            }
+                            if used_alt {
+                                block.used_alt_screen = true;
+                            }
+                            if text.len() >= OUTPUT_LIMIT {
+                                let start = text.ceil_char_boundary(text.len() - OUTPUT_LIMIT);
+                                block.output.clear();
+                                block.output.push_str(&text[start..]);
+                                block.truncated = true;
+                            } else {
+                                block.output.push_str(&text);
+                                if block.output.len() > OUTPUT_LIMIT * 2 {
+                                    let cut = block.output.len() - OUTPUT_LIMIT;
+                                    let safe = block.output.ceil_char_boundary(cut);
+                                    block.output.drain(..safe);
+                                    block.truncated = true;
+                                }
+                            }
+                            if block.agent.is_none()
+                                && !block.truncated
+                                && block.output.len() < 64 * 1024
+                            {
+                                let from = block.output.floor_char_boundary(
+                                    block
+                                        .output
+                                        .len()
+                                        .saturating_sub(text.len() + AGENT_LOOKBACK),
+                                );
+                                block.agent = detect_cli_agent_in_output(&block.output[from..]);
+                                running_changed |= block.agent.is_some();
+                            }
+                        }
+                        self.apply_reports();
+                        if running_changed && self.running {
+                            self.emit(Effect::RunningChanged(self.running_program()));
+                        }
+                        continue;
+                    }
+
+                    let split = self.alt_screen_filter.push(&text);
+                    if !split.alt.is_empty() {
+                        self.feed_fullscreen_parser(split.alt.as_bytes(), colors);
+                    }
+                    let alt_title = self.fullscreen_parser.callbacks_mut().window_title.take();
+
+                    let mut pending_replies = Vec::new();
+                    let mut next_sync = self.sync_output;
+                    if let Some(token) = &self.active_token
+                        && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
+                        && block.started
+                        && !block.ended
+                    {
+                        if let Some(title) = alt_title {
+                            block.window_title = Some(title);
+                        }
+                        if split.used_alt {
+                            block.used_alt_screen = true;
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&split.alt);
+                            }
+                        }
+                        if !split.main.is_empty() {
+                            let (replies, sync_out, has_visible) = {
+                                let mut parser = block.parser.lock_recover();
+                                let (replies, sync_out) = feed_parser_with_callbacks(
+                                    &mut parser,
+                                    split.main.as_bytes(),
+                                    colors,
+                                    next_sync,
+                                );
+                                let has_visible = has_visible_content(parser.screen());
+                                if let Some(title) = parser.callbacks_mut().window_title.take() {
+                                    block.window_title = Some(title);
+                                }
+                                (replies, sync_out, has_visible)
+                            };
+                            pending_replies = replies;
+                            next_sync = sync_out;
+                            block.has_visible_output = has_visible;
+                            block.screen_cache = None;
+                            block.metrics_dirty = true;
+                            block.line_cache.borrow_mut().clear();
+                            if split.main.len() >= OUTPUT_LIMIT {
+                                let start = split
+                                    .main
+                                    .ceil_char_boundary(split.main.len() - OUTPUT_LIMIT);
+                                block.output.clear();
+                                block.output.push_str(&split.main[start..]);
+                                block.truncated = true;
+                            } else {
+                                block.output.push_str(&split.main);
+                                if block.output.len() > OUTPUT_LIMIT * 2 {
+                                    let cut = block.output.len() - OUTPUT_LIMIT;
+                                    let safe = block.output.ceil_char_boundary(cut);
+                                    block.output.drain(..safe);
+                                    block.truncated = true;
+                                }
+                            }
+                            // Scans the new output with the end of what came before, so a title or a
+                            // mark split across two reads is still found.
+                            if block.agent.is_none()
+                                && !block.truncated
+                                && block.output.len() < 64 * 1024
+                            {
+                                let from = block.output.floor_char_boundary(
+                                    block
+                                        .output
+                                        .len()
+                                        .saturating_sub(split.main.len() + AGENT_LOOKBACK),
+                                );
+                                block.agent = detect_cli_agent_in_output(&block.output[from..]);
+                            }
+                        }
+                    }
+                    self.sync_output = next_sync;
+                    if !pending_replies.is_empty() {
+                        self.emit(Effect::Write(pending_replies));
+                    }
+                    self.apply_reports();
+                    self.apply_clipboard_writes();
+                }
+                BlockEvent::Start { token } => {
+                    self.alt_screen_filter.reset();
+                    self.reset_fullscreen_parser();
+                    if self.active_token.as_deref() == Some(token.as_str())
+                        && let Some(block) = self.blocks.iter_mut().find(|b| b.token == token)
+                    {
+                        block.started = true;
+                        block.at_ms = now_ms();
+                    }
+                }
+                BlockEvent::End {
+                    token,
+                    exit_code,
+                    cwd,
+                } => {
+                    if self.active_token.as_deref() == Some(token.as_str()) {
+                        force_notify = true;
+                        self.scan_links();
+                        let mut finished_command: Option<String> = None;
+                        let ended_ssh = self.ssh_session.take();
+                        self.ssh_peek_blocks = false;
+                        self.cancel_active_ssh_upload();
+                        if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
+                            block.ended = true;
+                            block.exit_code = Some(exit_code);
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&block.output);
+                            }
+                            block.completed_at_ms = now_ms();
+                            if let Some(ssh) = ended_ssh {
+                                const WINDOWS_CTRL_C_EXIT: i32 = -1073741510;
+                                let ctrl_c_exit = matches!(exit_code, 130 | WINDOWS_CTRL_C_EXIT);
+                                let sustained = ssh.used_alt_screen
+                                    || ssh.user_interacted
+                                    || ssh.started_at.elapsed() >= Duration::from_secs(3);
+                                let quick_failure = exit_code != 0 && !ctrl_c_exit && !sustained;
+                                if quick_failure {
+                                    let mut filter = AltScreenFilter::default();
+                                    let split = filter.push(&block.output);
+                                    let (screen, has_visible, start_row, content_rows) =
+                                        if !split.main.is_empty() {
+                                            build_finished_block_screen(
+                                                &split.main,
+                                                self.pty_rows,
+                                                self.pty_cols,
+                                            )
+                                        } else {
+                                            let parser = vt100::Parser::new(
+                                                nz(self.pty_rows.max(24)),
+                                                nz(self.pty_cols),
+                                                0,
+                                            );
+                                            (parser.screen().clone(), false, 0, 1)
+                                        };
+                                    block.output = split.main;
+                                    block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                                    block.metrics_dirty = false;
+                                    block.has_visible_output = has_visible;
+                                    block.start_row = start_row;
+                                    block.content_rows = content_rows;
+                                    block.wrapped_cols = self.pty_cols;
+                                } else {
+                                    block.output.clear();
+                                    block.has_visible_output = false;
+                                    block.ssh_ended_target = Some(ssh.target);
+                                    block.screen_cache = Some(Rc::new(RefCell::new(
+                                        vt100::Parser::new(nz(1), nz(1), 0).screen().clone(),
+                                    )));
+                                    block.metrics_dirty = false;
+                                }
+                            } else {
+                                compact_finished_block(block, self.pty_rows, self.pty_cols);
+                            }
+                            finished_command = Some(block.command.clone());
+                        }
+                        if !cwd.is_empty() {
+                            self.shell_cwd = Some(cwd.clone());
+                            self.cwd = readable_path(&cwd);
+                        }
+                        if let Some(last) = self.history.last_mut() {
+                            last.exit_code = Some(exit_code);
+                            if finished_command.is_none() {
+                                finished_command = Some(last.command.clone());
+                            }
+                            update_shared_history_exit_code(
+                                &self.storage,
+                                last.at,
+                                &last.command,
+                                exit_code,
+                            );
+                        }
+                        self.active_token = None;
+                        self.alt_screen_filter.reset();
+                        self.sync_output = false;
+                        self.leave_fullscreen();
+                        self.outcome = TerminalStatus::of_exit(exit_code);
+                        self.set_running(false, String::new());
+                        self.persist_terminal_state();
+                        if exit_code == 0
+                            && finished_command.as_deref().is_some_and(is_gh_pr_mutation)
+                        {
+                            self.emit(Effect::GhPrCommandFinished);
+                        }
+                    }
+                }
+            }
+        }
+        force_notify
+    }
+
+    /// Takes the status reports the running block's output carried, in either screen.
+    fn apply_reports(&mut self) {
+        let mut reports = std::mem::take(&mut self.fullscreen_parser.callbacks_mut().reports);
+        if let Some(parser) = self.active_block_parser() {
+            let mut parser = parser.lock_recover();
+            reports.append(&mut parser.callbacks_mut().reports);
+        }
+        for report in reports {
+            let was_open = self.reports.turn_open();
+            self.reports.apply(report);
+            match (was_open, self.reports.turn_open()) {
+                (false, true) => self.turn_since = Some(SystemTime::now()),
+                (true, false) => {
+                    // What the turn showed is told before its end.
+                    self.scan_links();
+                    if self.ssh_session.is_none()
+                        && let Some(since) = self.turn_since
+                    {
+                        self.emit(Effect::PullRequest(PullRequestSighting::TurnEnded {
+                            since,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+            // One at a time: a turn may start and end within one read.
+            self.publish_status();
+        }
+    }
+
+    /// Emits the Terminal's status when it changed. A program that reports is believed; an agent
+    /// CLI that reports nothing is not "working" just because it is open.
+    pub(in crate::terminal) fn publish_status(&mut self) {
+        let status = if !self.running {
+            self.outcome
+        } else if self.reports.heard() {
+            self.reports.status()
+        } else {
+            let agent = self.running_program().and_then(|program| program.agent);
+            let quiet_ssh = self.ssh_session.is_some();
+            // An editor, pager or multiplexer on a screen of its own is waiting for the user.
+            let full_screen = self.fullscreen_parser.screen().alternate_screen();
+            (self.show_running && agent.is_none() && !quiet_ssh && !full_screen)
+                .then_some(TerminalStatus::Working)
+        };
+        if status != self.status {
+            self.status = status;
+            self.emit(Effect::StatusChanged(status));
+        }
+    }
+
+    pub(in crate::terminal) fn set_running(&mut self, running: bool, command: String) {
+        self.running = running;
+        self.running_command = command;
+        if !running {
+            self.ssh_session = None;
+            self.ssh_peek_blocks = false;
+            self.cancel_active_ssh_upload();
+            self.show_running = false;
+            self.emit(Effect::CommandEnded);
+            self.emit(Effect::RunningChanged(None));
+            self.publish_status();
+            return;
+        }
+        self.reports = Reports::default();
+        self.command_since = SystemTime::now();
+        self.turn_since = None;
+        self.links_sighted.clear();
+        self.link_scan_rows = 0;
+        self.outcome = None;
+        self.publish_status();
+        let ssh_kind = classify_ssh_command(&self.running_command);
+        if let SshClassification::Interactive { target } = ssh_kind {
+            self.reset_fullscreen_parser();
+            self.ssh_session = Some(ActiveSshSession {
+                target,
+                title: None,
+                started_at: Instant::now(),
+                user_interacted: false,
+                used_alt_screen: false,
+            });
+            self.ssh_peek_blocks = false;
+        } else {
+            self.ssh_session = None;
+            self.ssh_peek_blocks = false;
+            self.cancel_active_ssh_upload();
+        }
+        // A command line that names the agent or SSH needs no look at its processes.
+        let probe = detect_cli_agent(Some(&self.running_command)).is_none()
+            && matches!(
+                classify_ssh_command(&self.running_command),
+                SshClassification::NotSsh
+            );
+        self.emit(Effect::CommandStarted { probe });
+    }
+
+    /// The command has run long enough for the sidebar row and the status to say so.
+    pub(in crate::terminal) fn show_running_command(&mut self) -> bool {
+        if !self.running {
+            return false;
+        }
+        self.show_running = true;
+        self.emit(Effect::RunningChanged(self.running_program()));
+        self.publish_status();
+        true
+    }
+}

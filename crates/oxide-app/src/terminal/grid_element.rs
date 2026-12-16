@@ -195,7 +195,7 @@ pub(crate) fn selection_autoscroll_speed_px_per_sec(
 #[derive(Clone)]
 pub enum TerminalScreenSource {
     Cached(Rc<RefCell<vt100::Screen>>),
-    Live(Arc<Mutex<vt100::Parser<super::session_view::TerminalQueryHandler>>>),
+    Live(Arc<Mutex<vt100::Parser<super::model::TerminalQueryHandler>>>),
 }
 
 impl TerminalScreenSource {
@@ -226,10 +226,8 @@ impl From<Rc<RefCell<vt100::Screen>>> for TerminalScreenSource {
     }
 }
 
-impl From<Arc<Mutex<vt100::Parser<super::session_view::TerminalQueryHandler>>>>
-    for TerminalScreenSource
-{
-    fn from(parser: Arc<Mutex<vt100::Parser<super::session_view::TerminalQueryHandler>>>) -> Self {
+impl From<Arc<Mutex<vt100::Parser<super::model::TerminalQueryHandler>>>> for TerminalScreenSource {
+    fn from(parser: Arc<Mutex<vt100::Parser<super::model::TerminalQueryHandler>>>) -> Self {
         Self::Live(parser)
     }
 }
