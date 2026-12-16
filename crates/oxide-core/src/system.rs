@@ -1,8 +1,13 @@
 //! The operating-system side of Core, injected by the App shell.
 
+use crate::{
+    Core, Error, LocalServers, LockExt as _, MemoryUsage, Result, diag, local_server_url,
+    local_servers, memory,
+};
 use oxide_platform::{ListeningPort, ProcessRow};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 /// What keeps the computer from sleeping while it lives.
 pub type SleepAssertion = Box<dyn std::any::Any + Send>;
@@ -50,4 +55,124 @@ impl System for NoSystem {}
 /// Returns a sorted, deduplicated list of installed system font family names.
 pub fn system_fonts() -> Vec<String> {
     oxide_platform::system::system_fonts()
+}
+
+impl Core {
+    /// Installs the operating-system side of Core: opening links and revealing folders.
+    pub fn set_system(&self, system: Arc<dyn System>) {
+        *self.system.lock_recover() = system;
+    }
+
+    pub(crate) fn system(&self) -> Arc<dyn System> {
+        Arc::clone(&self.system.lock_recover())
+    }
+
+    /// Whether this computer can be kept from sleeping.
+    pub fn can_prevent_idle_sleep(&self) -> bool {
+        self.system().can_prevent_idle_sleep()
+    }
+
+    /// Keeps the computer from sleeping on idle until what it returns is dropped.
+    pub fn prevent_idle_sleep(&self) -> io::Result<SleepAssertion> {
+        self.system().prevent_idle_sleep()
+    }
+
+    /// Shows an existing local path in the OS file manager.
+    pub fn reveal_local_path(&self, path: &Path) {
+        self.system().reveal_in_finder(dunce::simplified(path));
+    }
+
+    /// Opens an existing local file or folder with the OS default application.
+    pub fn open_local_path(&self, path: &Path) {
+        self.system().open_path(dunce::simplified(path));
+    }
+
+    /// The resident memory of Oxide and everything under it, split by running Terminal
+    /// (ADR-0034). Reads the process table (`ps` on macOS), so call it off the UI thread.
+    pub fn memory_usage(&self) -> Result<MemoryUsage> {
+        let shells = self.running_shells();
+        let table = self.process_table()?;
+        Ok(memory::attribute(&table, std::process::id(), &shells))
+    }
+
+    /// What the Footer shows, from one reading of the process table and of the listening ports
+    /// (ADR-0034): the memory, and the local servers unless the ports could not be read. Reads
+    /// `ps` and `lsof` on macOS, so call it off the UI thread.
+    pub fn footer_reading(&self) -> Result<(MemoryUsage, Option<LocalServers>)> {
+        let shells = self.running_shells();
+        let ports = self.system().listening_ports();
+        let table = self.process_table()?;
+        let own = std::process::id();
+        let memory = memory::attribute(&table, own, &shells);
+        let servers = match ports {
+            Ok(ports) => Some(local_servers::collect(&table, &ports, own, &shells)),
+            Err(error) => {
+                diag::best_effort::<(), _>("read the listening ports", Err(error));
+                None
+            }
+        };
+        Ok((memory, servers))
+    }
+
+    /// Every program running in a Terminal with the ports it listens on, and the listening programs
+    /// started outside Oxide (ADR-0034). Reads the process table and the listening ports (`ps` and
+    /// `lsof` on macOS), so call it off the UI thread.
+    pub fn local_servers(&self) -> Result<LocalServers> {
+        let shells = self.running_shells();
+        let ports = self
+            .system()
+            .listening_ports()
+            .map_err(|error| Error::Terminal(format!("cannot read the ports: {error}")))?;
+        let table = self.process_table()?;
+        Ok(local_servers::collect(
+            &table,
+            &ports,
+            std::process::id(),
+            &shells,
+        ))
+    }
+
+    /// Stops the program `pid` running in the Terminal `terminal_id` as Ctrl+C would (ADR-0034);
+    /// the Terminal's shell stays. The process table is read again here, and nothing is signalled
+    /// unless the pid belongs to that Terminal and is not its shell. Call it off the UI thread.
+    pub fn stop_program(&self, terminal_id: u32, pid: u32) -> Result<()> {
+        let shell = self
+            .running_shells()
+            .into_iter()
+            .find(|&(id, _)| id == terminal_id);
+        let Some((_, shell_pid)) = shell else {
+            return Err(Error::Terminal("the Terminal is not running".into()));
+        };
+        let table = self.process_table()?;
+        let Some(program) = local_servers::program_of(&table, pid, std::process::id(), shell_pid)
+        else {
+            return Err(Error::Terminal(
+                "the program no longer runs in this Terminal".into(),
+            ));
+        };
+        self.system()
+            .interrupt_program(program.pid, program.group, shell_pid)
+            .map_err(|error| Error::Terminal(format!("cannot stop the program: {error}")))
+    }
+
+    /// Opens a local server, `http://localhost:PORT`, in the system browser.
+    pub fn open_local_server(&self, port: u16) {
+        self.system().open_url(&local_server_url(port));
+    }
+
+    /// Each running Terminal as (Terminal id, shell pid).
+    fn running_shells(&self) -> Vec<(u32, u32)> {
+        self.terminals
+            .lock_recover()
+            .iter()
+            .filter(|(_, session)| !session.output_ended())
+            .map(|(&id, session)| (id, session.summary.pid))
+            .collect()
+    }
+
+    fn process_table(&self) -> Result<Vec<ProcessRow>> {
+        self.system()
+            .process_table()
+            .map_err(|error| Error::Terminal(format!("cannot read the processes: {error}")))
+    }
 }

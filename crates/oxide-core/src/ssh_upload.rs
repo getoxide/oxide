@@ -1,7 +1,7 @@
 //! Hardened SSH file upload over `ssh` stdin (ADR-0016).
 
 use crate::redact::redact_url_credentials;
-use crate::{Error, Result};
+use crate::{Core, Error, Result};
 use oxide_platform::command::{find_in, resolved_command};
 use oxide_platform::diag;
 use oxide_platform::process::hide_console;
@@ -940,4 +940,34 @@ pub fn tokenize_first_segment(command: &str) -> Vec<String> {
         tokens.push(current);
     }
     tokens
+}
+
+impl Core {
+    /// Replaces the SSH file transfer runner (used by tests to inject a deterministic runner).
+    pub fn set_ssh_transfer_runner(&self, runner: Arc<dyn SshTransferRunner>) {
+        *self.ssh_transfer_runner.lock_recover() = runner;
+    }
+
+    /// Replaces the directories `ssh` is looked up in for real SSH file uploads (default: the
+    /// process `PATH` plus platform fallback). Tests put a fake `ssh` alone on it without
+    /// mutating the process environment.
+    pub fn set_ssh_search_path(&self, dirs: Option<Vec<PathBuf>>) {
+        self.real_ssh_transfer_runner.set_search_path(dirs);
+    }
+
+    /// Streams local files over `ssh` stdin into a private per-user remote directory, enforcing
+    /// the configured `TerminalSettings::ssh_upload_max_mb` limit and cleaning up temp files.
+    pub fn upload_ssh_files(
+        &self,
+        ssh_command: &str,
+        items: &[SshUploadItem],
+        cancel: &SshUploadCancel,
+        mut on_progress: impl FnMut(SshUploadProgress),
+    ) -> Result<Vec<String>> {
+        let _cleanup = TempFileCleanupGuard(items);
+        let max_mb = self.terminal_settings()?.ssh_upload_max_mb;
+        let max_bytes = u64::from(max_mb) * 1024 * 1024;
+        let runner = Arc::clone(&self.ssh_transfer_runner.lock_recover());
+        runner.upload_files(ssh_command, items, max_bytes, cancel, &mut on_progress)
+    }
 }

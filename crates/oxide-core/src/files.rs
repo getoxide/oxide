@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Core, Error, LockExt as _, Result};
 use ignore::WalkBuilder;
 use serde::Serialize;
 use std::fs::File;
@@ -485,6 +485,297 @@ pub fn watch_folders(root: &Path, relative_dirs: &[String]) -> Option<FolderWatc
         _watcher: watcher,
         changes,
     })
+}
+
+/// Where a file selected in a Terminal's Files view should open in Code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalFileTarget {
+    /// Inside a registered Project (with its project-relative path).
+    Project { project_id: u32, path: String },
+    /// Outside every registered Project, rooted at the Terminal's folder.
+    Folder { root: String, path: String },
+}
+
+impl Core {
+    /// The children of one directory of the Project's folder (`""` is the
+    /// root), without `.git`; gitignored entries are listed.
+    pub fn list_dir(&self, project_id: u32, path: &str) -> Result<Vec<FileEntry>> {
+        list_dir(Path::new(&self.checkout_path(project_id)?), path)
+    }
+
+    /// The children of one directory of the Terminal's folder (`""` is the folder itself),
+    /// without `.git`; gitignored entries are listed. `path` is resolved inside the folder and
+    /// may not leave it.
+    pub fn list_terminal_dir(&self, terminal_id: u32, path: &str) -> Result<FolderListing> {
+        let folder = self.terminal(terminal_id)?.live_cwd();
+        let entries = list_dir(Path::new(&folder), path)?;
+        Ok(FolderListing { folder, entries })
+    }
+
+    /// Creates an empty file in the Terminal's folder. Writes outside a checkout: the folder is
+    /// wherever the user took the shell. `path` is resolved inside the folder and may not leave
+    /// it; `expected_folder` is the folder the caller showed, and a shell that has moved since
+    /// refuses the write instead of creating the file somewhere the user did not see.
+    pub fn create_terminal_file(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        create_file(Path::new(&folder), path)
+    }
+
+    /// Creates a directory inside the Terminal's folder, refusing paths that leave it or stale folders.
+    pub fn create_terminal_dir(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        create_dir(Path::new(&folder), path)
+    }
+
+    /// Renames an entry inside the Terminal's folder, refusing paths that leave it or stale folders.
+    pub fn rename_terminal_entry(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        rename_entry(Path::new(&folder), from, to)
+    }
+
+    /// Deletes a file or directory inside the Terminal's folder, refusing paths that leave it or stale folders.
+    pub fn delete_terminal_entry(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        delete_entry(Path::new(&folder), path)
+    }
+
+    /// Watches the Terminal's folder and the given folders inside it (`""` is the folder
+    /// itself), each without its subfolders, so the Files list can follow the disk. A shell that
+    /// has moved away from `expected_folder` refuses, like `create_terminal_file`.
+    pub fn watch_terminal_folders(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        Ok(watch_folders(Path::new(&folder), dirs))
+    }
+
+    /// Watches `dirs` inside Project `project_id` (`""` is the checkout root), each without its
+    /// subfolders, so open editor tabs can detect on-disk changes.
+    pub fn watch_project_folders(
+        &self,
+        project_id: u32,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        let root = self.checkout_path(project_id)?;
+        Ok(watch_folders(Path::new(&root), dirs))
+    }
+
+    /// Watches `dirs` inside an absolute folder `folder` (`""` is `folder` itself), each without
+    /// its subfolders, so open editor tabs outside any Project can detect on-disk changes.
+    pub fn watch_folder_paths(
+        &self,
+        folder: &str,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        let root = resolve_folder_root(folder)?;
+        Ok(watch_folders(&root, dirs))
+    }
+
+    /// Where a file of a Terminal's folder should open in Code: inside the innermost Project
+    /// holding it, or directly in the Terminal's folder when outside every Project.
+    /// `path` is resolved inside the folder and may not leave it.
+    pub fn terminal_file_target(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<TerminalFileTarget> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        let folder_path = Path::new(&folder);
+        let full = resolve(folder_path, path)?;
+        if let Some((project_id, rel)) = self.project_for_resolved_path(&full) {
+            return Ok(TerminalFileTarget::Project {
+                project_id,
+                path: rel,
+            });
+        }
+        let canonical_folder = folder_path
+            .canonicalize()
+            .unwrap_or_else(|_| folder_path.to_path_buf());
+        let rel = relative_forward_slash_path(&canonical_folder, &full)
+            .ok_or_else(|| Error::InvalidPath(path.to_string()))?;
+        Ok(TerminalFileTarget::Folder {
+            root: folder,
+            path: rel,
+        })
+    }
+
+    /// The Project holding a file of the Terminal's folder and the file's path inside that
+    /// Project's folder, for opening it in the Code workspace; `None` outside every Project.
+    /// `path` is resolved inside the folder and may not leave it.
+    pub fn terminal_file_in_project(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<Option<(u32, String)>> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        let full = resolve(Path::new(&folder), path)?;
+        Ok(self.project_for_resolved_path(&full))
+    }
+
+    /// Shows the Terminal's folder in the OS file manager. Opens something outside the app.
+    pub fn reveal_terminal_folder(&self, terminal_id: u32) -> Result<()> {
+        let folder = self.terminal(terminal_id)?.live_cwd();
+        self.system()
+            .reveal_in_finder(dunce::simplified(Path::new(&folder)));
+        Ok(())
+    }
+
+    /// Shows one entry of the Terminal's folder, selected, in the OS file manager. Opens something
+    /// outside the app. `path` is resolved inside the folder and may not leave it;
+    /// `expected_folder` is the folder the caller showed, like `create_terminal_file`.
+    pub fn reveal_terminal_entry(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        let full = resolve(Path::new(&folder), path)?;
+        // `resolve` canonicalizes; on Windows that is a `\\?\` path Explorer's `/select` ignores.
+        self.system().reveal_in_finder(dunce::simplified(&full));
+        Ok(())
+    }
+
+    /// The Terminal's folder, refusing one that is no longer `expected`.
+    fn terminal_folder(&self, terminal_id: u32, expected: &str) -> Result<String> {
+        let folder = self.terminal(terminal_id)?.live_cwd();
+        if folder == expected {
+            Ok(folder)
+        } else {
+            Err(Error::InvalidPath(expected.to_string()))
+        }
+    }
+
+    /// A file of the Project's folder, read and bounded by Core. Capped at 1 MiB.
+    pub fn read_file(&self, project_id: u32, path: &str) -> Result<FileContent> {
+        read_file(Path::new(&self.checkout_path(project_id)?), path)
+    }
+
+    /// A file inside an absolute folder (for Terminals outside any Project), capped at 1 MiB.
+    pub fn read_folder_file(&self, folder: &str, path: &str) -> Result<FileContent> {
+        let root = resolve_folder_root(folder)?;
+        read_file(&root, path)
+    }
+
+    /// A complete binary file of the Project's folder, capped at 16 MiB before allocation.
+    pub fn read_binary_file(&self, project_id: u32, path: &str) -> Result<BinaryFileRead> {
+        read_binary_file(Path::new(&self.checkout_path(project_id)?), path)
+    }
+
+    /// A complete binary file inside a Terminal folder, capped at 16 MiB before allocation.
+    pub fn read_folder_binary_file(&self, folder: &str, path: &str) -> Result<BinaryFileRead> {
+        let root = resolve_folder_root(folder)?;
+        read_binary_file(&root, path)
+    }
+
+    pub fn write_file(
+        &self,
+        project_id: u32,
+        path: &str,
+        expected: &str,
+        content: &str,
+    ) -> Result<()> {
+        let root = PathBuf::from(self.checkout_path(project_id)?);
+        self.git
+            .mutate(&root, || write_file(&root, path, expected, content))
+    }
+
+    /// Saves a file inside an absolute folder (for Terminals outside any Project).
+    pub fn write_folder_file(
+        &self,
+        folder: &str,
+        path: &str,
+        expected: &str,
+        content: &str,
+    ) -> Result<()> {
+        let root = resolve_folder_root(folder)?;
+        self.git
+            .mutate(&root, || write_file(&root, path, expected, content))
+    }
+
+    pub fn create_file(&self, project_id: u32, path: &str) -> Result<()> {
+        create_file(Path::new(&self.checkout_path(project_id)?), path)
+    }
+
+    pub fn find_files(&self, project_id: u32, query: &str) -> Result<Vec<String>> {
+        Ok(find_files(
+            Path::new(&self.checkout_path(project_id)?),
+            query,
+        ))
+    }
+
+    pub fn find_folder_files(&self, folder: &str, query: &str) -> Result<Vec<String>> {
+        let root = resolve_folder_root(folder)?;
+        Ok(find_files(&root, query))
+    }
+
+    pub fn list_project_files(&self, project_id: u32, limit: usize) -> Result<(Vec<String>, bool)> {
+        Ok(list_files_bounded(
+            Path::new(&self.checkout_path(project_id)?),
+            limit,
+        ))
+    }
+
+    pub fn list_folder_files(&self, folder: &str, limit: usize) -> Result<(Vec<String>, bool)> {
+        let root = resolve_folder_root(folder)?;
+        Ok(list_files_bounded(&root, limit))
+    }
+
+    pub fn set_editor_dirty(&self, id: String, dirty: bool) {
+        let mut editors = self.dirty_editors.lock_recover();
+        if dirty {
+            editors.insert(id);
+        } else {
+            editors.remove(&id);
+        }
+    }
+
+    pub fn dirty_editor_count(&self) -> u32 {
+        self.dirty_editors.lock_recover().len() as u32
+    }
+}
+
+pub(crate) fn relative_forward_slash_path(root: &Path, full: &Path) -> Option<String> {
+    let inside = full.strip_prefix(root).ok()?;
+    let parts: Vec<_> = inside
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
+}
+
+fn resolve_folder_root(folder: &str) -> Result<PathBuf> {
+    let path = Path::new(folder);
+    if folder.is_empty() || !path.is_absolute() || !path.is_dir() {
+        return Err(Error::InvalidPath(folder.to_string()));
+    }
+    Ok(path.to_path_buf())
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod image;
+mod operations;
 mod origin;
 mod reactions;
 mod timeline;
