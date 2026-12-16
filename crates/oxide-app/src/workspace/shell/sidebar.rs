@@ -37,8 +37,8 @@ use crate::terminal::sidebar_entries::{
 };
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::status_mark::{status_color, status_mark};
+use crate::terminal::tab::TerminalTab;
 use crate::theme::OxideTheme;
-use crate::workspace::model::TerminalTab;
 
 /// Drag payload of the divider between the sidebar's Terminals and Files views.
 #[derive(Clone)]

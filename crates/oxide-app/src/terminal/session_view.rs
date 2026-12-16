@@ -67,12 +67,17 @@ use super::grid_element::{
     terminal_cell_line_height, total_content_rows, urls_from_row,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
+use super::saved_session::{
+    SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
+    TerminalSessionBlock, restore_session_enabled,
+};
 use super::sidebar_entries::readable_path;
 use super::ssh::{
     SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_interactive_ssh_programs,
     sanitize_ssh_label, sanitize_ssh_title,
 };
 use super::status::{self, Report, Reports, TerminalStatus};
+use super::tab::RunningProgram;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
@@ -85,11 +90,6 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
-use crate::workspace::model::RunningProgram;
-use crate::workspace::session::{
-    SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
-    TerminalSessionBlock, restore_session_enabled,
-};
 
 /// Above this many branches the branch menu gets a filter field.
 const BRANCH_FILTER_FROM: usize = 8;
@@ -5801,7 +5801,7 @@ impl Render for TerminalSessionView {
                 col.child(
                     h_flex()
                         .flex_none()
-                        .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
+                        .min_h(px(crate::theme::BOTTOM_BAR_HEIGHT))
                         .px(px(20.))
                         .py(px(10.))
                         .gap(px(12.))
@@ -5870,7 +5870,7 @@ impl Render for TerminalSessionView {
                     v_flex()
                         .relative()
                         .w_full()
-                        .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
+                        .min_h(px(crate::theme::BOTTOM_BAR_HEIGHT))
                         .flex_none()
                         .pl(px(14.))
                         .pr(px(20.))
@@ -7636,7 +7636,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
         let storage = UiStorage::open(temp.path());
-        crate::workspace::session::set_restore_session(&storage, false);
+        crate::terminal::saved_session::set_restore_session(&storage, false);
         cx.update(|cx| {
             crate::init_app(&core, storage.clone(), cx);
         });
@@ -7666,7 +7666,7 @@ mod tests {
             },
         );
         // Re-toggling restore_session off must preserve command history.
-        crate::workspace::session::set_restore_session(&storage, false);
+        crate::terminal::saved_session::set_restore_session(&storage, false);
 
         // An already-open second tab sees shared history via the modal without polluting its own Up/Down history.
         tab1.update(window1, |v, cx| {

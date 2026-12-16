@@ -27,7 +27,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px,
 };
 
-use super::model::{PullRequestOpened, RightTool, TerminalTab, WorkspaceModel};
+use super::model::{PullRequestOpened, RightTool, WorkspaceModel};
 use super::panel_layout::{LayoutPriority, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
@@ -59,6 +59,7 @@ use crate::terminal::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarL
 use crate::terminal::sidebar_entries::{
     SidebarFocusItem, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
+use crate::terminal::tab::TerminalTab;
 use crate::theme::{OxidePalette, OxideTheme};
 use crate::updates::{self, UpdatesGlobal};
 use navigation::FocusLandmark;

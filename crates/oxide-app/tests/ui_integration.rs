@@ -31,10 +31,10 @@ use oxide_app_lib::shortcuts::{
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::terminal::session_view::PullRequestSighting;
 use oxide_app_lib::terminal::status::TerminalStatus;
+use oxide_app_lib::terminal::tab::RunningProgram;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 use oxide_app_lib::workspace::model::{
-    RightTool, RunningProgram, WorkspaceModel, auto_open_pull_requests_enabled,
-    set_auto_open_pull_requests,
+    RightTool, WorkspaceModel, auto_open_pull_requests_enabled, set_auto_open_pull_requests,
 };
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
@@ -19254,7 +19254,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            !oxide_app_lib::workspace::session::restore_session_enabled(&storage),
+            !oxide_app_lib::terminal::saved_session::restore_session_enabled(&storage),
             "Space must toggle restore-session switch off"
         );
     })
@@ -19264,7 +19264,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            oxide_app_lib::workspace::session::restore_session_enabled(&storage),
+            oxide_app_lib::terminal::saved_session::restore_session_enabled(&storage),
             "Enter must toggle restore-session switch back on"
         );
     })

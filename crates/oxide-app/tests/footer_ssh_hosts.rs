@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use oxide_app_lib::init_app;
 use oxide_app_lib::storage::UiStorage;
-use oxide_app_lib::workspace::model::TerminalTab;
+use oxide_app_lib::terminal::tab::TerminalTab;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_core::{Core, SshHost, SshHostDraft};

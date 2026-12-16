@@ -9,20 +9,20 @@ use gpui_kit::{App, AsyncWindowContext, Context, EventEmitter, PromptLevel, Task
 use oxide_core::{ProjectSummary, TerminalPlace};
 
 use super::session::{
-    PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, read_terminal_cwd,
-    write_session,
+    PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, write_session,
 };
 use super::split_layout::{CodeTarget, Half, ProjectLayout, ProjectLayouts};
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
-use crate::terminal::agent_icons::CliAgent;
+use crate::terminal::saved_session::read_terminal_cwd;
 use crate::terminal::session_view::PullRequestSighting;
 use crate::terminal::sidebar_entries::{
     SidebarTopKey, reorder_project_terminal, reorder_top_level_entry, sidebar_entries,
     sidebar_order,
 };
 use crate::terminal::status::TerminalStatus;
+use crate::terminal::tab::{RunningProgram, TerminalTab};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTool {
@@ -37,20 +37,6 @@ impl RightTool {
             Self::PullRequests => "Pull request",
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalTab {
-    pub id: u32,
-    pub shell_id: Option<u32>,
-    pub project_id: Option<u32>,
-    pub folder: Option<String>,
-    pub repository: Option<String>,
-    pub name: String,
-    pub custom_name: bool,
-    pub running: Option<RunningProgram>,
-    /// What the row's status mark says; an alert goes once the Terminal is seen (ADR-0029).
-    pub status: Option<TerminalStatus>,
 }
 
 /// Whether a new pull request opens in its Terminal's dock on its own; on until turned off.
@@ -97,18 +83,6 @@ struct LinkCheck {
 
 /// The most links waiting at once; older ones are dropped.
 const MAX_QUEUED_LINK_CHECKS: usize = 16;
-
-/// The command a Terminal runs, as its sidebar row shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunningProgram {
-    /// The command line as typed, an alias included.
-    pub command: String,
-    /// The agent CLI it is, from the command, its foreground process or what it printed so far.
-    /// Cosmetic: it only picks the row's icon and name (ADR-0028).
-    pub agent: Option<CliAgent>,
-    /// The name of the session the agent is in, from the window title it set.
-    pub session: Option<String>,
-}
 
 /// The storage name of the Files view's share of the sidebar.
 const FILES_PANEL: &str = "sidebar-files";

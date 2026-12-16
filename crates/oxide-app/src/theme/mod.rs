@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::{UiStorage, keys};
 
+/// Height of the Terminal's bottom prompt and status bar and of the other bottom bars that line
+/// up with it.
+pub const BOTTOM_BAR_HEIGHT: f32 = 41.0;
+
 pub const DEFAULT_UI_FONT: &str = "Inter";
 pub const DEFAULT_MONO_FONT: &str = "JetBrains Mono";
 pub const DEFAULT_TERMINAL_FONT_SIZE: u16 = 13;
