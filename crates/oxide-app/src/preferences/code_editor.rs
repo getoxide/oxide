@@ -1,8 +1,6 @@
-//! Persisted Code editor settings (`oxide:code-editor:v1` schema).
+//! The Code editor's options (`oxide:code-editor:v1` schema).
 
 use serde::{Deserialize, Serialize};
-
-use crate::storage::{UiStorage, keys};
 
 pub const TAB_SIZE_OPTIONS: &[u16] = &[2, 4, 8];
 pub const LINE_HEIGHT_OPTIONS: &[f32] = &[0.0, 1.2, 1.4, 1.5, 1.6, 1.8, 2.0];
@@ -103,19 +101,6 @@ impl CodeEditorSettings {
             self.line_height = 0.0;
         }
         self
-    }
-
-    pub fn load(storage: &UiStorage) -> Self {
-        storage
-            .read::<Self>(keys::CODE_EDITOR)
-            .map(Self::normalized)
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self, storage: &UiStorage) -> Self {
-        let next = self.clone().normalized();
-        storage.write(keys::CODE_EDITOR, &next);
-        next
     }
 }
 

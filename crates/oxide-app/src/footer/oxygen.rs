@@ -16,13 +16,12 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, ease_in_out, px,
 };
 use oxide_core::{SleepAssertion, diag};
-use serde::{Deserialize, Serialize};
 
 use super::panel;
 use crate::assets::LucideIcon;
 use crate::bridge::CoreGlobal;
+use crate::preferences::{self, OxygenMode};
 use crate::shared::step_list_index;
-use crate::storage::keys;
 use crate::terminal::status::TerminalStatus;
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
@@ -34,43 +33,21 @@ const MARK_LIT: &str = "status-icons/oxygen-lit.svg";
 /// How long the mark takes to light up.
 const LIGHT_UP: Duration = Duration::from_millis(500);
 
-/// When Oxygen keeps the computer awake.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum OxygenMode {
-    #[default]
-    Off,
-    Always,
-    WhileWorking,
+/// What `mode` does, as the popover says it.
+fn description(mode: OxygenMode) -> &'static str {
+    match mode {
+        OxygenMode::Off => "Your computer sleeps as usual.",
+        OxygenMode::Always => "It never sleeps on idle while Oxide is open.",
+        OxygenMode::WhileWorking => "It stays awake only while a Terminal is working.",
+    }
 }
 
-impl OxygenMode {
-    /// In the order the popover and the command palette list them.
-    pub(crate) const ALL: [Self; 3] = [Self::Off, Self::Always, Self::WhileWorking];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Always => "Always",
-            Self::WhileWorking => "While working",
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::Off => "Your computer sleeps as usual.",
-            Self::Always => "It never sleeps on idle while Oxide is open.",
-            Self::WhileWorking => "It stays awake only while a Terminal is working.",
-        }
-    }
-
-    /// The part of an element id that names the mode.
-    fn slug(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Always => "always",
-            Self::WhileWorking => "while-working",
-        }
+/// The part of an element id that names `mode`.
+fn slug(mode: OxygenMode) -> &'static str {
+    match mode {
+        OxygenMode::Off => "off",
+        OxygenMode::Always => "always",
+        OxygenMode::WhileWorking => "while-working",
     }
 }
 
@@ -132,10 +109,7 @@ impl Focusable for OxygenItem {
 impl OxygenItem {
     pub(super) fn new(model: Entity<WorkspaceModel>, cx: &mut Context<Self>) -> Self {
         let core = CoreGlobal::read(cx);
-        let mode = core
-            .storage
-            .read::<OxygenMode>(keys::OXYGEN)
-            .unwrap_or_default();
+        let mode = preferences::oxygen_mode(&core.storage);
         let unsupported = !core.core.can_prevent_idle_sleep();
         // The Terminal statuses live in the model, so nothing is polled.
         let _subscription = cx.observe(&model, |this, _, cx| this.sync(cx));
@@ -159,7 +133,7 @@ impl OxygenItem {
     }
 
     pub(super) fn set_mode(&mut self, mode: OxygenMode, cx: &mut Context<Self>) {
-        CoreGlobal::read(cx).storage.write(keys::OXYGEN, &mode);
+        preferences::set_oxygen_mode(&CoreGlobal::read(cx).storage, mode);
         self.mode = mode;
         self.refused = false;
         self.sync(cx);
@@ -326,7 +300,7 @@ impl OxygenItem {
                                 })
                                 .id(SharedString::from(format!(
                                     "footer-oxygen-mode-{}",
-                                    mode.slug()
+                                    slug(mode)
                                 )))
                                 .test_support()
                                 .role(Role::RadioButton)
@@ -367,7 +341,7 @@ impl OxygenItem {
                                             div()
                                                 .text_size(px(panel::DETAIL_TEXT))
                                                 .text_color(palette.text_muted)
-                                                .child(mode.description()),
+                                                .child(description(mode)),
                                         ),
                                 )
                                 .when(chosen, |card| {

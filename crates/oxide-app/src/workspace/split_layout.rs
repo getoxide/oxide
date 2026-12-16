@@ -1,10 +1,9 @@
 //! Split-centre (Terminal | Code) geometry and per-Project layout state (ADR-0020).
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 use super::panel_layout::PanelBounds;
+pub use crate::preferences::{Half, ProjectLayout, ProjectLayouts};
 
 pub const HALF_MIN: f32 = 360.0;
 pub const NARROW_CENTRE: f32 = 2.0 * HALF_MIN;
@@ -17,19 +16,6 @@ pub enum SplitMode {
     Code,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Half {
-    Terminal,
-    Code,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-pub struct ProjectLayout {
-    pub divider: Option<f32>,
-    pub maximized: Option<Half>,
-}
-
 /// Identifies which Code workspace a split layout or view belongs to: either a registered
 /// Project or a Terminal's folder outside every Project (e.g. `$HOME`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,8 +23,6 @@ pub enum CodeTarget {
     Project(u32),
     Folder(String),
 }
-
-pub type ProjectLayouts = BTreeMap<u32, ProjectLayout>;
 
 pub fn split_mode(terminals_open: bool, code_open: bool) -> SplitMode {
     if !code_open {

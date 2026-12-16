@@ -39,9 +39,9 @@ use super::logic::{
     mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_method_help,
     merge_method_label, restore_conflicts,
 };
-use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
+use crate::preferences;
 use crate::shared::avatar::render_avatar;
 use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
 use crate::shared::github_cache::GithubProjectCache;
@@ -1974,7 +1974,7 @@ impl PullRequestsSurface {
         self.track_conflicts(true, cx);
         self.recently_merged.retain(|m| m.pr.number != number);
 
-        let linger_duration = merged_pr_linger_duration(&CoreGlobal::read(cx).storage);
+        let linger_duration = preferences::merged_pr_linger_duration(&CoreGlobal::read(cx).storage);
         if let Some(pid) = self.project_id
             && let Some(cache) = GithubProjectCache::try_entity(cx)
         {
@@ -5550,7 +5550,7 @@ mod tests {
         // Advance past the default 5-second linger duration and verify the card disappears.
         cx.run_until_parked();
         cx.background_executor.advance_clock(
-            Duration::from_secs(super::super::DEFAULT_MERGED_PR_LINGER_SECS)
+            Duration::from_secs(preferences::DEFAULT_MERGED_PR_LINGER_SECS)
                 + Duration::from_millis(50),
         );
         cx.run_until_parked();
@@ -5585,7 +5585,7 @@ mod tests {
 
         cx.update_window(handle, |_, window, cx| {
             let storage = CoreGlobal::read(cx).storage.clone();
-            super::super::set_merged_pr_linger_secs(&storage, 10);
+            preferences::set_merged_pr_linger_secs(&storage, 10);
 
             GithubProjectCache::try_entity(cx)
                 .expect("cache global")
@@ -5635,7 +5635,7 @@ mod tests {
 
             // Immediate mode (0s) removes the merged PR right away.
             let storage = CoreGlobal::read(cx).storage.clone();
-            super::super::set_merged_pr_linger_secs(&storage, 0);
+            preferences::set_merged_pr_linger_secs(&storage, 0);
             surface.update(cx, |s, cx| {
                 s.open_detail(11, cx);
                 s.finish_pr_merge(11, cx);

@@ -18,11 +18,11 @@ use gpui_kit::{
 use oxide_core::{LocalProgram, LocalServers, local_server_url};
 
 use super::reading::MachineReading;
-use super::{FooterShown, SelectTerminal, footer_shown, panel};
+use super::{SelectTerminal, panel};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core_in};
+use crate::preferences::{self, FooterShown, footer_shown};
 use crate::shared::step_list_index;
-use crate::storage::keys;
 use crate::terminal::sidebar_entries::terminal_display_title;
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
@@ -172,10 +172,7 @@ impl LocalServersItem {
             column: 0,
             servers: machine.read(cx).servers.clone(),
             machine,
-            show_others: CoreGlobal::read(cx)
-                .storage
-                .read::<bool>(keys::LOCAL_SERVERS_OTHERS)
-                .unwrap_or(false),
+            show_others: preferences::servers_outside_oxide(&CoreGlobal::read(cx).storage),
             dialog: None,
             _subscriptions,
         }
@@ -297,9 +294,7 @@ impl LocalServersItem {
 
     fn set_show_others(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_others = show;
-        CoreGlobal::read(cx)
-            .storage
-            .write(keys::LOCAL_SERVERS_OTHERS, &show);
+        preferences::set_servers_outside_oxide(&CoreGlobal::read(cx).storage, show);
         cx.notify();
     }
 

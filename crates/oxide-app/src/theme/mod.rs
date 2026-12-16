@@ -4,7 +4,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Hsla, Rgba, WindowAppearance, px, rgb};
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{UiStorage, keys};
+use crate::preferences;
 
 /// Height of the Terminal's bottom prompt and status bar and of the other bottom bars that line
 /// up with it.
@@ -167,24 +167,6 @@ impl Appearance {
             FontRole::Terminal => self.typography.terminal,
             FontRole::Surfaces => self.typography.surfaces.unwrap_or(self.typography.ui),
         }
-    }
-
-    /// Loads persisted appearance from `storage`, falling back to [`Appearance::default`] on error.
-    pub fn load(storage: &UiStorage) -> Self {
-        let Some(stored) = storage.read::<Self>(keys::APPEARANCE) else {
-            return Self::default();
-        };
-        if stored.validate().is_ok() {
-            stored
-        } else {
-            Self::default()
-        }
-    }
-
-    pub fn save(&self, storage: &UiStorage) -> Result<(), &'static str> {
-        self.validate()?;
-        storage.write(keys::APPEARANCE, self);
-        Ok(())
     }
 }
 
@@ -607,7 +589,7 @@ pub fn zoom_terminal_font(delta: Option<i16>, cx: &mut App) {
     }
     next.typography.terminal.size = target;
     let storage = crate::bridge::CoreGlobal::read(cx).storage.clone();
-    if next.save(&storage).is_ok() {
+    if preferences::set_appearance(&storage, &next).is_ok() {
         apply_theme(next, cx);
     }
 }
@@ -679,20 +661,6 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_theme.validate().is_err());
-    }
-
-    #[test]
-    fn appearance_round_trips_through_storage() {
-        let storage = UiStorage::in_memory();
-        let mut custom = Appearance {
-            theme_name: THEME_OXIDE_LIGHT.to_string(),
-            ..Default::default()
-        };
-        custom.typography.terminal.size = 15;
-        custom.save(&storage).expect("save");
-
-        let loaded = Appearance::load(&storage);
-        assert_eq!(loaded, custom);
     }
 
     #[test]

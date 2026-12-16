@@ -1,5 +1,4 @@
-//! What a Terminal saves for session restore (`oxide:terminal-session:` schema), and the
-//! setting that turns session restore on and off.
+//! What a Terminal saves for session restore (`oxide:terminal-session:` schema).
 
 use serde::{Deserialize, Serialize};
 
@@ -25,19 +24,6 @@ pub struct TerminalSessionBlock {
 pub struct TerminalSession {
     pub cwd: Option<String>,
     pub blocks: Vec<TerminalSessionBlock>,
-}
-
-pub fn restore_session_enabled(storage: &UiStorage) -> bool {
-    storage.read::<bool>(keys::RESTORE_SESSION) != Some(false)
-}
-
-pub fn set_restore_session(storage: &UiStorage, enabled: bool) {
-    storage.write(keys::RESTORE_SESSION, &enabled);
-    if !enabled {
-        storage.remove(keys::SESSION);
-        storage.remove_with_prefix("oxide:terminal-session:");
-        storage.remove_with_prefix_except("oxide:terminal-history:", keys::TERMINAL_HISTORY);
-    }
 }
 
 /// The folder a restored Terminal was last in, so the sidebar can show it before its shell starts.

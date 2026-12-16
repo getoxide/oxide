@@ -96,13 +96,13 @@ use super::preview_state::{
     step_middle_scroll,
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
-use super::settings::{
-    AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
-    TAB_SIZE_OPTIONS, WordWrapOption,
-};
 use super::visuals::bracket_pair_colors;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
+use crate::preferences::{
+    self, AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
+    TAB_SIZE_OPTIONS, WordWrapOption,
+};
 use crate::shared::image_inspection::ImageInspectionState;
 use crate::shared::images::{
     DecodedRasterImage, decode_raster_image, is_github_image_url, open_local_image_lightbox,
@@ -1062,7 +1062,7 @@ impl CodeWorkbenchView {
                 .unwrap_or(ProjectTrustState::Undecided),
             None => ProjectTrustState::Restricted,
         };
-        let settings = CodeEditorSettings::load(&storage);
+        let settings = preferences::code_editor(&storage);
         let custom_server_languages = Self::load_custom_server_languages(cx);
         let weak = cx.entity().downgrade();
         let lsp = LspManager::new(
@@ -1410,7 +1410,7 @@ impl CodeWorkbenchView {
         self.settings.insert_spaces = insert_spaces;
         self.settings.tab_size = tab_size;
         let storage = CoreGlobal::read(cx).storage.clone();
-        self.settings = self.settings.save(&storage);
+        self.settings = preferences::set_code_editor(&storage, &self.settings);
         let tab = TabSize {
             tab_size: usize::from(self.settings.tab_size),
             hard_tabs: !self.settings.insert_spaces,
@@ -1453,7 +1453,7 @@ impl CodeWorkbenchView {
 
     pub fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let storage = CoreGlobal::read(cx).storage.clone();
-        self.settings = CodeEditorSettings::load(&storage);
+        self.settings = preferences::code_editor(&storage);
         self.custom_server_languages = Self::load_custom_server_languages(cx);
         let soft_wrap = self.settings.word_wrap != WordWrapOption::Off;
         let line_numbers = self.settings.line_numbers != LineNumbersOption::Off;

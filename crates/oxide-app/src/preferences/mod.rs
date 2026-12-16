@@ -1,0 +1,235 @@
+//! Every UI preference, read and written through typed functions over [`UiStorage`].
+//!
+//! This module owns what each value means when it is absent or invalid. The keys and the file
+//! are [`crate::storage`]'s. It knows no capability: Settings, the Footer, the Code workspace and
+//! the shell all meet here. Session state (open Terminals, window placement, command history) is
+//! not a preference and stays with its owner.
+
+use std::time::Duration;
+
+use gpui_kit::{App, Global};
+use serde::{Deserialize, Serialize};
+
+use crate::bridge::CoreGlobal;
+use crate::shortcuts::ShortcutOverrides;
+use crate::storage::{UiStorage, keys};
+use crate::theme::Appearance;
+
+mod code_editor;
+mod layout;
+#[cfg(test)]
+mod tests;
+
+pub use code_editor::{
+    AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
+    RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
+};
+pub use layout::{Half, ProjectLayout, ProjectLayouts};
+
+/// Default duration (in seconds) a newly merged PR remains visible in the list.
+pub const DEFAULT_MERGED_PR_LINGER_SECS: u64 = 5;
+
+/// Supported linger durations (in seconds) exposed in Settings -> GitHub.
+pub const MERGED_PR_LINGER_OPTIONS: &[u64] = &[0, 3, 5, 10, 15, 30];
+
+/// The smallest and largest share of the sidebar's height the Files view can take.
+pub const MIN_FILES_FRACTION: f32 = 0.15;
+pub const MAX_FILES_FRACTION: f32 = 0.85;
+
+const SIDEBAR_PANEL: &str = "sidebar";
+const TOOLS_PANEL: &str = "tools";
+const FILES_PANEL: &str = "sidebar-files";
+
+/// The stored appearance, or the default when there is none or it is invalid.
+pub fn appearance(storage: &UiStorage) -> Appearance {
+    storage
+        .read::<Appearance>(keys::APPEARANCE)
+        .filter(|stored| stored.validate().is_ok())
+        .unwrap_or_default()
+}
+
+/// Stores `appearance`, unless it is invalid.
+pub fn set_appearance(storage: &UiStorage, appearance: &Appearance) -> Result<(), &'static str> {
+    appearance.validate()?;
+    storage.write(keys::APPEARANCE, appearance);
+    Ok(())
+}
+
+pub fn code_editor(storage: &UiStorage) -> CodeEditorSettings {
+    storage
+        .read::<CodeEditorSettings>(keys::CODE_EDITOR)
+        .map(CodeEditorSettings::normalized)
+        .unwrap_or_default()
+}
+
+/// Stores `settings` normalized and returns what was stored.
+pub fn set_code_editor(storage: &UiStorage, settings: &CodeEditorSettings) -> CodeEditorSettings {
+    let next = settings.clone().normalized();
+    storage.write(keys::CODE_EDITOR, &next);
+    next
+}
+
+/// The shortcuts the user changed, as stored.
+pub fn shortcut_overrides(storage: &UiStorage) -> ShortcutOverrides {
+    storage.read(keys::SHORTCUTS).unwrap_or_default()
+}
+
+pub fn set_shortcut_overrides(storage: &UiStorage, overrides: &ShortcutOverrides) {
+    storage.write(keys::SHORTCUTS, overrides);
+}
+
+/// Whether a new pull request opens in its Terminal's dock on its own; on until turned off.
+pub fn auto_open_pull_requests(storage: &UiStorage) -> bool {
+    storage.read::<bool>(keys::AUTO_OPEN_PULL_REQUESTS) != Some(false)
+}
+
+pub fn set_auto_open_pull_requests(storage: &UiStorage, enabled: bool) {
+    storage.write(keys::AUTO_OPEN_PULL_REQUESTS, &enabled);
+}
+
+/// How many seconds a newly merged pull request stays in the list.
+pub fn merged_pr_linger_secs(storage: &UiStorage) -> u64 {
+    storage
+        .read::<u64>(keys::MERGED_PR_LINGER_SECS)
+        .filter(|secs| MERGED_PR_LINGER_OPTIONS.contains(secs))
+        .unwrap_or(DEFAULT_MERGED_PR_LINGER_SECS)
+}
+
+pub fn merged_pr_linger_duration(storage: &UiStorage) -> Duration {
+    Duration::from_secs(merged_pr_linger_secs(storage))
+}
+
+/// Stores `secs` if it is one of [`MERGED_PR_LINGER_OPTIONS`], otherwise the default.
+pub fn set_merged_pr_linger_secs(storage: &UiStorage, secs: u64) {
+    let valid = if MERGED_PR_LINGER_OPTIONS.contains(&secs) {
+        secs
+    } else {
+        DEFAULT_MERGED_PR_LINGER_SECS
+    };
+    storage.write(keys::MERGED_PR_LINGER_SECS, &valid);
+}
+
+/// Whether Terminals and files are restored at launch; on until turned off.
+pub fn restore_session(storage: &UiStorage) -> bool {
+    storage.read::<bool>(keys::RESTORE_SESSION) != Some(false)
+}
+
+/// Turning session restore off also forgets the saved session.
+pub fn set_restore_session(storage: &UiStorage, enabled: bool) {
+    storage.write(keys::RESTORE_SESSION, &enabled);
+    if !enabled {
+        storage.remove(keys::SESSION);
+        storage.remove_with_prefix("oxide:terminal-session:");
+        storage.remove_with_prefix_except("oxide:terminal-history:", keys::TERMINAL_HISTORY);
+    }
+}
+
+/// The *Show footer* setting, which every window and the Settings page follow.
+pub struct FooterShown(bool);
+
+impl Global for FooterShown {}
+
+/// Reads the stored setting at start-up; the Footer is shown unless it was turned off.
+pub(crate) fn init_footer_shown(storage: &UiStorage, cx: &mut App) {
+    let shown = storage.read::<bool>(keys::SHOW_FOOTER) != Some(false);
+    cx.set_global(FooterShown(shown));
+}
+
+pub fn footer_shown(cx: &App) -> bool {
+    cx.try_global::<FooterShown>().is_none_or(|footer| footer.0)
+}
+
+pub fn set_footer_shown(shown: bool, cx: &mut App) {
+    CoreGlobal::read(cx)
+        .storage
+        .write(keys::SHOW_FOOTER, &shown);
+    cx.set_global(FooterShown(shown));
+}
+
+/// When Oxygen keeps the computer awake.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OxygenMode {
+    #[default]
+    Off,
+    Always,
+    WhileWorking,
+}
+
+impl OxygenMode {
+    /// In the order the popover and the command palette list them.
+    pub const ALL: [Self; 3] = [Self::Off, Self::Always, Self::WhileWorking];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Always => "Always",
+            Self::WhileWorking => "While working",
+        }
+    }
+}
+
+pub fn oxygen_mode(storage: &UiStorage) -> OxygenMode {
+    storage.read(keys::OXYGEN).unwrap_or_default()
+}
+
+pub fn set_oxygen_mode(storage: &UiStorage, mode: OxygenMode) {
+    storage.write(keys::OXYGEN, &mode);
+}
+
+/// Whether Local servers lists those started outside Oxide; off until turned on.
+pub fn servers_outside_oxide(storage: &UiStorage) -> bool {
+    storage
+        .read::<bool>(keys::LOCAL_SERVERS_OTHERS)
+        .unwrap_or(false)
+}
+
+pub fn set_servers_outside_oxide(storage: &UiStorage, shown: bool) {
+    storage.write(keys::LOCAL_SERVERS_OTHERS, &shown);
+}
+
+/// The sidebar's width in pixels; `None` is the default width.
+pub fn sidebar_width(storage: &UiStorage) -> Option<f32> {
+    storage.read(&keys::panel_size(SIDEBAR_PANEL))
+}
+
+pub fn set_sidebar_width(storage: &UiStorage, width: Option<f32>) {
+    set_panel_size(storage, SIDEBAR_PANEL, width);
+}
+
+/// The right dock's width in pixels; `None` is the default width.
+pub fn tools_width(storage: &UiStorage) -> Option<f32> {
+    storage.read(&keys::panel_size(TOOLS_PANEL))
+}
+
+pub fn set_tools_width(storage: &UiStorage, width: Option<f32>) {
+    set_panel_size(storage, TOOLS_PANEL, width);
+}
+
+/// The Files view's share of the sidebar's height; `None` is the default share.
+pub fn files_fraction(storage: &UiStorage) -> Option<f32> {
+    storage
+        .read::<f32>(&keys::panel_size(FILES_PANEL))
+        .filter(|fraction| fraction.is_finite())
+        .map(|fraction| fraction.clamp(MIN_FILES_FRACTION, MAX_FILES_FRACTION))
+}
+
+pub fn set_files_fraction(storage: &UiStorage, fraction: Option<f32>) {
+    set_panel_size(storage, FILES_PANEL, fraction);
+}
+
+/// A default size is not stored.
+fn set_panel_size(storage: &UiStorage, panel: &str, size: Option<f32>) {
+    match size {
+        Some(size) => storage.write(&keys::panel_size(panel), &size),
+        None => storage.remove(&keys::panel_size(panel)),
+    }
+}
+
+pub fn split_layouts(storage: &UiStorage) -> ProjectLayouts {
+    storage.read(keys::SPLIT_LAYOUTS).unwrap_or_default()
+}
+
+pub fn set_split_layouts(storage: &UiStorage, layouts: &ProjectLayouts) {
+    storage.write(keys::SPLIT_LAYOUTS, layouts);
+}

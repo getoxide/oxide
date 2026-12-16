@@ -18,10 +18,11 @@ use gpui_kit::{
 };
 use oxide_core::SshHost;
 
+use super::panel;
 use super::ssh_host_form::{self, FormEvent};
-use super::{FooterShown, footer_shown, panel};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core_in};
+use crate::preferences::{FooterShown, footer_shown};
 use crate::shared::step_list_index;
 use crate::theme::OxideTheme;
 

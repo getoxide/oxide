@@ -8,7 +8,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, Context, ParentElement as _, Window, px};
 
 use super::{FocusCallback, WorkspaceShell};
-use crate::footer::OxygenMode;
+use crate::preferences::OxygenMode;
 use crate::settings::view::SettingsSectionId;
 use crate::shortcuts::{
     CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,

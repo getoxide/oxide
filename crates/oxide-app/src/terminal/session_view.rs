@@ -69,7 +69,7 @@ use super::grid_element::{
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::saved_session::{
     SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
-    TerminalSessionBlock, restore_session_enabled,
+    TerminalSessionBlock,
 };
 use super::ssh::{
     SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_interactive_ssh_programs,
@@ -79,6 +79,7 @@ use super::status::{self, Report, Reports, TerminalStatus};
 use super::tab::RunningProgram;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
+use crate::preferences;
 use crate::shared::file_path_drag::DraggedFilePath;
 use crate::shared::github_link_drag::DraggedGithubLink;
 use crate::shared::menu::context_menu_item;
@@ -1108,12 +1109,12 @@ impl TerminalSessionView {
     ) -> Self {
         let storage = CoreGlobal::read(cx).storage.clone();
         let tab_key = tab_id.to_string();
-        let restored = if restore_session_enabled(&storage) {
+        let restored = if preferences::restore_session(&storage) {
             storage.read::<PersistedTerminalSession>(&keys::terminal_session(&tab_key))
         } else {
             None
         };
-        let history = if restore_session_enabled(&storage) {
+        let history = if preferences::restore_session(&storage) {
             load_terminal_history(&storage, &tab_key, restored.as_ref())
         } else {
             load_shared_history(&storage)
@@ -3235,7 +3236,7 @@ impl TerminalSessionView {
     fn persist_terminal_state(&self, cx: &App) {
         let storage = &CoreGlobal::read(cx).storage;
         let key = self.tab_id.to_string();
-        if restore_session_enabled(storage) {
+        if preferences::restore_session(storage) {
             let blocks: Vec<TerminalSessionBlock> = self
                 .blocks
                 .iter()
@@ -7636,7 +7637,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
         let storage = UiStorage::open(temp.path());
-        crate::terminal::saved_session::set_restore_session(&storage, false);
+        preferences::set_restore_session(&storage, false);
         cx.update(|cx| {
             crate::init_app(&core, storage.clone(), cx);
         });
@@ -7666,7 +7667,7 @@ mod tests {
             },
         );
         // Re-toggling restore_session off must preserve command history.
-        crate::terminal::saved_session::set_restore_session(&storage, false);
+        preferences::set_restore_session(&storage, false);
 
         // An already-open second tab sees shared history via the modal without polluting its own Up/Down history.
         tab1.update(window1, |v, cx| {

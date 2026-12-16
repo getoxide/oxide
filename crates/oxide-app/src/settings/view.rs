@@ -33,13 +33,10 @@ use super::components::{
 };
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
-use crate::editor::settings::{
-    AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
-    RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
-};
-use crate::footer::{footer_shown, set_footer_shown};
-use crate::pull_requests::{
-    MERGED_PR_LINGER_OPTIONS, merged_pr_linger_secs, set_merged_pr_linger_secs,
+use crate::preferences::{
+    self, AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
+    MERGED_PR_LINGER_OPTIONS, RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
+    footer_shown, set_footer_shown,
 };
 use crate::shared::loading::MaterialSpinner;
 use crate::shortcuts::{
@@ -47,13 +44,11 @@ use crate::shortcuts::{
     SettingsTabPrev, ShortcutActionId, ShortcutCategory, ShortcutScope, ShortcutsGlobal,
     format_shortcut, format_shortcut_parts,
 };
-use crate::terminal::saved_session::{restore_session_enabled, set_restore_session};
 use crate::theme::{
     Appearance, FontRole, OxidePalette, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT,
     THEME_SYSTEM, apply_theme,
 };
 use crate::updates::{self, UpdatesGlobal};
-use crate::workspace::model::{auto_open_pull_requests_enabled, set_auto_open_pull_requests};
 
 pub type SettingsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -518,9 +513,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let storage = CoreGlobal::read(cx).storage.clone();
-        let restore_session = restore_session_enabled(&storage);
-        let auto_open_pull_requests = auto_open_pull_requests_enabled(&storage);
-        let code_settings = CodeEditorSettings::load(&storage);
+        let restore_session = preferences::restore_session(&storage);
+        let auto_open_pull_requests = preferences::auto_open_pull_requests(&storage);
+        let code_settings = preferences::code_editor(&storage);
         let appearance = OxideTheme::read(cx).appearance.clone();
         let update_model = UpdatesGlobal::read(cx).model.clone();
 
@@ -563,7 +558,7 @@ impl SettingsView {
         });
         let merged_pr_linger_select = new_select(
             merged_pr_linger_options(),
-            &merged_pr_linger_secs(&storage).to_string(),
+            &preferences::merged_pr_linger_secs(&storage).to_string(),
             false,
             window,
             cx,
@@ -708,7 +703,7 @@ impl SettingsView {
                     && let Ok(secs) = val.parse::<u64>()
                 {
                     let storage = CoreGlobal::read(cx).storage.clone();
-                    set_merged_pr_linger_secs(&storage, secs);
+                    preferences::set_merged_pr_linger_secs(&storage, secs);
                 }
             }),
         );
@@ -1236,7 +1231,7 @@ impl SettingsView {
         let storage = CoreGlobal::read(cx).storage.clone();
         let mut next = OxideTheme::read(cx).appearance.clone();
         mutate(&mut next);
-        match next.save(&storage) {
+        match preferences::set_appearance(&storage, &next) {
             Ok(()) => {
                 self.appearance_error = None;
                 apply_theme(next, cx);
@@ -1257,7 +1252,7 @@ impl SettingsView {
         let storage = CoreGlobal::read(cx).storage.clone();
         let mut next = self.code_settings.clone();
         mutate(&mut next);
-        self.code_settings = next.save(&storage);
+        self.code_settings = preferences::set_code_editor(&storage, &next);
         (self.on_code_settings_changed)(window, cx);
         cx.notify();
     }
@@ -2392,7 +2387,7 @@ impl SettingsView {
         ));
         let toggle = Self::toggle(cx, |this, value, _, cx| {
             let storage = CoreGlobal::read(cx).storage.clone();
-            set_restore_session(&storage, value);
+            preferences::set_restore_session(&storage, value);
             this.restore_session = value;
             cx.notify();
         });
@@ -2949,7 +2944,7 @@ impl SettingsView {
             .as_ref()
             .is_some_and(|t| t.iter().any(|tool| !tool.installed && !tool.can_install));
         let auto_open = Self::toggle(cx, |this, value, _, cx| {
-            set_auto_open_pull_requests(&CoreGlobal::read(cx).storage, value);
+            preferences::set_auto_open_pull_requests(&CoreGlobal::read(cx).storage, value);
             this.auto_open_pull_requests = value;
             cx.notify();
         });

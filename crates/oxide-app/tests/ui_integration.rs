@@ -33,9 +33,7 @@ use oxide_app_lib::terminal::session_view::PullRequestSighting;
 use oxide_app_lib::terminal::status::TerminalStatus;
 use oxide_app_lib::terminal::tab::RunningProgram;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
-use oxide_app_lib::workspace::model::{
-    RightTool, WorkspaceModel, auto_open_pull_requests_enabled, set_auto_open_pull_requests,
-};
+use oxide_app_lib::workspace::model::{RightTool, WorkspaceModel};
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_app_lib::{init_app, schedule_startup_check};
@@ -4665,7 +4663,6 @@ fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &mut TestAppContext) {
-    use oxide_app_lib::editor::settings::CodeEditorSettings;
     use oxide_code::indentation::LineEnding;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -4734,7 +4731,7 @@ fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &m
         assert!(!view.settings().insert_spaces);
         assert_eq!(view.settings().tab_size, 2);
     });
-    let persisted = CodeEditorSettings::load(&storage);
+    let persisted = oxide_app_lib::preferences::code_editor(&storage);
     assert!(!persisted.insert_spaces);
     assert_eq!(persisted.tab_size, 2);
 
@@ -6141,11 +6138,11 @@ fn code_workbench_format_on_paste_aligns_or_pastes_verbatim(cx: &mut TestAppCont
     });
 
     // Disable format_on_paste and reload settings -> pastes verbatim.
-    let updated = oxide_app_lib::editor::settings::CodeEditorSettings {
+    let updated = oxide_app_lib::preferences::CodeEditorSettings {
         format_on_paste: false,
-        ..oxide_app_lib::editor::settings::CodeEditorSettings::load(&storage)
+        ..oxide_app_lib::preferences::code_editor(&storage)
     };
-    updated.save(&storage);
+    oxide_app_lib::preferences::set_code_editor(&storage, &updated);
     window.update(|win, cx| {
         wb.update(cx, |view, cx| {
             view.reload_settings(win, cx);
@@ -6200,13 +6197,15 @@ fn code_workbench_auto_closing_and_indent_settings_live_update_in_restricted_mod
     });
 
     // Disable auto_closing_brackets while keeping auto_closing_quotes enabled.
-    oxide_app_lib::editor::settings::CodeEditorSettings {
-        auto_closing_brackets: false,
-        auto_closing_quotes: true,
-        auto_indent: oxide_app_lib::editor::settings::AutoIndentOption::None,
-        ..Default::default()
-    }
-    .save(&storage);
+    oxide_app_lib::preferences::set_code_editor(
+        &storage,
+        &oxide_app_lib::preferences::CodeEditorSettings {
+            auto_closing_brackets: false,
+            auto_closing_quotes: true,
+            auto_indent: oxide_app_lib::preferences::AutoIndentOption::None,
+            ..Default::default()
+        },
+    );
 
     window.update(|win, cx| {
         wb.update(cx, |view, cx| {
@@ -7204,11 +7203,13 @@ fn code_workbench_bracket_matching_jump_rainbow_colorization_and_word_occurrence
     assert!(cleared_words.is_empty());
 
     // 6. Toggling bracket_pair_colorization clears and restores bracket colors, and theme switching works.
-    oxide_app_lib::editor::settings::CodeEditorSettings {
-        bracket_pair_colorization: false,
-        ..Default::default()
-    }
-    .save(&storage);
+    oxide_app_lib::preferences::set_code_editor(
+        &storage,
+        &oxide_app_lib::preferences::CodeEditorSettings {
+            bracket_pair_colorization: false,
+            ..Default::default()
+        },
+    );
     window.update(|win, cx| {
         wb.update(cx, |view, cx| view.reload_settings(win, cx));
         win.render_frame(cx);
@@ -7220,11 +7221,13 @@ fn code_workbench_bracket_matching_jump_rainbow_colorization_and_word_occurrence
             .is_empty()
     );
 
-    oxide_app_lib::editor::settings::CodeEditorSettings {
-        bracket_pair_colorization: true,
-        ..Default::default()
-    }
-    .save(&storage);
+    oxide_app_lib::preferences::set_code_editor(
+        &storage,
+        &oxide_app_lib::preferences::CodeEditorSettings {
+            bracket_pair_colorization: true,
+            ..Default::default()
+        },
+    );
     window.update(|win, cx| {
         wb.update(cx, |view, cx| view.reload_settings(win, cx));
         let light = oxide_app_lib::theme::Appearance {
@@ -7277,12 +7280,12 @@ fn code_workbench_live_settings_reconciliation_and_backward_compat(cx: &mut Test
         "cursorBlinking": "solid",
         "lineHeight": 0.0
     }"#;
-    let parsed: oxide_app_lib::editor::settings::CodeEditorSettings =
+    let parsed: oxide_app_lib::preferences::CodeEditorSettings =
         serde_json::from_str(legacy_json).expect("legacy settings JSON must deserialize");
     assert!(parsed.indent_guides);
 
     let storage = UiStorage::in_memory();
-    parsed.save(&storage);
+    oxide_app_lib::preferences::set_code_editor(&storage, &parsed);
     cx.update(|cx| init_app(&core, storage.clone(), cx));
 
     let (wb, window) = cx.add_window_view(|_, cx| {
@@ -7301,14 +7304,16 @@ fn code_workbench_live_settings_reconciliation_and_backward_compat(cx: &mut Test
     window.run_until_parked();
 
     // Update render_whitespace, indent_guides, scroll_beyond_last_line, line_height and reload live.
-    oxide_app_lib::editor::settings::CodeEditorSettings {
-        render_whitespace: oxide_app_lib::editor::settings::RenderWhitespaceOption::All,
-        indent_guides: false,
-        scroll_beyond_last_line: true,
-        line_height: 1.6,
-        ..Default::default()
-    }
-    .save(&storage);
+    oxide_app_lib::preferences::set_code_editor(
+        &storage,
+        &oxide_app_lib::preferences::CodeEditorSettings {
+            render_whitespace: oxide_app_lib::preferences::RenderWhitespaceOption::All,
+            indent_guides: false,
+            scroll_beyond_last_line: true,
+            line_height: 1.6,
+            ..Default::default()
+        },
+    );
 
     window.update(|win, cx| {
         wb.update(cx, |view, cx| view.reload_settings(win, cx));
@@ -7320,7 +7325,7 @@ fn code_workbench_live_settings_reconciliation_and_backward_compat(cx: &mut Test
         let s = view.settings();
         assert_eq!(
             s.render_whitespace,
-            oxide_app_lib::editor::settings::RenderWhitespaceOption::All
+            oxide_app_lib::preferences::RenderWhitespaceOption::All
         );
         assert!(!s.indent_guides);
         assert!(s.scroll_beyond_last_line);
@@ -9285,7 +9290,7 @@ fn code_workbench_rename_rejects_outside_project_root(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
     use oxide_app_lib::editor::lsp::LanguageServerStatus;
-    use oxide_app_lib::editor::settings::CodeEditorSettings;
+    use oxide_app_lib::preferences::CodeEditorSettings;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home");
@@ -9416,7 +9421,7 @@ fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
         format_on_save: true,
         ..Default::default()
     };
-    updated_settings.save(&storage);
+    oxide_app_lib::preferences::set_code_editor(&storage, &updated_settings);
     cx.update_window(handle, |_, win, cx| {
         wb.update(cx, |view, cx| {
             view.reload_settings(win, cx);
@@ -9444,7 +9449,7 @@ fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn code_workbench_format_on_save_unsupported_server_falls_back_cleanly(cx: &mut TestAppContext) {
     use oxide_app_lib::editor::lsp::LanguageServerStatus;
-    use oxide_app_lib::editor::settings::CodeEditorSettings;
+    use oxide_app_lib::preferences::CodeEditorSettings;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home");
@@ -9470,7 +9475,7 @@ fn code_workbench_format_on_save_unsupported_server_falls_back_cleanly(cx: &mut 
         format_on_save: true,
         ..Default::default()
     };
-    settings.save(&storage);
+    oxide_app_lib::preferences::set_code_editor(&storage, &settings);
 
     cx.update(|cx| init_app(&core, storage, cx));
     let (wb_pid, wb_path) = (project.id, project.path);
@@ -12661,8 +12666,11 @@ fn with_the_setting_off_no_dock_opens(cx: &mut TestAppContext) {
     gh.set_pull_requests(&[(12, "me", NEW, "main")]);
     cx.update(|cx| {
         let storage = &oxide_app_lib::bridge::CoreGlobal::read(cx).storage;
-        assert!(auto_open_pull_requests_enabled(storage), "on by default");
-        set_auto_open_pull_requests(storage, false);
+        assert!(
+            oxide_app_lib::preferences::auto_open_pull_requests(storage),
+            "on by default"
+        );
+        oxide_app_lib::preferences::set_auto_open_pull_requests(storage, false);
     });
     ui.run_agent(&gh, tab, cx);
 
@@ -12688,7 +12696,9 @@ fn settings_has_a_switch_for_opening_new_pull_requests(cx: &mut TestAppContext) 
     };
     let enabled = |cx: &mut TestAppContext| {
         cx.update(|cx| {
-            auto_open_pull_requests_enabled(&oxide_app_lib::bridge::CoreGlobal::read(cx).storage)
+            oxide_app_lib::preferences::auto_open_pull_requests(
+                &oxide_app_lib::bridge::CoreGlobal::read(cx).storage,
+            )
         })
     };
 
@@ -19254,7 +19264,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            !oxide_app_lib::terminal::saved_session::restore_session_enabled(&storage),
+            !oxide_app_lib::preferences::restore_session(&storage),
             "Space must toggle restore-session switch off"
         );
     })
@@ -19264,7 +19274,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            oxide_app_lib::terminal::saved_session::restore_session_enabled(&storage),
+            oxide_app_lib::preferences::restore_session(&storage),
             "Enter must toggle restore-session switch back on"
         );
     })

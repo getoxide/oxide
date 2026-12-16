@@ -13,7 +13,8 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{UiStorage, keys};
+use crate::preferences;
+use crate::storage::UiStorage;
 
 actions!(
     oxide,
@@ -1146,9 +1147,7 @@ impl Global for ShortcutsGlobal {}
 
 impl ShortcutsGlobal {
     pub fn load(storage: &UiStorage) -> Self {
-        let overrides = storage
-            .read::<ShortcutOverrides>(keys::SHORTCUTS)
-            .unwrap_or_default()
+        let overrides = preferences::shortcut_overrides(storage)
             .into_iter()
             .filter(|(_, binding)| binding.is_empty() || ParsedShortcut::parse(binding).is_some())
             .collect();
@@ -1208,7 +1207,7 @@ impl ShortcutsGlobal {
                 !is_default && (binding.is_empty() || ParsedShortcut::parse(binding).is_some())
             })
             .collect();
-        storage.write(keys::SHORTCUTS, &clean);
+        preferences::set_shortcut_overrides(storage, &clean);
         let next = Self::from_overrides(clean);
         cx.set_global(next);
         apply_keybindings_and_menus(cx);

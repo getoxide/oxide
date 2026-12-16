@@ -13,8 +13,9 @@ use gpui_kit::{
 use oxide_core::MemoryUsage;
 
 use super::reading::MachineReading;
-use super::{FooterShown, SelectTerminal, footer_shown, panel};
+use super::{SelectTerminal, panel};
 use crate::assets::LucideIcon;
+use crate::preferences::{FooterShown, footer_shown};
 use crate::shared::step_list_index;
 use crate::terminal::sidebar_entries::terminal_display_title;
 use crate::theme::OxideTheme;

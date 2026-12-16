@@ -14,19 +14,17 @@ use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global,
+    AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
     TestSupportExt as _, Window, div, px,
 };
 
-use crate::bridge::CoreGlobal;
-use crate::storage::{UiStorage, keys};
+use crate::preferences::{OxygenMode, footer_shown};
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 use local_servers::LocalServersItem;
 use memory::MemoryItem;
 use oxygen::OxygenItem;
-pub(crate) use oxygen::OxygenMode;
 use reading::MachineReading;
 pub(crate) use ssh_hosts::SshHostRef;
 use ssh_hosts::{ConnectHost, SshHostsItem};
@@ -36,28 +34,6 @@ const HEIGHT: f32 = 24.0;
 
 /// What an item calls to show a Terminal.
 type SelectTerminal = Rc<dyn Fn(u32, &mut Window, &mut App)>;
-
-/// The *Show footer* setting, which every window and the Settings page follow.
-pub(crate) struct FooterShown(bool);
-
-impl Global for FooterShown {}
-
-/// Reads the stored setting; the Footer is shown unless it was turned off.
-pub(crate) fn init(storage: &UiStorage, cx: &mut App) {
-    let shown = storage.read::<bool>(keys::SHOW_FOOTER) != Some(false);
-    cx.set_global(FooterShown(shown));
-}
-
-pub(crate) fn footer_shown(cx: &App) -> bool {
-    cx.try_global::<FooterShown>().is_none_or(|footer| footer.0)
-}
-
-pub(crate) fn set_footer_shown(shown: bool, cx: &mut App) {
-    CoreGlobal::read(cx)
-        .storage
-        .write(keys::SHOW_FOOTER, &shown);
-    cx.set_global(FooterShown(shown));
-}
 
 struct FooterItem {
     view: AnyView,

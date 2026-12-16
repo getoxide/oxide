@@ -35,9 +35,10 @@ use super::split_layout::{
 use crate::assets::LucideIcon;
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
-use crate::footer::{FooterShown, FooterView, footer_shown};
+use crate::footer::FooterView;
 use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
+use crate::preferences::{FooterShown, footer_shown};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::projects::picker_search::empty_state_projects;
 use crate::pull_requests::surface::PullRequestsSurface;

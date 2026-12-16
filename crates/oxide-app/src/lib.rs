@@ -6,6 +6,7 @@ pub mod editor;
 pub(crate) mod footer;
 pub mod issues;
 pub mod platform_ui;
+pub mod preferences;
 pub mod projects;
 pub mod pull_requests;
 pub mod settings;
@@ -35,7 +36,7 @@ use crate::shared::images::GithubImageCache;
 use crate::shortcuts::{ShortcutsGlobal, apply_keybindings_and_menus, install_menu_flash_observer};
 use crate::storage::UiStorage;
 use crate::system::HostSystem;
-use crate::theme::{Appearance, apply_theme};
+use crate::theme::apply_theme;
 use crate::workspace::shell::WorkspaceShell;
 use crate::workspace::window_state::{self, SavedWindow};
 
@@ -150,9 +151,9 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     editor::language_rules::register_language_rules(cx);
     register_bundled_fonts(cx);
 
-    let appearance = Appearance::load(&storage);
+    let appearance = preferences::appearance(&storage);
     let shortcuts = ShortcutsGlobal::load(&storage);
-    footer::init(&storage, cx);
+    preferences::init_footer_shown(&storage, cx);
 
     cx.set_global(CoreGlobal {
         core: Arc::clone(core),
