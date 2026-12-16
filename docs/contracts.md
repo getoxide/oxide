@@ -4,7 +4,7 @@ What Oxide reads from systems it does not own, and what it does when that input 
 
 ## The `gh` CLI
 
-Core runs `gh` as a child process in a Project's folder through one hardened builder (`Gh::command` in `crates/oxide-core/src/github.rs`, ADR-0016). `gh` resolves the repository from the checkout and keeps the token; Oxide never sees it. Nothing runs until the user asks: there is no polling of GitHub in the background.
+Core runs `gh` as a child process in a Project's folder through one hardened builder (`Gh::command` in `crates/oxide-core/src/github.rs`, ADR-0016). `gh` resolves the repository from the checkout and keeps the token; Oxide never sees it. There is no polling of GitHub in the background: apart from what the user asks, `gh` runs only to check a pull request link a Project's Terminal showed, and to look for the branch's pull request when an agent's turn ends (ADR-0035).
 
 - **Finding `gh`:** the search path is `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin` (a GUI app inherits a minimal `PATH`), then the folders of `git` and `gh` that `desktop_tools::resolve` finds. No minimum `gh` version is checked.
 - **Environment:** `GH_PROMPT_DISABLED=1`, `NO_COLOR=1`, the Git hardening variables, no standard input. Windows only: a multi-line `--body` is sent as `--body-file -` on stdin.
@@ -27,6 +27,7 @@ Each row lists every field name Oxide asks for. A test (`every_json_field_asked_
 | Command | Fields requested | Used for |
 | --- | --- | --- |
 | `gh pr list --state open --limit 100 --json …` (`--author @me`; `--search` as below) | `PR_FIELDS`: `number`, `title`, `url`, `state`, `isDraft`, `baseRefName`, `headRefName`, `isCrossRepository`, `author`, `createdAt`, `mergedAt`, plus `PR_LIST_EXTRA_FIELDS`: `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request list |
+| `gh pr view <number> --json …`, `gh pr list --head <branch> --author @me --state open --json …` | `ORIGIN_FIELDS`: `number`, `url`, `state`, `author`, `createdAt` | Opening a new pull request a Terminal showed |
 | `gh pr view <n> --json …` | `PR_FIELDS`, plus `PR_DETAIL_EXTRA_FIELDS`: `body`, `headRefOid`, `comments`, `reviews`, `latestReviews`, `reviewRequests`, `assignees`, `labels`, `additions`, `deletions`, `changedFiles`, `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request detail; `PR_FIELDS` alone for one summary |
 | `gh issue list --limit 100 --state open\|closed --json …` (`--author @me`; `--search` as below) | `ISSUE_FIELDS`: `number`, `title`, `state`, `stateReason`, `author`, `url`, `createdAt`, `comments`, `labels`, `assignees` | Issue list |
 | `gh issue view <n> --json …` | `ISSUE_DETAIL_FIELDS`: `ISSUE_FIELDS` with `body` | Issue detail |

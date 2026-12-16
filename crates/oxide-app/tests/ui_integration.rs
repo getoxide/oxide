@@ -2,7 +2,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    reason = "integration tests: a failed unwrap or panic is a test failure"
+    clippy::disallowed_methods,
+    reason = "integration tests: a failed unwrap or panic is a test failure; fixtures start their own repositories"
 )]
 
 use std::cell::RefCell;
@@ -28,9 +29,13 @@ use oxide_app_lib::shortcuts::{
     SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutsGlobal,
 };
 use oxide_app_lib::storage::UiStorage;
+use oxide_app_lib::terminal::session_view::PullRequestSighting;
 use oxide_app_lib::terminal::status::TerminalStatus;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
-use oxide_app_lib::workspace::model::{RightTool, RunningProgram, WorkspaceModel};
+use oxide_app_lib::workspace::model::{
+    RightTool, RunningProgram, WorkspaceModel, auto_open_pull_requests_enabled,
+    set_auto_open_pull_requests,
+};
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_app_lib::{init_app, schedule_startup_check};
@@ -187,7 +192,7 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         window.click("dock-tab-prs", cx);
         assert!(window.try_find("prs-surface").is_some());
         assert_eq!(
-            shell.read(cx).model().read(cx).active_tool,
+            shell.read(cx).model().read(cx).active_tool(),
             RightTool::PullRequests
         );
 
@@ -12123,150 +12128,577 @@ fn terminal_rename_starts_from_the_title_the_row_shows(cx: &mut TestAppContext) 
     assert!(tab(cx).custom_name);
 }
 
-#[gpui_kit::test]
-fn right_dock_visibility_is_scoped_per_project(cx: &mut TestAppContext) {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let core = Arc::new(Core::open(temp.path()).expect("open core"));
-    let p1_dir = temp.path().join("project1");
-    let p2_dir = temp.path().join("project2");
-    let p3_dir = temp.path().join("project3");
-    for dir in [&p1_dir, &p2_dir, &p3_dir] {
-        std::fs::create_dir_all(dir).expect("create project dir");
-    }
-    let project1 = core
-        .add_project(p1_dir.to_str().expect("utf8 path"))
-        .expect("add project1");
-    let project2 = core
-        .add_project(p2_dir.to_str().expect("utf8 path"))
-        .expect("add project2");
-    let project3 = core
-        .add_project(p3_dir.to_str().expect("utf8 path"))
-        .expect("add project3");
+/// A Project with a fake `gh` that answers from `prs.json` beside it, so a test can add pull
+/// requests while the app runs. `calls.log` records every command.
+struct GhProject {
+    _temp: tempfile::TempDir,
+    core: Arc<Core>,
+    project: oxide_core::ProjectSummary,
+    repo_dir: std::path::PathBuf,
+    bin_dir: std::path::PathBuf,
+}
 
-    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+impl GhProject {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = temp.path().join("repo");
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/fake/repo.git",
+            ],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "init",
+                "--allow-empty",
+            ],
+        ] {
+            run_git(&repo_dir, args);
+        }
+        let gh_fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+        for launcher in ["gh", "gh.cmd"] {
+            std::fs::copy(gh_fixtures.join(launcher), bin_dir.join(launcher))
+                .expect("copy fake gh launcher");
+        }
+        std::fs::write(bin_dir.join("gh.py"), PER_TERMINAL_GH).expect("write fake gh.py");
+
+        let core = Arc::new(Core::open(temp.path().join("home")).expect("open core"));
+        core.set_gh_search_path(Some(vec![bin_dir.clone()]));
+        let project = core
+            .add_project(repo_dir.to_str().expect("utf8 path"))
+            .expect("add project");
+        let gh = Self {
+            _temp: temp,
+            core,
+            project,
+            repo_dir,
+            bin_dir,
+        };
+        gh.set_pull_requests(&[
+            (10, "me", "2026-01-01T00:00:00Z", "feat/first"),
+            (11, "bob", "2026-01-02T00:00:00Z", "feat/second"),
+        ]);
+        gh
+    }
+
+    /// `(number, author, created_at, head)` for each open pull request of `fake/repo`.
+    fn set_pull_requests(&self, prs: &[(u32, &str, &str, &str)]) {
+        let rows: Vec<String> = prs
+            .iter()
+            .map(|(number, author, created_at, head)| {
+                format!(
+                    r#"{{"number":{number},"title":"PR {number}","url":"https://github.com/fake/repo/pull/{number}","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"{head}","headRefOid":"1","author":{{"login":"{author}"}},"createdAt":"{created_at}","body":"","comments":[],"reviews":[],"reviewRequests":[],"assignees":[],"labels":[],"statusCheckRollup":[],"mergeStateStatus":"CLEAN"}}"#
+                )
+            })
+            .collect();
+        std::fs::write(
+            self.bin_dir.join("prs.json"),
+            format!("[{}]", rows.join(",")),
+        )
+        .expect("write prs.json");
+    }
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?}");
+}
+
+const PER_TERMINAL_GH: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+with open(os.path.join(here, "calls.log"), "a") as log:
+    log.write(" ".join(args) + "\n")
+with open(os.path.join(here, "prs.json")) as f:
+    prs = json.load(f)
+
+if args[:2] == ["auth", "status"]:
+    print("Logged in to github.com account me (keyring)")
+elif args[:2] == ["repo", "view"]:
+    print(json.dumps({"mergeCommitAllowed": True, "defaultBranchRef": {"name": "main"}}))
+elif args[:2] == ["api", "user"]:
+    print("me")
+elif args[:2] == ["api", "graphql"]:
+    print(json.dumps({"data": {"repository": None}}))
+elif args[:2] == ["issue", "list"]:
+    print("[]")
+elif args[:2] == ["pr", "list"]:
+    if "--head" in args:
+        prs = [p for p in prs if p["headRefName"] == args[args.index("--head") + 1]]
+    if "--author" in args:
+        prs = [p for p in prs if p["author"]["login"] == "me"]
+    print(json.dumps(prs))
+elif args[:2] == ["pr", "view"]:
+    for item in prs:
+        if str(item["number"]) == args[2]:
+            print(json.dumps(item))
+            sys.exit(0)
+    sys.exit(1)
+"#;
+
+fn has_dock(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> bool {
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find("workspace-tools-dock").is_some()
+    })
+    .expect("update window")
+}
+
+#[gpui_kit::test]
+fn right_dock_is_scoped_per_terminal(cx: &mut TestAppContext) {
+    let gh = GhProject::new();
+    cx.update(|cx| init_app(&gh.core, UiStorage::in_memory(), cx));
     let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
         cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
     });
-
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window.try_find("workspace-tools-dock").is_none(),
-            "right dock must be closed by default"
-        );
-
-        let model = shell.read(cx).model().clone();
-        let tab_p1_a = model.update(cx, |m, cx| {
-            m.open_terminal(Some(project1.id), cx);
-            m.selected_tab_id.expect("tab_p1_a")
-        });
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_none());
-
-        // Open right dock in project1 -> stays open across terminals of project1.
-        window.click("titlebar-toggle-dock", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_some());
-
-        let tab_p1_b = model.update(cx, |m, cx| {
-            m.open_terminal(Some(project1.id), cx);
-            m.selected_tab_id.expect("tab_p1_b")
-        });
-        window.render_frame(cx);
-        assert!(
-            window.try_find("workspace-tools-dock").is_some(),
-            "another terminal in project1 must keep the dock open"
-        );
-
-        // Creating a terminal in project2 starts with the dock closed.
-        let tab_p2 = model.update(cx, |m, cx| {
-            m.open_terminal(Some(project2.id), cx);
-            m.selected_tab_id.expect("tab_p2")
-        });
-        window.render_frame(cx);
-        assert!(
-            window.try_find("workspace-tools-dock").is_none(),
-            "project2 must start with the dock closed"
-        );
-
-        // Switching back to project1 reopens it; switching to project2 closes it again.
-        model.update(cx, |m, cx| m.select_terminal(tab_p1_a, cx));
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_some());
-
-        model.update(cx, |m, cx| m.select_terminal(tab_p1_b, cx));
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_some());
-
-        model.update(cx, |m, cx| m.select_terminal(tab_p2, cx));
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_none());
-
-        // Opening the dock on project2 leaves Home and project3 closed.
-        window.click("titlebar-toggle-dock", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_some());
-
-        model.update(cx, |m, cx| m.open_terminal(None, cx));
-        window.render_frame(cx);
-        assert!(
-            window.try_find("workspace-tools-dock").is_none(),
-            "Home terminal must start with the dock closed"
-        );
-
-        let tab_p3 = model.update(cx, |m, cx| {
-            m.open_terminal(Some(project3.id), cx);
-            m.selected_tab_id.expect("tab_p3")
-        });
-        window.render_frame(cx);
-        assert!(
-            window.try_find("workspace-tools-dock").is_none(),
-            "project3 must start with the dock closed"
-        );
-
-        // Moving a terminal into project1 (e.g. via `cd`) adopts project1's dock state; moving
-        // back to Home closes it again.
+    let model = cx.update(|cx| shell.read(cx).model().clone());
+    let open = |cx: &mut TestAppContext| {
         model.update(cx, |m, cx| {
+            m.open_terminal(Some(gh.project.id), cx);
+            m.selected_tab_id.expect("selected tab")
+        })
+    };
+    let select =
+        |cx: &mut TestAppContext, tab| model.update(cx, |m, cx| m.select_terminal(tab, cx));
+
+    let first = open(cx);
+    let second = open(cx);
+    assert!(
+        !has_dock(cx, handle),
+        "a new Terminal starts with the dock closed"
+    );
+
+    select(cx, first);
+    model.update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+    model.update(cx, |m, cx| m.set_tools_width(Some(520.0), cx));
+    assert!(has_dock(cx, handle));
+
+    select(cx, second);
+    assert!(
+        !has_dock(cx, handle),
+        "opening it on one leaves the other closed"
+    );
+    model.update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+    assert!(has_dock(cx, handle));
+    assert_eq!(model.read_with(cx, |m, _| m.tools_width), Some(520.0));
+
+    select(cx, first);
+    assert!(has_dock(cx, handle));
+    assert_eq!(
+        model.read_with(cx, |m, _| m.active_tool()),
+        RightTool::PullRequests
+    );
+    model.update(cx, |m, cx| m.toggle_tools(cx));
+    assert!(!has_dock(cx, handle));
+
+    select(cx, second);
+    assert!(
+        has_dock(cx, handle),
+        "closing it on one leaves the other open"
+    );
+    assert_eq!(
+        model.read_with(cx, |m, _| m.active_tool()),
+        RightTool::Issues
+    );
+}
+
+#[gpui_kit::test]
+fn each_terminal_keeps_its_open_pull_request_and_unsent_comment(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let gh = GhProject::new();
+    cx.update(|cx| init_app(&gh.core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 2000., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    let model = cx.update(|cx| shell.read(cx).model().clone());
+    let prs = cx.update(|cx| shell.read(cx).prs_view().clone());
+    let open = |cx: &mut TestAppContext| {
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(gh.project.id), cx);
+            m.selected_tab_id.expect("selected tab")
+        })
+    };
+    let draw = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("draw");
+    };
+    let shown = |cx: &mut TestAppContext| prs.read_with(cx, |p, _| p.open_number());
+    let comment = |cx: &mut TestAppContext| prs.read_with(cx, |p, cx| p.comment_text(cx));
+    let type_comment = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("pr-tab-conversation", cx);
+            window.render_frame(cx);
+            prs.update(cx, |p, cx| p.focus_comment(window, cx));
+            window.render_frame(cx);
+        })
+        .expect("focus comment");
+        cx.simulate_input(handle, text);
+    };
+
+    let first = open(cx);
+    model.update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+    draw(cx);
+    prs.update(cx, |p, cx| p.open_detail(10, cx));
+    draw(cx);
+    type_comment(cx, "for ten");
+
+    let second = open(cx);
+    model.update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+    draw(cx);
+    assert_eq!(shown(cx), None, "a new Terminal shows the list");
+    prs.update(cx, |p, cx| p.open_detail(11, cx));
+    draw(cx);
+    assert_eq!(comment(cx), "", "a comment belongs to its pull request");
+    type_comment(cx, "for eleven");
+
+    model.update(cx, |m, cx| m.select_terminal(first, cx));
+    draw(cx);
+    assert_eq!(shown(cx), Some(10));
+    assert_eq!(comment(cx), "for ten");
+
+    model.update(cx, |m, cx| m.select_terminal(second, cx));
+    draw(cx);
+    assert_eq!(shown(cx), Some(11));
+    assert_eq!(comment(cx), "for eleven");
+}
+
+/// Newer than any command a test runs, and older than all of them.
+const NEW: &str = "2099-01-01T00:00:00Z";
+const OLD: &str = "2026-01-01T00:00:00Z";
+
+/// A shell over a [`GhProject`], as the pull request tests drive it.
+struct DockHarness {
+    handle: gpui_kit::AnyWindowHandle,
+    model: Entity<WorkspaceModel>,
+    prs: Entity<oxide_app_lib::pull_requests::surface::PullRequestsSurface>,
+    /// When the command or turn the sightings come from started.
+    since: std::time::SystemTime,
+}
+
+impl DockHarness {
+    fn new(gh: &GhProject, cx: &mut TestAppContext) -> Self {
+        cx.executor().allow_parking();
+        cx.update(|cx| init_app(&gh.core, UiStorage::in_memory(), cx));
+        let (handle, shell) = open_test_window(cx, 1280., 2000., |window, cx| {
+            cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+        });
+        let model = cx.update(|cx| shell.read(cx).model().clone());
+        let prs = cx.update(|cx| shell.read(cx).prs_view().clone());
+        model.update(cx, |m, cx| m.load_projects(cx));
+        let harness = Self {
+            handle,
+            model,
+            prs,
+            since: std::time::SystemTime::now(),
+        };
+        harness.draw(cx);
+        harness
+    }
+
+    fn draw(&self, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        cx.update_window(self.handle, |_, window, cx| window.render_frame(cx))
+            .expect("draw");
+        cx.run_until_parked();
+    }
+
+    fn open_terminal(&self, project: Option<u32>, cx: &mut TestAppContext) -> u32 {
+        let tab = self.model.update(cx, |m, cx| {
+            m.open_terminal(project, cx);
+            m.selected_tab_id.expect("selected tab")
+        });
+        self.draw(cx);
+        tab
+    }
+
+    fn select(&self, tab: u32, cx: &mut TestAppContext) {
+        self.model.update(cx, |m, cx| m.select_terminal(tab, cx));
+        self.draw(cx);
+    }
+
+    fn link(&self, tab: u32, number: u32, cx: &mut TestAppContext) {
+        let sighting = PullRequestSighting::Link {
+            url: format!("https://github.com/fake/repo/pull/{number}"),
+            since: self.since,
+        };
+        self.sight(tab, sighting, cx);
+    }
+
+    fn turn_ended(&self, tab: u32, cx: &mut TestAppContext) {
+        let sighting = PullRequestSighting::TurnEnded { since: self.since };
+        self.sight(tab, sighting, cx);
+    }
+
+    fn sight(&self, tab: u32, sighting: PullRequestSighting, cx: &mut TestAppContext) {
+        self.model
+            .update(cx, |m, cx| m.pull_request_sighted(tab, sighting, cx));
+        self.draw(cx);
+    }
+
+    fn dock_open(&self, cx: &mut TestAppContext) -> bool {
+        self.model.read_with(cx, |m, _| m.show_tools())
+    }
+
+    fn shown(&self, cx: &mut TestAppContext) -> Option<u32> {
+        self.prs.read_with(cx, |p, _| p.open_number())
+    }
+
+    fn assert_nothing_opened(&self, why: &str, cx: &mut TestAppContext) {
+        assert!(!self.dock_open(cx), "{why}");
+        assert_eq!(self.shown(cx), None, "{why}");
+    }
+
+    /// Has a reporting agent run in `tab`, in `folder`.
+    fn run_agent(&self, gh: &GhProject, tab: u32, cx: &mut TestAppContext) {
+        let folder = gh.repo_dir.to_string_lossy().into_owned();
+        self.model.update(cx, |m, cx| {
             m.update_terminal_place(
-                tab_p3,
+                tab,
                 oxide_core::TerminalPlace {
-                    folder: p1_dir.to_string_lossy().into_owned(),
-                    project_id: Some(project1.id),
+                    folder,
+                    project_id: Some(gh.project.id),
                     repository: None,
                 },
                 cx,
             );
-        });
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_some());
-
-        model.update(cx, |m, cx| {
-            m.update_terminal_place(
-                tab_p3,
-                oxide_core::TerminalPlace {
-                    folder: temp.path().to_string_lossy().into_owned(),
-                    project_id: None,
-                    repository: None,
-                },
+            m.set_terminal_running(
+                tab,
+                Some(RunningProgram {
+                    command: "claude".into(),
+                    agent: oxide_app_lib::terminal::agent_icons::detect_cli_agent(Some("claude")),
+                    session: None,
+                }),
                 cx,
             );
         });
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_none());
+        self.draw(cx);
+    }
+}
 
-        // Closing the dock on project1 does not close it on project2.
-        model.update(cx, |m, cx| m.select_terminal(tab_p1_a, cx));
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_some());
-        window.click("titlebar-toggle-dock", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_none());
+#[gpui_kit::test]
+fn a_new_pull_request_waits_in_the_dock_of_its_background_terminal(cx: &mut TestAppContext) {
+    let gh = GhProject::new();
+    let ui = DockHarness::new(&gh, cx);
+    let first = ui.open_terminal(Some(gh.project.id), cx);
+    let second = ui.open_terminal(Some(gh.project.id), cx);
+    gh.set_pull_requests(&[(10, "me", OLD, "feat/first"), (12, "me", NEW, "feat/new")]);
+    let focused = cx
+        .update_window(ui.handle, |_, window, cx| window.focused(cx))
+        .expect("focus");
 
-        model.update(cx, |m, cx| m.select_terminal(tab_p2, cx));
+    ui.link(first, 12, cx);
+
+    assert_eq!(
+        ui.model.read_with(cx, |m, _| m.selected_tab_id),
+        Some(second)
+    );
+    ui.assert_nothing_opened("the other Terminal is left alone", cx);
+    let focused_after = cx
+        .update_window(ui.handle, |_, window, cx| window.focused(cx))
+        .expect("focus");
+    assert!(focused == focused_after, "focus stays where it was");
+
+    ui.select(first, cx);
+    assert!(ui.dock_open(cx));
+    assert_eq!(ui.shown(cx), Some(12));
+
+    // Once shown, the same link opens nothing again, there or elsewhere.
+    ui.model.update(cx, |m, cx| m.toggle_tools(cx));
+    ui.draw(cx);
+    ui.link(first, 12, cx);
+    assert!(!ui.dock_open(cx), "a dock the user closed stays closed");
+    ui.select(second, cx);
+    ui.link(second, 12, cx);
+    ui.assert_nothing_opened("the first Terminal to show it keeps it", cx);
+}
+
+#[gpui_kit::test]
+fn an_open_dock_switches_to_the_new_pull_request_and_the_list_includes_it(cx: &mut TestAppContext) {
+    let gh = GhProject::new();
+    let ui = DockHarness::new(&gh, cx);
+    let tab = ui.open_terminal(Some(gh.project.id), cx);
+    ui.model
+        .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+    ui.draw(cx);
+    gh.set_pull_requests(&[
+        (10, "me", OLD, "feat/first"),
+        (12, "me", NEW, "feat/new"),
+        (13, "me", NEW, "feat/newer"),
+    ]);
+
+    // Several from one command: the last one stays, however their checks come back.
+    ui.link(tab, 13, cx);
+    ui.link(tab, 12, cx);
+
+    assert_eq!(
+        ui.model.read_with(cx, |m, _| m.active_tool()),
+        RightTool::PullRequests
+    );
+    assert_eq!(ui.shown(cx), Some(13));
+    cx.update_window(ui.handle, |_, window, cx| {
+        window.click("dock-tab-prs", cx);
         window.render_frame(cx);
-        assert!(window.try_find("workspace-tools-dock").is_some());
     })
-    .expect("update window");
+    .expect("back to the list");
+    ui.draw(cx);
+    cx.update_window(ui.handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-13").is_some());
+    })
+    .expect("listed");
+}
+
+#[gpui_kit::test]
+fn only_the_users_new_pull_requests_of_the_project_open(cx: &mut TestAppContext) {
+    let gh = GhProject::new();
+    let ui = DockHarness::new(&gh, cx);
+    let home = ui.open_terminal(None, cx);
+    gh.set_pull_requests(&[
+        (10, "me", OLD, "feat/first"),
+        (11, "bob", NEW, "feat/theirs"),
+        (12, "me", NEW, "feat/new"),
+    ]);
+    ui.link(home, 12, cx);
+    ui.assert_nothing_opened("a Terminal of no Project", cx);
+
+    let tab = ui.open_terminal(Some(gh.project.id), cx);
+    ui.link(tab, 11, cx);
+    ui.assert_nothing_opened("another author", cx);
+    ui.link(tab, 10, cx);
+    ui.assert_nothing_opened("opened before the command", cx);
+    ui.sight(
+        tab,
+        PullRequestSighting::Link {
+            url: "https://github.com/fake/other/pull/12".into(),
+            since: std::time::SystemTime::now(),
+        },
+        cx,
+    );
+    ui.assert_nothing_opened("another repository", cx);
+}
+
+#[gpui_kit::test]
+fn the_end_of_a_turn_finds_the_new_pull_request_of_the_branch(cx: &mut TestAppContext) {
+    let gh = GhProject::new();
+    let ui = DockHarness::new(&gh, cx);
+    let first = ui.open_terminal(Some(gh.project.id), cx);
+    let second = ui.open_terminal(Some(gh.project.id), cx);
+    ui.run_agent(&gh, first, cx);
+    ui.run_agent(&gh, second, cx);
+    gh.set_pull_requests(&[(12, "me", NEW, "main")]);
+
+    ui.turn_ended(second, cx);
+    ui.assert_nothing_opened("two agents share the branch", cx);
+
+    ui.model
+        .update(cx, |m, cx| m.set_terminal_running(first, None, cx));
+    ui.turn_ended(second, cx);
+    assert!(ui.dock_open(cx));
+    assert_eq!(ui.shown(cx), Some(12));
+}
+
+#[gpui_kit::test]
+fn a_half_filled_new_pull_request_survives_the_switch(cx: &mut TestAppContext) {
+    let gh = GhProject::new();
+    let ui = DockHarness::new(&gh, cx);
+    let tab = ui.open_terminal(Some(gh.project.id), cx);
+    ui.model
+        .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+    ui.draw(cx);
+    let start_create = |cx: &mut TestAppContext| {
+        cx.update_window(ui.handle, |_, window, cx| {
+            ui.prs.update(cx, |p, cx| p.start_create(window, cx));
+        })
+        .expect("start create");
+        ui.draw(cx);
+    };
+    let title = |cx: &mut TestAppContext| ui.prs.read_with(cx, |p, cx| p.create_title(cx));
+    start_create(cx);
+    cx.update_window(ui.handle, |_, window, cx| {
+        ui.prs.update(cx, |p, cx| p.focus_create_title(window, cx));
+        window.render_frame(cx);
+    })
+    .expect("focus title");
+    cx.simulate_input(ui.handle, " half written");
+    let typed = title(cx);
+    assert!(typed.contains("half written"), "{typed}");
+
+    gh.set_pull_requests(&[(12, "me", NEW, "feat/new")]);
+    ui.link(tab, 12, cx);
+    assert_eq!(ui.shown(cx), Some(12));
+
+    start_create(cx);
+    assert_eq!(title(cx), typed);
+}
+
+#[gpui_kit::test]
+fn with_the_setting_off_no_dock_opens(cx: &mut TestAppContext) {
+    let gh = GhProject::new();
+    let ui = DockHarness::new(&gh, cx);
+    let tab = ui.open_terminal(Some(gh.project.id), cx);
+    gh.set_pull_requests(&[(12, "me", NEW, "main")]);
+    cx.update(|cx| {
+        let storage = &oxide_app_lib::bridge::CoreGlobal::read(cx).storage;
+        assert!(auto_open_pull_requests_enabled(storage), "on by default");
+        set_auto_open_pull_requests(storage, false);
+    });
+    ui.run_agent(&gh, tab, cx);
+
+    ui.link(tab, 12, cx);
+    ui.turn_ended(tab, cx);
+
+    ui.assert_nothing_opened("the setting is off", cx);
+}
+
+#[gpui_kit::test]
+fn settings_has_a_switch_for_opening_new_pull_requests(cx: &mut TestAppContext) {
+    let gh = GhProject::new();
+    let ui = DockHarness::new(&gh, cx);
+    ui.model.update(cx, |m, cx| m.toggle_settings(cx));
+    ui.draw(cx);
+    let click = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(ui.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .expect("click");
+        ui.draw(cx);
+    };
+    let enabled = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            auto_open_pull_requests_enabled(&oxide_app_lib::bridge::CoreGlobal::read(cx).storage)
+        })
+    };
+
+    click("settings-tab-github", cx);
+    click("settings-auto-open-pull-requests", cx);
+    assert!(!enabled(cx));
+    click("settings-auto-open-pull-requests", cx);
+    assert!(enabled(cx));
 }
 
 #[gpui_kit::test]
@@ -12796,7 +13228,7 @@ fn right_dock_tabs_are_keyboard_focusable_and_switchable(cx: &mut TestAppContext
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            shell.read(cx).model().read(cx).active_tool,
+            shell.read(cx).model().read(cx).active_tool(),
             RightTool::PullRequests,
             "Enter on dock-tab-prs must select PullRequests"
         );
@@ -12823,7 +13255,7 @@ fn right_dock_tabs_are_keyboard_focusable_and_switchable(cx: &mut TestAppContext
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            shell.read(cx).model().read(cx).active_tool,
+            shell.read(cx).model().read(cx).active_tool(),
             RightTool::Issues,
             "Space on dock-tab-issues must select Issues"
         );
@@ -16736,7 +17168,7 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
         assert!(shell.read(cx).model().read(cx).show_tools());
         assert!(win.try_find("issues-surface").is_some());
         assert_eq!(
-            shell.read(cx).model().read(cx).active_tool,
+            shell.read(cx).model().read(cx).active_tool(),
             RightTool::Issues
         );
         assert_eq!(win.find("issues-surface").focused(), Some(true));
@@ -17688,7 +18120,7 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
         window.render_frame(cx);
         assert!(shell.read(cx).model().read(cx).show_tools());
         assert_eq!(
-            shell.read(cx).model().read(cx).active_tool,
+            shell.read(cx).model().read(cx).active_tool(),
             RightTool::PullRequests
         );
         assert_eq!(window.find("prs-surface").focused(), Some(true));

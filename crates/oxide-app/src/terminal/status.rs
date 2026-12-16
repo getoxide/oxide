@@ -101,6 +101,11 @@ impl Reports {
         self.heard
     }
 
+    /// Whether a turn is under way: `working` was reported and nothing ended it yet.
+    pub(super) fn turn_open(&self) -> bool {
+        self.turn_open
+    }
+
     pub(super) fn status(&self) -> Option<TerminalStatus> {
         self.status
     }

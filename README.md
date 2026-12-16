@@ -62,7 +62,7 @@ No account, no telemetry. MIT licensed, written in Rust on [GPUI](https://www.gp
 ### GitHub at hand
 
 - **Issues.** List, read and open issues for the Project you're in, through the [GitHub CLI](https://cli.github.com). Drag one onto a terminal and its URL is typed there, ready to hand to whatever is running.
-- **Pull requests.** Read, create, review and merge pull requests and follow their checks, or turn on auto-merge and get back to work.
+- **Pull requests.** Read, create, review and merge pull requests and follow their checks, or turn on auto-merge and get back to work. A pull request you or your agent opens from a terminal shows up in that terminal's dock on its own.
 - **Files.** The lower half of the sidebar shows the selected terminal's folder and follows its `cd`. Open a file and it shows up in the Code workspace, a built-in editor beside the terminal, with tree-sitter highlighting and language servers for Rust, TypeScript/JavaScript, Python and C/C++, downloaded only when you click Install.
 
 <!-- /site:features -->

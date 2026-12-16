@@ -61,12 +61,12 @@ pub use git::FETCH_INTERVAL;
 pub use github::{
     CheckState, GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason,
     IssueDetail, IssueEdit, IssueStatus, IssueSummary, IssueTemplateFile, IssuesState, LinkedIssue,
-    MergeMethod, MergeState, PullRequest, PullRequestCandidates, PullRequestCheck,
+    MergeMethod, MergeState, NewPullRequest, PullRequest, PullRequestCandidates, PullRequestCheck,
     PullRequestDetail, PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel,
     PullRequestListStatus, PullRequestPhase, PullRequestReviewer, ReactionContent, ReactionGroup,
     ReviewDecision, ReviewState, SignedImage, TimelineAction, TimelineClosed, TimelineComment,
     TimelineCommit, TimelineForcePush, TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson,
-    TimelineReference, TimelineRename, TimelineReview,
+    TimelineReference, TimelineRename, TimelineReview, pull_request_link,
 };
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
 pub use local_servers::{LocalProgram, LocalServers, TerminalPrograms, local_server_url};
@@ -132,6 +132,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use system::NoSystem;
 use terminal::{TerminalSession, next_id};
 
@@ -1773,6 +1774,36 @@ impl Core {
         number: u32,
     ) -> Result<PullRequestDetail> {
         github::pull_request_detail(&self.gh, &self.main_checkout(project_id)?, number, true)
+    }
+
+    /// The number of the pull request `link` points at, when the user just opened it in the
+    /// Project's repository: open, their own and no older than `since`.
+    pub fn new_pull_request(
+        &self,
+        project_id: u32,
+        link: &str,
+        since: SystemTime,
+    ) -> Result<Option<u32>> {
+        github::new_pull_request(&self.gh, &self.main_checkout(project_id)?, link, since)
+    }
+
+    /// The pull request the user opened from the branch checked out in `folder`, no earlier
+    /// than `since`; `None` when `folder` is in another repository than the Project's.
+    pub fn new_pull_request_on_branch(
+        &self,
+        project_id: u32,
+        folder: &Path,
+        since: SystemTime,
+    ) -> Result<Option<NewPullRequest>> {
+        if !branch::same_repository(folder, &self.main_checkout(project_id)?) {
+            return Ok(None);
+        }
+        github::new_pull_request_on_branch(&self.gh, folder, since)
+    }
+
+    /// The branch checked out in `folder`; `None` when detached or not a repository.
+    pub fn folder_branch(&self, folder: &Path) -> Option<String> {
+        git::current_branch(folder).ok().flatten()
     }
 
     /// Adds a conversation comment to a pull request.

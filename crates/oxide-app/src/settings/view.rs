@@ -52,6 +52,7 @@ use crate::theme::{
     THEME_SYSTEM, apply_theme,
 };
 use crate::updates::{self, UpdatesGlobal};
+use crate::workspace::model::{auto_open_pull_requests_enabled, set_auto_open_pull_requests};
 use crate::workspace::session::{restore_session_enabled, set_restore_session};
 
 pub type SettingsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -276,6 +277,7 @@ struct CodeSelects {
 pub struct SettingsView {
     active_section: SettingsSectionId,
     restore_session: bool,
+    auto_open_pull_requests: bool,
     appearance_error: Option<String>,
     show_all_fonts: bool,
     system_fonts: Option<Vec<String>>,
@@ -517,6 +519,7 @@ impl SettingsView {
     ) -> Self {
         let storage = CoreGlobal::read(cx).storage.clone();
         let restore_session = restore_session_enabled(&storage);
+        let auto_open_pull_requests = auto_open_pull_requests_enabled(&storage);
         let code_settings = CodeEditorSettings::load(&storage);
         let appearance = OxideTheme::read(cx).appearance.clone();
         let update_model = UpdatesGlobal::read(cx).model.clone();
@@ -776,6 +779,7 @@ impl SettingsView {
         Self {
             active_section: SettingsSectionId::Appearance,
             restore_session,
+            auto_open_pull_requests,
             appearance_error: None,
             show_all_fonts: false,
             system_fonts: None,
@@ -2944,6 +2948,11 @@ impl SettingsView {
         let missing_without_installer = tools
             .as_ref()
             .is_some_and(|t| t.iter().any(|tool| !tool.installed && !tool.can_install));
+        let auto_open = Self::toggle(cx, |this, value, _, cx| {
+            set_auto_open_pull_requests(&CoreGlobal::read(cx).storage, value);
+            this.auto_open_pull_requests = value;
+            cx.notify();
+        });
         v_flex()
             .w_full()
             .gap(px(10.0))
@@ -2964,6 +2973,30 @@ impl SettingsView {
                             148.0,
                         ))
                         .into_any_element(),
+                    row(
+                        label(
+                            p,
+                            "Open new pull requests automatically",
+                            Some(
+                                "A pull request of yours that a Terminal shows opens in that Terminal’s right dock."
+                                    .into(),
+                            ),
+                            TOGGLE_NOTE_WIDTH,
+                        ),
+                        div()
+                            .id("settings-auto-open-pull-requests")
+                            .test_support()
+                            .flex_none()
+                            .child(switch(
+                                p,
+                                "settings-auto-open-pull-requests-switch",
+                                self.auto_open_pull_requests,
+                                auto_open,
+                                window,
+                                cx,
+                            )),
+                    )
+                    .into_any_element(),
                 ],
             ))
             .child(group_title(p, "CLI tools"))

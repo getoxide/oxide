@@ -315,7 +315,37 @@ impl IssueDetailCache {
     }
 }
 
+/// The text typed on one issue and not sent yet.
+#[derive(Default)]
+struct UnsentText {
+    comment: String,
+    /// The comment being edited and its new text.
+    editing: Option<(String, String)>,
+}
+
+/// An issue's title and body edits that were not saved.
+struct UnsavedEdits {
+    title: Option<String>,
+    body: Option<String>,
+}
+
+/// A new issue form the user was moved away from before sending it.
+struct ParkedCreate {
+    title: String,
+    body: String,
+    templates: Option<IssueTemplateSet>,
+    chosen_template: Option<Option<ParsedIssueTemplate>>,
+    labels: Vec<String>,
+    assignees: Vec<String>,
+    answers: FormAnswers,
+    inputs: HashMap<String, Entity<InputState>>,
+    textareas: HashMap<String, Entity<TextareaState>>,
+    subscriptions: Vec<Subscription>,
+}
+
 pub struct IssuesSurface {
+    /// The Terminal whose dock the surface shows.
+    terminal_id: Option<u32>,
     project_id: Option<u32>,
     workspace_model: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
@@ -324,7 +354,14 @@ pub struct IssuesSurface {
     active: bool,
     mode: IssuesMode,
     issue_stack: Vec<u32>,
-    open_issues_by_project: HashMap<u32, Vec<u32>>,
+    /// The issues each Terminal has open, per Project, the shown one last.
+    open_issues: HashMap<(Option<u32>, u32), Vec<u32>>,
+    /// The issue the comment inputs hold text for, and the text set aside for others.
+    inputs_for: Option<(u32, u32)>,
+    unsent: HashMap<(u32, u32), UnsentText>,
+    parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
+    /// Per Terminal, Project and issue.
+    unsaved_edits: HashMap<(Option<u32>, u32, u32), UnsavedEdits>,
     state: Option<IssuesState>,
     issues: Vec<IssueSummary>,
     issues_list_state: ListState,
@@ -517,7 +554,12 @@ impl IssuesSurface {
             active: false,
             mode: IssuesMode::List,
             issue_stack: Vec::new(),
-            open_issues_by_project: HashMap::new(),
+            open_issues: HashMap::new(),
+            inputs_for: None,
+            unsent: HashMap::new(),
+            parked_create: HashMap::new(),
+            unsaved_edits: HashMap::new(),
+            terminal_id: None,
             state: None,
             issues: Vec::new(),
             issues_list_state: ListState::new(0, ListAlignment::Top, px(84.0)),
@@ -1060,7 +1102,7 @@ impl IssuesSurface {
 
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
         if let Some(pid) = self.project_id {
-            self.open_issues_by_project.remove(&pid);
+            self.open_issues.remove(&(self.terminal_id, pid));
         }
         if self.mode != IssuesMode::List {
             self.mode = IssuesMode::List;
@@ -1078,22 +1120,51 @@ impl IssuesSurface {
     }
 
     pub fn set_project(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
-        if self.project_id == project_id {
+        self.set_context(self.terminal_id, project_id, cx);
+    }
+
+    /// Shows what `terminal_id`'s dock had open in `project_id`.
+    pub fn set_context(
+        &mut self,
+        terminal_id: Option<u32>,
+        project_id: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_id == terminal_id && self.project_id == project_id {
             return;
         }
         if let Some(prev_pid) = self.project_id {
+            let key = (self.terminal_id, prev_pid);
             match self.mode {
                 IssuesMode::Detail(number) => {
+                    self.park_edits(cx);
                     let mut stack = std::mem::take(&mut self.issue_stack);
                     if stack.last().copied() != Some(number) {
                         stack.push(number);
                     }
-                    self.open_issues_by_project.insert(prev_pid, stack);
+                    self.open_issues.insert(key, stack);
                 }
-                IssuesMode::List | IssuesMode::Create => {
-                    self.open_issues_by_project.remove(&prev_pid);
+                IssuesMode::List => {
+                    self.open_issues.remove(&key);
+                }
+                IssuesMode::Create => {
+                    self.open_issues.remove(&key);
+                    self.park_create(cx);
                 }
             }
+        }
+        self.terminal_id = terminal_id;
+        if self.project_id == project_id {
+            // Same repository: the list stays, only what is open changes.
+            let stack = project_id
+                .and_then(|pid| self.open_issues.get(&(terminal_id, pid)).cloned())
+                .unwrap_or_default();
+            self.issue_stack = stack;
+            match self.issue_stack.last().copied() {
+                Some(number) => self.fetch_detail(number, cx),
+                None => self.leave_to_list(cx),
+            }
+            return;
         }
         self.project_id = project_id;
         self.mode = IssuesMode::List;
@@ -1115,7 +1186,7 @@ impl IssuesSurface {
         self.error = None;
         if let Some(pid) = project_id {
             let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
-            let reopened_stack = self.open_issues_by_project.get(&pid).cloned();
+            let reopened_stack = self.open_issues.get(&(terminal_id, pid)).cloned();
             if let Some(stack) = reopened_stack
                 && let Some(&number) = stack.last()
             {
@@ -1297,6 +1368,111 @@ impl IssuesSurface {
         ));
     }
 
+    fn leave_to_list(&mut self, cx: &mut Context<Self>) {
+        if self.mode == IssuesMode::List {
+            return;
+        }
+        self.mode = IssuesMode::List;
+        self.clear_detail();
+        self.detail_loading = false;
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        self._detail_fetch_task = None;
+        self.editing_title = false;
+        self.editing_body = false;
+        self.error = None;
+        self.load_list(cx);
+        cx.notify();
+    }
+
+    fn park_edits(&mut self, cx: &gpui_kit::App) {
+        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
+            return;
+        };
+        if !self.editing_title && !self.editing_body {
+            return;
+        }
+        let edits = UnsavedEdits {
+            title: self
+                .editing_title
+                .then(|| self.edit_title_input.read(cx).value().to_string()),
+            body: self
+                .editing_body
+                .then(|| self.edit_body_input.read(cx).value().to_string()),
+        };
+        self.unsaved_edits
+            .insert((self.terminal_id, pid, number), edits);
+    }
+
+    fn restore_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
+            return;
+        };
+        let Some(edits) = self.unsaved_edits.remove(&(self.terminal_id, pid, number)) else {
+            return;
+        };
+        if let Some(title) = edits.title {
+            self.edit_title_input
+                .update(cx, |s, cx| s.set_value(title, window, cx));
+            self.editing_title = true;
+        }
+        if let Some(body) = edits.body {
+            self.edit_body_input
+                .update(cx, |s, cx| s.set_value(body, window, cx));
+            self.editing_body = true;
+        }
+    }
+
+    /// Sets a half-filled new issue form aside, to be there when it is opened again.
+    fn park_create(&mut self, cx: &gpui_kit::App) {
+        let Some(pid) = self.project_id else {
+            return;
+        };
+        let parked = ParkedCreate {
+            title: self.create_title_input.read(cx).value().to_string(),
+            body: self.create_body_input.read(cx).value().to_string(),
+            templates: self.templates.clone(),
+            chosen_template: self.chosen_template.clone(),
+            labels: std::mem::take(&mut self.create_labels),
+            assignees: std::mem::take(&mut self.create_assignees),
+            answers: std::mem::take(&mut self.form_answers),
+            inputs: std::mem::take(&mut self.form_inputs),
+            textareas: std::mem::take(&mut self.form_textareas),
+            subscriptions: std::mem::take(&mut self.form_subscriptions),
+        };
+        self.parked_create.insert((self.terminal_id, pid), parked);
+    }
+
+    /// Gives the comment inputs the text typed on the open issue, setting aside what was typed on
+    /// the one they held before.
+    fn sync_unsent_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
+            return;
+        };
+        let key = (pid, number);
+        if self.inputs_for == Some(key) {
+            return;
+        }
+        if let Some(previous) = self.inputs_for.replace(key) {
+            let text = UnsentText {
+                comment: self.comment_input.read(cx).value().to_string(),
+                editing: self
+                    .editing_comment
+                    .take()
+                    .map(|(id, input)| (id, input.read(cx).value().to_string())),
+            };
+            self.unsent.insert(previous, text);
+        }
+        let text = self.unsent.remove(&key).unwrap_or_default();
+        self.comment_preview = false;
+        self.comment_input
+            .update(cx, |s, cx| s.set_value(text.comment, window, cx));
+        if let Some((id, body)) = text.editing {
+            self.edit_comment_input
+                .update(cx, |s, cx| s.set_value(body, window, cx));
+            self.editing_comment = Some((id, self.edit_comment_input.clone()));
+        }
+    }
+
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
         if self.issue_stack.last().copied() != Some(number) {
             self.issue_stack.push(number);
@@ -1353,6 +1529,13 @@ impl IssuesSurface {
         }
     }
 
+    /// Reads an item again after a change to it, unless the dock has moved on since.
+    fn refetch_if_open(&mut self, project_id: u32, number: u32, cx: &mut Context<Self>) {
+        if self.project_id == Some(project_id) && self.mode == IssuesMode::Detail(number) {
+            self.fetch_detail(number, cx);
+        }
+    }
+
     fn fetch_detail(&mut self, number: u32, cx: &mut Context<Self>) {
         let Some(pid) = self.project_id else {
             return;
@@ -1374,7 +1557,10 @@ impl IssuesSurface {
         }
         self.editing_title = false;
         self.editing_body = false;
-        self.editing_comment = None;
+        // On a switch the edit in progress stays for `sync_unsent_text` to set aside.
+        if !switching_issue {
+            self.editing_comment = None;
+        }
         self.error = None;
 
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
@@ -1482,6 +1668,7 @@ impl IssuesSurface {
         let Some(pid) = self.project_id else {
             return;
         };
+        let parked = self.parked_create.remove(&(self.terminal_id, pid));
         self.mode = IssuesMode::Create;
         self.detail_loading = false;
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
@@ -1501,6 +1688,25 @@ impl IssuesSurface {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.pending_create_focus = true;
         cx.notify();
+
+        if let Some(parked) = parked {
+            self.create_title_input
+                .update(cx, |s, cx| s.set_value(parked.title, window, cx));
+            self.create_body_input
+                .update(cx, |s, cx| s.set_value(parked.body, window, cx));
+            self.templates = parked.templates;
+            self.chosen_template = parked.chosen_template;
+            self.create_labels = parked.labels;
+            self.create_assignees = parked.assignees;
+            self.form_answers = parked.answers;
+            self.form_inputs = parked.inputs;
+            self.form_textareas = parked.textareas;
+            self.form_subscriptions = parked.subscriptions;
+            // Templates still loading when the form was set aside are fetched again.
+            if self.templates.is_some() {
+                return;
+            }
+        }
 
         run_core(
             cx,
@@ -1686,6 +1892,7 @@ impl IssuesSurface {
         self.submitting = true;
         self.error = None;
         cx.notify();
+        let terminal_id = self.terminal_id;
 
         run_core(
             cx,
@@ -1697,10 +1904,17 @@ impl IssuesSurface {
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
                             cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
                         }
-                        this.issue_stack.clear();
-                        this.open_detail(summary.number, cx);
-                        this.pending_surface_focus = true;
-                        this.load_list(cx);
+                        // A form set aside while it was being sent is done with.
+                        this.parked_create.remove(&(terminal_id, pid));
+                        if this.terminal_id != terminal_id || this.project_id != Some(pid) {
+                            this.open_issues
+                                .insert((terminal_id, pid), vec![summary.number]);
+                        } else if this.mode == IssuesMode::Create {
+                            this.issue_stack.clear();
+                            this.open_detail(summary.number, cx);
+                            this.pending_surface_focus = true;
+                            this.load_list(cx);
+                        }
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
@@ -1736,7 +1950,7 @@ impl IssuesSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -1781,7 +1995,7 @@ impl IssuesSurface {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
                         cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
                     }
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                     this.load_list(cx);
                 }
             },
@@ -1816,7 +2030,7 @@ impl IssuesSurface {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
                         cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
                     }
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                     this.load_list(cx);
                 }
             },
@@ -1856,7 +2070,7 @@ impl IssuesSurface {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
                         cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
                     }
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                     this.load_list(cx);
                 }
             },
@@ -1885,7 +2099,7 @@ impl IssuesSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -1916,7 +2130,7 @@ impl IssuesSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -1947,7 +2161,7 @@ impl IssuesSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -1990,7 +2204,7 @@ impl IssuesSurface {
             move |this, result, cx| {
                 if let Err(err) = result {
                     this.error = Some(err.to_string());
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -2179,7 +2393,7 @@ impl IssuesSurface {
                                 this.error = Some(e.to_string());
                                 cx.notify();
                             } else {
-                                this.fetch_detail(number, cx);
+                                this.refetch_if_open(pid, number, cx);
                             }
                         },
                     )
@@ -2219,7 +2433,7 @@ impl IssuesSurface {
                                 this.error = Some(e.to_string());
                                 cx.notify();
                             } else {
-                                this.fetch_detail(number, cx);
+                                this.refetch_if_open(pid, number, cx);
                             }
                         },
                     )
@@ -2435,6 +2649,8 @@ impl IssuesSurface {
 
 impl Render for IssuesSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_unsent_text(window, cx);
+        self.restore_edits(window, cx);
         if std::mem::take(&mut self.pending_surface_focus) {
             self.focus_handle.focus(window, cx);
         }

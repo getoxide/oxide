@@ -27,7 +27,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px,
 };
 
-use super::model::{RightTool, TerminalTab, WorkspaceModel};
+use super::model::{PullRequestOpened, RightTool, TerminalTab, WorkspaceModel};
 use super::panel_layout::{LayoutPriority, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
@@ -51,8 +51,8 @@ use crate::shortcuts::{
     ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
 use crate::terminal::session_view::{
-    GhPrCommandFinished, SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView,
-    TerminalStatusChanged,
+    GhPrCommandFinished, PullRequestSighting, SshUploadChanged, SshUploadStatusSnapshot,
+    TerminalSessionView, TerminalStatusChanged,
 };
 use crate::terminal::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
 use crate::terminal::sidebar_entries::{
@@ -266,6 +266,13 @@ impl WorkspaceShell {
         };
 
         let _subscriptions = vec![
+            cx.subscribe(&model, |this, _, event: &PullRequestOpened, cx| {
+                this.prs_view.update(cx, |pv, cx| {
+                    // The list is stale too, for going back to it.
+                    pv.on_external_pr_mutation(Some(event.project_id), cx);
+                    pv.show_pull_request(event.terminal_id, event.project_id, event.number, cx);
+                });
+            }),
             cx.observe_in(&model, window, |this, _, window, cx| {
                 this.sync_children(window, cx);
                 cx.notify();
@@ -632,6 +639,12 @@ impl WorkspaceShell {
             },
         )
         .detach();
+        cx.subscribe(&entity, move |this, _, event: &PullRequestSighting, cx| {
+            let sighting = event.clone();
+            this.model
+                .update(cx, |m, cx| m.pull_request_sighted(tab_id, sighting, cx));
+        })
+        .detach();
         cx.subscribe(&entity, move |this, _, event: &GhPrCommandFinished, cx| {
             this.prs_view.update(cx, |pv, cx| {
                 pv.on_external_pr_mutation(event.project_id, cx)
@@ -722,7 +735,7 @@ impl WorkspaceShell {
                 target,
                 m.show_tools(),
                 m.show_settings,
-                m.active_tool,
+                m.active_tool(),
                 max_code,
             )
         };
@@ -767,14 +780,15 @@ impl WorkspaceShell {
                 self.focus_active_terminal(window, cx);
             }
         }
+        let terminal_id = self.model.read(cx).selected_tab_id;
         if let Some(project) = selected_project {
             let pid = project.id;
             let cv = self.ensure_code_view(pid, project.path, cx);
             cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
             self.issues_view
-                .update(cx, |iv, cx| iv.set_project(Some(pid), cx));
+                .update(cx, |iv, cx| iv.set_context(terminal_id, Some(pid), cx));
             self.prs_view
-                .update(cx, |pv, cx| pv.set_project(Some(pid), cx));
+                .update(cx, |pv, cx| pv.set_context(terminal_id, Some(pid), cx));
         } else {
             if let Some(CodeTarget::Folder(folder)) = active_target
                 && let Some(cv) = self.code_views.get(&CodeTarget::Folder(folder))
@@ -782,8 +796,9 @@ impl WorkspaceShell {
                 cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
             }
             self.issues_view
-                .update(cx, |iv, cx| iv.set_project(None, cx));
-            self.prs_view.update(cx, |pv, cx| pv.set_project(None, cx));
+                .update(cx, |iv, cx| iv.set_context(terminal_id, None, cx));
+            self.prs_view
+                .update(cx, |pv, cx| pv.set_context(terminal_id, None, cx));
         }
     }
 
@@ -1513,7 +1528,7 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let m = self.model.read(cx);
-        let active_tool = m.active_tool;
+        let active_tool = m.active_tool();
         let palette = OxideTheme::read(cx).palette;
         let model_issues = self.model.clone();
         let model_issues_key = self.model.clone();
@@ -2152,5 +2167,54 @@ mod tests {
         });
         window.run_until_parked();
         assert_eq!(canonical_opened(), vec![outside_path]);
+    }
+    #[gpui_kit::test]
+    fn a_pull_request_link_printed_in_a_terminal_opens_its_dock(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = temp.path().join("repo");
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&repo_dir).expect("create repo");
+        std::fs::create_dir_all(&bin_dir).expect("create bin");
+        let gh = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+        for file in ["gh", "gh.cmd", "gh.py"] {
+            std::fs::copy(gh.join(file), bin_dir.join(file)).expect("copy fake gh");
+        }
+        std::fs::write(
+            bin_dir.join("state.json"),
+            r#"{"auth":"ok","prs":{"a":{"number":7,"title":"PR","state":"OPEN","author":{"login":"me"},"createdAt":"2099-01-01T00:00:00Z","url":"https://github.com/fake/repo/pull/7"}}}"#,
+        )
+        .expect("write gh state");
+
+        let core = Arc::new(Core::open(temp.path().join("home")).expect("open core"));
+        core.set_gh_search_path(Some(vec![bin_dir]));
+        let project = core
+            .add_project(repo_dir.to_str().expect("utf8 path"))
+            .expect("add project");
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::init_app(&core, crate::UiStorage::in_memory(), cx));
+        let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+        let model = window.update(|_, cx| shell.read(cx).model().clone());
+        let tab = model.update(window, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("tab")
+        });
+        window.run_until_parked();
+        let view = window.update(|_, cx| shell.read(cx).terminal_views[&tab].clone());
+
+        view.update(window, |v, cx| {
+            v.run_command_for_test(
+                "gh pr create --fill",
+                "https://github.com/fake/repo/pull/7\r\n",
+                cx,
+            );
+        });
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        window.run_until_parked();
+
+        assert!(model.read_with(window, |m, _| m.show_tools()));
+        let prs = window.update(|_, cx| shell.read(cx).prs_view().clone());
+        assert_eq!(prs.read_with(window, |p, _| p.open_number()), Some(7));
     }
 }
