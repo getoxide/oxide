@@ -2,6 +2,7 @@
 
 > Supersedes [ADR-0003](0003-react-frontend.md) (React webview frontend) and amends the Tauri, webview, TypeScript/ESLint, Monaco, xterm, and IPC-bindings mechanics of [ADR-0015](0015-code-hygiene.md), [ADR-0016](0016-security-boundaries.md), [ADR-0019](0019-platform-layer.md), [ADR-0020](0020-files-in-the-sidebar-and-a-split-centre.md), [ADR-0021](0021-update-channels-per-platform.md), [ADR-0022](0022-platform-contract-and-implementations.md), and [ADR-0023](0023-terminals-follow-their-folder-into-projects.md).
 > Amended by [ADR-0025](0025-native-packaging-without-bundler.md) (its packaging consequence: installers and updater packages come from Oxide's own per-platform packaging, not a bundler framework).
+> Amended by [ADR-0036](0036-structure-the-workspace-by-capability.md) (the updater's feed, download and signature logic moves to Core, the language server protocol client moves to a UI-free crate, and the app is split into a UI foundation, capability crates and a shell).
 
 Oxide's desktop shell and user interface are implemented directly in Rust using GPUI and `gpui-kit` inside `crates/oxide-app`, replacing the Tauri 2 shell, React/TypeScript webview (`web/`), `tauri-specta` IPC bindings, Monaco, and xterm.
 

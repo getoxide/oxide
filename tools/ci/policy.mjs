@@ -972,6 +972,8 @@ const CHECKS = [
   { id: "process-builders", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/process-builders.mjs"] },
   // ADR-0019: OS-specific code lives in crates/oxide-platform. Pure Node, so it is cheap enough for `fast`.
   { id: "platform-layer", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/platform-layer.mjs"] },
+  // ADR-0036: crate dependencies point one way. Reads the manifests with `cargo metadata --no-deps`, so it is cheap enough for `fast`.
+  { id: "crate-dependencies", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/crate-dependencies.mjs"] },
   // docs/adr/README.md: ADR numbers are unique. Pure Node, so it is cheap enough for `fast`.
   { id: "adr-numbers", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/adr-numbers.mjs"] },
   // ADR-0016: Maintainer scripts run as root; pure Node test, cheap enough for `fast` (`pr` runs it via `tooling-tests`).
