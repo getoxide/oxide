@@ -5,6 +5,7 @@
 mod caffeinate;
 mod local_servers;
 mod memory;
+mod ssh_host_form;
 mod ssh_hosts;
 
 use std::rc::Rc;
@@ -25,6 +26,7 @@ use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 use local_servers::LocalServersItem;
 use memory::MemoryItem;
+pub(crate) use ssh_hosts::SshHostRef;
 use ssh_hosts::{ConnectHost, SshHostsItem};
 
 /// Thinner than the Terminal's prompt bar and the Code workspace's status bar.
@@ -85,7 +87,7 @@ impl FooterView {
     pub(crate) fn new(
         model: Entity<WorkspaceModel>,
         select_terminal: impl Fn(u32, &mut Window, &mut App) + 'static,
-        connect_ssh_host: impl Fn(String, &mut Window, &mut App) + 'static,
+        connect_ssh_host: impl Fn(SshHostRef, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         let caffeinate = cx.new(|cx| CaffeinateItem::new(model.clone(), cx));
@@ -123,6 +125,16 @@ impl FooterView {
     /// Opens the list of SSH hosts, the Footer shown or not.
     pub(crate) fn open_ssh_hosts(&self, window: &mut Window, cx: &mut App) {
         self.ssh_hosts.update(cx, |item, cx| item.open(window, cx));
+    }
+
+    /// Opens the form that adds an SSH host, the Footer shown or not.
+    pub(crate) fn add_ssh_host(&self, window: &mut Window, cx: &mut App) {
+        self.ssh_hosts.update(cx, |item, cx| {
+            if footer_shown(cx) {
+                item.focus_handle(cx).focus(window, cx);
+            }
+            item.open_form(None, window, cx);
+        });
     }
 
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
