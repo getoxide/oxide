@@ -5,7 +5,7 @@ Status: Accepted. Date: 2026-12-16.
 > Supersedes [ADR-0028](0028-agent-clis-name-their-terminal-row.md) (a running agent CLI names its Terminal row), [ADR-0029](0029-terminal-status-from-program-reports.md) (a Terminal's status comes from what its program reports), and [ADR-0030](0030-full-screen-programs-are-not-working.md) (a full-screen program is not working just because it is open).
 > Amends [ADR-0018](0018-projects-and-plain-terminals.md) (a Terminal's sidebar row cosmetically labels recognised agent CLIs and shows a Terminal status mark, without changing how the plain shell runs).
 >
-> Amended by [ADR-0034](0034-new-pull-requests-open-themselves.md) (a shown pull request link and the end of a reported turn also open the Terminal's dock).
+> Amended by [ADR-0035](0035-new-pull-requests-open-themselves.md) (a shown pull request link and the end of a reported turn also open the Terminal's dock).
 
 While every Terminal remains a plain shell that Oxide does not interpret ([ADR-0018](0018-projects-and-plain-terminals.md)), its sidebar row surfaces two cosmetic cues so users can tell parallel Terminals apart at a glance: **what is running** (program name, or recognised agent CLI icon and session title) and **Terminal status** (from OSC 7501 reports, command exit status, and alternate-screen mode). Neither installs hooks, passes launch flags, reads agent session files, or alters shell behaviour.
 

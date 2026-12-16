@@ -154,8 +154,11 @@ pub struct CommandBlock {
     pub at_ms: i64,
     pub completed_at_ms: i64,
     pub selection: Option<((u32, u16), (u32, u16))>,
-    /// The parser's screen as last drawn; cleared when output changes it.
+    /// The parser's screen as last drawn; populated for finished blocks and left `None` while running
+    /// so rendering reads the live parser without cloning its scrollback buffer every frame.
     pub screen_cache: Option<Rc<RefCell<vt100::Screen>>>,
+    /// Whether `has_visible_output`, `start_row`, and `content_rows` need to be recomputed from `parser`.
+    pub metrics_dirty: bool,
     /// First logical row with content (0 when scrollback exists or the grid is empty).
     pub start_row: u32,
     /// Content rows of `screen_cache`, counted when it was taken.
@@ -202,6 +205,7 @@ impl CommandBlock {
             completed_at_ms: 0,
             selection: None,
             screen_cache: None,
+            metrics_dirty: true,
             start_row: 0,
             content_rows: 1,
             wrapped_cols: cols,
@@ -251,6 +255,7 @@ impl CommandBlock {
             completed_at_ms: block.completed_at,
             selection: None,
             screen_cache: Some(Rc::new(RefCell::new(screen))),
+            metrics_dirty: false,
             start_row,
             content_rows,
             wrapped_cols: cols,
@@ -314,6 +319,7 @@ fn compact_finished_block(block: &mut CommandBlock, rows: u16, cols: u16) {
         result
     };
     block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+    block.metrics_dirty = false;
     block.wrapped_cols = cols;
     block.has_visible_output = has_visible;
     block.start_row = start_row;
@@ -784,6 +790,8 @@ pub struct TerminalSessionView {
     navigating_history: bool,
     history_modal: Option<Entity<TerminalHistoryModal>>,
     active_token: Option<String>,
+    /// The command and block token waiting for a new Terminal's shell to start.
+    first_command: Option<(String, String)>,
     running: bool,
     show_running: bool,
     /// A command just ended while the view held focus for it: the command line takes it back.
@@ -833,6 +841,8 @@ pub struct TerminalSessionView {
     link_hover_state: Rc<Cell<bool>>,
     mouse_track: MouseTrackState,
     scroll_handle: ScrollHandle,
+    /// Whether incoming inline PTY output should keep `scroll_handle` pinned to the bottom.
+    follow_output: bool,
     /// The candidates Tab offered for the command line's word, while they are open.
     completion: Option<CompletionMenu>,
     /// The completion menu's list, scrolled to keep the chosen candidate in view.
@@ -1175,6 +1185,7 @@ impl TerminalSessionView {
                             this.completion = None;
                         }
                         // Typing brings the command line's end into view, as a terminal does.
+                        this.follow_output = true;
                         this.scroll_handle.scroll_to_bottom();
                         cx.notify();
                     }
@@ -1234,6 +1245,7 @@ impl TerminalSessionView {
             navigating_history: false,
             history_modal: None,
             active_token: None,
+            first_command: None,
             running: false,
             show_running: false,
             refocus_composer: false,
@@ -1284,6 +1296,7 @@ impl TerminalSessionView {
             link_hover_state: Rc::new(Cell::new(false)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
             scroll_handle: ScrollHandle::new(),
+            follow_output: true,
             completion: None,
             completion_scroll: ScrollHandle::new(),
             pty_rows,
@@ -1379,13 +1392,7 @@ impl TerminalSessionView {
             },
             |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx)) => {
-                    this.shell_id = Some(summary.id);
-                    this.pty_write_queue = Some(Arc::new(PtyWriteQueue::new(summary.id)));
-                    (this.on_shell_start)(summary.id, cx);
-
-                    if let Some(line) = this.take_return_line() {
-                        this.write_bytes(line.into_bytes(), cx);
-                    }
+                    this.shell_started(summary.id, cx);
 
                     let out_task = bridge_byte_channel_until_end(
                         out_rx,
@@ -1414,11 +1421,28 @@ impl TerminalSessionView {
                 }
                 Err(err) => {
                     this.error = Some(err.to_string());
+                    if this.first_command.take().is_some() {
+                        this.set_running(false, String::new(), cx);
+                        this.active_token = None;
+                    }
                     cx.notify();
                 }
             },
         )
         .detach();
+    }
+
+    /// Takes hold of the shell that just started and types into it what waited for it.
+    fn shell_started(&mut self, shell_id: u32, cx: &mut Context<Self>) {
+        self.shell_id = Some(shell_id);
+        self.pty_write_queue = Some(Arc::new(PtyWriteQueue::new(shell_id)));
+        (self.on_shell_start)(shell_id, cx);
+        if let Some(line) = self.take_return_line() {
+            self.write_bytes(line.into_bytes(), cx);
+        }
+        if let Some((command, token)) = self.first_command.take() {
+            self.send_block(shell_id, command, token, cx);
+        }
     }
 
     /// Lets go of the current shell before a new one starts, and returns its id so it can be closed.
@@ -1441,6 +1465,7 @@ impl TerminalSessionView {
     /// What a view keeps only for the shell it reads: the running block, the history popover and
     /// the output modes the shell left on.
     fn reset_shell_state(&mut self) {
+        self.first_command = None;
         self.active_token = None;
         self.history_modal = None;
         self.alt_screen_filter.reset();
@@ -1503,8 +1528,12 @@ impl TerminalSessionView {
         queue.enqueue(bytes, Arc::clone(&CoreGlobal::read(cx).core), cx);
     }
 
-    /// The block list shows its end, so new output should keep it there.
+    /// Whether incoming inline output should auto-scroll to the bottom.
     fn follows_output(&self) -> bool {
+        self.follow_output
+    }
+
+    fn is_inline_at_bottom(&self) -> bool {
         let max = self.scroll_handle.max_offset().y;
         self.scroll_handle.offset().y <= -max + px(4.)
     }
@@ -1646,6 +1675,9 @@ impl TerminalSessionView {
                             let max_y = f32::from(this.scroll_handle.max_offset().y).max(0.0);
                             let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
                             this.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                            if this.is_inline_at_bottom() {
+                                this.follow_output = true;
+                            }
                             cx.notify();
                             (next_y >= 0.0 && delta > 0.0) || (next_y <= -max_y && delta < 0.0)
                         }
@@ -2418,6 +2450,7 @@ impl TerminalSessionView {
                             next_sync = sync_out;
                             block.has_visible_output = has_visible;
                             block.screen_cache = None;
+                            block.metrics_dirty = true;
                             block.line_cache.borrow_mut().clear();
                             if split.main.len() >= OUTPUT_LIMIT {
                                 let start = split
@@ -2514,6 +2547,7 @@ impl TerminalSessionView {
                                         };
                                     block.output = split.main;
                                     block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                                    block.metrics_dirty = false;
                                     block.has_visible_output = has_visible;
                                     block.start_row = start_row;
                                     block.content_rows = content_rows;
@@ -2525,6 +2559,7 @@ impl TerminalSessionView {
                                     block.screen_cache = Some(Rc::new(RefCell::new(
                                         vt100::Parser::new(nz(1), nz(1), 0).screen().clone(),
                                     )));
+                                    block.metrics_dirty = false;
                                 }
                             } else {
                                 compact_finished_block(block, self.pty_rows, self.pty_cols);
@@ -2762,8 +2797,27 @@ impl TerminalSessionView {
         let Some(shell_id) = self.shell_id else {
             return;
         };
-        let token = format!("blk-{}-{}", self.tab_id, now_ms());
         let command = raw_command.trim_end_matches('\n').to_string();
+        let token = self.begin_block(command.clone(), cx);
+        self.composer.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.focus_handle.focus(window, cx);
+        self.send_block(shell_id, command, token, cx);
+    }
+
+    /// Runs `command` as the first Command block of a Terminal whose shell is still starting: the
+    /// block shows at once and is sent when the shell has started (ADR-0034, the `ssh` of an SSH
+    /// host). Call it right after the view is created.
+    pub(crate) fn run_first_command(&mut self, command: String, cx: &mut Context<Self>) {
+        let token = self.begin_block(command.clone(), cx);
+        self.first_command = Some((command, token));
+    }
+
+    /// What the view shows as soon as a command is entered, before its shell has it. Returns the
+    /// block's token.
+    fn begin_block(&mut self, command: String, cx: &mut Context<Self>) -> String {
+        let token = format!("blk-{}-{}", self.tab_id, now_ms());
         self.blocks.push(CommandBlock::new(
             token.clone(),
             command.clone(),
@@ -2792,15 +2846,21 @@ impl TerminalSessionView {
         self.history_draft = None;
         self.history_modal = None;
         self.completion = None;
-        self.set_running(true, command.clone(), cx);
-        self.composer.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-        });
-        self.focus_handle.focus(window, cx);
+        self.set_running(true, command, cx);
+        self.follow_output = true;
         self.scroll_handle.scroll_to_bottom();
         self.persist_terminal_state(cx);
         cx.notify();
+        token
+    }
 
+    fn send_block(
+        &mut self,
+        shell_id: u32,
+        command: String,
+        token: String,
+        cx: &mut Context<Self>,
+    ) {
         run_core(
             cx,
             move |core| core.run_terminal_block(shell_id, &command, &token),
@@ -2854,6 +2914,7 @@ impl TerminalSessionView {
                 block.wrapped_cols = cols;
                 if resized {
                     block.screen_cache = None;
+                    block.metrics_dirty = true;
                     block.line_cache.borrow_mut().clear();
                     block.selection = None;
                 }
@@ -2905,6 +2966,7 @@ impl TerminalSessionView {
                     for (tok, (screen, has_visible, start_row, content_rows)) in rebuilt {
                         if let Some(block) = this.blocks.iter_mut().find(|b| b.token == tok) {
                             block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                            block.metrics_dirty = false;
                             block.has_visible_output = has_visible;
                             block.start_row = start_row;
                             block.content_rows = content_rows;
@@ -3718,15 +3780,21 @@ impl TerminalSessionView {
             let max_y = f32::from(self.scroll_handle.max_offset().y).max(0.0);
             match key {
                 "pageup" => {
+                    self.follow_output = false;
                     self.inline_scroll_ease.push(viewport_h * 0.9, now);
                 }
                 "pagedown" => {
                     self.inline_scroll_ease.push(-viewport_h * 0.9, now);
+                    if cur_y - viewport_h * 0.9 <= -max_y + 4.0 {
+                        self.follow_output = true;
+                    }
                 }
                 "home" => {
+                    self.follow_output = false;
                     self.inline_scroll_ease.set_target(0.0 - cur_y, now);
                 }
                 "end" => {
+                    self.follow_output = true;
                     self.inline_scroll_ease.set_target(-max_y - cur_y, now);
                 }
                 _ => return,
@@ -3736,6 +3804,9 @@ impl TerminalSessionView {
                     let cur = self.scroll_handle.offset();
                     let next_y = (f32::from(cur.y) + delta_y).clamp(-max_y, 0.0);
                     self.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                    if next_y <= -max_y + 4.0 {
+                        self.follow_output = true;
+                    }
                     cx.notify();
                 }
             } else {
@@ -3907,6 +3978,7 @@ impl TerminalSessionView {
             self.snap_fullscreen_to_bottom(cx);
             self.mark_ssh_user_interacted();
             self.write_bytes(bytes, cx);
+            self.follow_output = true;
             self.scroll_handle.scroll_to_bottom();
             cx.stop_propagation();
             return;
@@ -3969,6 +4041,7 @@ impl TerminalSessionView {
                 b"\t".to_vec()
             };
             self.write_bytes(bytes, cx);
+            self.follow_output = true;
             self.scroll_handle.scroll_to_bottom();
         } else if let Some(menu) = self.completion.as_mut() {
             menu.step(back);
@@ -5186,7 +5259,19 @@ impl Render for TerminalSessionView {
             } else {
                 let blocks_closed_flag = self.closed;
                 for block in &mut self.blocks {
-                    if block.screen_cache.is_none() {
+                    if !block.ended && block.screen_cache.is_none() {
+                        if block.metrics_dirty {
+                            let is_running = block.started && !blocks_closed_flag;
+                            let guard = oxide_core::LockExt::lock_recover(&*block.parser);
+                            let screen = guard.screen();
+                            block.has_visible_output = has_visible_content(screen);
+                            let start_row = first_content_row(screen, is_running);
+                            let end_row = total_content_rows(screen, is_running);
+                            block.start_row = start_row;
+                            block.content_rows = end_row.saturating_sub(start_row).max(1);
+                            block.metrics_dirty = false;
+                        }
+                    } else if block.screen_cache.is_none() {
                         let is_running = block.started && !block.ended && !blocks_closed_flag;
                         let screen = {
                             let guard = oxide_core::LockExt::lock_recover(&*block.parser);
@@ -5198,6 +5283,7 @@ impl Render for TerminalSessionView {
                         block.start_row = start_row;
                         block.content_rows = end_row.saturating_sub(start_row).max(1);
                         block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                        block.metrics_dirty = false;
                     }
                 }
                 // The PTY is as big as the block list's text area (inside the output's margins), so
@@ -5237,8 +5323,21 @@ impl Render for TerminalSessionView {
                             // macOS bounce.
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
-                            .on_scroll(cx.listener(|this, _event: &ScrollEvent, _, _| {
+                            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, _| {
                                 this.inline_scroll_ease.cancel();
+                                let line_h = terminal_cell_line_height(term_font_size);
+                                let delta_y = f32::from(event.delta.pixel_delta(px(line_h)).y);
+                                if delta_y > 0.0 {
+                                    this.follow_output = false;
+                                } else if delta_y < 0.0 {
+                                    let max_y =
+                                        f32::from(this.scroll_handle.max_offset().y).max(0.0);
+                                    let projected_y =
+                                        f32::from(this.scroll_handle.offset().y) + delta_y;
+                                    if projected_y <= -max_y + 4.0 {
+                                        this.follow_output = true;
+                                    }
+                                }
                             }))
                             .pt(px(4.))
                             .context_menu(move |menu, _, _| {
@@ -5310,10 +5409,12 @@ impl Render for TerminalSessionView {
                                     block.has_visible_output,
                                 );
                                 let failed = finished && block.exit_code != Some(0) && !quiet_exit;
-                                let screen = block.screen_cache.clone().unwrap_or_else(|| {
-                                    let guard = oxide_core::LockExt::lock_recover(&*block.parser);
-                                    Rc::new(RefCell::new(guard.screen().clone()))
-                                });
+                                let grid_screen: super::grid_element::TerminalScreenSource =
+                                    if let Some(screen) = block.screen_cache.clone() {
+                                        screen.into()
+                                    } else {
+                                        Arc::clone(&block.parser).into()
+                                    };
                                 let rail_color = if failed {
                                     palette.error
                                 } else if is_running {
@@ -5544,7 +5645,7 @@ impl Render for TerminalSessionView {
                                                             != vt100::MouseProtocolMode::None;
                                                     let mut grid = TerminalGridElement::new(
                                                         ("block-grid", ix),
-                                                        screen,
+                                                        grid_screen,
                                                     )
                                                     .start_row(block.start_row)
                                                     .content_rows(block.content_rows)
@@ -6569,6 +6670,103 @@ mod tests {
         });
         window.run_until_parked();
         assert_eq!(reported_agent(&seen), Some("claude"));
+    }
+
+    fn view_without_shell<'a>(
+        core: &Arc<oxide_core::Core>,
+        cx: &'a mut gpui_kit::TestAppContext,
+    ) -> (
+        Entity<TerminalSessionView>,
+        &'a mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|cx| crate::init_app(core, UiStorage::in_memory(), cx));
+        cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                105,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn a_first_command_runs_as_the_first_block_once_the_shell_has_started(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let (view, window) = view_without_shell(&core, cx);
+        let command = if cfg!(windows) {
+            "echo ('first-' + (40+2))"
+        } else {
+            "echo first-$((40+2))"
+        };
+
+        view.update_in(window, |v, _, cx| {
+            v.run_first_command(command.to_string(), cx)
+        });
+        view.read_with(window, |v, _| {
+            assert_eq!(v.blocks.len(), 1);
+            assert_eq!(v.blocks[0].command, command);
+            assert!(v.running, "nothing else is typed before it");
+        });
+
+        let live = core.start_block_terminal(None).expect("start a shell");
+        let output = core.subscribe_terminal(live.id).expect("subscribe");
+        view.update_in(window, |v, _, cx| v.shell_started(live.id, cx));
+        window.run_until_parked();
+
+        let mut seen = String::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !seen.contains("first-42") && Instant::now() < deadline {
+            match output.try_recv() {
+                Ok(chunk) => {
+                    // ConPTY asks where the cursor is and waits for the answer a terminal gives.
+                    for _ in 0..chunk.windows(4).filter(|w| *w == b"\x1b[6n").count() {
+                        core.write_terminal(live.id, b"\x1b[1;1R").unwrap();
+                    }
+                    seen.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        core.close_terminal(live.id).unwrap();
+        assert!(seen.contains("first-42"), "{seen:?}");
+    }
+
+    #[gpui_kit::test]
+    async fn the_ssh_command_oxide_types_opens_the_ssh_viewport(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let user_home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(user_home.path().join(".ssh")).unwrap();
+        std::fs::write(user_home.path().join(".ssh/config"), "Host oxide-test\n").unwrap();
+        let core = Arc::new(
+            oxide_core::Core::open_with_user_home(temp.path(), user_home.path())
+                .expect("open core"),
+        );
+        let command = core.ssh_command("oxide-test").expect("ssh command");
+        assert_eq!(
+            classify_ssh_command(&command),
+            SshClassification::Interactive {
+                target: "oxide-test".to_string()
+            }
+        );
+
+        let (view, window) = view_without_shell(&core, cx);
+        view.update_in(window, |v, _, cx| v.run_first_command(command, cx));
+        view.read_with(window, |v, _| {
+            assert_eq!(
+                v.ssh_session.as_ref().map(|ssh| ssh.target.as_str()),
+                Some("oxide-test")
+            );
+        });
     }
 
     #[gpui_kit::test]
@@ -8044,7 +8242,6 @@ mod tests {
                 cancelled: false,
                 waker: None,
             }),
-            space_available: std::sync::Condvar::new(),
         });
 
         let ended = Rc::new(Cell::new(false));
@@ -8067,6 +8264,10 @@ mod tests {
             ));
         });
         window.run_until_parked();
+        while !ended.get() {
+            window.executor().advance_clock(Duration::from_millis(2));
+            window.run_until_parked();
+        }
         assert!(ended.get(), "byte bridge did not finish");
         let max_turn_ms = max_turn.get().as_secs_f64() * 1000.0;
         eprintln!(
@@ -10727,5 +10928,123 @@ mod tests {
             oxide_core::LockExt::lock_recover(&*writes).is_empty(),
             "landmark navigation shortcuts must not write bytes to the PTY"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn running_inline_block_renders_without_cloning_scrollback(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update(window, |v, cx| {
+            start_block(v, "seq 1 5000", cx);
+            let mut batch = String::new();
+            for i in 1..=2500 {
+                batch.push_str(&format!("line-{i:04}\r\n"));
+            }
+            v.process_pty_bytes(batch.as_bytes(), cx);
+            assert!(v.active_token.is_some());
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            let block = &v.blocks[0];
+            assert!(
+                block.screen_cache.is_none(),
+                "running inline blocks must read directly from the live parser without cloning scrollback"
+            );
+            assert!(!block.metrics_dirty, "render should clear metrics_dirty");
+            assert!(block.has_visible_output);
+            assert!(
+                block.content_rows > 2000,
+                "expected scrollback rows to be counted, got {}",
+                block.content_rows
+            );
+        });
+
+        view.update(window, |v, cx| {
+            let token = v.active_token.clone().expect("active token");
+            let end_marker = format!("\x1b]633;Oxide;{token};end;0;/tmp\x07");
+            v.process_pty_bytes(end_marker.as_bytes(), cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            let block = &v.blocks[0];
+            assert!(block.ended);
+            assert!(
+                block.screen_cache.is_some(),
+                "finished block should populate compacted screen_cache"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn inline_scroll_up_pauses_auto_follow_and_scrolling_to_bottom_resumes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update(window, |v, cx| {
+            start_block(v, "yes", cx);
+            let mut batch = String::new();
+            for i in 1..=200 {
+                batch.push_str(&format!("line-{i:04}\r\n"));
+            }
+            v.process_pty_bytes(batch.as_bytes(), cx);
+        });
+        window.run_until_parked();
+
+        let scroll_bounds = view.read_with(window, |v, _| {
+            assert!(v.follows_output());
+            v.scroll_handle.bounds()
+        });
+        let center = scroll_bounds.center();
+
+        // Scroll up: auto-follow must stop immediately and stay paused across more output.
+        window.simulate_event(ScrollEvent {
+            position: center,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(120.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        window.run_until_parked();
+
+        let paused_y = view.read_with(window, |v, _| {
+            assert!(!v.follows_output(), "scrolling up must pause auto-follow");
+            f32::from(v.scroll_handle.offset().y)
+        });
+
+        view.update(window, |v, cx| {
+            v.process_pty_bytes(b"more-output-1\r\nmore-output-2\r\n", cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(!v.follows_output());
+            assert!(
+                (f32::from(v.scroll_handle.offset().y) - paused_y).abs() < 1.0,
+                "new output must not jump viewport while paused"
+            );
+        });
+
+        // Scroll back to the bottom: auto-follow must resume.
+        let max_y = view.read_with(window, |v, _| f32::from(v.scroll_handle.max_offset().y));
+        window.simulate_event(ScrollEvent {
+            position: center,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-(max_y + 200.0)))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(
+                v.follows_output(),
+                "scrolling back to the bottom must resume auto-follow"
+            );
+        });
     }
 }

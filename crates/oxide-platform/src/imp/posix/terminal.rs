@@ -764,9 +764,9 @@ pub fn running_programs(shell_pids: &[u32]) -> Vec<String> {
 }
 
 /// The longest `ps` line read: a pid and an executable path.
-const PS_LINE_CAP: usize = 4096;
+pub(crate) const PS_LINE_CAP: usize = 4096;
 /// The most processes read from `ps`, far above what a desktop runs.
-const PS_MAX_LINES: usize = 65_536;
+pub(crate) const PS_MAX_LINES: usize = 65_536;
 
 /// One line of `ps -o pid=,pgid=,tpgid=,comm=`.
 struct PsRow<'a> {
@@ -802,7 +802,7 @@ impl<'a> PsRow<'a> {
 }
 
 /// The bare name of a `ps` command column: macOS prints the full path, Linux the name.
-fn program_name(command: &str) -> String {
+pub(crate) fn program_name(command: &str) -> String {
     let name = command.rsplit('/').next().unwrap_or(command);
     // A login shell's `comm` starts with a dash (`-zsh`).
     name.trim_start_matches('-').to_string()

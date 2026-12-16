@@ -67,5 +67,5 @@ compile_error!("Oxide supports macOS, Linux and Windows.");
 #[path = "imp/posix/mod.rs"]
 mod posix;
 
-pub use process::ProcessIdentity;
+pub use process::{ListeningPort, ProcessIdentity, ProcessRow};
 pub use terminal::{AvailableShell, ShellKind, ShellLaunch, ShellProcess};

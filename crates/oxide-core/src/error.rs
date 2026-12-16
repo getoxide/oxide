@@ -21,6 +21,9 @@ pub enum Error {
     Github(String),
     #[error("{0}")]
     Editor(String),
+    /// A field or an entry of the SSH hosts added in Oxide; the message is shown as it is.
+    #[error("{0}")]
+    SshHost(String),
     /// A link from repository content to a host outside the allowlist: the UI shows the host
     /// and asks before opening it.
     #[error("Unlisted link host: {host}")]

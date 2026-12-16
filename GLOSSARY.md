@@ -28,15 +28,31 @@ _Avoid_: Project palette, Project switcher, quick open
 One command entered in a Terminal, grouped with its output and exit status. It belongs to a persistent shell session, so its working directory and shell variables carry into the next Command block.
 _Avoid_: Turn, Thread, agent message
 
+**SSH host**:
+A server the user connects to with `ssh`, listed by the **Footer**. It is either a non-wildcard `Host` alias from `~/.ssh/config` and the files it includes, read-only in Oxide, or a host added in Oxide (alias, address, user, port and an optional key file), kept in Oxide's own data, editable and deletable, and never written to `~/.ssh`. Choosing one opens a new Terminal in the home folder, named after it, whose first Command block runs the connection. Oxide stores no password or passphrase: `ssh` asks for them in the Terminal.
+_Avoid_: Remote, server, connection
+
 ## Layout
 
 **Surface**:
-One of the two tools in the right dock: Issues or Pull request. Each Terminal has its own right dock: whether it is open, which Surface it shows and which issue or pull request it has open; the dock's width is the same for all. When a Terminal shows a link to a **New pull request**, its dock opens on it (ADR-0034). They are plain GitHub tools: they list, show and create issues, and list, show, create, review and merge pull requests, through `gh`, with no action of their own that sends anything to an agent. An issue or pull request row can be dragged onto a Terminal, which, as for a dropped file, only types its URL, without Enter, into whatever is there (the running program, or the command line at the prompt). Files is not a Surface: it is the **Files view** of the sidebar.
+One of the two tools in the right dock: Issues or Pull request. Each Terminal has its own right dock: whether it is open, which Surface it shows and which issue or pull request it has open; the dock's width is the same for all. When a Terminal shows a link to a **New pull request**, its dock opens on it (ADR-0035). They are plain GitHub tools: they list, show and create issues, and list, show, create, review and merge pull requests, through `gh`, with no action of their own that sends anything to an agent. An issue or pull request row can be dragged onto a Terminal, which, as for a dropped file, only types its URL, without Enter, into whatever is there (the running program, or the command line at the prompt). Files is not a Surface: it is the **Files view** of the sidebar.
 _Avoid_: Tab, pane, widget
 
 **New pull request**:
-A pull request of the user's, open, in the Project's repository, opened during the command or agent turn that shows its link. The first Terminal to show it opens its right dock on it, once, without being selected; a Settings switch, on by default, turns this off. See ADR-0034.
+A pull request of the user's, open, in the Project's repository, opened during the command or agent turn that shows its link. The first Terminal to show it opens its right dock on it, once, without being selected; a Settings switch, on by default, turns this off. See ADR-0035.
 _Avoid_: detected PR
+
+**Footer**:
+The thin bar along the bottom of the window, below the sidebar, the centre and the right dock. Its right side holds, from left to right, **Oxygen**, the memory of Oxide and everything running in it (split by Terminal on click), **Local servers** and the **SSH hosts**, the last shown as its mark and the word *SSH* only. Its left side is empty. A Settings switch (*Show footer*, on by default) hides the whole bar. Its items are reached with the keyboard like the rest of Oxide.
+_Avoid_: Status bar (that is the Code workspace's own bar), bottom bar
+
+**Oxygen**:
+The **Footer** control that keeps the computer from sleeping on idle: *Off* (the default), *Always*, or *While working* (only while a Terminal's **Terminal status** is working). The display may still sleep. Its mark, two oxygen atoms drawn as one, fills and turns to the accent while Oxide is keeping the computer awake. The mode is remembered across launches.
+_Avoid_: Caffeinate, keep awake, no-sleep, Agent mode
+
+**Local servers**:
+The **Footer** item listing what listens on TCP ports on the machine. Under *In Oxide*: every program running in an Oxide Terminal (background jobs and programs with no port included), with its ports. These can be opened in the browser, have their URL copied, be jumped to, or be stopped as Ctrl+C would after a confirmation. Under *Outside Oxide*, shown only once the user turns on *Show servers started outside Oxide* (off by default, remembered across launches): the user's own processes started outside Oxide that listen on a port, which can be opened or copied and which Oxide never stops. Its badge counts only the ports listening in Oxide's Terminals.
+_Avoid_: Ports panel, services, Project Services (removed, ADR-0018)
 
 **Terminals view**:
 The top of the sidebar, above the **Files view**: the Terminals, initially in the order they were created. A Project shows up only through its Terminals: with one, as the first line of that Terminal's two-line row; with two or more, as a foldable group headed by its name, placed where its oldest Terminal is. Terminals within a Project group, Projects (whether single-Terminal, folded, or unfolded), and single open Terminals can be dragged to reorder, and **Session restore** preserves that order. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal's Project is marked with the accent. A group header offers New terminal here, Reveal, Copy path and Close all terminals.
@@ -57,7 +73,7 @@ _Avoid_: Pane, panel, split view
 ## Settings
 
 **Settings**:
-A sectioned preferences page with **Appearance** (the built-in System, Oxide Dark or Oxide Light theme and the font, weight and size of the interface, the Code editor and the Terminal, applied as soon as they are chosen), **Terminal** (the shell new Terminals start and whether it loads the user's configuration), **Code** (Code workspace editor options), **Session** (**Session restore**), **Updates** (the installed version, the last check and the update install or command), **Shortcuts** (customizable VS Code-inspired keyboard shortcuts with strict **Terminal priority**), and **GitHub** (whether Git and the GitHub CLI are installed, how long a merged pull request stays listed, and whether a **New pull request** opens on its own). When a Terminal has focus, bare `Ctrl+<letter>` and terminal control keys pass straight through to the PTY unless explicitly rebound in Settings. There is no Themes section: Oxide reads no theme files from disk.
+A sectioned preferences page with **Appearance** (the built-in System, Oxide Dark or Oxide Light theme and the font, weight and size of the interface, the Code editor and the Terminal, applied as soon as they are chosen, and the **Footer**'s *Show footer* switch), **Terminal** (the shell new Terminals start and whether it loads the user's configuration), **Code** (Code workspace editor options), **Session** (**Session restore**), **Updates** (the installed version, the last check and the update install or command), **Shortcuts** (customizable VS Code-inspired keyboard shortcuts with strict **Terminal priority**), and **GitHub** (whether Git and the GitHub CLI are installed, how long a merged pull request stays listed, and whether a **New pull request** opens on its own). When a Terminal has focus, bare `Ctrl+<letter>` and terminal control keys pass straight through to the PTY unless explicitly rebound in Settings. There is no Themes section: Oxide reads no theme files from disk.
 
 **Session restore**:
 A Settings switch, on by default. Oxide then reopens what was open when it quit: the Terminals (names, the folder their shell was in and their last ten Command blocks, shown above a "Restored session" line, in new shells: programs that were running are not restarted), regrouped by the Project their folder is in, the folded groups, and each Project's Code workspace with its files. With nothing to restore, Oxide opens one Terminal in the home folder. Turning it off forgets the saved session.

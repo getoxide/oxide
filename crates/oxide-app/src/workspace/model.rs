@@ -603,6 +603,19 @@ impl WorkspaceModel {
         .detach();
     }
 
+    /// Opens a Terminal outside every Project that keeps `name`, whatever runs in it.
+    pub fn open_named_terminal(
+        &mut self,
+        folder: Option<String>,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_terminal_with_folder(None, folder, cx);
+        if let Some(tab_id) = self.selected_tab_id {
+            self.rename_terminal(tab_id, name, cx);
+        }
+    }
+
     fn open_terminal_with_folder(
         &mut self,
         project_id: Option<u32>,

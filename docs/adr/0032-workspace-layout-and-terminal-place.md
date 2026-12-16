@@ -5,7 +5,7 @@ Status: Accepted. Date: 2026-12-16.
 > Supersedes [ADR-0020](0020-files-in-the-sidebar-and-a-split-centre.md) (Files in the sidebar and split Terminal | Code centre), [ADR-0023](0023-terminals-follow-their-folder-into-projects.md) (Terminals follow their folder into Projects), [ADR-0026](0026-files-follow-the-terminal-in-a-split-sidebar.md) (Files follow the Terminal's folder in a split sidebar), and [ADR-0027](0027-adding-a-project-regroups-a-running-terminal.md) (adding a Project regroups a running Terminal at once).
 > Amends [ADR-0018](0018-projects-and-plain-terminals.md) (a Terminal lives in a folder rather than an "Open Project", the sidebar splits into Terminals and Files views, the right dock holds only Issues and Pull request, and the Code workspace opens beside the Terminal).
 >
-> Amended by [ADR-0034](0034-new-pull-requests-open-themselves.md) (each Terminal has its own right dock).
+> Amended by [ADR-0035](0035-new-pull-requests-open-themselves.md) (each Terminal has its own right dock).
 
 Oxide's window is organized around three regions: a **split left sidebar** (**Terminals view** above, **Files view** below), a **split centre** (**Terminal half** left, **Code half** right while a file is open), and one **right dock** holding the two GitHub **Surfaces** (Issues and Pull request). A Terminal lives in a folder, joins the innermost known Project containing that folder (or none), moves as the shell `cd`s, and regroups at once when a Project is added.
 

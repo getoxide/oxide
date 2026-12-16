@@ -66,6 +66,7 @@ fn os_tool_for(family: OsFamily, system_root: Option<&str>, name: &str) -> PathB
             "sh" => "/bin/sh",
             "security" => "/usr/bin/security",
             "ps" => "/bin/ps",
+            "lsof" => "/usr/sbin/lsof",
             "tar" => "/usr/bin/tar",
             other => other,
         }
@@ -90,6 +91,7 @@ fn os_tool_for(family: OsFamily, system_root: Option<&str>, name: &str) -> PathB
         OsFamily::Other => match name {
             "sh" => "/bin/sh",
             "ps" => "/bin/ps",
+            "systemd-inhibit" => "/usr/bin/systemd-inhibit",
             "fc-list" => "/usr/bin/fc-list",
             other => other,
         }

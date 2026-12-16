@@ -17,7 +17,8 @@ Read [docs/agents/domain.md](../agents/domain.md) for how ADRs fit the domain do
 | [ADR-0031](0031-platform-layer-and-cross-platform-parity.md) | Platform | Three-level `oxide-platform` layer and full behavioural feature parity across macOS, Linux, and Windows |
 | [ADR-0032](0032-workspace-layout-and-terminal-place.md) | Layout | Split sidebar (Terminals + Files), split centre (`Terminal \| Code`), right dock Surfaces, and folder-following Terminal place |
 | [ADR-0033](0033-terminal-sidebar-labels-and-status.md) | Terminals | Cosmetic agent CLI row labels (window title) and Terminal status marks (OSC 7501, exit status, alternate screen) |
-| [ADR-0034](0034-new-pull-requests-open-themselves.md) | GitHub | One right dock per Terminal, which opens on a new pull request the Terminal shows |
+| [ADR-0034](0034-the-footer-reads-the-machine.md) | Footer | Process, port and memory reads, Stop only for Oxide's own programs, idle sleep assertion, SSH hosts without secrets |
+| [ADR-0035](0035-new-pull-requests-open-themselves.md) | GitHub | One right dock per Terminal, which opens on a new pull request the Terminal shows |
 
 ## Superseded ADRs (historical)
 

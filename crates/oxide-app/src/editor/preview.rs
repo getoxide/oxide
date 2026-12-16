@@ -1001,7 +1001,8 @@ mod tests {
         for (slug, expected_title) in [
             ("install", "Install"),
             ("features", "Features"),
-            ("how-it-works", "How it works"),
+            ("quick-start", "Quick start"),
+            ("how-its-built", "How it's built"),
             ("build-from-source", "Build from source"),
             ("faq", "FAQ"),
         ] {

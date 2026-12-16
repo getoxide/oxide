@@ -825,7 +825,15 @@ fn parse_centered_html_link_bar(chunk: &str) -> Option<(Vec<CenteredNavLink>, St
         }
         let after_gt = &after_open[open_gt + 1..];
         let close_rel = after_gt.to_ascii_lowercase().find("</a>")?;
-        let label = decode_html_entities(after_gt[..close_rel].trim());
+        let mut label = after_gt[..close_rel].trim();
+        // The bar draws every link alike, so bold around a whole label is dropped.
+        if let Some(bold) = label
+            .strip_prefix("<strong>")
+            .and_then(|label| label.strip_suffix("</strong>"))
+        {
+            label = bold.trim();
+        }
+        let label = decode_html_entities(label);
         if label.is_empty() || label.contains('<') {
             return None;
         }
@@ -3016,8 +3024,8 @@ First paragraph with [ref][r1].
         assert_eq!(
             items[0].image_hints,
             MarkdownImageHints {
-                width: Some(128),
-                height: Some(128),
+                width: Some(112),
+                height: Some(112),
                 centered: true,
                 ..Default::default()
             }
@@ -3033,6 +3041,10 @@ First paragraph with [ref][r1].
             .expect("shields.io badge");
         assert_eq!(
             items[badge_start].image_hints.link_href.as_deref(),
+            Some("https://github.com/getoxide/oxide/releases/latest")
+        );
+        assert_eq!(
+            items[badge_start + 1].image_hints.link_href.as_deref(),
             Some("LICENSE")
         );
         for offset in 0..3 {
@@ -3056,10 +3068,9 @@ First paragraph with [ref][r1].
             vec![
                 "#install",
                 "#features",
-                "#how-it-works",
-                "#build-from-source",
+                "#quick-start",
                 "#faq",
-                "CONTRIBUTING.md",
+                "https://getoxide.dev",
             ]
         );
     }
