@@ -5,6 +5,8 @@
     reason = "integration tests: a failed unwrap is a test failure"
 )]
 
+mod support;
+
 use std::path::Path;
 
 use oxide_core::{Core, SshHost, SshHostDraft};
@@ -166,4 +168,141 @@ fn an_added_host_is_edited_and_deleted_across_reopens() {
         1,
         "nothing is written under ~/.ssh"
     );
+}
+
+/// The message of the refusal to save `draft`, which leaves nothing saved.
+fn refusal(core: &Core, draft: &SshHostDraft) -> String {
+    let before = core.oxide_ssh_hosts().unwrap();
+    let error = core.save_ssh_host(None, draft).unwrap_err().to_string();
+    assert_eq!(core.oxide_ssh_hosts().unwrap(), before);
+    error
+}
+
+#[test]
+fn a_bad_alias_is_refused() {
+    let (_home, _user_home, core) = open("");
+    for (alias, why) in [
+        ("", "Alias is required"),
+        ("-oProxyCommand=x", "Alias"),
+        ("two words", "Alias"),
+        ("a;b", "Alias"),
+        (&"a".repeat(65), "Alias"),
+    ] {
+        let error = refusal(&core, &draft(alias));
+        assert!(error.contains(why), "{alias:?}: {error}");
+    }
+    core.save_ssh_host(None, &draft(&"a".repeat(64))).unwrap();
+    core.save_ssh_host(None, &draft("Box_1.lan-2")).unwrap();
+}
+
+#[test]
+fn an_alias_is_unique_across_both_sources() {
+    let (_home, _user_home, core) = open("Host prod\n");
+    core.save_ssh_host(None, &draft("box")).unwrap();
+    for alias in ["prod", "box"] {
+        let error = refusal(&core, &draft(alias));
+        assert!(error.contains("already"), "{alias}: {error}");
+    }
+    // A host keeps its own alias when it is edited, and cannot take another one's.
+    core.save_ssh_host(Some("box"), &draft("box")).unwrap();
+    core.save_ssh_host(None, &draft("two")).unwrap();
+    assert!(core.save_ssh_host(Some("two"), &draft("box")).is_err());
+    assert!(core.save_ssh_host(Some("two"), &draft("prod")).is_err());
+}
+
+#[test]
+fn a_bad_address_is_refused() {
+    let (_home, _user_home, core) = open("");
+    let label = "a".repeat(63);
+    let long = [label.as_str(); 4].join(".");
+    for address in [
+        "",
+        "-oProxyCommand=x",
+        "two words",
+        "host;id",
+        "user@host",
+        "host:22",
+        "a..b",
+        "-a.example.com",
+        "999.999.999.999",
+        &long,
+    ] {
+        let mut host = draft("box");
+        host.address = address.into();
+        let error = refusal(&core, &host);
+        assert!(error.contains("Address"), "{address:?}: {error}");
+    }
+    for (alias, address) in [
+        ("a", "localhost"),
+        ("b", "db_1.internal.example.com."),
+        ("c", "192.168.1.10"),
+        ("d", "::1"),
+        ("e", "2001:db8::2"),
+    ] {
+        let mut host = draft(alias);
+        host.address = address.into();
+        core.save_ssh_host(None, &host).unwrap();
+    }
+}
+
+#[test]
+fn a_bad_user_is_refused() {
+    let (_home, _user_home, core) = open("");
+    for user in ["-root", "two words", "a@b", "a;b", "$(id)"] {
+        let mut host = draft("box");
+        host.user = user.into();
+        let error = refusal(&core, &host);
+        assert!(error.contains("User"), "{user:?}: {error}");
+    }
+}
+
+#[test]
+fn a_port_outside_1_to_65535_is_refused() {
+    let (_home, _user_home, core) = open("");
+    for port in ["", "0", "65536", "-1", "22a"] {
+        let mut host = draft("box");
+        host.port = port.into();
+        let error = refusal(&core, &host);
+        assert!(error.contains("Port"), "{port:?}: {error}");
+    }
+    let mut host = draft("box");
+    host.port = "65535".into();
+    assert_eq!(core.save_ssh_host(None, &host).unwrap().port, 65535);
+}
+
+#[test]
+fn a_key_file_must_be_a_file_under_dot_ssh() {
+    let (_home, user_home, core) = open("");
+    let ssh = user_home.path().join(".ssh");
+    let outside = user_home.path().join("outside");
+    std::fs::write(&outside, "k").unwrap();
+    std::fs::create_dir(ssh.join("keys")).unwrap();
+    std::fs::write(ssh.join("keys/id_test"), "k").unwrap();
+    let mut refused = vec![
+        outside.clone(),
+        ssh.join("missing"),
+        ssh.join("keys"),
+        ssh.join("../outside"),
+        "keys/id_test".into(),
+    ];
+    // A symlink needs a privilege on Windows that a test run may not have.
+    if support::unix_only("a symlink that escapes ~/.ssh") {
+        support::symlink(&outside, &ssh.join("escape"));
+        refused.push(ssh.join("escape"));
+    }
+    for path in refused {
+        let mut host = draft("box");
+        host.key_file = path.to_str().unwrap().into();
+        let error = refusal(&core, &host);
+        assert!(error.contains("Key file"), "{path:?}: {error}");
+    }
+
+    let mut tilde = draft("tilde");
+    tilde.key_file = "~/.ssh/keys/id_test".into();
+    core.save_ssh_host(None, &tilde).unwrap();
+
+    let mut host = draft("box");
+    host.key_file = ssh.join("keys/id_test").to_str().unwrap().into();
+    let saved = core.save_ssh_host(None, &host).unwrap();
+    assert!(Path::new(&saved.key_file.unwrap()).ends_with(".ssh/keys/id_test"));
 }

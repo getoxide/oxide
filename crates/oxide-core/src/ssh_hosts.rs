@@ -1,5 +1,8 @@
 //! The SSH hosts of the Footer and the command that connects to one (ADR-0031).
 
+use std::net::IpAddr;
+use std::path::PathBuf;
+
 use oxide_platform::terminal::ShellKind;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
@@ -8,6 +11,8 @@ use crate::{Core, Error, LockExt as _, Result};
 
 /// The `app_state` key holding the hosts added in Oxide.
 const SAVED_HOSTS: &str = "ssh_hosts";
+const MAX_ALIAS: usize = 64;
+const MAX_ADDRESS: usize = 253;
 
 /// A host added in Oxide: Oxide's own private data (ADR-0031). It never holds a password, a
 /// passphrase or any other secret.
@@ -53,21 +58,27 @@ impl Core {
 
     /// Adds a host, or replaces the one called `previous`. Nothing is written under `~/.ssh`.
     pub fn save_ssh_host(&self, previous: Option<&str>, draft: &SshHostDraft) -> Result<SshHost> {
-        let host = SshHost {
-            alias: draft.alias.clone(),
-            address: draft.address.clone(),
-            user: (!draft.user.is_empty()).then(|| draft.user.clone()),
-            port: draft.port.parse().unwrap_or_default(),
-            key_file: (!draft.key_file.is_empty()).then(|| draft.key_file.clone()),
-        };
+        let config_hosts = self.ssh_hosts();
+        let host = self.checked_host(draft)?;
         let db = self.db.lock_recover();
         let mut hosts = saved_hosts(&db)?;
+        let alias = &host.alias;
+        if config_hosts.contains(alias) {
+            return Err(invalid(format!(
+                "Alias {alias:?} is already used by a host in ~/.ssh/config."
+            )));
+        }
+        if previous != Some(alias.as_str()) && hosts.iter().any(|saved| saved.alias == *alias) {
+            return Err(invalid(format!(
+                "Alias {alias:?} is already used by a host added in Oxide."
+            )));
+        }
         match previous {
             Some(previous) => {
                 let index = hosts
                     .iter()
                     .position(|saved| saved.alias == previous)
-                    .ok_or_else(|| Error::SshHost(format!("{previous:?} no longer exists.")))?;
+                    .ok_or_else(|| invalid(format!("{previous:?} no longer exists.")))?;
                 hosts[index] = host.clone();
             }
             None => hosts.push(host.clone()),
@@ -82,6 +93,60 @@ impl Core {
         let mut hosts = saved_hosts(&db)?;
         hosts.retain(|host| host.alias != alias);
         store_hosts(&db, &hosts)
+    }
+
+    /// `draft` with every field checked. Whether the alias is free is the caller's to check.
+    fn checked_host(&self, draft: &SshHostDraft) -> Result<SshHost> {
+        if draft.alias.is_empty() {
+            return Err(invalid("Alias is required."));
+        }
+        if draft.alias.len() > MAX_ALIAS || !is_name(&draft.alias) {
+            return Err(invalid(format!(
+                "Alias can have up to {MAX_ALIAS} letters, digits, '.', '_' and '-', and cannot start with '-'."
+            )));
+        }
+        if draft.address.is_empty() {
+            return Err(invalid("Address is required."));
+        }
+        if !is_address(&draft.address) {
+            return Err(invalid("Address must be a host name or an IP address."));
+        }
+        if !draft.user.is_empty() && !is_name(&draft.user) {
+            return Err(invalid(
+                "User can have letters, digits, '.', '_' and '-', and cannot start with '-'.",
+            ));
+        }
+        let port = Some(draft.port.as_str())
+            .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .ok_or_else(|| invalid("Port must be a number from 1 to 65535."))?;
+        let key_file = (!draft.key_file.is_empty())
+            .then(|| self.checked_key_file(&draft.key_file))
+            .transpose()?;
+        Ok(SshHost {
+            alias: draft.alias.clone(),
+            address: draft.address.clone(),
+            user: (!draft.user.is_empty()).then(|| draft.user.clone()),
+            port,
+            key_file,
+        })
+    }
+
+    /// The canonical path of `typed`, which must be a regular file under `~/.ssh` once every
+    /// link is followed.
+    fn checked_key_file(&self, typed: &str) -> Result<String> {
+        let path = typed
+            .strip_prefix("~/")
+            .map_or_else(|| PathBuf::from(typed), |rest| self.user_home.join(rest));
+        let ssh_dir = std::fs::canonicalize(self.user_home.join(".ssh")).ok();
+        path.is_absolute()
+            .then(|| std::fs::canonicalize(&path).ok())
+            .flatten()
+            .filter(|key| ssh_dir.is_some_and(|dir| key.starts_with(dir)) && key.is_file())
+            // Windows' `ssh` does not read the `\\?\` form canonicalising gives there.
+            .and_then(|key| dunce::simplified(&key).to_str().map(str::to_owned))
+            .ok_or_else(|| invalid("Key file must be a file in ~/.ssh."))
     }
 
     /// The non-wildcard `Host` aliases of `~/.ssh/config` and the files it includes, in the order
@@ -104,6 +169,40 @@ impl Core {
     }
 }
 
+fn invalid(message: impl Into<String>) -> Error {
+    Error::SshHost(message.into())
+}
+
+/// Letters, digits, `.`, `_` and `-`, not starting with `-`: an alias or a user.
+fn is_name(value: &str) -> bool {
+    !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// An IPv4 or IPv6 address, or a host name.
+fn is_address(value: &str) -> bool {
+    if value.len() > MAX_ADDRESS {
+        return false;
+    }
+    if value.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let name = value.strip_suffix('.').unwrap_or(value);
+    // A name ending in a number would be a mistyped IPv4 address.
+    name.rsplit('.')
+        .next()
+        .is_some_and(|last| !last.bytes().all(|byte| byte.is_ascii_digit()))
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && is_name(label)
+                && !label.contains('.')
+        })
+}
+
 fn saved_hosts(db: &Connection) -> Result<Vec<SshHost>> {
     let stored: Option<String> = db
         .query_row(
@@ -117,14 +216,14 @@ fn saved_hosts(db: &Connection) -> Result<Vec<SshHost>> {
         || Ok(Vec::new()),
         |raw| {
             serde_json::from_str(&raw)
-                .map_err(|error| Error::SshHost(format!("Saved SSH hosts are unreadable: {error}")))
+                .map_err(|error| invalid(format!("Saved SSH hosts are unreadable: {error}")))
         },
     )
 }
 
 fn store_hosts(db: &Connection, hosts: &[SshHost]) -> Result<()> {
     let encoded = serde_json::to_string(hosts)
-        .map_err(|error| Error::SshHost(format!("encode SSH hosts: {error}")))?;
+        .map_err(|error| invalid(format!("encode SSH hosts: {error}")))?;
     db.execute(
         "INSERT INTO app_state (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
