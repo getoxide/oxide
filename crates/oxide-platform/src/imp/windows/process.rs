@@ -1,6 +1,6 @@
 //! Process supervision on Windows: Job Objects instead of process groups.
 
-use crate::{ProcessIdentity, ProcessRow};
+use crate::{ListeningPort, ProcessIdentity, ProcessRow};
 use std::io;
 use std::process::Command;
 use std::time::Duration;
@@ -91,6 +91,11 @@ pub fn process_table() -> io::Result<Vec<ProcessRow>> {
     job::user_processes()
 }
 
+/// The listening sockets of the current user's processes, from `GetExtendedTcpTable`.
+pub fn listening_ports() -> io::Result<Vec<ListeningPort>> {
+    job::user_listening_ports()
+}
+
 /// The image a process runs and when it started, which tell a reused pid from the original.
 pub fn process_identity(pid: i32) -> Option<ProcessIdentity> {
     job::process_identity(pid)
@@ -104,7 +109,7 @@ pub fn leader_runs(pid: i32, executable: &str, identity: Option<&ProcessIdentity
 
 mod job {
     use crate::sync::LockExt as _;
-    use crate::{ProcessIdentity, ProcessRow};
+    use crate::{ListeningPort, ProcessIdentity, ProcessRow};
     use std::collections::HashMap;
     use std::collections::HashSet;
     use std::io;
@@ -112,8 +117,14 @@ mod job {
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, NO_ERROR,
+        WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::Security::{
         EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
@@ -278,6 +289,105 @@ mod job {
                 memory,
             })
             .collect())
+    }
+
+    /// The largest TCP table read, far above what a desktop listens on.
+    const MAX_TCP_TABLE: u32 = 4 * 1024 * 1024;
+
+    /// The IPv4 and IPv6 listeners whose process belongs to the current user.
+    pub(super) fn user_listening_ports() -> io::Result<Vec<ListeningPort>> {
+        let user = user_of(std::process::id())
+            .ok_or_else(|| io::Error::other("the current user is unknown"))?;
+        let mut listening = Vec::new();
+
+        let table = tcp_table(u32::from(AF_INET))?;
+        listening.extend(
+            rows::<MIB_TCPROW_OWNER_PID>(
+                &table,
+                std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+            )
+            .map(|row| (row.dwOwningPid, row.dwLocalPort)),
+        );
+        let table = tcp_table(u32::from(AF_INET6))?;
+        listening.extend(
+            rows::<MIB_TCP6ROW_OWNER_PID>(
+                &table,
+                std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+            )
+            .map(|row| (row.dwOwningPid, row.dwLocalPort)),
+        );
+
+        let mut ours: HashMap<u32, bool> = HashMap::new();
+        Ok(listening
+            .into_iter()
+            .filter(|&(pid, _)| {
+                *ours.entry(pid).or_insert_with(|| {
+                    user_of(pid).is_some_and(|owner| {
+                        // SAFETY: both buffers hold a `TOKEN_USER` the system filled, whose SID
+                        // points into the same buffer, which lives for this call.
+                        unsafe { EqualSid(owner.sid(), user.sid()) != 0 }
+                    })
+                })
+            })
+            .map(|(pid, port)| ListeningPort {
+                pid,
+                // The port is in network byte order in the low 16 bits.
+                port: u16::from_be(port as u16),
+            })
+            .collect())
+    }
+
+    /// The owner-pid table of the listeners of one address family, in a buffer aligned for it.
+    fn tcp_table(family: u32) -> io::Result<Vec<u32>> {
+        let mut buffer: Vec<u32> = Vec::new();
+        let mut size = 0_u32;
+        // The table can grow between the call that sizes it and the one that fills it.
+        for _ in 0..4 {
+            // SAFETY: `buffer` holds at least `size` bytes (a null pointer with size 0 only asks
+            // for the size), and `size` is valid for reads and writes.
+            let result = unsafe {
+                GetExtendedTcpTable(
+                    if buffer.is_empty() {
+                        null_mut()
+                    } else {
+                        buffer.as_mut_ptr().cast()
+                    },
+                    &mut size,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            match result {
+                NO_ERROR => return Ok(buffer),
+                ERROR_INSUFFICIENT_BUFFER if size <= MAX_TCP_TABLE => {
+                    buffer = vec![0; (size as usize).div_ceil(size_of::<u32>())];
+                }
+                _ => return Err(io::Error::from_raw_os_error(result as i32)),
+            }
+        }
+        Err(io::Error::other("the TCP table kept growing"))
+    }
+
+    /// The rows of a table that starts with their count, `first` bytes before the first one. Never
+    /// past the buffer, whatever the count says.
+    fn rows<Row: Copy>(table: &[u32], first: usize) -> impl Iterator<Item = Row> {
+        let bytes = size_of_val(table);
+        let fits = bytes.saturating_sub(first) / size_of::<Row>();
+        let count = table.first().map_or(0, |&count| count as usize).min(fits);
+        (0..count).map(move |index| {
+            // SAFETY: `first + (index + 1) * size_of::<Row>()` is within `table`, as `count` is at
+            // most `fits`, and every bit pattern is a valid `Row` of integers.
+            unsafe {
+                table
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(first + index * size_of::<Row>())
+                    .cast::<Row>()
+                    .read_unaligned()
+            }
+        })
     }
 
     /// The `TOKEN_USER` of a process, kept in an 8-byte aligned buffer.

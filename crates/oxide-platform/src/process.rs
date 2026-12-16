@@ -34,6 +34,24 @@ pub struct ProcessRow {
     pub memory: u64,
 }
 
+/// A TCP port in the listening state and the process that listens on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListeningPort {
+    pub pid: u32,
+    pub port: u16,
+}
+
+/// The TCP ports the current user's processes listen on (ADR-0031), in pid then port order, each
+/// once per process however many sockets (IPv4 and IPv6) it has on it: `lsof` on macOS, procfs on
+/// Linux and `GetExtendedTcpTable` on Windows. It can take hundreds of milliseconds, so call it off
+/// the UI thread.
+pub fn listening_ports() -> io::Result<Vec<ListeningPort>> {
+    let mut ports = imp::listening_ports()?;
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
+}
+
 /// The processes of the current user, this one included (ADR-0031): `ps` on macOS, which is left
 /// out of its own answer, procfs on Linux and ToolHelp with the process memory API on Windows. A
 /// process that ends while the table is read may be missing. It can take tens of milliseconds, so
