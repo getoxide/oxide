@@ -2009,8 +2009,15 @@ impl PullRequestsSurface {
 
         self.outcome = None;
         self._outcome_task = None;
-        self.mode = PrMode::List;
-        self.load_list(cx);
+        self.leave_done_pr(number, cx);
+    }
+
+    /// Goes back to the list after `number` was merged or closed, unless the dock moved on.
+    fn leave_done_pr(&mut self, number: u32, cx: &mut Context<Self>) {
+        if self.mode == PrMode::List || self.mode == PrMode::Detail(number) {
+            self.mode = PrMode::List;
+            self.load_list(cx);
+        }
         cx.notify();
     }
 
@@ -2231,6 +2238,7 @@ impl PullRequestsSurface {
         self.submitting = true;
         self.error = None;
         cx.notify();
+        let terminal_id = self.terminal_id;
 
         run_core(
             cx,
@@ -2239,8 +2247,19 @@ impl PullRequestsSurface {
                 this.submitting = false;
                 match result {
                     Ok(pr) => {
-                        this.insert_created_pr(pid, &pr, cx);
-                        this.open_detail(pr.number, cx);
+                        // A form set aside while it was being sent is done with.
+                        this.parked_create.remove(&(terminal_id, pid));
+                        let here = this.terminal_id == terminal_id && this.project_id == Some(pid);
+                        if this.project_id == Some(pid) {
+                            this.insert_created_pr(pid, &pr, cx);
+                        } else if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                        }
+                        if !here {
+                            this.open_pr.insert((terminal_id, pid), pr.number);
+                        } else if this.mode == PrMode::Create {
+                            this.open_detail(pr.number, cx);
+                        }
                     }
                     Err(err) => {
                         this.error = Some(format_create_pr_error(&err.to_string()));
@@ -2310,8 +2329,10 @@ impl PullRequestsSurface {
                 } else if auto {
                     this.auto_merge = true;
                     this.refetch_if_open(pid, number, cx);
-                } else {
+                } else if this.project_id == Some(pid) {
                     this.finish_pr_merge(number, cx);
+                } else if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                    cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
                 }
             },
         )
@@ -2365,10 +2386,10 @@ impl PullRequestsSurface {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
                         cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
                     }
-                    this.show_outcome("closed", number, cx);
-                    this.mode = PrMode::List;
-                    this.load_list(cx);
-                    cx.notify();
+                    if this.project_id == Some(pid) {
+                        this.show_outcome("closed", number, cx);
+                        this.leave_done_pr(number, cx);
+                    }
                 }
             },
         )
@@ -5258,6 +5279,27 @@ mod tests {
                 ))
             );
             assert!(window.try_find("pr-row-10").is_some());
+        })
+        .expect("update window");
+    }
+
+    #[gpui_kit::test]
+    fn a_late_merge_or_change_leaves_the_pull_request_opened_since(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        cx.update_window(handle, |_, _, cx| {
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+                s.open_detail(12, cx);
+                s.finish_pr_merge(10, cx);
+                assert_eq!(s.open_number(), Some(12));
+                s.refetch_if_open(1, 10, cx);
+                assert_eq!(s.open_number(), Some(12));
+                s.finish_pr_merge(12, cx);
+                assert_eq!(s.open_number(), None);
+            });
         })
         .expect("update window");
     }

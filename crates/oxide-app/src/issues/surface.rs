@@ -1892,6 +1892,7 @@ impl IssuesSurface {
         self.submitting = true;
         self.error = None;
         cx.notify();
+        let terminal_id = self.terminal_id;
 
         run_core(
             cx,
@@ -1903,10 +1904,17 @@ impl IssuesSurface {
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
                             cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
                         }
-                        this.issue_stack.clear();
-                        this.open_detail(summary.number, cx);
-                        this.pending_surface_focus = true;
-                        this.load_list(cx);
+                        // A form set aside while it was being sent is done with.
+                        this.parked_create.remove(&(terminal_id, pid));
+                        if this.terminal_id != terminal_id || this.project_id != Some(pid) {
+                            this.open_issues
+                                .insert((terminal_id, pid), vec![summary.number]);
+                        } else if this.mode == IssuesMode::Create {
+                            this.issue_stack.clear();
+                            this.open_detail(summary.number, cx);
+                            this.pending_surface_focus = true;
+                            this.load_list(cx);
+                        }
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());

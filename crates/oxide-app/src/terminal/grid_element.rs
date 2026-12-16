@@ -2583,8 +2583,17 @@ pub fn urls_from_row(screen: &mut vt100::Screen, from: u32) -> Vec<String> {
         else {
             continue;
         };
-        let mut matches = segment.text.match_indices("http").peekable();
-        while let Some((at, _)) = matches.next() {
+        let cut = segment
+            .edge_wrapped
+            .then(|| cut_scheme_at(&segment.text))
+            .flatten();
+        let mut matches = segment
+            .text
+            .match_indices("http")
+            .map(|(at, _)| at)
+            .chain(cut)
+            .peekable();
+        while let Some(at) = matches.next() {
             // Only the last of a row can run onto the next one.
             let is_last = matches.peek().is_none();
             let Some(col) = segment.col_offsets.iter().position(|offset| *offset == at) else {
@@ -2609,6 +2618,14 @@ pub fn urls_from_row(screen: &mut vt100::Screen, from: u32) -> Vec<String> {
     }
     screen.set_scrollback(0);
     urls
+}
+
+/// Whether a wrapped row ends part way through `http`, so its URL only reads once joined.
+fn cut_scheme_at(text: &str) -> Option<usize> {
+    ["htt", "ht", "h"]
+        .iter()
+        .find(|start| text.ends_with(*start))
+        .map(|start| text.len() - start.len())
 }
 
 /// Returns a local file path token under `(row, col)` (stripping optional `:line` / `:line:col`
@@ -3165,6 +3182,22 @@ mod tests {
         }
         assert!(scroll_parser.screen().scrollback_len() > 0);
         assert_eq!(first_content_row(scroll_parser.screen(), false), 0);
+    }
+
+    #[test]
+    fn urls_from_row_reads_wrapped_links_and_several_on_a_row() {
+        let (first, second) = (
+            "https://github.com/o/r/pull/1",
+            "https://github.com/octo/repo/pull/234",
+        );
+        // The second starts two columns before the edge, so the wrap cuts its scheme.
+        for cols in [32, 40, 80] {
+            let mut parser = vt100::Parser::new(nz(10), nz(cols), 100);
+            parser.process(format!("{first} {second}\r\n").as_bytes());
+            let found = urls_from_row(parser.screen_mut(), 0);
+            assert!(found.iter().any(|url| url == first), "{cols}: {found:?}");
+            assert!(found.iter().any(|url| url == second), "{cols}: {found:?}");
+        }
     }
 
     #[test]
