@@ -35,7 +35,7 @@ Oxide is a free, open-source desktop terminal app that knows your GitHub Project
 
 <!-- /site:definition -->
 
-Oxide does not know about agents. A terminal is a plain shell that Oxide does not interpret, so if you want an agent you type `claude`, `codex` or anything else in it, like any other command. No Oxide launch flags, prompts or permissions are involved ([ADR-0018](docs/adr/0018-projects-and-plain-terminals.md)). The sidebar labels such a terminal with the agent's name, or the session name it puts in the window title ([ADR-0028](docs/adr/0028-agent-clis-name-their-terminal-row.md)), and marks it as working, waiting for you, done or failed from what the program reports or how the command exits ([ADR-0029](docs/adr/0029-terminal-status-from-program-reports.md)).
+Oxide does not know about agents. A terminal is a plain shell that Oxide does not interpret, so if you want an agent you type `claude`, `codex` or anything else in it, like any other command. No Oxide launch flags, prompts or permissions are involved ([ADR-0018](docs/adr/0018-projects-and-plain-terminals.md)). The sidebar labels such a terminal with the agent's name, or the session name it puts in the window title, and marks it as working, waiting for you, done or failed from what the program reports or how the command exits ([ADR-0033](docs/adr/0033-terminal-sidebar-labels-and-status.md)).
 
 > [!NOTE]
 > **Oxide is pre-release software.** Official builds target **macOS on Apple Silicon**, **Windows** (x64 and arm64) and **Linux** (x64 and arm64). Expect rough edges and breaking changes between versions.
@@ -46,7 +46,7 @@ Oxide does not know about agents. A terminal is a plain shell that Oxide does no
 
 ### Projects and plain terminals
 
-- **Terminals that follow their folder.** The sidebar lists your terminals. **New terminal** opens one in your home folder or in a Project you pick; a terminal belongs to the Project whose folder it is in, and moves with `cd`. A Project with two or more terminals becomes a foldable group; it leaves the sidebar when its last terminal closes and stays in the picker ([ADR-0023](docs/adr/0023-terminals-follow-their-folder-into-projects.md)).
+- **Terminals that follow their folder.** The sidebar lists your terminals. **New terminal** opens one in your home folder or in a Project you pick; a terminal belongs to the Project whose folder it is in, and moves with `cd`. A Project with two or more terminals becomes a foldable group; it leaves the sidebar when its last terminal closes and stays in the picker ([ADR-0032](docs/adr/0032-workspace-layout-and-terminal-place.md)).
 - **Many terminals.** Run a server, an agent and a test watcher side by side. The selected terminal fills the centre; switching keeps each one's scrollback, working directory and running process.
 - **Command blocks.** The Warp-like grouping of command, output and exit status.
 
@@ -166,7 +166,7 @@ flowchart LR
 
 The running parts, the external systems and the contract of each flow are in [docs/architecture.md](docs/architecture.md).
 
-- `crates/oxide-platform`: the only crate with OS-specific code, plus the process, lock and diagnostics primitives: contract modules at its root, one private implementation per OS under `src/imp/` ([ADR-0019](docs/adr/0019-platform-layer.md), [ADR-0022](docs/adr/0022-platform-contract-and-implementations.md)).
+- `crates/oxide-platform`: the only crate with OS-specific code, plus the process, lock and diagnostics primitives: contract modules at its root, one private implementation per OS under `src/imp/`, and full cross-platform feature parity ([ADR-0031](docs/adr/0031-platform-layer-and-cross-platform-parity.md)).
 - `crates/oxide-core`: Projects, SQLite storage, terminals and their shells, files, Git, GitHub and language servers. It has no UI dependency.
 - `crates/oxide-app`: the native GPUI + `gpui-kit` desktop app, grouped into `theme/`, `shortcuts/`, `workspace/`, `projects/`, `terminal/`, `editor/`, `issues/`, `pull_requests/`, `settings/`, `shared/`, `updates/`, and `platform_ui/`. It renders a custom GPU-accelerated `vt100` terminal grid, the native `gpui-kit` Code editor with tree-sitter syntax highlighting, and the GitHub Surfaces directly in Rust, keeping blocking work off the UI thread.
 - `assets/` and `crates/oxide-app/assets/`: the app icon masters, Titanium palette tokens, bundled Inter and JetBrains Mono fonts, and embedded SVG/agent icons ([assets/README.md](assets/README.md)).
