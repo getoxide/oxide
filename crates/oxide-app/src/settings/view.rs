@@ -37,6 +37,7 @@ use crate::editor::settings::{
     AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
     RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
+use crate::footer::{footer_shown, set_footer_shown};
 use crate::pull_requests::{
     MERGED_PR_LINGER_OPTIONS, merged_pr_linger_secs, set_merged_pr_linger_secs,
 };
@@ -1638,7 +1639,7 @@ impl SettingsView {
     ) -> AnyElement {
         self.section_entry_focus = Some(self.theme_focus[0].clone());
         let appearance = OxideTheme::read(cx).appearance.clone();
-        let is_default = appearance == Appearance::default();
+        let is_default = appearance == Appearance::default() && footer_shown(cx);
         let current = appearance.theme_name.as_str();
 
         let theme_row = block(
@@ -1746,6 +1747,29 @@ impl SettingsView {
                 FontRole::Surfaces,
             ),
         ];
+        let footer_row = row(
+            label(
+                p,
+                "Show footer",
+                Some(
+                    "The thin bar along the bottom of the window, with the memory used by Oxide and everything running in it."
+                        .into(),
+                ),
+                TOGGLE_NOTE_WIDTH,
+            ),
+            switch(
+                p,
+                "settings-show-footer-switch",
+                footer_shown(cx),
+                Self::toggle(cx, |_, shown, _, cx| {
+                    set_footer_shown(shown, cx);
+                    cx.notify();
+                }),
+                window,
+                cx,
+            ),
+        );
+
         let mut rows = vec![theme_row, fonts_row];
         for (title, sample, index, role) in roles {
             let selects = &self.font_selects[index];
@@ -1779,6 +1803,7 @@ impl SettingsView {
                     .child(select_box(&selects.size, 80.0)),
             ));
         }
+        rows.push(footer_row);
         let footer = h_flex()
             .w_full()
             .items_center()
@@ -1795,6 +1820,7 @@ impl SettingsView {
                 is_default,
                 Self::click(cx, |this, window, cx| {
                     this.update_appearance(|a| *a = Appearance::default(), cx);
+                    set_footer_shown(true, cx);
                     this.sync_font_selects(window, cx);
                 }),
                 window,

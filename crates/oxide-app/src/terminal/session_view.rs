@@ -754,6 +754,8 @@ pub struct TerminalSessionView {
     navigating_history: bool,
     history_modal: Option<Entity<TerminalHistoryModal>>,
     active_token: Option<String>,
+    /// The command and block token waiting for a new Terminal's shell to start.
+    first_command: Option<(String, String)>,
     running: bool,
     show_running: bool,
     /// A command just ended while the view held focus for it: the command line takes it back.
@@ -1198,6 +1200,7 @@ impl TerminalSessionView {
             navigating_history: false,
             history_modal: None,
             active_token: None,
+            first_command: None,
             running: false,
             show_running: false,
             refocus_composer: false,
@@ -1339,13 +1342,7 @@ impl TerminalSessionView {
             },
             |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx)) => {
-                    this.shell_id = Some(summary.id);
-                    this.pty_write_queue = Some(Arc::new(PtyWriteQueue::new(summary.id)));
-                    (this.on_shell_start)(summary.id, cx);
-
-                    if let Some(line) = this.take_return_line() {
-                        this.write_bytes(line.into_bytes(), cx);
-                    }
+                    this.shell_started(summary.id, cx);
 
                     let out_task = bridge_byte_channel_until_end(
                         out_rx,
@@ -1374,11 +1371,28 @@ impl TerminalSessionView {
                 }
                 Err(err) => {
                     this.error = Some(err.to_string());
+                    if this.first_command.take().is_some() {
+                        this.set_running(false, String::new(), cx);
+                        this.active_token = None;
+                    }
                     cx.notify();
                 }
             },
         )
         .detach();
+    }
+
+    /// Takes hold of the shell that just started and types into it what waited for it.
+    fn shell_started(&mut self, shell_id: u32, cx: &mut Context<Self>) {
+        self.shell_id = Some(shell_id);
+        self.pty_write_queue = Some(Arc::new(PtyWriteQueue::new(shell_id)));
+        (self.on_shell_start)(shell_id, cx);
+        if let Some(line) = self.take_return_line() {
+            self.write_bytes(line.into_bytes(), cx);
+        }
+        if let Some((command, token)) = self.first_command.take() {
+            self.send_block(shell_id, command, token, cx);
+        }
     }
 
     /// Lets go of the current shell before a new one starts, and returns its id so it can be closed.
@@ -1401,6 +1415,7 @@ impl TerminalSessionView {
     /// What a view keeps only for the shell it reads: the running block, the history popover and
     /// the output modes the shell left on.
     fn reset_shell_state(&mut self) {
+        self.first_command = None;
         self.active_token = None;
         self.history_modal = None;
         self.alt_screen_filter.reset();
@@ -2658,8 +2673,27 @@ impl TerminalSessionView {
         let Some(shell_id) = self.shell_id else {
             return;
         };
-        let token = format!("blk-{}-{}", self.tab_id, now_ms());
         let command = raw_command.trim_end_matches('\n').to_string();
+        let token = self.begin_block(command.clone(), cx);
+        self.composer.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.focus_handle.focus(window, cx);
+        self.send_block(shell_id, command, token, cx);
+    }
+
+    /// Runs `command` as the first Command block of a Terminal whose shell is still starting: the
+    /// block shows at once and is sent when the shell has started (ADR-0034, the `ssh` of an SSH
+    /// host). Call it right after the view is created.
+    pub(crate) fn run_first_command(&mut self, command: String, cx: &mut Context<Self>) {
+        let token = self.begin_block(command.clone(), cx);
+        self.first_command = Some((command, token));
+    }
+
+    /// What the view shows as soon as a command is entered, before its shell has it. Returns the
+    /// block's token.
+    fn begin_block(&mut self, command: String, cx: &mut Context<Self>) -> String {
+        let token = format!("blk-{}-{}", self.tab_id, now_ms());
         self.blocks.push(CommandBlock::new(
             token.clone(),
             command.clone(),
@@ -2688,16 +2722,21 @@ impl TerminalSessionView {
         self.history_draft = None;
         self.history_modal = None;
         self.completion = None;
-        self.set_running(true, command.clone(), cx);
-        self.composer.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-        });
-        self.focus_handle.focus(window, cx);
+        self.set_running(true, command, cx);
         self.follow_output = true;
         self.scroll_handle.scroll_to_bottom();
         self.persist_terminal_state(cx);
         cx.notify();
+        token
+    }
 
+    fn send_block(
+        &mut self,
+        shell_id: u32,
+        command: String,
+        token: String,
+        cx: &mut Context<Self>,
+    ) {
         run_core(
             cx,
             move |core| core.run_terminal_block(shell_id, &command, &token),
@@ -6490,6 +6529,103 @@ mod tests {
         });
         window.run_until_parked();
         assert_eq!(reported_agent(&seen), Some("claude"));
+    }
+
+    fn view_without_shell<'a>(
+        core: &Arc<oxide_core::Core>,
+        cx: &'a mut gpui_kit::TestAppContext,
+    ) -> (
+        Entity<TerminalSessionView>,
+        &'a mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|cx| crate::init_app(core, UiStorage::in_memory(), cx));
+        cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                105,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn a_first_command_runs_as_the_first_block_once_the_shell_has_started(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let (view, window) = view_without_shell(&core, cx);
+        let command = if cfg!(windows) {
+            "echo ('first-' + (40+2))"
+        } else {
+            "echo first-$((40+2))"
+        };
+
+        view.update_in(window, |v, _, cx| {
+            v.run_first_command(command.to_string(), cx)
+        });
+        view.read_with(window, |v, _| {
+            assert_eq!(v.blocks.len(), 1);
+            assert_eq!(v.blocks[0].command, command);
+            assert!(v.running, "nothing else is typed before it");
+        });
+
+        let live = core.start_block_terminal(None).expect("start a shell");
+        let output = core.subscribe_terminal(live.id).expect("subscribe");
+        view.update_in(window, |v, _, cx| v.shell_started(live.id, cx));
+        window.run_until_parked();
+
+        let mut seen = String::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !seen.contains("first-42") && Instant::now() < deadline {
+            match output.try_recv() {
+                Ok(chunk) => {
+                    // ConPTY asks where the cursor is and waits for the answer a terminal gives.
+                    for _ in 0..chunk.windows(4).filter(|w| *w == b"\x1b[6n").count() {
+                        core.write_terminal(live.id, b"\x1b[1;1R").unwrap();
+                    }
+                    seen.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        core.close_terminal(live.id).unwrap();
+        assert!(seen.contains("first-42"), "{seen:?}");
+    }
+
+    #[gpui_kit::test]
+    async fn the_ssh_command_oxide_types_opens_the_ssh_viewport(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let user_home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(user_home.path().join(".ssh")).unwrap();
+        std::fs::write(user_home.path().join(".ssh/config"), "Host oxide-test\n").unwrap();
+        let core = Arc::new(
+            oxide_core::Core::open_with_user_home(temp.path(), user_home.path())
+                .expect("open core"),
+        );
+        let command = core.ssh_command("oxide-test").expect("ssh command");
+        assert_eq!(
+            classify_ssh_command(&command),
+            SshClassification::Interactive {
+                target: "oxide-test".to_string()
+            }
+        );
+
+        let (view, window) = view_without_shell(&core, cx);
+        view.update_in(window, |v, _, cx| v.run_first_command(command, cx));
+        view.read_with(window, |v, _| {
+            assert_eq!(
+                v.ssh_session.as_ref().map(|ssh| ssh.target.as_str()),
+                Some("oxide-test")
+            );
+        });
     }
 
     #[gpui_kit::test]

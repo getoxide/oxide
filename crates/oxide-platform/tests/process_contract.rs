@@ -7,11 +7,14 @@
     reason = "the contract tests start their own fixture processes and fail on any setup error"
 )]
 
+use oxide_platform::ListeningPort;
 use oxide_platform::diag;
 use oxide_platform::process::{
-    attach_to_job, group_alive, process_alive, spawn_in_own_group, terminate_group,
+    attach_to_job, group_alive, listening_ports, process_alive, process_table, spawn_in_own_group,
+    terminate_group,
 };
 use oxide_platform::registry::{ProcessRegistry, SHUTDOWN_GRACE};
+use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -45,6 +48,28 @@ fn end(child: &mut Child) {
     diag::best_effort("wait", child.wait());
 }
 
+#[test]
+fn a_listener_on_an_ephemeral_port_is_listed_once_with_its_own_pid() {
+    let v4 = TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
+    let port = v4.local_addr().expect("address").port();
+    // The same port on IPv6 too, where this host has it: it still counts once.
+    let _v6 = TcpListener::bind(("::1", port));
+
+    let ports = listening_ports().expect("the ports are read");
+
+    let own = ports
+        .iter()
+        .filter(|listening| listening.port == port)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        own,
+        [&ListeningPort {
+            pid: std::process::id(),
+            port
+        }]
+    );
+}
+
 fn wait_gone(pgid: i32, child: &mut Child) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -70,6 +95,37 @@ fn a_group_can_be_observed_and_terminated() {
 
     diag::best_effort("wait", child.wait());
     assert!(!group_alive(pid));
+}
+
+#[test]
+fn the_process_table_lists_this_process_and_a_child_with_its_parent_and_memory() {
+    let mut child = sleeper();
+    let own = std::process::id();
+
+    // A child just started may not show its memory yet.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let found = loop {
+        let table = process_table().expect("the process table is read");
+        let me = table.iter().find(|row| row.pid == own).cloned();
+        let started = table.iter().find(|row| row.pid == child.id()).cloned();
+        let ready = started.as_ref().is_some_and(|row| row.memory > 0);
+        if ready || Instant::now() >= deadline {
+            break (me, started);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    end(&mut child);
+
+    let me = found.0.expect("this process is in the table");
+    let started = found.1.expect("the child is in the table");
+    assert!(me.memory > 0, "{me:?}");
+    assert!(started.memory > 0, "{started:?}");
+    assert_eq!(started.parent, own);
+    assert!(!started.name.is_empty());
+    // Unix tells the session and the group; a child in its own group leads it.
+    assert_eq!(started.group, (!cfg!(windows)).then_some(started.pid));
+    assert_eq!(started.session, me.session);
+    assert_eq!(started.session.is_some(), !cfg!(windows));
 }
 
 #[test]

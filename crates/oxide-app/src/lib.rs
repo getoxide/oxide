@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod bridge;
 pub mod editor;
+pub(crate) mod footer;
 pub mod issues;
 pub mod platform_ui;
 pub mod projects;
@@ -151,6 +152,7 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
 
     let appearance = Appearance::load(&storage);
     let shortcuts = ShortcutsGlobal::load(&storage);
+    footer::init(&storage, cx);
 
     cx.set_global(CoreGlobal {
         core: Arc::clone(core),

@@ -8,6 +8,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, Context, ParentElement as _, Window, px};
 
 use super::{FocusCallback, WorkspaceShell};
+use crate::footer::OxygenMode;
 use crate::settings::view::SettingsSectionId;
 use crate::shortcuts::{
     CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,
@@ -247,6 +248,20 @@ impl WorkspaceShell {
             "New Terminal…",
             hint(ShortcutActionId::NewTerminalPicker),
             Rc::new(|s, w, cx| s.on_new_terminal_picker(&NewTerminalPickerAction, w, cx)),
+        ));
+        entries.push(shell_cmd(
+            "connect-ssh-host",
+            "Terminal",
+            "Connect to SSH host…",
+            None,
+            Rc::new(|s, w, cx| s.open_ssh_hosts(w, cx)),
+        ));
+        entries.push(shell_cmd(
+            "add-ssh-host",
+            "Terminal",
+            "Add SSH host…",
+            None,
+            Rc::new(|s, w, cx| s.add_ssh_host(w, cx)),
         ));
         entries.push(shell_cmd(
             "new-terminal-here",
@@ -735,6 +750,38 @@ impl WorkspaceShell {
                 }),
             ));
         }
+        for mode in OxygenMode::ALL {
+            let label = format!("Oxygen: {}", mode.label());
+            let id = format!("oxygen-{}", mode.label().to_lowercase().replace(' ', "-"));
+            entries.push(shell_cmd(
+                &id,
+                "View",
+                &label,
+                None,
+                Rc::new(move |s, w, cx| {
+                    s.restore_workspace_focus(w, cx);
+                    s.footer
+                        .update(cx, |footer, cx| footer.set_oxygen(mode, cx));
+                }),
+            ));
+        }
+        entries.push(shell_cmd(
+            "show-local-servers",
+            "View",
+            "Show local servers",
+            None,
+            Rc::new(|_, w, cx| {
+                // After the palette's dialog has closed and let go of the focus.
+                let shell = cx.entity().downgrade();
+                w.defer(cx, move |w, cx| {
+                    let _updated = shell.update(cx, |shell, cx| {
+                        shell
+                            .footer
+                            .update(cx, |footer, cx| footer.show_local_servers(w, cx));
+                    });
+                });
+            }),
+        ));
         entries.push(shell_cmd(
             "check-for-updates",
             "Oxide",

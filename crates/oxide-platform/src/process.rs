@@ -17,6 +17,49 @@ pub struct ProcessIdentity {
     pub creation_time: u64,
 }
 
+/// One running process, as the process table shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    /// The process that started it, which may have ended since (0 when the OS names none).
+    pub parent: u32,
+    /// The session it is in. `None` on Windows, which has none.
+    pub session: Option<u32>,
+    /// The process group it is in. `None` on Windows, which has none.
+    pub group: Option<u32>,
+    /// The program's name, without its folder (and without `.exe` on Windows). Linux keeps only
+    /// its first 15 characters.
+    pub name: String,
+    /// Resident memory in bytes (the working set on Windows).
+    pub memory: u64,
+}
+
+/// A TCP port in the listening state and the process that listens on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListeningPort {
+    pub pid: u32,
+    pub port: u16,
+}
+
+/// The TCP ports the current user's processes listen on (ADR-0034), in pid then port order, each
+/// once per process however many sockets (IPv4 and IPv6) it has on it: `lsof` on macOS, procfs on
+/// Linux and `GetExtendedTcpTable` on Windows. It can take hundreds of milliseconds, so call it off
+/// the UI thread.
+pub fn listening_ports() -> io::Result<Vec<ListeningPort>> {
+    let mut ports = imp::listening_ports()?;
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
+}
+
+/// The processes of the current user, this one included (ADR-0034): `ps` on macOS, which is left
+/// out of its own answer, procfs on Linux and ToolHelp with the process memory API on Windows. A
+/// process that ends while the table is read may be missing. It can take tens of milliseconds, so
+/// call it off the UI thread.
+pub fn process_table() -> io::Result<Vec<ProcessRow>> {
+    imp::process_table()
+}
+
 /// Keeps a background CLI call from opening a console window. Only Windows shows one; elsewhere
 /// `command` is returned unchanged.
 pub fn hide_console(command: &mut Command) -> &mut Command {
@@ -33,6 +76,15 @@ pub fn spawn_in_own_group(command: &mut Command) -> &mut Command {
 /// has no input channel to interrupt, so the whole tree ends.
 pub fn interrupt_group(pgid: i32) -> io::Result<()> {
     imp::interrupt_group(pgid)
+}
+
+/// What Ctrl+C does to the program `pid`, in process group `group`, of the shell `shell_pid`
+/// (ADR-0034): SIGINT to its group on Unix, which also reaches a background job, or to it alone
+/// when it shares the shell's group, so the shell is never signalled. Windows has no such signal
+/// for a console program, so the program's process tree ends. A program that has already ended is
+/// not an error.
+pub fn interrupt_program(pid: u32, group: Option<u32>, shell_pid: u32) -> io::Result<()> {
+    imp::interrupt_program(pid, group, shell_pid)
 }
 
 /// Ends group `pgid` at once without waiting for it; used when its stdout turned hostile.

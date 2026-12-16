@@ -3,6 +3,7 @@
 use gpui_kit::{App, Context, Window};
 
 use super::WorkspaceShell;
+use crate::footer::footer_shown;
 use crate::shortcuts::{
     FocusCodeHalf, FocusNextRegion, FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView,
     OpenFiles, OpenIssues, OpenPullRequests, ToggleCentreHalf,
@@ -19,6 +20,7 @@ pub(super) enum FocusLandmark {
     CodeHalf,
     RightDock,
     Settings,
+    Footer,
 }
 
 impl WorkspaceShell {
@@ -90,6 +92,9 @@ impl WorkspaceShell {
 
         if m.show_settings {
             landmarks.push(FocusLandmark::Settings);
+            if footer_shown(cx) {
+                landmarks.push(FocusLandmark::Footer);
+            }
             return landmarks;
         }
 
@@ -117,11 +122,16 @@ impl WorkspaceShell {
         if layout.tools_visible {
             landmarks.push(FocusLandmark::RightDock);
         }
+        if footer_shown(cx) {
+            landmarks.push(FocusLandmark::Footer);
+        }
         landmarks
     }
 
     fn current_landmark(&self, window: &Window, cx: &App) -> Option<FocusLandmark> {
-        if self.terminals_focus_handle.contains_focused(window, cx) {
+        if self.footer.read(cx).contains_focused(window, cx) {
+            Some(FocusLandmark::Footer)
+        } else if self.terminals_focus_handle.contains_focused(window, cx) {
             Some(FocusLandmark::TerminalsView)
         } else if self
             .files_view
@@ -201,6 +211,10 @@ impl WorkspaceShell {
                         self.prs_view.update(cx, |pv, cx| pv.focus(window, cx))
                     }
                 }
+            }
+            FocusLandmark::Footer => {
+                self.footer
+                    .update(cx, |footer, cx| footer.focus(window, cx));
             }
             FocusLandmark::Settings => {
                 self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));

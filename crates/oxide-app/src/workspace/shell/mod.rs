@@ -3,6 +3,7 @@
 mod commands;
 mod navigation;
 mod sidebar;
+mod ssh_hosts;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -34,6 +35,7 @@ use super::split_layout::{
 use crate::assets::LucideIcon;
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
+use crate::footer::{FooterShown, FooterView, footer_shown};
 use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
@@ -112,6 +114,7 @@ pub struct WorkspaceShell {
     prs_view: Entity<PullRequestsSurface>,
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
+    footer: Entity<FooterView>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
     rename_from_sidebar: bool,
     rename_was_focused: bool,
@@ -243,6 +246,25 @@ impl WorkspaceShell {
         let menu_bar = AppMenuBar::new(cx);
         let menu_bar_for_sub = menu_bar.clone();
 
+        let footer = {
+            let shell = cx.entity().downgrade();
+            let connect_shell = shell.clone();
+            let model = model.clone();
+            cx.new(|cx| {
+                let connect_ssh_host = move |alias, window: &mut Window, cx: &mut App| {
+                    let _updated = connect_shell.update(cx, |shell, cx| {
+                        shell.connect_ssh_host(alias, window, cx);
+                    });
+                };
+                let select_terminal = move |tab_id, window: &mut Window, cx: &mut App| {
+                    let _updated = shell.update(cx, |shell, cx| {
+                        shell.show_terminal(tab_id, window, cx);
+                    });
+                };
+                FooterView::new(model, select_terminal, connect_ssh_host, cx)
+            })
+        };
+
         let _subscriptions = vec![
             cx.observe_in(&model, window, |this, _, window, cx| {
                 this.sync_children(window, cx);
@@ -250,6 +272,8 @@ impl WorkspaceShell {
             }),
             cx.observe(&update_model, |_, _, cx| cx.notify()),
             cx.observe_global::<OxideTheme>(|_, cx| cx.notify()),
+            // The *Show footer* switch takes effect at once.
+            cx.observe_global::<FooterShown>(|_, cx| cx.notify()),
             cx.observe_global::<ShortcutsGlobal>(move |_, cx| {
                 menu_bar_for_sub.update(cx, |bar, cx| bar.reload(cx));
                 cx.notify();
@@ -325,6 +349,7 @@ impl WorkspaceShell {
             prs_view,
             settings_view,
             menu_bar,
+            footer,
             renaming_tab: None,
             rename_from_sidebar: false,
             rename_was_focused: false,
@@ -384,6 +409,20 @@ impl WorkspaceShell {
 
     pub fn files_view(&self) -> &Entity<FilesView> {
         &self.files_view
+    }
+
+    /// Selects a Terminal and brings it in front of Settings and the Code half.
+    fn show_terminal(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            if model.show_settings {
+                model.toggle_settings(cx);
+            }
+            model.select_terminal(tab_id, cx);
+            model.reveal_terminal_half(cx);
+        });
+        if !self.focus_active_terminal(window, cx) {
+            self.empty_terminal_focus_handle.focus(window, cx);
+        }
     }
 
     fn active_ssh_uploads(&self, cx: &App) -> Vec<SshUploadStatusSnapshot> {
@@ -1906,6 +1945,7 @@ impl Render for WorkspaceShell {
                         row.child(self.render_right_dock(layout.tools.value, window, cx))
                     }),
             )
+            .when(footer_shown(cx), |root| root.child(self.footer.clone()))
     }
 }
 

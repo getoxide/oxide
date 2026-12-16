@@ -15,11 +15,14 @@ use serde_json::Value;
 pub mod keys {
     pub const APPEARANCE: &str = "oxide:appearance:v1";
     pub const CODE_EDITOR: &str = "oxide:code-editor:v1";
+    pub const LOCAL_SERVERS_OTHERS: &str = "oxide:local-servers-others:v1";
     pub const MERGED_PR_LINGER_SECS: &str = "oxide:merged-pr-linger-secs:v1";
+    pub const OXYGEN: &str = "oxide:oxygen:v1";
     pub const SPLIT_LAYOUTS: &str = "oxide:split-layouts:v1";
     pub const RESTORE_SESSION: &str = "oxide:restore-session:v1";
     pub const SESSION: &str = "oxide:session:v2";
     pub const SHORTCUTS: &str = "oxide:shortcuts:v1";
+    pub const SHOW_FOOTER: &str = "oxide:show-footer:v1";
     pub const TERMINAL_HISTORY: &str = "oxide:terminal-history:global:v1";
     pub const WINDOW: &str = "oxide:window:v1";
 
