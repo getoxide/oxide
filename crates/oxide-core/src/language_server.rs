@@ -1,5 +1,5 @@
 //! Local language servers. Core owns process lifetime and stdio framing; the editor owns LSP.
-use crate::{Error, Result};
+use crate::{Core, Error, Result};
 use crossbeam_channel::{Receiver, bounded};
 use oxide_platform::bounded_lines::{BoundedLines, LOG_LINE_CAP, read_bounded_line};
 use oxide_platform::child::attach_child_to_job;
@@ -567,6 +567,56 @@ fn read_message(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
     String::from_utf8(bytes)
         .map(Some)
         .map_err(std::io::Error::other)
+}
+
+impl Core {
+    pub fn language_tools(&self) -> Vec<LanguageTool> {
+        tools(&self.home)
+    }
+
+    pub fn configure_language_server(
+        &self,
+        language: &str,
+        config: LanguageServerConfig,
+    ) -> Result<()> {
+        configure(&self.home, language, config)
+    }
+
+    pub fn remove_language_server(&self, language: &str) -> Result<()> {
+        remove(&self.home, language)
+    }
+
+    pub fn install_language_support(
+        &self,
+        language: &str,
+        progress: impl Fn(&str),
+    ) -> Result<LanguageTool> {
+        self.language_servers
+            .install(&self.home, language, progress)
+    }
+
+    pub fn start_language_server(
+        &self,
+        project_id: u32,
+        language: &str,
+    ) -> Result<(LanguageServerSummary, Receiver<String>)> {
+        if !self.project_trusted(project_id)? {
+            return Err(Error::Editor(
+                "Trust this Project before starting a language server.".into(),
+            ));
+        }
+        let root = PathBuf::from(self.checkout_path(project_id)?);
+        self.language_servers
+            .start(&self.home, &root, language, Arc::clone(&self.processes))
+    }
+
+    pub fn language_server_message(&self, id: u32, message: &str) -> Result<()> {
+        self.language_servers.send(id, message)
+    }
+
+    pub fn stop_language_server(&self, id: u32) {
+        self.language_servers.stop(id);
+    }
 }
 
 #[cfg(test)]
