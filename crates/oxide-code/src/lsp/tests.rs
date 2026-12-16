@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind, Position, Range};
+use oxide_core::LockExt as _;
 use serde_json::{Value, json};
 
 use super::*;
@@ -25,8 +26,7 @@ impl Server {
             server_id,
             pending.clone(),
             move |message| {
-                wire.lock()
-                    .unwrap()
+                wire.lock_recover()
                     .push(serde_json::from_str(message).unwrap());
                 Ok(())
             },
@@ -36,7 +36,7 @@ impl Server {
     }
 
     fn take(&self) -> Vec<Value> {
-        std::mem::take(&mut *self.sent.lock().unwrap())
+        std::mem::take(&mut *self.sent.lock_recover())
     }
 
     fn methods(&self) -> Vec<String> {
@@ -69,7 +69,7 @@ fn root() -> &'static str {
 }
 
 /// A client whose Rust server answered `initialize` with `capabilities`.
-fn ready(capabilities: Value) -> (Client, Server, u64) {
+fn ready(capabilities: &Value) -> (Client, Server, u64) {
     let mut client = Client::new(root().to_string());
     let generation = client.begin_start("rust");
     let (server, connection) = Server::connection(7);
@@ -186,7 +186,7 @@ fn answers_of_a_replaced_start_are_ignored() {
 
 #[test]
 fn an_exited_server_fails_the_requests_it_still_owes() {
-    let (mut client, server, generation) = ready(json!({}));
+    let (mut client, server, generation) = ready(&json!({}));
     let session = client.session("rust", "src/main.rs").unwrap();
     let mut hover = session.hover("", Position::new(0, 0));
 
@@ -211,7 +211,7 @@ fn an_exited_server_fails_the_requests_it_still_owes() {
 
 #[test]
 fn a_request_first_sends_the_edits_the_server_has_not_seen() {
-    let (mut client, server, _) = ready(json!({}));
+    let (mut client, server, _) = ready(&json!({}));
     assert!(!client.did_open("a.rs", "rust", "rust", "one".into()));
     server.take();
     let session = client.session("rust", "a.rs").unwrap();
@@ -250,7 +250,7 @@ fn a_request_first_sends_the_edits_the_server_has_not_seen() {
 
 #[test]
 fn published_diagnostics_are_kept_per_file_until_it_closes() {
-    let (mut client, server, generation) = ready(json!({"codeActionProvider": true}));
+    let (mut client, server, generation) = ready(&json!({"codeActionProvider": true}));
     let uri = client.file_uri("a.rs");
     let diagnostic = json!({
         "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}},
@@ -289,7 +289,7 @@ fn published_diagnostics_are_kept_per_file_until_it_closes() {
 
 #[test]
 fn responses_become_plain_results() {
-    let (mut client, server, generation) = ready(json!({"codeActionProvider": true}));
+    let (mut client, server, generation) = ready(&json!({"codeActionProvider": true}));
     let session = client.session("rust", "a.rs").unwrap();
     let range = json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}});
     let mut respond = |id: i64, result: Value| {
@@ -329,7 +329,7 @@ fn responses_become_plain_results() {
 
 #[test]
 fn requests_a_server_does_not_offer_are_not_sent() {
-    let (client, server, _) = ready(json!({}));
+    let (client, server, _) = ready(&json!({}));
     let session = client.session("rust", "a.rs").unwrap();
     assert!(session.code_actions("", Range::default()).is_none());
     assert!(session.document_colors("").is_none());
@@ -365,7 +365,7 @@ fn requests_a_server_does_not_offer_are_not_sent() {
 
 #[test]
 fn resetting_forgets_every_server_and_returns_them_to_be_stopped() {
-    let (mut client, _server, generation) = ready(json!({}));
+    let (mut client, _server, generation) = ready(&json!({}));
     assert_eq!(client.reset(), [7]);
     assert!(client.states().is_empty());
     assert!(client.capabilities_for("rust").is_none());
