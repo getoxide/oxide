@@ -168,7 +168,7 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     apply_theme(appearance, cx);
     apply_keybindings_and_menus(cx);
     install_menu_flash_observer(cx);
-    updates::init(core, cx);
+    updates::init(core, workspace::shell::quit_for_restart, cx);
 }
 
 /// Builds the [`WindowOptions`] for the main Oxide window across macOS, Windows, and Linux,

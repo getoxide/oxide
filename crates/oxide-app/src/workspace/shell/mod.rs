@@ -108,6 +108,20 @@ struct LastSyncedChildren {
     is_max_code: bool,
 }
 
+/// The restart hook the shell gives to the update glue: quits through the usual quit flow (which
+/// asks about unsaved files and running programs). False when no window could be asked.
+pub(crate) fn quit_for_restart(cx: &mut App) -> bool {
+    let shell = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<WorkspaceShell>());
+    shell.is_some_and(|shell| {
+        shell
+            .update(cx, |shell, window, cx| shell.request_quit(window, cx))
+            .is_ok()
+    })
+}
+
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
 pub struct WorkspaceShell {
     model: Entity<WorkspaceModel>,
