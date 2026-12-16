@@ -8,6 +8,9 @@ flowchart LR
     UI["oxide-app<br/>GPUI UI"]
     Core["oxide-core<br/>Core, in-process"]
     UI -- "bridge::run_core, bridge_channel (1)" --> Core
+    Code["oxide-code<br/>editing rules, no UI"]
+    UI --> Code
+    Code --> Core
   end
   Core -- "PTY bytes + shell-integration markers (2)" --> Shell["one shell per Terminal<br/>zsh, bash or PowerShell"]
   Core -- "argument array, stdout text (3)" --> Git["git child process"]
