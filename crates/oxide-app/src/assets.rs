@@ -1,5 +1,7 @@
 //! Embedded Oxide assets (app icons, agent icons, Material file icons, and bundled Inter / JetBrains Mono fonts).
 
+pub mod file_icons;
+
 use std::borrow::Cow;
 
 use gpui_kit::assets::icon_assets;
@@ -217,7 +219,7 @@ impl OxideAssets {
 
 impl AssetSource for OxideAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some(bytes) = crate::editor::file_icons::load_svg(path) {
+        if let Some(bytes) = file_icons::load_svg(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         let mut embedded = AGENT_ICONS.iter().chain(STATUS_ICONS);
@@ -236,7 +238,7 @@ impl AssetSource for OxideAssets {
             items.extend(extra);
         }
         if path.is_empty() || path == "file-icons" {
-            items.extend(crate::editor::file_icons::asset_paths());
+            items.extend(file_icons::asset_paths());
         }
         if path.is_empty() || path == "agent-icons" {
             for (key, _) in AGENT_ICONS {

@@ -24,8 +24,8 @@ use gpui_kit::{
 use oxide_core::{FileEntry, FolderWatcher};
 
 use crate::assets::LucideIcon;
+use crate::assets::file_icons::{file_icon_path, folder_icon_path};
 use crate::bridge::run_core;
-use crate::editor::file_icons::{file_icon_path, folder_icon_path};
 use crate::editor::spawn_watch_poll;
 use crate::shared::file_path_drag::DraggedFilePath;
 use crate::shared::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
