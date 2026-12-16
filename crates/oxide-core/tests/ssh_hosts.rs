@@ -9,7 +9,7 @@ mod support;
 
 use std::path::Path;
 
-use oxide_core::{Core, SshHost, SshHostDraft};
+use oxide_core::{Core, ShellKind, SshHost, SshHostDraft, TerminalSettings};
 
 fn open(config: &str) -> (tempfile::TempDir, tempfile::TempDir, Core) {
     let home = tempfile::tempdir().unwrap();
@@ -305,4 +305,43 @@ fn a_key_file_must_be_a_file_under_dot_ssh() {
     host.key_file = ssh.join("keys/id_test").to_str().unwrap().into();
     let saved = core.save_ssh_host(None, &host).unwrap();
     assert!(Path::new(&saved.key_file.unwrap()).ends_with(".ssh/keys/id_test"));
+}
+
+#[test]
+fn an_added_host_gets_a_command_quoted_for_the_terminal_shell() {
+    let (_home, user_home, core) = open("");
+    let key = user_home.path().join(".ssh/my key");
+    std::fs::write(&key, "k").unwrap();
+    let mut host = draft("box");
+    host.user = "deploy".into();
+    host.port = "2222".into();
+    host.key_file = key.to_str().unwrap().into();
+    let saved = core.save_ssh_host(None, &host).unwrap();
+    let saved_key = saved.key_file.unwrap();
+    core.save_ssh_host(None, &draft("plain")).unwrap();
+
+    for shell in [ShellKind::Default, ShellKind::PowerShell] {
+        if shell != ShellKind::Default && !support::windows_only("PowerShell is a Windows choice") {
+            continue;
+        }
+        core.set_terminal_settings(TerminalSettings {
+            shell,
+            ..TerminalSettings::default()
+        })
+        .unwrap();
+        assert_eq!(
+            core.oxide_ssh_command("box").unwrap(),
+            format!("ssh -p 2222 -l 'deploy' -i '{saved_key}' -- 'example.com'")
+        );
+        assert_eq!(
+            core.oxide_ssh_command("plain").unwrap(),
+            "ssh -p 22 -- 'example.com'"
+        );
+    }
+    assert!(core.oxide_ssh_command("prod").is_err());
+
+    // What was checked when the host was saved is checked again before it is typed.
+    std::fs::remove_file(&key).unwrap();
+    let error = core.oxide_ssh_command("box").unwrap_err().to_string();
+    assert!(error.contains("Key file"), "{error}");
 }

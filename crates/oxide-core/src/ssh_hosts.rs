@@ -149,6 +149,18 @@ impl Core {
             .ok_or_else(|| invalid("Key file must be a file in ~/.ssh."))
     }
 
+    /// The command line that connects to the host `alias` added in Oxide. Oxide types it into a
+    /// new Terminal itself (ADR-0016), so what was checked on saving is checked again.
+    pub fn oxide_ssh_command(&self, alias: &str) -> Result<String> {
+        let host = self
+            .oxide_ssh_hosts()?
+            .into_iter()
+            .find(|host| host.alias == alias)
+            .ok_or_else(|| invalid(format!("{alias:?} no longer exists.")))?;
+        let host = self.checked_host(&SshHostDraft::from(&host))?;
+        command_line(&host, self.terminal_settings()?.shell)
+    }
+
     /// The non-wildcard `Host` aliases of `~/.ssh/config` and the files it includes, in the order
     /// they are written. Read-only and bounded; reads files, so call it off the UI thread.
     pub fn ssh_hosts(&self) -> Vec<String> {
@@ -201,6 +213,20 @@ fn is_address(value: &str) -> bool {
                 && is_name(label)
                 && !label.contains('.')
         })
+}
+
+/// `ssh -p <port> [-l <user>] [-i <key>] -- <address>`, each value one literal word of `shell`.
+fn command_line(host: &SshHost, shell: ShellKind) -> Result<String> {
+    let mut words = vec!["ssh".to_owned(), "-p".to_owned(), host.port.to_string()];
+    for (flag, value) in [("-l", &host.user), ("-i", &host.key_file)] {
+        if let Some(value) = value {
+            words.push(flag.to_owned());
+            words.push(quote_argument(value, shell)?);
+        }
+    }
+    words.push("--".to_owned());
+    words.push(quote_argument(&host.address, shell)?);
+    Ok(words.join(" "))
 }
 
 fn saved_hosts(db: &Connection) -> Result<Vec<SshHost>> {
@@ -285,6 +311,35 @@ mod tests {
         for shell in [ShellKind::PowerShell, ShellKind::Pwsh] {
             assert_eq!(quote_argument(alias, shell).unwrap(), "'a b;$(x)`y`''z’’'");
         }
+    }
+
+    #[test]
+    fn an_added_host_is_typed_as_a_list_of_quoted_arguments() {
+        let mut host = SshHost {
+            alias: "box".into(),
+            address: "example.com".into(),
+            user: Some("deploy".into()),
+            port: 2222,
+            key_file: Some("/h/.ssh/my key's".into()),
+        };
+        for shell in [ShellKind::Zsh, ShellKind::Bash] {
+            assert_eq!(
+                command_line(&host, shell).unwrap(),
+                r"ssh -p 2222 -l 'deploy' -i '/h/.ssh/my key'\''s' -- 'example.com'"
+            );
+        }
+        for shell in [ShellKind::PowerShell, ShellKind::Pwsh] {
+            assert_eq!(
+                command_line(&host, shell).unwrap(),
+                "ssh -p 2222 -l 'deploy' -i '/h/.ssh/my key''s' -- 'example.com'"
+            );
+        }
+        host.user = None;
+        host.key_file = None;
+        assert_eq!(
+            command_line(&host, ShellKind::Bash).unwrap(),
+            "ssh -p 2222 -- 'example.com'"
+        );
     }
 
     #[test]
