@@ -249,6 +249,13 @@ impl WorkspaceShell {
             Rc::new(|s, w, cx| s.on_new_terminal_picker(&NewTerminalPickerAction, w, cx)),
         ));
         entries.push(shell_cmd(
+            "connect-ssh-host",
+            "Terminal",
+            "Connect to SSH host…",
+            None,
+            Rc::new(|s, w, cx| s.open_ssh_hosts(w, cx)),
+        ));
+        entries.push(shell_cmd(
             "new-terminal-here",
             "Terminal",
             "New Terminal Here",

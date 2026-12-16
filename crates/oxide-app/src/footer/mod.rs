@@ -3,6 +3,7 @@
 //! trigger; a new one is added to the list in [`FooterView::new`], at its place from the left.
 
 mod memory;
+mod ssh_hosts;
 
 use std::rc::Rc;
 
@@ -18,6 +19,7 @@ use crate::storage::{UiStorage, keys};
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 use memory::MemoryItem;
+use ssh_hosts::{ConnectHost, SshHostsItem};
 
 /// Thinner than the Terminal's prompt bar and the Code workspace's status bar.
 const HEIGHT: f32 = 24.0;
@@ -66,20 +68,33 @@ pub(crate) struct FooterView {
     focus_handle: FocusHandle,
     /// From left to right.
     items: Vec<FooterItem>,
+    ssh_hosts: Entity<SshHostsItem>,
 }
 
 impl FooterView {
     pub(crate) fn new(
         model: Entity<WorkspaceModel>,
         select_terminal: impl Fn(u32, &mut Window, &mut App) + 'static,
+        connect_ssh_host: impl Fn(String, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         let select_terminal: SelectTerminal = Rc::new(select_terminal);
         let memory = cx.new(|cx| MemoryItem::new(model, select_terminal, cx));
+        let connect_ssh_host: ConnectHost = Rc::new(connect_ssh_host);
+        let ssh_hosts = cx.new(|cx| SshHostsItem::new(connect_ssh_host, cx));
         Self {
             focus_handle: cx.focus_handle(),
-            items: vec![FooterItem::new(memory, cx)],
+            items: vec![
+                FooterItem::new(memory, cx),
+                FooterItem::new(ssh_hosts.clone(), cx),
+            ],
+            ssh_hosts,
         }
+    }
+
+    /// Opens the list of SSH hosts, the Footer shown or not.
+    pub(crate) fn open_ssh_hosts(&self, window: &mut Window, cx: &mut App) {
+        self.ssh_hosts.update(cx, |item, cx| item.open(window, cx));
     }
 
     pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
