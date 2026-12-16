@@ -4193,10 +4193,14 @@ fn a_maximized_code_half_with_no_open_file_does_not_keep_focus_off_a_new_termina
     });
     window.run_until_parked();
 
-    // What a Project keeps after its Code half was maximized and its last file closed: the
+    // What the layout keeps after the Code half was maximized and its last file closed: the
     // Code half is not on screen, so the Terminal is.
     model.update(window, |m, cx| m.toggle_maximize_half(Half::Code, cx));
     window.run_until_parked();
+    model.read_with(window, |m, _| {
+        let target = m.active_code_target().expect("code target");
+        assert_eq!(m.layout_for_target(&target).maximized, Some(Half::Code));
+    });
     model.update(window, |m, cx| {
         m.open_terminal_at_folder(folder.clone(), cx)
     });
