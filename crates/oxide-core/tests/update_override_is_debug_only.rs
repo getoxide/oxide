@@ -12,6 +12,8 @@
 use std::fs;
 use std::path::Path;
 
+/// The only file that may read the variables.
+const GUARDED: &str = "src/updates/package.rs";
 const VARIABLES: [&str; 2] = ["OXIDE_UPDATE_FEED", "OXIDE_UPDATE_CHANNEL"];
 
 /// A source file with `\n` line ends, whatever the checkout wrote (Windows checks out CRLF).
@@ -42,7 +44,7 @@ fn debug_module(text: &str) -> (usize, usize) {
 #[test]
 fn only_a_module_compiled_out_of_release_builds_reads_the_override_variables() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let updates = read_source(&root.join("src/updates.rs"));
+    let updates = read_source(&root.join(GUARDED));
     let (start, end) = debug_module(&updates);
     let before = updates[..start].trim_end();
     assert!(
@@ -58,10 +60,10 @@ fn only_a_module_compiled_out_of_release_builds_reads_the_override_variables() {
 
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);
-    sources(&root.join("../oxide-core/src"), &mut files);
+    sources(&root.join("../oxide-app/src"), &mut files);
     for file in files {
         let text = read_source(&file);
-        let outside = if file.ends_with("src/updates.rs") && file.starts_with(root) {
+        let outside = if file == root.join(GUARDED) {
             format!("{}{}", &text[..start], &text[end..])
         } else {
             text
@@ -79,7 +81,7 @@ fn only_a_module_compiled_out_of_release_builds_reads_the_override_variables() {
 #[test]
 fn the_resolver_is_told_a_build_is_debug_only_by_cfg() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let updates = read_source(&root.join("src/updates.rs"));
+    let updates = read_source(&root.join(GUARDED));
     let call = updates
         .find("UpdatePlan::resolve(")
         .expect("the call to the resolver");

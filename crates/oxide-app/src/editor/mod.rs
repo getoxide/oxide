@@ -3,7 +3,6 @@
 
 pub mod completions;
 pub mod diagnostics;
-pub mod file_icons;
 pub mod files_view;
 pub mod language_rules;
 pub mod lsp;

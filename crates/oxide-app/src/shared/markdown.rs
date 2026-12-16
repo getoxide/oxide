@@ -27,17 +27,16 @@ use super::images::{
     GithubImageCache, ImageEntry, is_github_image_url, open_image_lightbox,
     open_local_image_lightbox, request_cached_image, resolve_signed_url, retry_cached_image,
 };
+use super::links::open_external_link;
 use super::loading::render_image_loading_placeholder;
 use crate::assets::LucideIcon;
 use crate::theme::{OxideTheme, mix_hsla};
-use crate::workspace::model::WorkspaceModel;
 
 /// Context needed to render GitHub Markdown with authenticated private images and external links.
 #[derive(Clone)]
 pub struct MarkdownContext<'a> {
     pub project_id: Option<u32>,
     pub signed_images: &'a [SignedImage],
-    pub workspace_model: Entity<WorkspaceModel>,
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
 }
 
@@ -47,24 +46,20 @@ pub(crate) type ExternalLinkHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub(crate) struct MarkdownImageContext<'a> {
     project_id: Option<u32>,
     signed_images: &'a [SignedImage],
-    workspace_model: Option<Entity<WorkspaceModel>>,
+    /// GitHub images can also be opened in the browser from the lightbox; local ones cannot.
+    on_github: bool,
     on_open_external_link: ExternalLinkHandler,
 }
 
 impl<'a> MarkdownImageContext<'a> {
     fn github(context: &MarkdownContext<'a>) -> Self {
-        let workspace_model = context.workspace_model.clone();
-        let on_open_external_link = {
-            let workspace_model = workspace_model.clone();
-            Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
-                workspace_model.update(cx, |model, cx| model.open_external_link(&url, window, cx));
-            })
-        };
         Self {
             project_id: context.project_id,
             signed_images: context.signed_images,
-            workspace_model: Some(workspace_model),
-            on_open_external_link,
+            on_github: true,
+            on_open_external_link: Rc::new(|url: String, window: &mut Window, cx: &mut App| {
+                open_external_link(&url, window, cx);
+            }),
         }
     }
 
@@ -75,7 +70,7 @@ impl<'a> MarkdownImageContext<'a> {
         Self {
             project_id,
             signed_images: &[],
-            workspace_model: None,
+            on_github: false,
             on_open_external_link,
         }
     }
@@ -2250,7 +2245,6 @@ fn render_markdown_text_chunk(
     cx: &mut App,
 ) -> AnyElement {
     let fg = cx.theme().foreground;
-    let wm = md.workspace_model.clone();
     let tv = if let Some(cache) = &md.text_views {
         let state = cache.borrow_mut().get_or_create(seg_id, chunk, cx);
         BaseTextView::new(&state)
@@ -2259,8 +2253,8 @@ fn render_markdown_text_chunk(
     }
     .style(md_style)
     .selectable(true)
-    .on_link_click(move |url: &SharedString, _, window, cx| {
-        wm.update(cx, |m, cx| m.open_external_link(url.as_ref(), window, cx));
+    .on_link_click(|url: &SharedString, _, window, cx| {
+        open_external_link(url.as_ref(), window, cx);
     });
 
     div()
@@ -2309,7 +2303,7 @@ pub(crate) fn render_markdown_image(
             let img_for_click = Arc::clone(&image);
             let alt_for_click = alt;
             let url_for_click = url;
-            let wm_for_click = md.workspace_model.clone();
+            let on_github = md.on_github;
             let img_id = SharedString::from(format!("{base_id}-img-{seg_idx}"));
             let image_element_id = format!("{img_id}-content");
             let (button_max_w, image_content) = if let Some((nat_w, nat_h)) = natural_size
@@ -2360,13 +2354,12 @@ pub(crate) fn render_markdown_image(
                 .bg(palette.background)
                 .overflow_hidden()
                 .on_click(move |_, window, cx| {
-                    if let Some(workspace_model) = &wm_for_click {
+                    if on_github {
                         open_image_lightbox(
                             Arc::clone(&img_for_click),
                             natural_size,
                             alt_for_click.clone(),
                             url_for_click.clone(),
-                            workspace_model.clone(),
                             window,
                             cx,
                         );

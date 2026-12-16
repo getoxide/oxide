@@ -38,6 +38,7 @@ use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs}
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::github_link_drag::{DraggedGithubLink, GithubLinkDragExt as _};
 use crate::shared::images::GithubImageCache;
+use crate::shared::links::open_external_link;
 use crate::shared::loading::{
     ButtonLoadingExt as _, GithubListSkeletonKind, render_compact_spinner,
     render_github_list_skeleton, render_issue_detail_skeleton, render_templates_skeleton,
@@ -56,7 +57,6 @@ use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
 use crate::theme::{FontRole, OxideTheme};
-use crate::workspace::model::WorkspaceModel;
 
 const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 60;
@@ -345,7 +345,6 @@ pub struct IssuesSurface {
     /// The Terminal whose dock the surface shows.
     terminal_id: Option<u32>,
     project_id: Option<u32>,
-    workspace_model: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
     list_focus_handle: FocusHandle,
     detail_tabs_focus: FocusHandle,
@@ -443,11 +442,7 @@ pub struct IssuesSurface {
 }
 
 impl IssuesSurface {
-    pub fn new(
-        workspace_model: Entity<WorkspaceModel>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues…"));
         let edit_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Issue title"));
         let edit_body_input = cx.new(|cx| {
@@ -545,7 +540,6 @@ impl IssuesSurface {
 
         Self {
             project_id: None,
-            workspace_model,
             focus_handle,
             list_focus_handle,
             detail_tabs_focus: cx.focus_handle().tab_stop(true),
@@ -1642,8 +1636,7 @@ impl IssuesSurface {
             self.open_detail(linked.number, cx);
         } else if !linked.url.is_empty() {
             let url = linked.url.clone();
-            self.workspace_model
-                .update(cx, |m, cx| m.open_external_link(&url, window, cx));
+            open_external_link(&url, window, cx);
         }
     }
 
@@ -3315,7 +3308,6 @@ impl IssuesSurface {
         let md_ctx = MarkdownContext {
             project_id: pid,
             signed_images: &[],
-            workspace_model: self.workspace_model.clone(),
             text_views: None,
         };
 
@@ -3565,7 +3557,6 @@ impl IssuesSurface {
                             .into_iter()
                             .enumerate()
                             .map(|(idx, link)| {
-                                let wm = self.workspace_model.clone();
                                 let url = link.url.clone();
                                 h_flex()
                                     .id(SharedString::from(format!("issue-contact-{idx}")))
@@ -3580,9 +3571,7 @@ impl IssuesSurface {
                                     .hover(|s| s.bg(palette.elevated))
                                     .active(|s| s.bg(palette.element_active))
                                     .on_click(move |_, window, cx| {
-                                        wm.update(cx, |m, cx| {
-                                            m.open_external_link(&url, window, cx)
-                                        });
+                                        open_external_link(&url, window, cx);
                                     })
                                     .child(
                                         v_flex()
@@ -4624,7 +4613,6 @@ impl IssuesSurface {
             .when_some(header_url, |row, url| {
                 let url_copy = url.clone();
                 let url_open = url;
-                let wm = self.workspace_model.clone();
                 row.child(
                     h_flex()
                         .gap(px(2.0))
@@ -4655,9 +4643,7 @@ impl IssuesSurface {
                                 .icon(LucideIcon::Github)
                                 .tooltip("Open this issue on GitHub")
                                 .on_click(move |_, window, cx| {
-                                    wm.update(cx, |m, cx| {
-                                        m.open_external_link(&url_open, window, cx)
-                                    });
+                                    open_external_link(&url_open, window, cx);
                                 }),
                         ),
                 )
@@ -5006,7 +4992,6 @@ impl IssuesSurface {
                 let md_ctx = MarkdownContext {
                     project_id: pid,
                     signed_images: &d.signed_images,
-                    workspace_model: self.workspace_model.clone(),
                     text_views: Some(Rc::clone(&self.markdown_views)),
                 };
                 let entity_body_preview = cx.entity();
@@ -5118,7 +5103,6 @@ impl IssuesSurface {
                 let md_ctx = MarkdownContext {
                     project_id: pid,
                     signed_images: &d.signed_images,
-                    workspace_model: self.workspace_model.clone(),
                     text_views: Some(Rc::clone(&self.markdown_views)),
                 };
                 let block_id = SharedString::from(format!("issue-desc-md-{number}-{block_idx}"));
@@ -5301,7 +5285,6 @@ impl IssuesSurface {
                     root_author: &d.author,
                     viewer: &d.viewer,
                     signed_images: &d.signed_images,
-                    workspace_model: &self.workspace_model,
                     text_views: Some(Rc::clone(&self.markdown_views)),
                     editing_comment: editing_ref,
                     collapsed_comments: &self.collapsed_comments,
@@ -5333,7 +5316,6 @@ impl IssuesSurface {
                         d.timeline.len(),
                         timeline_rows,
                         &d.url,
-                        &self.workspace_model,
                         cx,
                     ))
                     .into_any_element()
@@ -5355,7 +5337,6 @@ impl IssuesSurface {
         let md_ctx = MarkdownContext {
             project_id: pid,
             signed_images: &d.signed_images,
-            workspace_model: self.workspace_model.clone(),
             text_views: Some(Rc::clone(&self.markdown_views)),
         };
         let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
@@ -5518,10 +5499,7 @@ mod tests {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
-                    let model = cx.new(WorkspaceModel::new);
-                    cx.new(|cx| IssuesSurface::new(model, window, cx))
-                },
+                |window, cx| cx.new(|cx| IssuesSurface::new(window, cx)),
             )
         });
         cx.run_until_parked();
@@ -5896,8 +5874,7 @@ mod tests {
         let (_temp, issues_window, issues) = setup_surface(cx);
         let task = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let model = cx.new(WorkspaceModel::new);
-                cx.new(|cx| PullRequestsSurface::new(model, window, cx))
+                cx.new(|cx| PullRequestsSurface::new(window, cx))
             })
         });
         cx.run_until_parked();

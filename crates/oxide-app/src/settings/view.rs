@@ -47,13 +47,13 @@ use crate::shortcuts::{
     SettingsTabPrev, ShortcutActionId, ShortcutCategory, ShortcutScope, ShortcutsGlobal,
     format_shortcut, format_shortcut_parts,
 };
+use crate::terminal::saved_session::{restore_session_enabled, set_restore_session};
 use crate::theme::{
     Appearance, FontRole, OxidePalette, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT,
     THEME_SYSTEM, apply_theme,
 };
 use crate::updates::{self, UpdatesGlobal};
 use crate::workspace::model::{auto_open_pull_requests_enabled, set_auto_open_pull_requests};
-use crate::workspace::session::{restore_session_enabled, set_restore_session};
 
 pub type SettingsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 

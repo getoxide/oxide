@@ -27,7 +27,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px,
 };
 
-use super::model::{PullRequestOpened, RightTool, TerminalTab, WorkspaceModel};
+use super::model::{PullRequestOpened, RightTool, WorkspaceModel};
 use super::panel_layout::{LayoutPriority, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
@@ -42,6 +42,8 @@ use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::projects::picker_search::empty_state_projects;
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
+use crate::shared::links::open_external_link;
+use crate::shared::paths::readable_path;
 use crate::shortcuts::{
     CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
     NextAttentionTerminal, NextTerminal, OpenSettings, PreviousTerminal, QuickOpen, Quit,
@@ -56,8 +58,9 @@ use crate::terminal::session_view::{
 };
 use crate::terminal::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
 use crate::terminal::sidebar_entries::{
-    SidebarFocusItem, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
+    SidebarFocusItem, sidebar_entries, sidebar_order, terminal_display_title,
 };
+use crate::terminal::tab::TerminalTab;
 use crate::theme::{OxidePalette, OxideTheme};
 use crate::updates::{self, UpdatesGlobal};
 use navigation::FocusLandmark;
@@ -194,10 +197,8 @@ impl WorkspaceShell {
         });
 
         let shell_weak_code = cx.entity().downgrade();
-        let model_for_issues = model.clone();
-        let issues_view = cx.new(|cx| IssuesSurface::new(model_for_issues, window, cx));
-        let model_for_prs = model.clone();
-        let prs_view = cx.new(|cx| PullRequestsSurface::new(model_for_prs, window, cx));
+        let issues_view = cx.new(|cx| IssuesSurface::new(window, cx));
+        let prs_view = cx.new(|cx| PullRequestsSurface::new(window, cx));
         {
             let prs_for_issues = prs_view.downgrade();
             let model_for_open_pr = model.clone();
@@ -525,7 +526,6 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
-        let external_link_model = self.model.clone();
         let reveal_model = self.model.clone();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
@@ -538,10 +538,8 @@ impl WorkspaceShell {
                 cx,
             )
             .with_window_handle(window_handle)
-            .with_external_link_handler(Rc::new(move |url, window, cx| {
-                external_link_model.update(cx, |model, cx| {
-                    model.open_external_link(&url, window, cx);
-                });
+            .with_external_link_handler(Rc::new(|url, window, cx| {
+                open_external_link(&url, window, cx);
             }))
             .with_reveal_code_half_handler(Rc::new(move |cx| {
                 reveal_model.update(cx, |m, cx| m.reveal_code_half(cx));
@@ -563,7 +561,6 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
-        let external_link_model = self.model.clone();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new_folder(
@@ -574,10 +571,8 @@ impl WorkspaceShell {
                 cx,
             )
             .with_window_handle(window_handle)
-            .with_external_link_handler(Rc::new(move |url, window, cx| {
-                external_link_model.update(cx, |model, cx| {
-                    model.open_external_link(&url, window, cx);
-                });
+            .with_external_link_handler(Rc::new(|url, window, cx| {
+                open_external_link(&url, window, cx);
             }))
         });
         self._subscriptions

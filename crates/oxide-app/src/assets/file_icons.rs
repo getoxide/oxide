@@ -13,7 +13,7 @@ use oxide_core::diag;
 use serde::Deserialize;
 
 const BUNDLE_GZ: &[u8] = include_bytes!("../../assets/file-icons/material-icons.json.gz");
-/// Asset path prefix under which [`crate::assets::OxideAssets`] serves the icons.
+/// Asset path prefix under which [`super::OxideAssets`] serves the icons.
 pub const ASSET_PREFIX: &str = "file-icons/";
 
 #[derive(Debug, Default, Deserialize)]

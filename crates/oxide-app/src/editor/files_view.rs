@@ -24,11 +24,12 @@ use gpui_kit::{
 use oxide_core::{FileEntry, FolderWatcher};
 
 use crate::assets::LucideIcon;
+use crate::assets::file_icons::{file_icon_path, folder_icon_path};
 use crate::bridge::run_core;
-use crate::editor::file_icons::{file_icon_path, folder_icon_path};
 use crate::editor::spawn_watch_poll;
+use crate::shared::file_path_drag::DraggedFilePath;
 use crate::shared::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
-use crate::terminal::sidebar_entries::readable_path;
+use crate::shared::paths::readable_path;
 use crate::theme::OxideTheme;
 
 #[derive(Clone)]
@@ -37,14 +38,6 @@ struct FlattenedRow {
     depth: usize,
     /// The row where the name of a new file is typed; it exists on disk only once named.
     pending: bool,
-}
-
-/// Drag payload emitted when dragging a file or folder row from [`FilesView`] into a terminal.
-#[derive(Clone, Debug)]
-pub struct DraggedFilePath {
-    pub full_path: PathBuf,
-    pub label: SharedString,
-    pub is_dir: bool,
 }
 
 struct DraggedFileGhost {

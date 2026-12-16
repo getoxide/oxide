@@ -21,6 +21,7 @@ use gpui_kit::{
 use oxide_core::{CheckState, ReviewState, SignedImage, TimelineItem};
 
 use super::avatar::render_avatar;
+use super::links::open_external_link;
 use super::loading::ButtonLoadingExt as _;
 use super::markdown::{
     MarkdownContext, MarkdownViewCache, format_relative_iso, render_label_badge, render_markdown,
@@ -30,7 +31,6 @@ use super::people::render_review_state_icon;
 use super::reactions::{ReactionToggleCallback, render_reaction_bar};
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
-use crate::workspace::model::WorkspaceModel;
 
 pub type CommentIdCallback = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 pub type CommentToggleCollapseCallback = Arc<dyn Fn(String, usize, &mut App) + Send + Sync>;
@@ -63,7 +63,6 @@ pub struct TimelineRenderProps<'a> {
     pub root_author: &'a str,
     pub viewer: &'a str,
     pub signed_images: &'a [SignedImage],
-    pub workspace_model: &'a Entity<WorkspaceModel>,
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
     pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
     pub collapsed_comments: &'a HashSet<String>,
@@ -96,7 +95,6 @@ pub struct TimelineItemProps<'a> {
     pub root_author: &'a str,
     pub viewer: &'a str,
     pub signed_images: &'a [SignedImage],
-    pub workspace_model: &'a Entity<WorkspaceModel>,
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
     pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
     pub collapsed_comments: &'a HashSet<String>,
@@ -181,7 +179,6 @@ pub fn render_timeline_item(
     let md_ctx = MarkdownContext {
         project_id: pid,
         signed_images: props.signed_images,
-        workspace_model: props.workspace_model.clone(),
         text_views: props.text_views.clone(),
     };
 
@@ -525,7 +522,6 @@ pub fn render_timeline_item(
             )
         }
         TimelineItem::Commit(commit) => {
-            let wm = props.workspace_model.clone();
             let url = commit.url.clone();
             let status_dot = commit.status.map(|st| {
                 let color = match st {
@@ -553,7 +549,7 @@ pub fn render_timeline_item(
                     .hover(|s| s.underline())
                     .active(|s| s.opacity(0.7))
                     .on_click(move |_, window, cx| {
-                        wm.update(cx, |m, cx| m.open_external_link(&url, window, cx));
+                        open_external_link(&url, window, cx);
                     })
                     .child(commit.abbreviated_oid.clone())
                     .into_any_element()
@@ -607,7 +603,6 @@ pub fn render_timeline_item(
             )
         }
         TimelineItem::ForcePush(fp) => {
-            let wm = props.workspace_model.clone();
             let cmp = fp.compare_url.clone();
             let before = if fp.before.is_empty() {
                 "unknown".to_string()
@@ -644,7 +639,7 @@ pub fn render_timeline_item(
                                 .hover(|s| s.underline())
                                 .active(|s| s.opacity(0.7))
                                 .on_click(move |_, window, cx| {
-                                    wm.update(cx, |m, cx| m.open_external_link(&cmp, window, cx));
+                                    open_external_link(&cmp, window, cx);
                                 })
                                 .child("Compare"),
                         )
@@ -879,7 +874,6 @@ pub fn render_timeline_item(
         ),
         TimelineItem::CrossReferenced(xref) => {
             let on_ref = Arc::clone(&props.callbacks.on_open_reference);
-            let wm = props.workspace_model.clone();
             let num = xref.number;
             let is_pr = xref.pull_request;
             let cross = xref.cross_repository;
@@ -947,9 +941,7 @@ pub fn render_timeline_item(
                                     .active(|s| s.opacity(0.7))
                                     .on_click(move |_, window, cx| {
                                         if cross && !url.is_empty() {
-                                            wm.update(cx, |m, cx| {
-                                                m.open_external_link(&url, window, cx)
-                                            });
+                                            open_external_link(&url, window, cx);
                                         } else {
                                             on_ref(num, is_pr, cx);
                                         }
@@ -995,11 +987,9 @@ pub fn render_timeline_truncated_row(
     idx: usize,
     total_rows: usize,
     root_url: &str,
-    workspace_model: &Entity<WorkspaceModel>,
     cx: &App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
-    let wm = workspace_model.clone();
     let url = root_url.to_string();
     let row = activity_row(
         LucideIcon::CircleSlash,
@@ -1012,7 +1002,7 @@ pub fn render_timeline_truncated_row(
             .hover(|s| s.underline())
             .active(|s| s.opacity(0.7))
             .on_click(move |_, window, cx| {
-                wm.update(cx, |m, cx| m.open_external_link(&url, window, cx));
+                open_external_link(&url, window, cx);
             })
             .child("See more activity on GitHub")
             .into_any_element(),
@@ -1035,7 +1025,6 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
         root_author: props.root_author,
         viewer: props.viewer,
         signed_images: props.signed_images,
-        workspace_model: props.workspace_model,
         text_views: props.text_views.clone(),
         editing_comment: props.editing_comment,
         collapsed_comments: props.collapsed_comments,
@@ -1054,7 +1043,6 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
             props.items.len(),
             total_rows,
             props.root_url,
-            props.workspace_model,
             cx,
         ));
     }

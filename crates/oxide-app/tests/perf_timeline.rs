@@ -21,7 +21,6 @@ use oxide_app_lib::pull_requests::surface::PullRequestsSurface;
 use oxide_app_lib::shared::github_cache::GithubProjectCache;
 use oxide_app_lib::shared::images::GithubImageCache;
 use oxide_app_lib::storage::UiStorage;
-use oxide_app_lib::workspace::model::WorkspaceModel;
 use oxide_core::{
     CheckState, Core, GithubAvailability, IssueDetail, IssueSummary, IssuesState, MergeMethod,
     MergeState, PullRequest, PullRequestCheck, PullRequestDetail, PullRequestPhase,
@@ -84,9 +83,8 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
             },
             cx,
             move |window, cx| {
-                let model = cx.new(WorkspaceModel::new);
-                let issues = cx.new(|cx| IssuesSurface::new(model.clone(), window, cx));
-                let prs = cx.new(|cx| PullRequestsSurface::new(model, window, cx));
+                let issues = cx.new(|cx| IssuesSurface::new(window, cx));
+                let prs = cx.new(|cx| PullRequestsSurface::new(window, cx));
                 *prs_slot_build.borrow_mut() = Some(prs);
                 issues
             },
@@ -361,9 +359,8 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
             },
             cx,
             move |window, cx| {
-                let model = cx.new(WorkspaceModel::new);
-                let issues = cx.new(|cx| IssuesSurface::new(model.clone(), window, cx));
-                let prs = cx.new(|cx| PullRequestsSurface::new(model, window, cx));
+                let issues = cx.new(|cx| IssuesSurface::new(window, cx));
+                let prs = cx.new(|cx| PullRequestsSurface::new(window, cx));
                 *prs_slot_build.borrow_mut() = Some(prs);
                 issues
             },

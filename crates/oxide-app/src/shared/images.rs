@@ -24,8 +24,8 @@ use crate::assets::LucideIcon;
 use crate::bridge::CoreGlobal;
 use crate::shared::image_inspection::ImageInspectionState;
 pub use crate::shared::image_inspection::zoom_around_cursor;
+use crate::shared::links::open_external_link;
 use crate::theme::OxideTheme;
-use crate::workspace::model::WorkspaceModel;
 
 /// Maximum concurrent `fetch_github_image` calls (each holds a blocking thread & HTTP request).
 pub const MAX_IMAGE_FETCHES: usize = 4;
@@ -707,7 +707,7 @@ struct ImageLightboxView {
     inspection: Entity<ImageInspectionState>,
     title: SharedString,
     url: String,
-    workspace_model: Option<Entity<WorkspaceModel>>,
+    opens_in_browser: bool,
     dialog_id: Rc<Cell<Option<DialogId>>>,
 }
 
@@ -721,7 +721,7 @@ impl Render for ImageLightboxView {
         let inspection_chrome = f32::from(rems(3.75).to_pixels(window.rem_size()));
         let natural_size = self.inspection.read(cx).natural_size();
         let url = self.url.clone();
-        let workspace_model = self.workspace_model.clone();
+        let opens_in_browser = self.opens_in_browser;
         let dialog_id = Rc::clone(&self.dialog_id);
 
         v_flex()
@@ -783,7 +783,7 @@ impl Render for ImageLightboxView {
                             .gap_1p5()
                             .items_center()
                             .flex_shrink_0()
-                            .when_some(workspace_model, |row, workspace_model| {
+                            .when(opens_in_browser, |row| {
                                 let url = url.clone();
                                 row.child(
                                     Button::new("lightbox-open-browser")
@@ -792,9 +792,7 @@ impl Render for ImageLightboxView {
                                         .icon(IconName::ExternalLink)
                                         .label("Open in browser")
                                         .on_click(move |_, window, cx| {
-                                            workspace_model.update(cx, |model, cx| {
-                                                model.open_external_link(&url, window, cx)
-                                            });
+                                            open_external_link(&url, window, cx);
                                         }),
                                 )
                             })
@@ -838,7 +836,6 @@ pub fn open_image_lightbox(
     natural_size: Option<(u32, u32)>,
     alt: String,
     url: String,
-    workspace_model: Entity<WorkspaceModel>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -847,7 +844,7 @@ pub fn open_image_lightbox(
         natural_size,
         alt,
         url,
-        Some(workspace_model),
+        true,
         window,
         cx,
     );
@@ -867,7 +864,7 @@ pub fn open_local_image_lightbox(
         natural_size,
         alt,
         path,
-        None,
+        false,
         window,
         cx,
     );
@@ -887,7 +884,7 @@ pub fn open_local_rendered_image_lightbox(
         natural_size,
         alt,
         path,
-        None,
+        false,
         window,
         cx,
     );
@@ -898,7 +895,7 @@ fn open_image_lightbox_inner(
     natural_size: Option<(u32, u32)>,
     alt: String,
     url: String,
-    workspace_model: Option<Entity<WorkspaceModel>>,
+    opens_in_browser: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -925,7 +922,7 @@ fn open_image_lightbox_inner(
         inspection,
         title,
         url,
-        workspace_model,
+        opens_in_browser,
         dialog_id: Rc::clone(&dialog_id),
     });
 

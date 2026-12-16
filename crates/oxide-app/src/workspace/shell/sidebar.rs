@@ -23,6 +23,7 @@ use super::navigation::FocusLandmark;
 use super::{DragSidebar, WorkspaceShell};
 use crate::assets::LucideIcon;
 use crate::shared::menu::context_menu_item;
+use crate::shared::paths::readable_path;
 use crate::shared::resize_handle::{HandleEdge, resize_handle};
 use crate::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use crate::terminal::sidebar_drag::{
@@ -32,13 +33,13 @@ use crate::terminal::sidebar_drag::{
 };
 use crate::terminal::sidebar_entries::{
     SidebarEntry, SidebarFocusItem, SidebarTopKey, compute_drop_slot, drop_indicator_center_y,
-    readable_path, sidebar_entries, sidebar_group_first_child, sidebar_parent_group,
-    terminal_display_title, visible_sidebar_items,
+    sidebar_entries, sidebar_group_first_child, sidebar_parent_group, terminal_display_title,
+    visible_sidebar_items,
 };
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::status_mark::{status_color, status_mark};
+use crate::terminal::tab::TerminalTab;
 use crate::theme::OxideTheme;
-use crate::workspace::model::TerminalTab;
 
 /// Drag payload of the divider between the sidebar's Terminals and Files views.
 #[derive(Clone)]

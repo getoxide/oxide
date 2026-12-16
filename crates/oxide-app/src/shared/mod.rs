@@ -4,14 +4,17 @@
 pub mod avatar;
 pub mod back_swipe;
 pub mod detail_tabs;
+pub mod file_path_drag;
 pub mod github_cache;
 pub mod github_link_drag;
 pub mod image_inspection;
 pub mod images;
+pub mod links;
 pub mod loading;
 pub mod markdown;
 pub mod markdown_editor;
 pub mod menu;
+pub mod paths;
 pub mod people;
 pub mod reactions;
 pub mod resize_handle;

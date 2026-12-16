@@ -1,4 +1,4 @@
-//! Oxide Core: all application logic, with no dependency on the UI framework.
+//! Oxide Core: all application logic, in-app updates included, with no dependency on the UI framework.
 //! The GPUI App shell calls [`Core`] directly in-process; tests drive it headless.
 
 mod branch;
@@ -83,9 +83,8 @@ pub use terminal::{
     normalize_vt_sequences, validate_terminal_url,
 };
 pub use updates::{
-    AvailableUpdate, BundleKind, CHECK_INTERVAL, DebugOverride, InstallChannel, InstallLocation,
-    LastCheck, PRERELEASE_FEED, STABLE_FEED, STABLE_FEED_FALLBACK, UpdateError, UpdateOperation,
-    UpdatePlan, UpdateState, feed_endpoints, feed_for, is_newer, resolve_prerelease_feed_url,
+    AvailableUpdate, CHECK_INTERVAL, InstallChannel, InstallLocation, LastCheck, UpdateError,
+    UpdateOperation, UpdateState,
 };
 
 use oxide_platform::registry::ProcessRegistry;
