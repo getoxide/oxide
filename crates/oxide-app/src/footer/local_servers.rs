@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{Confirm, DialogId};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -20,7 +20,7 @@ use oxide_core::{LocalProgram, LocalServers, local_server_url};
 
 use super::{FooterShown, SelectTerminal, footer_shown};
 use crate::assets::LucideIcon;
-use crate::bridge::CoreGlobal;
+use crate::bridge::{CoreGlobal, run_core_in};
 use crate::shared::step_list_index;
 use crate::terminal::sidebar_entries::terminal_display_title;
 use crate::theme::OxideTheme;
@@ -35,6 +35,8 @@ enum Action {
     Open(u16),
     Copy(u16),
     GoToTerminal(u32),
+    /// Stop a program, by its Terminal's Core id and its pid.
+    Stop(u32, u32),
 }
 
 impl Action {
@@ -43,6 +45,7 @@ impl Action {
             Self::Open(_) => ("open", "Open in browser", LucideIcon::ExternalLink),
             Self::Copy(_) => ("copy", "Copy URL", LucideIcon::Copy),
             Self::GoToTerminal(_) => ("terminal", "Go to Terminal", LucideIcon::SquareTerminal),
+            Self::Stop(..) => ("stop", "Stop", LucideIcon::Square),
         }
     }
 }
@@ -63,8 +66,9 @@ enum Line {
     Entry(Entry),
 }
 
-/// The entries of one program; `tab_id` is its Terminal, if it runs in one.
-fn entries(program: &LocalProgram, tab_id: Option<u32>) -> impl Iterator<Item = Line> {
+/// The entries of one program. `terminal` is the Terminal it runs in, if any, as its tab id and
+/// its Core id.
+fn entries(program: &LocalProgram, terminal: Option<(u32, u32)>) -> impl Iterator<Item = Line> {
     let ports: Vec<Option<u16>> = if program.ports.is_empty() {
         vec![None]
     } else {
@@ -74,10 +78,14 @@ fn entries(program: &LocalProgram, tab_id: Option<u32>) -> impl Iterator<Item = 
         let browse = port
             .into_iter()
             .flat_map(|port| [Action::Open(port), Action::Copy(port)]);
+        let go_to = terminal.map(|(tab_id, _)| Action::GoToTerminal(tab_id));
+        let stop = terminal
+            .filter(|_| !program.shell)
+            .map(|(_, terminal_id)| Action::Stop(terminal_id, program.pid));
         Line::Entry(Entry {
             key: (program.pid, port),
             name: program.name.clone().into(),
-            actions: browse.chain(tab_id.map(Action::GoToTerminal)).collect(),
+            actions: browse.chain(go_to).chain(stop).collect(),
         })
     })
 }
@@ -222,7 +230,7 @@ impl LocalServersItem {
                 title: terminal_display_title(tab).into(),
             });
             for program in &terminal.programs {
-                lines.extend(entries(program, Some(tab.id)));
+                lines.extend(entries(program, Some((tab.id, terminal.terminal_id))));
             }
         }
         if !servers.others.is_empty() {
@@ -253,13 +261,108 @@ impl LocalServersItem {
         cx.notify();
     }
 
+    /// Asks before stopping a program, naming it and its Terminal.
+    fn confirm_stop(
+        &self,
+        terminal_id: u32,
+        pid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self
+            .servers
+            .iter()
+            .flat_map(|servers| &servers.terminals)
+            .filter(|terminal| terminal.terminal_id == terminal_id)
+            .flat_map(|terminal| &terminal.programs)
+            .find(|program| program.pid == pid)
+            .map(|program| program.name.clone())
+        else {
+            return;
+        };
+        let Some(terminal) = self
+            .model
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|tab| tab.shell_id == Some(terminal_id))
+            .map(terminal_display_title)
+        else {
+            return;
+        };
+        // Windows has no interrupt to send, so the program's process tree ends.
+        let effect = if cfg!(windows) {
+            format!("It and the programs it started end. “{terminal}” stays open.")
+        } else {
+            format!("It is interrupted as Ctrl+C would, and “{terminal}” stays open.")
+        };
+        let item = cx.entity();
+        let trigger = footer_shown(cx).then(|| self.focus_handle.clone());
+        // After the list has closed. The prompt gives the focus back to what has it now: the
+        // item's trigger, or while the Footer is hidden what had it before the list's dialog.
+        window.defer(cx, move |window, cx| {
+            if let Some(trigger) = &trigger {
+                trigger.focus(window, cx);
+            }
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let item = item.clone();
+                let trigger = trigger.clone();
+                let name_for_stop = name.clone();
+                alert
+                    .confirm()
+                    .title(format!("Stop {name}?"))
+                    .description(
+                        div()
+                            .id("footer-local-servers-stop-prompt")
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_label(SharedString::from(effect.clone()))
+                            .child(effect.clone()),
+                    )
+                    .ok_text("Stop")
+                    .ok_variant(ButtonVariant::Danger)
+                    .on_ok(move |_, window, cx| {
+                        let name = name_for_stop.clone();
+                        item.update(cx, |_, cx| {
+                            Self::stop(terminal_id, pid, name, window, cx);
+                        });
+                        // A confirmed prompt closes with a transition, during which the
+                        // workspace would take the lost focus to the Terminal.
+                        if let Some(trigger) = trigger.clone() {
+                            window.defer(cx, move |window, cx| trigger.focus(window, cx));
+                        }
+                        true
+                    })
+            });
+        });
+    }
+
+    fn stop(terminal_id: u32, pid: u32, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        run_core_in(
+            window,
+            cx,
+            move |core| core.stop_program(terminal_id, pid),
+            move |_, stopped, window, cx| {
+                if let Err(error) = stopped {
+                    window.push_notification(format!("Could not stop {name}: {error}"), cx);
+                }
+            },
+        )
+        .detach();
+    }
+
     fn run(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // Read before the list is closed, which forgets the last reading.
+        if let Action::Stop(terminal_id, pid) = action {
+            self.confirm_stop(terminal_id, pid, window, cx);
+        }
         self.set_open(false, cx);
         if let Some(id) = self.dialog.take() {
             window.close_dialog_by_id(id, cx);
             self.sync_reading(cx);
         }
         match action {
+            Action::Stop(..) => {}
             Action::Open(port) => CoreGlobal::read(cx).core.open_local_server(port),
             Action::Copy(port) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(local_server_url(port)));

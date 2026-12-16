@@ -814,6 +814,29 @@ impl Core {
         ))
     }
 
+    /// Stops the program `pid` running in the Terminal `terminal_id` as Ctrl+C would (ADR-0031);
+    /// the Terminal's shell stays. The process table is read again here, and nothing is signalled
+    /// unless the pid belongs to that Terminal and is not its shell. Call it off the UI thread.
+    pub fn stop_program(&self, terminal_id: u32, pid: u32) -> Result<()> {
+        let shell = self
+            .running_shells()
+            .into_iter()
+            .find(|&(id, _)| id == terminal_id);
+        let Some((_, shell_pid)) = shell else {
+            return Err(Error::Terminal("the Terminal is not running".into()));
+        };
+        let table = self.process_table()?;
+        let Some(program) = local_servers::program_of(&table, pid, std::process::id(), shell_pid)
+        else {
+            return Err(Error::Terminal(
+                "the program no longer runs in this Terminal".into(),
+            ));
+        };
+        self.system()
+            .interrupt_program(program.pid, program.group, shell_pid)
+            .map_err(|error| Error::Terminal(format!("cannot stop the program: {error}")))
+    }
+
     /// Opens a local server, `http://localhost:PORT`, in the system browser.
     pub fn open_local_server(&self, port: u16) {
         self.system().open_url(&local_server_url(port));

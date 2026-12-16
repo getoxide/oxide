@@ -10,6 +10,8 @@ pub struct LocalProgram {
     pub pid: u32,
     pub name: String,
     pub ports: Vec<u16>,
+    /// Whether it is a Terminal's shell, listed because it listens itself; never stopped.
+    pub shell: bool,
 }
 
 /// The programs running in one Terminal besides its shell.
@@ -46,6 +48,22 @@ pub fn local_server_url(port: u16) -> String {
     format!("http://localhost:{port}")
 }
 
+/// The process `pid` when it is a program of the Terminal whose shell is `shell_pid`: it belongs
+/// to the Terminal, as for Memory, and is not the shell. `own` is Oxide's process.
+pub(crate) fn program_of(
+    table: &[ProcessRow],
+    pid: u32,
+    own: u32,
+    shell_pid: u32,
+) -> Option<&ProcessRow> {
+    let rows: HashMap<u32, &ProcessRow> = table.iter().map(|row| (row.pid, row)).collect();
+    // The one Terminal asked about; its id is only a marker here.
+    let terminal_of = HashMap::from([(shell_pid, 0)]);
+    let row = rows.get(&pid).copied()?;
+    let in_terminal = owner(row, &rows, own, &terminal_of) == Some(Owner::Terminal(0));
+    (pid != shell_pid && in_terminal).then_some(row)
+}
+
 /// Splits the processes of `table` and the ports they listen on into the Terminals of `shells`,
 /// given as (Terminal id, shell pid), and everything outside Oxide (the process `own`). A process
 /// belongs to a Terminal as for Memory; the rest of Oxide's own tree is in neither section.
@@ -75,12 +93,11 @@ pub(crate) fn collect(
             pid: row.pid,
             name: row.name.clone(),
             ports,
+            shell: terminal_of.contains_key(&row.pid),
         };
         match owner(row, &rows, own, &terminal_of) {
             // The shell is the Terminal, not a program in it, unless it listens itself.
-            Some(Owner::Terminal(id))
-                if !terminal_of.contains_key(&row.pid) || !program.ports.is_empty() =>
-            {
+            Some(Owner::Terminal(id)) if !program.shell || !program.ports.is_empty() => {
                 terminals.entry(id).or_default().push(program);
             }
             None if !program.ports.is_empty() => others.push(program),
@@ -156,6 +173,7 @@ mod tests {
             pid,
             name: name.to_string(),
             ports: ports.to_vec(),
+            shell: false,
         }
     }
 
@@ -216,7 +234,10 @@ mod tests {
             found.terminals,
             vec![TerminalPrograms {
                 terminal_id: 1,
-                programs: vec![program(200, "zsh", &[8000])],
+                programs: vec![LocalProgram {
+                    shell: true,
+                    ..program(200, "zsh", &[8000])
+                }],
             }]
         );
     }

@@ -4,7 +4,8 @@ use oxide_platform::{ListeningPort, ProcessRow};
 use std::io;
 use std::path::Path;
 
-/// What Core asks of the host: open a link, show a folder and read the processes and their ports.
+/// What Core asks of the host: open a link, show a folder, read the processes and their ports and
+/// interrupt a program.
 pub trait System: Send + Sync + 'static {
     /// Opens a web page in the user's browser.
     fn open_url(&self, _url: &str) {}
@@ -21,6 +22,12 @@ pub trait System: Send + Sync + 'static {
     /// [`System::process_table`].
     fn listening_ports(&self) -> io::Result<Vec<ListeningPort>> {
         oxide_platform::process::listening_ports()
+    }
+    /// What Ctrl+C does to a program of a Terminal. Only [`crate::Core::stop_program`] calls it,
+    /// for a pid it has checked; like the reads, every host gets the real signal unless a test
+    /// replaces it.
+    fn interrupt_program(&self, pid: u32, group: Option<u32>, shell_pid: u32) -> io::Result<()> {
+        oxide_platform::process::interrupt_program(pid, group, shell_pid)
     }
 }
 

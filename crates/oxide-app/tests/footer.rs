@@ -31,6 +31,8 @@ struct FakeProcesses {
     reads: AtomicUsize,
     ports: Mutex<Vec<ListeningPort>>,
     opened: Mutex<Vec<String>>,
+    /// The programs Stop interrupted, as (pid, shell pid): no signal is sent to a fake pid.
+    interrupted: Mutex<Vec<(u32, u32)>>,
 }
 
 impl oxide_core::System for FakeProcesses {
@@ -41,6 +43,11 @@ impl oxide_core::System for FakeProcesses {
 
     fn listening_ports(&self) -> io::Result<Vec<ListeningPort>> {
         Ok(self.ports.lock_recover().clone())
+    }
+
+    fn interrupt_program(&self, pid: u32, _group: Option<u32>, shell: u32) -> io::Result<()> {
+        self.interrupted.lock_recover().push((pid, shell));
+        Ok(())
     }
 
     fn open_url(&self, url: &str) {
@@ -615,4 +622,122 @@ fn show_local_servers_in_the_command_palette_opens_the_popover(cx: &mut TestAppC
             assert!(window.try_find("footer-local-servers-list").is_none());
         });
     }
+}
+
+/// The text of the Stop confirmation, or `None` while none is asked.
+fn stop_prompt(harness: &Harness, cx: &mut TestAppContext) -> Option<String> {
+    harness.update(cx, |window, _| {
+        window
+            .try_find("footer-local-servers-stop-prompt")
+            .and_then(|prompt| prompt.label().map(str::to_string))
+    })
+}
+
+#[gpui_kit::test]
+fn stop_is_confirmed_or_cancelled_with_the_keyboard_and_is_not_offered_outside_oxide(
+    cx: &mut TestAppContext,
+) {
+    let harness = harness(cx);
+    let shells = harness.local_servers(cx);
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    harness.update(cx, |window, _| {
+        let offered = |id: String| {
+            window
+                .try_find(SharedString::from(format!("{id}-stop")))
+                .is_some()
+        };
+        assert!(offered(entry(PYTHON, 8123)));
+        assert!(offered(format!("footer-local-server-{SLEEP}")));
+        assert!(!offered(entry(POSTGRES, 5432)));
+    });
+    // Stop is the last action of an entry: after open, copy and go to Terminal.
+    press(&harness, cx, "right right right enter");
+
+    let prompt = stop_prompt(&harness, cx).expect("a confirmation");
+    assert!(prompt.contains("Terminal 1"), "{prompt}");
+    assert!(!harness.popover(cx).0);
+    assert!(harness.processes.interrupted.lock_recover().is_empty());
+
+    press(&harness, cx, "escape");
+    assert_eq!(stop_prompt(&harness, cx), None);
+    assert_eq!(harness.popover(cx), (false, true));
+    assert!(harness.processes.interrupted.lock_recover().is_empty());
+
+    press(&harness, cx, "space right right right space");
+    assert!(stop_prompt(&harness, cx).is_some());
+    press(&harness, cx, "enter");
+
+    assert_eq!(stop_prompt(&harness, cx), None);
+    assert_eq!(
+        *harness.processes.interrupted.lock_recover(),
+        [(PYTHON, shells[0].pid)]
+    );
+    assert_eq!(harness.popover(cx), (false, true));
+}
+
+#[gpui_kit::test]
+fn a_program_that_ended_before_the_confirmation_is_not_signalled(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    let shells = harness.local_servers(cx);
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    press(&harness, cx, "right right right enter");
+    assert!(stop_prompt(&harness, cx).is_some());
+
+    let own = std::process::id();
+    harness
+        .processes
+        .set_servers(&[(own, 0, "oxide"), (shells[0].pid, own, "zsh")], &[]);
+    press(&harness, cx, "enter");
+
+    assert!(harness.processes.interrupted.lock_recover().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_shell_listed_because_it_listens_has_no_stop(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    let shells = harness.local_servers(cx);
+    let own = std::process::id();
+    harness.processes.set_servers(
+        &[(own, 0, "oxide"), (shells[0].pid, own, "zsh")],
+        &[(shells[0].pid, 8000)],
+    );
+    harness.refresh(cx);
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+
+    harness.update(cx, |window, _| {
+        let id = entry(shells[0].pid, 8000);
+        assert!(window.try_find(SharedString::from(id.clone())).is_some());
+        assert!(
+            window
+                .try_find(SharedString::from(format!("{id}-stop")))
+                .is_none()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn stop_is_reached_from_the_list_of_a_hidden_footer(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    let shells = harness.local_servers(cx);
+    harness.update(cx, |window, cx| window.click("titlebar-open-settings", cx));
+    harness.update(cx, |window, cx| {
+        window.click("settings-show-footer-switch", cx)
+    });
+    let palette = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+    press(&harness, cx, palette);
+    cx.simulate_input(harness.handle, "Show local servers");
+    press(&harness, cx, "enter right right right enter");
+
+    assert!(stop_prompt(&harness, cx).is_some());
+    assert!(harness.processes.interrupted.lock_recover().is_empty());
+    press(&harness, cx, "enter");
+
+    assert_eq!(
+        *harness.processes.interrupted.lock_recover(),
+        [(PYTHON, shells[0].pid)]
+    );
 }

@@ -78,6 +78,15 @@ pub fn interrupt_group(pgid: i32) -> io::Result<()> {
     imp::interrupt_group(pgid)
 }
 
+/// What Ctrl+C does to the program `pid`, in process group `group`, of the shell `shell_pid`
+/// (ADR-0031): SIGINT to its group on Unix, which also reaches a background job, or to it alone
+/// when it shares the shell's group, so the shell is never signalled. Windows has no such signal
+/// for a console program, so the program's process tree ends. A program that has already ended is
+/// not an error.
+pub fn interrupt_program(pid: u32, group: Option<u32>, shell_pid: u32) -> io::Result<()> {
+    imp::interrupt_program(pid, group, shell_pid)
+}
+
 /// Ends group `pgid` at once without waiting for it; used when its stdout turned hostile.
 pub fn kill_group(pgid: i32) {
     imp::kill_group(pgid);

@@ -52,6 +52,16 @@ pub fn interrupt_group(pgid: i32) -> io::Result<()> {
     signal_group(pgid, libc::SIGINT)
 }
 
+/// SIGINT to the group of the program `pid`, or to it alone when that group is the shell's.
+pub fn interrupt_program(pid: u32, group: Option<u32>, shell_pid: u32) -> io::Result<()> {
+    let target =
+        |id: u32| i32::try_from(id).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+    ignore_gone(match group {
+        Some(group) if group != shell_pid => signal_group(target(group)?, libc::SIGINT),
+        _ => signal_process(target(pid)?, libc::SIGINT),
+    })
+}
+
 /// Ends group `pgid` at once without waiting for it; used when its stdout turned hostile.
 pub fn kill_group(pgid: i32) {
     diag::best_effort(
@@ -167,6 +177,33 @@ fn base_name(token: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_sharing_the_shells_group_is_interrupted_alone() {
+        use std::os::unix::process::CommandExt;
+        let sleeper = |group: i32| {
+            let mut command = crate::command::os_command("sleep");
+            command.arg("30").process_group(group).spawn().unwrap()
+        };
+        // Stands for the shell: it leads the group the program sits in.
+        let mut shell = sleeper(0);
+        let shell_pid = shell.id();
+        let mut program = sleeper(i32::try_from(shell_pid).unwrap());
+
+        interrupt_program(program.id(), Some(shell_pid), shell_pid).unwrap();
+
+        let status = program.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGINT)
+        );
+        assert!(
+            shell.try_wait().unwrap().is_none(),
+            "the shell was signalled"
+        );
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+    }
 
     #[test]
     fn spawn_after_exit_runs_the_program_only_once_the_process_has_exited() {
