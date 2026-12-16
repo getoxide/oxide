@@ -391,7 +391,7 @@ impl LocalServersItem {
                     Line::Entry(entry) => Self::render_entry(
                         entry,
                         highlighted.and_then(|(key, column)| (key == entry.key).then_some(column)),
-                        &item,
+                        item,
                         cx,
                     ),
                 }
