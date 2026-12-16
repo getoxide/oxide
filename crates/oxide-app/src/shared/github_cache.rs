@@ -7,12 +7,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global};
 use oxide_core::{
-    GithubAvailability, IssueDetail, IssueSummary, IssuesState, PullRequest, PullRequestCandidates,
-    PullRequestDetail,
+    GithubAvailability, IssueDetail, IssueSummary, IssueTemplateSet, IssuesState, PullRequest,
+    PullRequestCandidates, PullRequestDetail,
 };
 
 use crate::bridge::CoreGlobal;
-use crate::issues::templates::IssueTemplateSet;
 
 /// Cached entries younger than this are served without background revalidation.
 pub const FRESH_TTL: Duration = Duration::from_secs(60);

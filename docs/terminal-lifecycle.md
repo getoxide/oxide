@@ -6,7 +6,7 @@ What a Terminal does from its start to its end, and what each event does in each
 [ADR-0032](adr/0032-workspace-layout-and-terminal-place.md) (workspace layout and folder-following Terminal place, consolidating ADR-0020, ADR-0023, ADR-0026, and ADR-0027).
 Markers are named, not defined: their format is the contract in the module docs of
 [`crates/oxide-platform/src/terminal.rs`](../crates/oxide-platform/src/terminal.rs). Core reads them in `ShellMarkers`
-(`crates/oxide-core/src/terminal.rs`) and the view in `BlockParser` (`crates/oxide-app/src/terminal/block_parser.rs`).
+(`crates/oxide-core/src/terminal.rs`) and the view reads them with Core's `BlockParser` (`crates/oxide-core/src/terminal/blocks.rs`).
 
 A Terminal has two halves with different lifetimes. The **view** (`TerminalSessionView`, `crates/oxide-app/src/terminal/session_view.rs`)
 is the Terminal's identity: its tab id, name, Command blocks and saved session. The **shell** is a Core
@@ -219,7 +219,7 @@ document:
 - `the_innermost_project_containing_the_folder_wins_and_a_sibling_prefix_does_not_count` (`crates/oxide-core/src/place.rs`): membership.
 - `markers_are_read_across_split_reads` (`terminal.rs`): how markers reach `follow`.
 - `the_output_ends_by_closing_every_view_channel_not_by_a_marker` (`terminal.rs`) and
-  `ignores_the_markers_the_app_has_no_use_for_and_a_printed_closed_one` (`crates/oxide-app/src/terminal/block_parser.rs`),
+  `ignores_the_markers_the_app_has_no_use_for_and_a_printed_closed_one` (`crates/oxide-core/src/terminal/blocks.rs`),
   `a_view_dropped_for_falling_behind_is_not_the_end_of_the_output` (`terminal.rs`) and
   `only_an_ended_output_shows_the_shell_exited` (`crates/oxide-app/src/terminal/session_view.rs`): E7.
 - `a_new_shell_goes_back_to_the_folder_the_old_shell_was_in` (`crates/oxide-app/src/terminal/session_view.rs`): E9 in Shell exited.

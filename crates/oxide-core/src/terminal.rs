@@ -20,6 +20,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod blocks;
+pub use blocks::{
+    AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, normalize_vt_sequences,
+};
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSummary {

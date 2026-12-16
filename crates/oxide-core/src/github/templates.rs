@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use oxide_core::IssueTemplateFile;
+use super::IssueTemplateFile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactLink {
