@@ -163,7 +163,7 @@ impl CodeWorkbenchView {
         self.open_file(rel_path.to_string(), true, window, cx);
         if self
             .model
-            .tab(&rel_path)
+            .tab(rel_path)
             .is_none_or(|tab| !tab.has_text_buffer())
         {
             return;
@@ -171,7 +171,7 @@ impl CodeWorkbenchView {
         if let Some(tab) = self.model.tab_mut(rel_path) {
             tab.leave_preview();
         }
-        if let Some(tab) = self.model.tab(&rel_path) {
+        if let Some(tab) = self.model.tab(rel_path) {
             if tab.loading {
                 self.model.queue_jump(NavLocation {
                     path: rel_path.to_string(),

@@ -492,7 +492,7 @@ impl CodeWorkbenchView {
         if self.model.active_path() != Some(rel_path) {
             return;
         }
-        let Some(tab) = self.model.tab(&rel_path) else {
+        let Some(tab) = self.model.tab(rel_path) else {
             return;
         };
         if tab.loading || tab.binary || tab.truncated {
@@ -556,7 +556,7 @@ impl CodeWorkbenchView {
         is_retrigger: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.model.tab(&rel_path) else {
+        let Some(tab) = self.model.tab(rel_path) else {
             return;
         };
         let Some(srv) = self.server_language_for(&tab.effective_language()) else {

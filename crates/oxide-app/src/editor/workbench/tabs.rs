@@ -320,7 +320,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.model.tab(&rel_path) else {
+        let Some(tab) = self.model.tab(rel_path) else {
             return;
         };
         if tab.binary || tab.truncated || !tab.dirty {
@@ -427,7 +427,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_dirty = self.model.tab(&rel_path).is_some_and(|t| t.dirty);
+        let is_dirty = self.model.tab(rel_path).is_some_and(|t| t.dirty);
         if !is_dirty {
             self.force_close_tab(rel_path, cx);
             return;
@@ -585,7 +585,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn reload_tab(&mut self, rel_path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.model.tab_mut(&rel_path) else {
+        let Some(tab) = self.model.tab_mut(rel_path) else {
             return;
         };
         if tab.loading {

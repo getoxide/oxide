@@ -201,7 +201,7 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn refresh_vector_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(tab) = self.model.tab_mut(&rel_path) else {
+        let Some(tab) = self.model.tab_mut(rel_path) else {
             return;
         };
         let kind = match tab.preview_capability {
@@ -257,7 +257,7 @@ impl CodeWorkbenchView {
                 cx.notify();
             });
         });
-        if let Some(tab) = self.model.tab_mut(&rel_path) {
+        if let Some(tab) = self.model.tab_mut(rel_path) {
             tab.preview_state.vector_task = Some(task);
         }
     }
@@ -266,7 +266,7 @@ impl CodeWorkbenchView {
         let palette = OxideTheme::read(cx).palette;
         let mut loads = Vec::new();
         {
-            let Some(tab) = self.model.tab_mut(&rel_path) else {
+            let Some(tab) = self.model.tab_mut(rel_path) else {
                 return;
             };
             if !tab.preview_capability.is_markdown() {
@@ -369,7 +369,7 @@ impl CodeWorkbenchView {
 
     pub(super) fn reconcile_markdown_images(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         let mut loads = Vec::new();
-        let Some(tab) = self.model.tab_mut(&rel_path) else {
+        let Some(tab) = self.model.tab_mut(rel_path) else {
             return;
         };
         if !tab.preview_capability.is_markdown() {
@@ -468,7 +468,7 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn schedule_dual_mode_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(tab) = self.model.tab_mut(&rel_path) else {
+        let Some(tab) = self.model.tab_mut(rel_path) else {
             return;
         };
         if tab.view_mode != FileViewMode::Split {
@@ -494,7 +494,7 @@ impl CodeWorkbenchView {
                 }
             });
         });
-        if let Some(tab) = self.model.tab_mut(&rel_path) {
+        if let Some(tab) = self.model.tab_mut(rel_path) {
             tab.preview_state.update_task = Some(task);
         }
     }
