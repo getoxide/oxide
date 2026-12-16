@@ -6493,7 +6493,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !seen.contains("first-42") && Instant::now() < deadline {
             match output.try_recv() {
-                Ok(chunk) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+                Ok(chunk) => {
+                    // ConPTY asks where the cursor is and waits for the answer a terminal gives.
+                    for _ in 0..chunk.windows(4).filter(|w| *w == b"\x1b[6n").count() {
+                        core.write_terminal(live.id, b"\x1b[1;1R").unwrap();
+                    }
+                    seen.push_str(&String::from_utf8_lossy(&chunk));
+                }
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         }
