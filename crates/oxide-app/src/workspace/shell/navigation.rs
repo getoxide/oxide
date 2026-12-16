@@ -33,10 +33,15 @@ impl WorkspaceShell {
         if m.show_settings {
             return false;
         }
-        let is_max_code = m
+        // The layout remembers a maximized Code half after its last file closes, when the
+        // half is no longer on screen and hides nothing.
+        let code_open = self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        let maximized = m
             .active_code_target()
-            .is_some_and(|t| m.layout_for_target(&t).maximized == Some(Half::Code));
-        !is_max_code
+            .and_then(|t| m.layout_for_target(&t).maximized);
+        visible_mode(split_mode(true, code_open), maximized) != SplitMode::Code
     }
 
     pub(super) fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
