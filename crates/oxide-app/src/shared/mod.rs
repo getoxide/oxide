@@ -2,6 +2,7 @@
 //! composer, reactions, split button, people/labels card, and Activity Timeline.
 
 pub mod avatar;
+pub mod back_swipe;
 pub mod detail_tabs;
 pub mod github_cache;
 pub mod github_link_drag;

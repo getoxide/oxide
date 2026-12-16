@@ -428,6 +428,7 @@ pub struct PullRequestsSurface {
     detail_cache: Option<PrDetailCache>,
     detail_slots: Vec<PrDetailSlot>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
+    back_swipe: Rc<RefCell<crate::shared::back_swipe::BackSwipeGesture>>,
     detail_loading: bool,
     detail_refreshing: bool,
     detail_refresh_pulse_gen: u64,
@@ -670,6 +671,9 @@ impl PullRequestsSurface {
             detail_cache: None,
             detail_slots: Vec::new(),
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
+            back_swipe: Rc::new(RefCell::new(
+                crate::shared::back_swipe::BackSwipeGesture::default(),
+            )),
             detail_loading: false,
             detail_refreshing: false,
             detail_refresh_pulse_gen: 0,
@@ -856,6 +860,26 @@ impl PullRequestsSurface {
         }
         if self.active && (project_id.is_none() || project_id == self.project_id) {
             self.silent_poll(cx);
+        }
+    }
+
+    fn navigate_back_from_gesture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            PrMode::List => {}
+            PrMode::Detail(_) => {
+                self.reset_to_list(cx);
+                self.focus_handle.focus(window, cx);
+                self.scroll_highlighted_into_view();
+            }
+            PrMode::Create => {
+                if self.submitting {
+                    return;
+                }
+                self.mode = PrMode::List;
+                self.focus_handle.focus(window, cx);
+                self.scroll_highlighted_into_view();
+                cx.notify();
+            }
         }
     }
 
@@ -2670,7 +2694,9 @@ impl Render for PullRequestsSurface {
                 .into_any_element();
         }
 
-        match self.mode {
+        let can_go_back = !matches!(self.mode, PrMode::List) && !self.submitting;
+        let entity = cx.entity();
+        let content = match self.mode {
             PrMode::List => {
                 let filtered =
                     !self.search_input.read(cx).value().trim().is_empty() || self.mine_filter;
@@ -2893,7 +2919,20 @@ impl Render for PullRequestsSurface {
             PrMode::Create => self.render_create(cx),
 
             PrMode::Detail(number) => self.render_detail(number, window, cx),
-        }
+        };
+        crate::shared::back_swipe::wrap_with_back_swipe(
+            can_go_back,
+            &self.back_swipe,
+            &palette,
+            window,
+            cx,
+            move |window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.navigate_back_from_gesture(window, cx);
+                });
+            },
+            content,
+        )
     }
 }
 
@@ -6081,6 +6120,92 @@ mod tests {
             });
             window.render_frame(cx);
             assert_eq!(surface.read(cx).mode, PrMode::List);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let detail = sample_pr_detail(10, "PR Ten", "Body ten");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_pr_detail(1, 10, detail);
+                });
+            put_cached_list(vec![sample_pr(10, "PR Ten")], cx);
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::Detail(10));
+
+            let pos = window.find("prs-surface").bounds().center();
+
+            // Short swipe released before threshold stays in detail.
+            for (phase, dx) in [
+                (gpui_kit::TouchPhase::Started, 24.0),
+                (gpui_kit::TouchPhase::Moved, 12.0),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position: pos,
+                        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(dx), px(0.0))),
+                        touch_phase: phase,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            assert!(window.try_find("back-swipe-indicator").is_some());
+
+            window.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                    position: pos,
+                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(0.0))),
+                    touch_phase: gpui_kit::TouchPhase::Ended,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::Detail(10));
+
+            // Full rightward swipe past threshold navigates back to list.
+            for (phase, dx) in [
+                (gpui_kit::TouchPhase::Started, 24.0),
+                (gpui_kit::TouchPhase::Moved, 90.0),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position: pos,
+                        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(dx), px(0.0))),
+                        touch_phase: phase,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            assert!(window.try_find("back-swipe-indicator").is_some());
+
+            window.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                    position: pos,
+                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(0.0))),
+                    touch_phase: gpui_kit::TouchPhase::Ended,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::List);
+            assert!(window.try_find("back-swipe-indicator").is_none());
         })
         .unwrap();
     }
