@@ -88,16 +88,12 @@ impl CodeWorkbenchView {
                     cx.notify();
                 }
             }
-            if let Some(sig) = &this.signature_help
-                && sig.path == path_for_obs
-                && this.model.active_path() == Some(path_for_obs.as_str())
+            let s = state.read(cx);
+            if this
+                .model
+                .signature_cursor_moved(&path_for_obs, s.cursor(), s.text())
             {
-                let s = state.read(cx);
-                let cursor = s.cursor();
-                if cursor != sig.cursor_offset && !is_inside_call(s.text(), cursor) {
-                    this.signature_help = None;
-                    cx.notify();
-                }
+                cx.notify();
             }
         });
 

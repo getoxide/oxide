@@ -16,7 +16,7 @@ use gpui_kit::component::input::{
     Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
     GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
     OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
-    RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt as _, TabSize, TextDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, TabSize, TextDecoration,
     TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -39,9 +39,7 @@ use gpui_kit::{
     Task, TestSupportExt as _, WeakEntity, Window, canvas, deferred, div, img, point, px, relative,
     rems,
 };
-use lsp_types::{
-    DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
-};
+use lsp_types::{DiagnosticSeverity as LspSeverity, Documentation, SignatureHelpTriggerKind};
 use oxide_code::brackets::{
     BracketPairInfo, find_matching_bracket, find_matching_bracket_in_pairs, scan_brackets,
 };
@@ -131,7 +129,8 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
-use model::{NavLocation, WorkbenchModel};
+pub use model::SignatureHelpState;
+use model::{NavLocation, WorkbenchModel, is_inside_call};
 
 mod code_actions;
 mod editing;
@@ -172,41 +171,6 @@ struct TabBuffer {
 
 type EditorTab = model::EditorTab<TabBuffer>;
 
-#[derive(Clone, Debug)]
-pub struct SignatureHelpState {
-    pub path: String,
-    pub cursor_offset: usize,
-    pub help: SignatureHelp,
-    pub active_signature: usize,
-}
-
-fn is_inside_call(text: &Rope, offset: usize) -> bool {
-    let end = offset.min(text.len());
-    let start = end.saturating_sub(4096);
-    let slice = text.slice(start..end).to_string();
-    let mut depth = 0i32;
-    for ch in slice.chars().rev() {
-        match ch {
-            ')' => depth += 1,
-            '(' => {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn documentation_text(doc: &Documentation) -> &str {
-    match doc {
-        Documentation::String(s) => s.as_str(),
-        Documentation::MarkupContent(m) => m.value.as_str(),
-    }
-}
-
 impl EditorTab {
     fn editor_text(&self, cx: &App) -> String {
         self.buffer.editor_state.read(cx).value().to_string()
@@ -236,10 +200,9 @@ type ExternalLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
 
+/// The view's side of a rename: the field it is typed in.
 struct RenamePrompt {
-    rel_path: String,
-    position: lsp_types::Position,
-    input: Entity<InputState>,
+    field: Entity<InputState>,
     _sub: Subscription,
 }
 
@@ -259,7 +222,7 @@ pub struct CodeWorkbenchView {
     trust_state: ProjectTrustState,
     trust_prompt_open: bool,
     lsp: LspManager,
-    model: WorkbenchModel<TabBuffer>,
+    model: WorkbenchModel<TabBuffer, RenamePrompt>,
     problems_open: bool,
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
@@ -269,7 +232,6 @@ pub struct CodeWorkbenchView {
     installing_language: Option<String>,
     install_progress: Option<String>,
     save_error: Option<String>,
-    rename_prompt: Option<RenamePrompt>,
     settings: CodeEditorSettings,
     custom_server_languages: Vec<String>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
@@ -282,9 +244,7 @@ pub struct CodeWorkbenchView {
     on_open_external_link: ExternalLinkCallback,
     on_reveal_code_half: Rc<dyn Fn(&mut App)>,
     _theme_sub: Subscription,
-    signature_help: Option<SignatureHelpState>,
     _signature_help_task: Task<()>,
-    signature_help_seq: u64,
     active_modal_dialog: Option<(EditorModalKind, DialogId)>,
     watcher: Option<FolderWatcher>,
     watch_generation: u64,
@@ -381,7 +341,6 @@ impl CodeWorkbenchView {
             installing_language: None,
             install_progress: None,
             save_error: None,
-            rename_prompt: None,
             settings,
             custom_server_languages,
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
@@ -394,9 +353,7 @@ impl CodeWorkbenchView {
             on_open_external_link: Rc::new(|_, _, _| {}),
             on_reveal_code_half: Rc::new(|_| {}),
             _theme_sub: theme_sub,
-            signature_help: None,
             _signature_help_task: Task::ready(()),
-            signature_help_seq: 0,
             active_modal_dialog: None,
             watcher: None,
             watch_generation: 0,
@@ -439,7 +396,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn signature_help(&self) -> Option<&SignatureHelpState> {
-        self.signature_help.as_ref()
+        self.model.signature_help()
     }
 
     pub fn project_id(&self) -> u32 {
@@ -774,13 +731,13 @@ impl CodeWorkbenchView {
     }
 
     pub fn is_rename_prompt_open(&self) -> bool {
-        self.rename_prompt.is_some()
+        self.model.rename().is_some()
     }
 
     pub fn rename_prompt_value(&self, cx: &App) -> Option<String> {
-        self.rename_prompt
-            .as_ref()
-            .map(|p| p.input.read(cx).value().to_string())
+        self.model
+            .rename()
+            .map(|p| p.input.field.read(cx).value().to_string())
     }
 
     pub fn active_breadcrumb_parts(&self, cx: &App) -> Option<BreadcrumbParts> {

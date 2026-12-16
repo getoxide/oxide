@@ -128,8 +128,9 @@ impl CodeWorkbenchView {
                         .read(cx)
                         .focus_handle(cx)
                         .contains_focused(window, cx)
-                    && self.rename_prompt.as_ref().is_none_or(|p| {
+                    && self.model.rename().is_none_or(|p| {
                         !p.input
+                            .field
                             .read(cx)
                             .focus_handle(cx)
                             .contains_focused(window, cx)

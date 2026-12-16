@@ -309,20 +309,22 @@ impl CodeWorkbenchView {
             }
         });
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.rename_prompt = Some(RenamePrompt {
+        self.model.open_rename(
             rel_path,
             position,
-            input,
-            _sub: sub,
-        });
+            RenamePrompt {
+                field: input,
+                _sub: sub,
+            },
+        );
         cx.notify();
     }
 
     fn commit_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.rename_prompt.take() else {
+        let Some(prompt) = self.model.take_rename() else {
             return;
         };
-        let new_name = prompt.input.read(cx).value().trim().to_string();
+        let new_name = prompt.input.field.read(cx).value().trim().to_string();
         if let Some(tab) = self.model.tab(&prompt.rel_path) {
             tab.buffer
                 .editor_state
@@ -379,7 +381,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(prompt) = self.rename_prompt.take() else {
+        let Some(prompt) = self.model.take_rename() else {
             return false;
         };
         if let Some(tab) = self.model.tab(&prompt.rel_path) {
@@ -470,7 +472,7 @@ impl CodeWorkbenchView {
         if tab.loading || tab.binary || tab.truncated {
             return;
         }
-        let is_retrigger = self.signature_help.is_some();
+        let is_retrigger = self.model.signature_help().is_some();
         self.request_signature_help(
             &path,
             SignatureHelpTriggerKind::INVOKED,
@@ -525,15 +527,15 @@ impl CodeWorkbenchView {
             let inserted = after.slice(edit.start_byte..edit.new_end_byte).to_string();
             inserted == ")"
         });
-        if (typed_closer || self.signature_help.is_some()) && !inside_call {
-            if self.signature_help.take().is_some() {
+        if (typed_closer || self.model.signature_help().is_some()) && !inside_call {
+            if self.model.dismiss_signature_help() {
                 cx.notify();
             }
             return;
         }
 
         if should_trigger_signature_help(&char_before, caps) {
-            let is_retrigger = self.signature_help.is_some();
+            let is_retrigger = self.model.signature_help().is_some();
             self.request_signature_help(
                 rel_path,
                 SignatureHelpTriggerKind::TRIGGER_CHARACTER,
@@ -541,10 +543,8 @@ impl CodeWorkbenchView {
                 is_retrigger,
                 cx,
             );
-        } else if let Some(sig) = &mut self.signature_help
-            && sig.path == rel_path
-        {
-            sig.cursor_offset = cursor;
+        } else {
+            self.model.follow_signature_cursor(rel_path, cursor);
         }
     }
 
@@ -572,7 +572,7 @@ impl CodeWorkbenchView {
             let s = tab.buffer.editor_state.read(cx);
             (s.text().clone(), s.cursor())
         };
-        let active_help = self.signature_help.as_ref().map(|s| &s.help);
+        let active_help = self.model.signature_help().map(|s| &s.help);
         let task = provider.signature_help(
             &text,
             cursor,
@@ -584,47 +584,21 @@ impl CodeWorkbenchView {
             },
             cx,
         );
-        self.signature_help_seq = self.signature_help_seq.wrapping_add(1);
-        let seq = self.signature_help_seq;
+        let seq = self.model.begin_signature_request();
         let path = rel_path.to_string();
         self._signature_help_task = cx.spawn(async move |this, cx| {
             let result = task.await;
             let _updated = this.update(cx, |view, cx| {
-                if view.signature_help_seq != seq || view.model.active_path() != Some(&path) {
-                    return;
-                }
-                match result {
-                    Ok(Some(help)) if !help.signatures.is_empty() => {
-                        let active_sig = help
-                            .active_signature
-                            .unwrap_or(0)
-                            .min((help.signatures.len() - 1) as u32)
-                            as usize;
-                        view.signature_help = Some(SignatureHelpState {
-                            path,
-                            cursor_offset: cursor,
-                            help,
-                            active_signature: active_sig,
-                        });
-                        cx.notify();
-                    }
-                    _ => {
-                        if view.signature_help.take().is_some() {
-                            cx.notify();
-                        }
-                    }
+                let help = result.ok().flatten();
+                if view.model.receive_signature_help(seq, &path, cursor, help) {
+                    cx.notify();
                 }
             });
         });
     }
 
     pub(super) fn cycle_signature_overload(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(sig) = &mut self.signature_help
-            && !sig.help.signatures.is_empty()
-        {
-            let len = sig.help.signatures.len() as isize;
-            sig.active_signature =
-                ((sig.active_signature as isize + delta).rem_euclid(len)) as usize;
+        if self.model.cycle_signature_overload(delta) {
             cx.notify();
         }
     }

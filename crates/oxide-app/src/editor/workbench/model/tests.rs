@@ -1,3 +1,5 @@
+use gpui_kit::component::input::Rope;
+use lsp_types::{Position, SignatureHelp, SignatureInformation};
 use oxide_core::FileContent;
 
 use super::*;
@@ -28,7 +30,7 @@ fn paths(model: &WorkbenchModel) -> Vec<&str> {
 
 #[test]
 fn a_preview_tab_is_replaced_in_place_until_it_is_pinned_or_edited() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "a.rs", false, "a");
     open(&mut model, "keep.rs", true, "k");
     open(&mut model, "b.rs", false, "b");
@@ -46,7 +48,7 @@ fn a_preview_tab_is_replaced_in_place_until_it_is_pinned_or_edited() {
 
 #[test]
 fn a_tab_is_dirty_while_its_text_differs_from_the_saved_one() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "a.rs", false, "one");
 
     let Some(change) = model.apply_text("a.rs", "two") else {
@@ -66,7 +68,7 @@ fn a_tab_is_dirty_while_its_text_differs_from_the_saved_one() {
 
 #[test]
 fn a_loading_tab_ignores_edits() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     model.insert(EditorTab::new("a.rs", true, ()), true);
     assert!(model.apply_text("a.rs", "typed").is_none());
     assert_eq!(model.dirty_count(), 0);
@@ -74,7 +76,7 @@ fn a_loading_tab_ignores_edits() {
 
 #[test]
 fn saving_keeps_a_tab_dirty_when_it_was_edited_during_the_write() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "a.rs", true, "one");
     model.apply_text("a.rs", "two");
 
@@ -89,7 +91,7 @@ fn saving_keeps_a_tab_dirty_when_it_was_edited_during_the_write() {
 
 #[test]
 fn save_all_takes_only_dirty_text_files() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "clean.rs", true, "a");
     open(&mut model, "dirty.rs", true, "a");
     open(&mut model, "huge.rs", true, "a");
@@ -103,7 +105,7 @@ fn save_all_takes_only_dirty_text_files() {
 
 #[test]
 fn closing_the_active_tab_activates_the_one_that_takes_its_place() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     for path in ["a.rs", "b.rs", "c.rs"] {
         open(&mut model, path, true, "x");
     }
@@ -120,7 +122,7 @@ fn closing_the_active_tab_activates_the_one_that_takes_its_place() {
 
 #[test]
 fn closing_other_or_all_tabs_leaves_the_dirty_ones() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     for path in ["a.rs", "b.rs", "c.rs"] {
         open(&mut model, path, true, "x");
     }
@@ -131,7 +133,7 @@ fn closing_other_or_all_tabs_leaves_the_dirty_ones() {
 
 #[test]
 fn next_and_previous_tab_wrap_around() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "a.rs", true, "x");
     assert_eq!(model.adjacent_index(true), None);
     open(&mut model, "b.rs", true, "x");
@@ -144,7 +146,7 @@ fn next_and_previous_tab_wrap_around() {
 
 #[test]
 fn a_disk_check_only_applies_to_the_content_it_compared() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "a.rs", true, "v1");
     assert_eq!(
         model.tabs_to_check(),
@@ -163,7 +165,7 @@ fn a_disk_check_only_applies_to_the_content_it_compared() {
 
 #[test]
 fn watched_folders_are_listed_once() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     for path in ["src/a.rs", "src/b.rs", "README.md"] {
         open(&mut model, path, true, "x");
     }
@@ -172,7 +174,7 @@ fn watched_folders_are_listed_once() {
 
 #[test]
 fn files_with_a_preview_open_in_preview_and_split_needs_the_maximized_workspace() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "a.rs", true, "x");
     assert!(!model.accepts_view_mode(FileViewMode::Preview));
 
@@ -203,7 +205,7 @@ fn files_with_a_preview_open_in_preview_and_split_needs_the_maximized_workspace(
 
 #[test]
 fn a_debounced_split_preview_drops_a_stale_update() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "notes.md", true, "# one");
     model.set_maximized_code(true);
     let Some(tab) = model.active_tab_mut() else {
@@ -219,7 +221,7 @@ fn a_debounced_split_preview_drops_a_stale_update() {
 
 #[test]
 fn choosing_a_language_without_a_preview_returns_the_tab_to_code() {
-    let mut model = WorkbenchModel::default();
+    let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "notes.md", true, "# one");
     let Some(tab) = model.active_tab_mut() else {
         panic!("open tab");
@@ -287,4 +289,90 @@ fn a_jump_into_a_loading_file_waits_for_that_file() {
     assert_eq!(model.take_pending_jump("b.rs"), None);
     assert_eq!(model.take_pending_jump("a.rs"), Some(at("a.rs", 4)));
     assert_eq!(model.take_pending_jump("a.rs"), None);
+}
+
+fn help(overloads: usize, active: Option<u32>) -> SignatureHelp {
+    SignatureHelp {
+        signatures: (0..overloads)
+            .map(|index| SignatureInformation {
+                label: format!("call_{index}()"),
+                documentation: None,
+                parameters: None,
+                active_parameter: None,
+            })
+            .collect(),
+        active_signature: active,
+        active_parameter: None,
+    }
+}
+
+fn shown(model: &WorkbenchModel) -> Option<usize> {
+    model.signature_help().map(|sig| sig.active_signature)
+}
+
+#[test]
+fn only_the_latest_signature_request_of_the_active_file_is_shown() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "f(");
+    let stale = model.begin_signature_request();
+    let current = model.begin_signature_request();
+
+    assert!(!model.receive_signature_help(stale, "a.rs", 2, Some(help(1, None))));
+    assert!(!model.receive_signature_help(current, "b.rs", 2, Some(help(1, None))));
+    assert_eq!(shown(&model), None);
+    assert!(model.receive_signature_help(current, "a.rs", 2, Some(help(2, Some(9)))));
+    assert_eq!(shown(&model), Some(1));
+
+    let next = model.begin_signature_request();
+    assert!(model.receive_signature_help(next, "a.rs", 2, Some(help(0, None))));
+    assert_eq!(shown(&model), None);
+}
+
+#[test]
+fn signature_overloads_cycle_both_ways() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "f(");
+    assert!(!model.cycle_signature_overload(1));
+    let seq = model.begin_signature_request();
+    model.receive_signature_help(seq, "a.rs", 2, Some(help(3, None)));
+
+    assert!(model.cycle_signature_overload(-1));
+    assert_eq!(shown(&model), Some(2));
+    model.cycle_signature_overload(1);
+    assert_eq!(shown(&model), Some(0));
+}
+
+#[test]
+fn signature_help_closes_when_the_cursor_leaves_the_call() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "f(a)");
+    let seq = model.begin_signature_request();
+    model.receive_signature_help(seq, "a.rs", 2, Some(help(1, None)));
+
+    assert!(!model.signature_cursor_moved("a.rs", 3, &Rope::from("f(a)")));
+    assert!(!model.signature_cursor_moved("b.rs", 4, &Rope::from("f(a)")));
+    assert!(model.signature_cursor_moved("a.rs", 4, &Rope::from("f(a)")));
+    assert_eq!(shown(&model), None);
+}
+
+#[test]
+fn a_cursor_is_inside_a_call_after_an_unclosed_parenthesis() {
+    let text = Rope::from("f(g(1), 2) + 3");
+    assert!(is_inside_call(&text, 4));
+    assert!(is_inside_call(&text, 8));
+    assert!(!is_inside_call(&text, 10));
+}
+
+#[test]
+fn a_rename_is_taken_once() {
+    let mut model = WorkbenchModel::<(), &str>::default();
+    assert!(model.rename().is_none());
+    model.open_rename("a.rs".to_string(), Position::new(1, 2), "input");
+    assert_eq!(model.rename().map(|rename| rename.input), Some("input"));
+    assert!(
+        model
+            .take_rename()
+            .is_some_and(|rename| rename.rel_path == "a.rs")
+    );
+    assert!(model.take_rename().is_none());
 }

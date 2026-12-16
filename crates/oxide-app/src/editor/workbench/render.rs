@@ -2,6 +2,13 @@
 
 use super::*;
 
+fn documentation_text(doc: &Documentation) -> &str {
+    match doc {
+        Documentation::String(s) => s.as_str(),
+        Documentation::MarkupContent(m) => m.value.as_str(),
+    }
+}
+
 fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, String)> {
     let (status_id, label, byte_size) = match tab.preview_capability {
         PreviewCapability::PreviewOnly(format) => (
@@ -223,7 +230,7 @@ impl Render for CodeWorkbenchView {
                     return;
                 }
                 if ev.keystroke.key == "escape" {
-                    let mut handled = this.signature_help.take().is_some();
+                    let mut handled = this.model.dismiss_signature_help();
                     if let Some(tab) = this.active_tab_mut() {
                         if tab.preview_state.markdown_middle_scroll.take().is_some() {
                             handled = true;
@@ -832,7 +839,7 @@ impl Render for CodeWorkbenchView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when_some(self.rename_prompt.as_ref(), |this, prompt| {
+                    .when_some(self.model.rename(), |this, prompt| {
                         this.child(
                             v_flex()
                                 .id("code-rename-prompt")
@@ -866,7 +873,7 @@ impl Render for CodeWorkbenchView {
                                                 .child("Enter to rename · Esc to cancel"),
                                         ),
                                 )
-                                .child(Input::new(&prompt.input).small()),
+                                .child(Input::new(&prompt.input.field).small()),
                         )
                     })
                     .child(if let Some(tab) = self.active_tab() {
@@ -1934,8 +1941,8 @@ impl Render for CodeWorkbenchView {
                     )
             })
             .when_some(
-                self.signature_help
-                    .as_ref()
+                self.model
+                    .signature_help()
                     .filter(|sig| self.model.active_path() == Some(sig.path.as_str()))
                     .and_then(|sig| {
                         let tab = self.active_tab()?;
