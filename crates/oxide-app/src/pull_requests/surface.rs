@@ -398,14 +398,39 @@ impl PrDetailCache {
     }
 }
 
+/// The text typed on one pull request and not sent yet.
+#[derive(Default)]
+struct UnsentText {
+    comment: String,
+    /// The comment being edited and its new text.
+    editing: Option<(String, String)>,
+}
+
+/// A new pull request form the user was moved away from before sending it.
+#[derive(Clone)]
+struct ParkedCreate {
+    title: String,
+    body: String,
+    head: String,
+    base: String,
+    draft: bool,
+}
+
 pub struct PullRequestsSurface {
+    /// The Terminal whose dock the surface shows.
+    terminal_id: Option<u32>,
     project_id: Option<u32>,
     workspace_model: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
     detail_tabs_focus: FocusHandle,
     active: bool,
     mode: PrMode,
-    open_pr_by_project: HashMap<u32, u32>,
+    /// The pull request each Terminal has open, per Project.
+    open_pr: HashMap<(Option<u32>, u32), u32>,
+    /// The pull request the comment inputs hold text for, and the text set aside for others.
+    inputs_for: Option<(u32, u32)>,
+    unsent: HashMap<(u32, u32), UnsentText>,
+    parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
     state: Option<IssuesState>,
     prs: Vec<PullRequest>,
     highlighted_pr: Option<u32>,
@@ -642,13 +667,17 @@ impl PullRequestsSurface {
         });
 
         Self {
+            terminal_id: None,
             project_id: None,
             workspace_model,
             focus_handle,
             detail_tabs_focus: cx.focus_handle().tab_stop(true),
             active: false,
             mode: PrMode::List,
-            open_pr_by_project: HashMap::new(),
+            open_pr: HashMap::new(),
+            inputs_for: None,
+            unsent: HashMap::new(),
+            parked_create: HashMap::new(),
             state: None,
             prs: Vec::new(),
             highlighted_pr: None,
@@ -861,7 +890,7 @@ impl PullRequestsSurface {
 
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
         if let Some(pid) = self.project_id {
-            self.open_pr_by_project.remove(&pid);
+            self.open_pr.remove(&(self.terminal_id, pid));
         }
         if !matches!(self.mode, PrMode::List) {
             self.mode = PrMode::List;
@@ -877,19 +906,61 @@ impl PullRequestsSurface {
         }
     }
 
+    /// The number of the open pull request; `None` on the list and the new pull request form.
+    pub fn open_number(&self) -> Option<u32> {
+        match self.mode {
+            PrMode::Detail(number) => Some(number),
+            PrMode::List | PrMode::Create => None,
+        }
+    }
+
+    pub fn comment_text(&self, cx: &App) -> String {
+        self.comment_input.read(cx).value().to_string()
+    }
+
+    pub fn focus_comment(&self, window: &mut Window, cx: &mut App) {
+        self.comment_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     pub fn set_project(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
-        if self.project_id == project_id {
+        self.set_context(self.terminal_id, project_id, cx);
+    }
+
+    /// Shows what `terminal_id`'s dock had open in `project_id`.
+    pub fn set_context(
+        &mut self,
+        terminal_id: Option<u32>,
+        project_id: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_id == terminal_id && self.project_id == project_id {
             return;
         }
         if let Some(prev_pid) = self.project_id {
+            let key = (self.terminal_id, prev_pid);
             match self.mode {
                 PrMode::Detail(number) => {
-                    self.open_pr_by_project.insert(prev_pid, number);
+                    self.open_pr.insert(key, number);
                 }
-                PrMode::List | PrMode::Create => {
-                    self.open_pr_by_project.remove(&prev_pid);
+                PrMode::List => {
+                    self.open_pr.remove(&key);
+                }
+                PrMode::Create => {
+                    self.open_pr.remove(&key);
+                    self.park_create(cx);
                 }
             }
+        }
+        self.terminal_id = terminal_id;
+        if self.project_id == project_id {
+            // Same repository: the list stays, only what is open changes.
+            let number = project_id.and_then(|pid| self.open_pr.get(&(terminal_id, pid)).copied());
+            match number {
+                Some(number) => self.fetch_detail(number, cx),
+                None => self.leave_to_list(cx),
+            }
+            return;
         }
         self.project_id = project_id;
         self.mode = PrMode::List;
@@ -916,7 +987,7 @@ impl PullRequestsSurface {
         self.error = None;
         if let Some(pid) = project_id {
             let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
-            if let Some(number) = self.open_pr_by_project.get(&pid).copied() {
+            if let Some(number) = self.open_pr.get(&(terminal_id, pid)).copied() {
                 self.loading = false;
                 self.awaiting_prefetch = false;
                 self.fetch_detail(number, cx);
@@ -936,6 +1007,71 @@ impl PullRequestsSurface {
         } else {
             self.loading = false;
             cx.notify();
+        }
+    }
+
+    fn leave_to_list(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.mode, PrMode::List) {
+            return;
+        }
+        self.mode = PrMode::List;
+        self.clear_detail();
+        self.detail_loading = false;
+        self.detail_refreshing = false;
+        self.detail_refresh_pulse_gen = 0;
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        self._detail_fetch_task = None;
+        self.error = None;
+        self.load_list(cx);
+        cx.notify();
+    }
+
+    /// Sets a half-filled new pull request form aside, to be there when it is opened again.
+    fn park_create(&mut self, cx: &App) {
+        if self.mode != PrMode::Create {
+            return;
+        }
+        let Some(pid) = self.project_id else {
+            return;
+        };
+        let parked = ParkedCreate {
+            title: self.create_title_input.read(cx).value().to_string(),
+            body: self.create_body_input.read(cx).value().to_string(),
+            head: self.create_head.clone(),
+            base: self.create_base.clone(),
+            draft: self.create_draft_flag,
+        };
+        self.parked_create.insert((self.terminal_id, pid), parked);
+    }
+
+    /// Gives the comment inputs the text typed on the open pull request, setting aside what was
+    /// typed on the one they held before.
+    fn sync_unsent_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(pid), PrMode::Detail(number)) = (self.project_id, self.mode) else {
+            return;
+        };
+        let key = (pid, number);
+        if self.inputs_for == Some(key) {
+            return;
+        }
+        if let Some(previous) = self.inputs_for.replace(key) {
+            let text = UnsentText {
+                comment: self.comment_text(cx),
+                editing: self
+                    .editing_comment
+                    .take()
+                    .map(|(id, input)| (id, input.read(cx).value().to_string())),
+            };
+            self.unsent.insert(previous, text);
+        }
+        let text = self.unsent.remove(&key).unwrap_or_default();
+        self.comment_preview = false;
+        self.comment_input
+            .update(cx, |s, cx| s.set_value(text.comment, window, cx));
+        if let Some((id, body)) = text.editing {
+            self.edit_comment_input
+                .update(cx, |s, cx| s.set_value(body, window, cx));
+            self.editing_comment = Some((id, self.edit_comment_input.clone()));
         }
     }
 
@@ -1242,7 +1378,10 @@ impl PullRequestsSurface {
             self.copied_link = false;
             self._copy_reset_task = None;
         }
-        self.editing_comment = None;
+        // On a switch the edit in progress stays for `sync_unsent_text` to set aside.
+        if !switching_pr {
+            self.editing_comment = None;
+        }
         self.error = None;
 
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
@@ -1837,21 +1976,30 @@ impl PullRequestsSurface {
         self._detail_fetch_task = None;
         self.error = None;
         self.draft = None;
-        self.create_draft_flag = false;
+        let parked = self.parked_create.remove(&(self.terminal_id, pid));
+        self.create_draft_flag = parked.as_ref().is_some_and(|p| p.draft);
         self.create_body_preview = false;
+        let (title, body) = parked
+            .as_ref()
+            .map(|p| (p.title.clone(), p.body.clone()))
+            .unwrap_or_default();
         self.create_title_input.update(cx, |s, cx| {
-            s.set_value("", window, cx);
+            s.set_value(title, window, cx);
             s.focus(window, cx);
         });
         self.create_body_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+            .update(cx, |s, cx| s.set_value(body, window, cx));
         cx.notify();
 
         let window_handle = window.window_handle();
+        let head = parked
+            .as_ref()
+            .map(|p| p.head.clone())
+            .filter(|h| !h.is_empty());
         run_core(
             cx,
             move |core| {
-                let draft = core.pull_request_draft(pid, None)?;
+                let draft = core.pull_request_draft(pid, head.as_deref())?;
                 let bases = core.pull_request_base_branches(pid).unwrap_or_default();
                 Ok::<_, oxide_core::Error>((draft, bases))
             },
@@ -1862,10 +2010,16 @@ impl PullRequestsSurface {
                 match result {
                     Ok((draft, bases)) => {
                         this.create_head = draft.head.clone();
-                        this.create_base = draft.base.clone();
+                        this.create_base = parked
+                            .as_ref()
+                            .map(|p| p.base.clone())
+                            .filter(|b| !b.is_empty())
+                            .unwrap_or_else(|| draft.base.clone());
                         this.commits_beyond = draft.commits_beyond;
-                        let title = draft.title.clone();
-                        let body = draft.body.clone();
+                        let (title, body) = match &parked {
+                            Some(p) => (p.title.clone(), p.body.clone()),
+                            None => (draft.title.clone(), draft.body.clone()),
+                        };
                         this.base_branches = if bases.is_empty() {
                             vec![draft.base.clone()]
                         } else {
@@ -1875,7 +2029,7 @@ impl PullRequestsSurface {
                         let has_heads = !heads.is_empty();
                         let head_idx = heads.iter().position(|h| h == &draft.head);
                         let base_list = this.base_branches.clone();
-                        let base_idx = base_list.iter().position(|b| b == &draft.base);
+                        let base_idx = base_list.iter().position(|b| b == &this.create_base);
                         this.draft = Some(draft);
                         let _updated = window_handle.update(cx, |_, window, cx| {
                             this.head_select.update(cx, |s, cx| {
@@ -2585,6 +2739,7 @@ impl PullRequestsSurface {
 
 impl Render for PullRequestsSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_unsent_text(window, cx);
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
         let surfaces_font: SharedString = theme_state

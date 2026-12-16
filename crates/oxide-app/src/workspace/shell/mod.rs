@@ -683,7 +683,7 @@ impl WorkspaceShell {
                 target,
                 m.show_tools(),
                 m.show_settings,
-                m.active_tool,
+                m.active_tool(),
                 max_code,
             )
         };
@@ -728,14 +728,15 @@ impl WorkspaceShell {
                 self.focus_active_terminal(window, cx);
             }
         }
+        let terminal_id = self.model.read(cx).selected_tab_id;
         if let Some(project) = selected_project {
             let pid = project.id;
             let cv = self.ensure_code_view(pid, project.path, cx);
             cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
             self.issues_view
-                .update(cx, |iv, cx| iv.set_project(Some(pid), cx));
+                .update(cx, |iv, cx| iv.set_context(terminal_id, Some(pid), cx));
             self.prs_view
-                .update(cx, |pv, cx| pv.set_project(Some(pid), cx));
+                .update(cx, |pv, cx| pv.set_context(terminal_id, Some(pid), cx));
         } else {
             if let Some(CodeTarget::Folder(folder)) = active_target
                 && let Some(cv) = self.code_views.get(&CodeTarget::Folder(folder))
@@ -743,8 +744,9 @@ impl WorkspaceShell {
                 cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
             }
             self.issues_view
-                .update(cx, |iv, cx| iv.set_project(None, cx));
-            self.prs_view.update(cx, |pv, cx| pv.set_project(None, cx));
+                .update(cx, |iv, cx| iv.set_context(terminal_id, None, cx));
+            self.prs_view
+                .update(cx, |pv, cx| pv.set_context(terminal_id, None, cx));
         }
     }
 
@@ -1474,7 +1476,7 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let m = self.model.read(cx);
-        let active_tool = m.active_tool;
+        let active_tool = m.active_tool();
         let palette = OxideTheme::read(cx).palette;
         let model_issues = self.model.clone();
         let model_issues_key = self.model.clone();

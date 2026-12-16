@@ -189,7 +189,7 @@ impl WorkspaceShell {
             }
             FocusLandmark::RightDock => {
                 self.right_dock_keyboard_focus_visible = true;
-                match self.model.read(cx).active_tool {
+                match self.model.read(cx).active_tool() {
                     RightTool::Issues => self.issues_view.update(cx, |iv, cx| iv.focus(window, cx)),
                     RightTool::PullRequests => {
                         self.prs_view.update(cx, |pv, cx| pv.focus(window, cx))

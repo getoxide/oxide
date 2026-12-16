@@ -51,6 +51,22 @@ pub struct TerminalTab {
     pub status: Option<TerminalStatus>,
 }
 
+/// What a Terminal's right dock shows.
+#[derive(Debug, Clone, Copy)]
+struct Dock {
+    open: bool,
+    tool: RightTool,
+}
+
+impl Default for Dock {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tool: RightTool::Issues,
+        }
+    }
+}
+
 /// The command a Terminal runs, as its sidebar row shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningProgram {
@@ -79,9 +95,8 @@ pub struct WorkspaceModel {
     pub next_tab_id: u32,
     pub folded_projects: BTreeSet<u32>,
     pub show_sidebar: bool,
-    /// Projects (or `None` for projectless/Home Terminals) whose right dock is currently open.
-    tools_open_targets: BTreeSet<Option<u32>>,
-    pub active_tool: RightTool,
+    /// Each Terminal's own right dock, by tab id; one never touched is closed, on Issues.
+    docks: BTreeMap<Option<u32>, Dock>,
     pub show_settings: bool,
     pub sidebar_width: Option<f32>,
     /// The Files view's share of the sidebar's height; `None` is [`DEFAULT_FILES_FRACTION`].
@@ -173,8 +188,7 @@ impl WorkspaceModel {
             next_tab_id,
             folded_projects,
             show_sidebar: true,
-            tools_open_targets: BTreeSet::new(),
-            active_tool: RightTool::Issues,
+            docks: BTreeMap::new(),
             show_settings: false,
             sidebar_width,
             files_fraction,
@@ -261,38 +275,36 @@ impl WorkspaceModel {
         cx.notify();
     }
 
-    /// Key for per-project right-dock visibility: the selected Terminal's non-hidden Project id,
-    /// or `None` when on a projectless/Home Terminal (or when no Terminal is selected).
-    /// Reads `selected_tab().project_id` directly (filtering out projects known to be hidden)
-    /// so visibility works immediately before async `load_projects` resolves.
-    fn active_tools_key(&self) -> Option<u32> {
-        let pid = self.selected_tab()?.project_id?;
-        if self.projects.iter().any(|p| p.id == pid && p.hidden) {
-            None
-        } else {
-            Some(pid)
-        }
+    fn dock(&self) -> Dock {
+        self.docks
+            .get(&self.selected_tab_id)
+            .copied()
+            .unwrap_or_default()
     }
 
-    /// Whether the right dock (Issues / Pull requests) is open for the currently selected Project.
+    fn dock_mut(&mut self) -> &mut Dock {
+        self.docks.entry(self.selected_tab_id).or_default()
+    }
+
+    /// Whether the selected Terminal's right dock (Issues / Pull requests) is open.
     pub fn show_tools(&self) -> bool {
-        self.tools_open_targets.contains(&self.active_tools_key())
+        self.dock().open
+    }
+
+    /// The Surface the selected Terminal's right dock shows.
+    pub fn active_tool(&self) -> RightTool {
+        self.dock().tool
     }
 
     pub fn toggle_tools(&mut self, cx: &mut Context<Self>) {
-        let key = self.active_tools_key();
-        if self.show_settings {
-            self.show_settings = false;
-            self.tools_open_targets.insert(key);
-        } else if !self.tools_open_targets.remove(&key) {
-            self.tools_open_targets.insert(key);
-        }
+        let show_settings = std::mem::take(&mut self.show_settings);
+        let dock = self.dock_mut();
+        dock.open = show_settings || !dock.open;
         cx.notify();
     }
 
     pub fn select_tool(&mut self, tool: RightTool, cx: &mut Context<Self>) {
-        self.active_tool = tool;
-        self.tools_open_targets.insert(self.active_tools_key());
+        *self.dock_mut() = Dock { open: true, tool };
         self.show_settings = false;
         cx.notify();
     }
@@ -422,6 +434,7 @@ impl WorkspaceModel {
             return;
         };
         let removed = self.tabs.remove(pos);
+        self.docks.remove(&Some(tab_id));
         if let Some(shell_id) = removed.shell_id {
             run_core(
                 cx,
