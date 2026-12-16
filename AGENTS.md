@@ -24,9 +24,11 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 
 Rust crates: `crates/oxide-platform` (OS-specific code and the process, lock and diagnostics primitives), `crates/oxide-core` (Projects, storage, terminals, files, Git, GitHub, language servers; no UI dependency) and `crates/oxide-app` (the native GPUI + `gpui-kit` desktop app, grouped into `theme/`, `shortcuts/`, `workspace/`, `projects/`, `terminal/`, `editor/`, `issues/`, `pull_requests/`, `settings/`, `shared/`, `updates/`, and `platform_ui/`). `assets/` holds the app icon masters, palette tokens, fonts, and embedded SVG/agent icons. Oxide has Projects and plain Terminals only (ADR-0018): do not reintroduce the vocabulary of the removed features (Thread, Provider, agent sessions, approvals, worktrees, Project Services).
 
-### OS-specific code
+### OS-specific code and cross-platform parity
 
 Code that needs an API existing on one OS only (`#[cfg(windows)]`, `unix`, `target_os`, `std::os::*`, `libc`, `windows-sys`, `objc2`), or that behaves differently per OS, goes in `crates/oxide-platform`, in three levels: declare and document the function once in its contract module at the crate root (`src/fs.rs`, `process.rs`, `system.rs`, `terminal.rs`, `env.rs`), implement it with the same signature in each of `src/imp/macos/`, `src/imp/linux/` and `src/imp/windows/` (or `src/imp/posix/` for the two Unix ones), and call the contract. Code that is the same on every OS sits beside the contract. A value that only differs per OS (a shell name, a flag, a suffix) uses `if cfg!(windows) { .. } else { .. }` anywhere. `node tools/checks/platform-layer.mjs` (part of `node tools/check.mjs fast`) enforces it against a baseline that only shrinks. After changing `crates/oxide-platform/src/imp/windows/` or a contract, run `node tools/check.mjs windows` on macOS or Linux. Details in [ADR-0019](docs/adr/0019-platform-layer.md) and [ADR-0022](docs/adr/0022-platform-contract-and-implementations.md).
+
+Every user-facing feature must ship with **full behavioural parity across macOS, Linux, and Windows in the same PR** ([ADR-0031](docs/adr/0031-full-cross-platform-feature-parity.md); parity contract, matrix, and hazard checklist in [docs/platform-parity.md](docs/platform-parity.md)): no silent no-op stubs in `oxide-platform`, parameterize OS-branching logic so unit tests run macOS, Linux, and Windows cases on every host, and cover new behaviour with cross-platform contract, Core, and `#[gpui_kit::test]` tests without OS-skipping assertions.
 
 ### Checks
 

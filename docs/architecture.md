@@ -40,7 +40,7 @@ All child processes (shells, `git`, `gh`, language servers) are started through 
 | 9 | Website content sync | `README.md` → `getoxide/website` | The website copies the parts between the `site:` markers | Publish the README's definition, features, install, quick start and FAQ | A comment under the README title: do not remove or rename a marker. What the website does with each part is in its own repository |
 | 10 | Process registry | Core and `oxide-platform` → `processes.json` | JSON file of process group ids | Stop shells and language servers a crash left behind at the next launch | Defined by the code: `crates/oxide-platform/src/registry.rs`. Layout of the file: [docs/data.md](data.md) "processes.json" |
 
-The one written contract between crates is the platform contract ([ADR-0022](adr/0022-platform-contract-and-implementations.md)): it is not a flow here, because it is a compile-time boundary, not a running one.
+The one written contract between crates is the platform contract ([ADR-0022](adr/0022-platform-contract-and-implementations.md)): it is not a flow here, because it is a compile-time boundary, not a running one. Its cross-platform behavioural parity rules, feature matrix, and hazard checklist live in [docs/platform-parity.md](platform-parity.md) ([ADR-0031](adr/0031-full-cross-platform-feature-parity.md)).
 
 ## Keeping it current
 

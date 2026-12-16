@@ -3,6 +3,8 @@
 > Amended by [ADR-0022](0022-platform-contract-and-implementations.md): the implementations moved to `src/imp/` behind contract modules at the crate root (`fs`, `process`, `system`, `terminal`, `env`) that document each function once, and OS-specific behaviour, not only OS-only APIs, belongs in the layer.
 >
 > Amended by [ADR-0024](0024-native-gpui-frontend.md): `oxide-app` no longer uses Tauri; `node tools/check.mjs windows` checks the full workspace including `oxide-app`.
+>
+> Amended by [ADR-0031](0031-full-cross-platform-feature-parity.md) (signature parity in `oxide-platform` is paired with full behavioural parity across macOS, Linux, and Windows, backed by platform-parameterized tests and no silent no-op stubs).
 
 All code that needs an API existing on one operating system only lives in the `oxide-platform` crate, with one implementation per OS behind the same functions. Everything else in the workspace is identical on every OS. A local check, also run in CI, enforces it.
 

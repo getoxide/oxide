@@ -1,0 +1,56 @@
+# Full feature parity across macOS, Linux, and Windows
+
+Status: Accepted. Date: 2026-12-16.
+
+> Amends [ADR-0019](0019-platform-layer.md) (signature parity in `oxide-platform` is paired with behavioural parity across macOS, Linux, and Windows).
+> Amends [ADR-0022](0022-platform-contract-and-implementations.md) (no silent no-op stubs for user-facing capabilities; OS-dependent logic is parameterized and tested for all three OSes).
+
+Every user-facing feature in Oxide ships with **full behavioural parity across macOS, Linux, and Windows in the same pull request**. Differences between operating systems are limited to an explicit, narrow list of OS-native conventions (modifier keys, shell flavour, native window controls, file manager name, and installer/update channel). Silent no-ops, macOS-first deferrals, and tests that only exercise the author's host OS are disallowed. The operational contract, parity matrix, and hazard checklist live in [docs/platform-parity.md](../platform-parity.md).
+
+## Background and problem
+
+[ADR-0019](0019-platform-layer.md) and [ADR-0022](0022-platform-contract-and-implementations.md) solved compile-time cross-platform breakage: OS-only APIs live behind one contract in `crates/oxide-platform`, `tools/checks/platform-layer.mjs` enforces matching public signatures across `imp/macos/`, `imp/linux/`, and `imp/windows/`, `node tools/check.mjs windows` cross-checks Windows Clippy from macOS/Linux, and CI runs `rust (macos)`, `rust (windows)`, and `rust (linux)`.
+
+Despite a green CI, features built and manually verified on macOS still routinely diverge, degrade silently, or fail when opened on Windows or Linux. Recent fixes show the same recurring pattern:
+
+- **Input and shortcuts:** `Ctrl+V` paste behaviour and legacy `Ctrl+C` / input encoding on Windows ConPTY (#807, #816), `Root` `Ctrl+C` binding swallowing Terminal interrupts (#818), `Ctrl+N` for a new Terminal (#761), and trackpad swipe gestures built around macOS `ScrollDelta::Pixels` and `TouchPhase` sequences (#871).
+- **Paths and filesystem semantics:** Windows verbatim `\\?\` prefixes breaking file links (#868) and backslash path normalization in Project scanning (#822).
+- **Window chrome and lifecycle:** Windows titlebar buttons, close handling, and Settings placement (#684), in-titlebar menu bar on Windows and Linux (#726), deferred update restart on Windows where a running executable cannot replace itself (#868), and Linux `StartupWMClass` matching (#754).
+- **Silent platform stubs:** `oxide_platform::system::subscribe_dropped_files` handles macOS floating screenshot thumbnails, browser images, and file promises, while Windows and Linux return an empty channel that never delivers.
+
+Four structural gaps allow this drift:
+
+1. **Signature parity is not behavioural parity.** `platform-layer.mjs` verifies that `imp/windows/` and `imp/linux/` declare the same function names and parameter types as `imp/macos/`, not that they deliver equivalent behaviour. Empty no-op bodies pass every automated check.
+2. **Behavioural branching through `cfg!()` escapes the platform layer.** The expression form (`if cfg!(windows)`, `if cfg!(target_os = "macos")`) was intended for simple *values*, yet more than 90 sites across `oxide-app` and `oxide-core` branch control flow (shortcut dispatch, PTY protocol flags, paste handling, path quoting, update relaunch, titlebar wiring).
+3. **Host-only test execution.** Functions that read `cfg!(...)` internally and tests that assert `if cfg!(windows) { ... } else { ... }` never execute Windows or Linux logic when a contributor runs `cargo nextest` on macOS. In `crates/oxide-platform/tests/`, `process_contract.rs` gates two tests behind `#[cfg(unix)]`, and `terminal`, `fs`, and `env` have no contract test suites.
+4. **No written parity contract or PR gate.** Contributors and coding agents had no written definition of what must be identical versus what may adapt to OS conventions, no checklist of Oxide's known cross-platform hazards, and no parity verification step in `AGENTS.md` or the pull request template.
+
+## Decision
+
+- **Full parity in the same pull request.** Every new user-facing capability or behaviour change must work equivalently on macOS, Linux, and Windows before the pull request merges. "Ship on macOS first, fix Windows later" is rejected: a feature is not done until all three operating systems support it.
+- **Explicit allowlist of OS-native adaptations.** Behaviour may differ across OSes *only* where matching the host OS's own conventions is expected by users, and every permitted adaptation is recorded in [docs/platform-parity.md](../platform-parity.md):
+  - **Modifier keys and shortcut display:** `⌘` on macOS versus `Ctrl` / `Ctrl+Shift` on Windows and Linux, preserving strict **Terminal priority** so bare `Ctrl+<letter>` reaches the PTY unless explicitly rebound in Settings.
+  - **Window chrome and native desktop conventions:** macOS transparent titlebar, traffic lights, AppKit global menu bar, and dev Dock icon versus Windows and Linux titlebar window controls and in-titlebar `AppMenuBar`; native file manager names (`Finder`, `File Explorer`, `File Manager`).
+  - **Shell and PTY backend:** `zsh` / `bash` on a Unix PTY versus PowerShell / `pwsh` on Windows ConPTY — while keeping user-visible Terminal behaviour (Command blocks, folder tracking, history, Tab completion, `Ctrl+C`, clickable links, drag-and-drop, and **Terminal status**) equivalent.
+  - **Packaging, updates, and tool discovery:** installers and update channels per [ADR-0021](0021-update-channels-per-platform.md) and [ADR-0025](0025-native-packaging-without-bundler.md), and OS package-manager hints (`brew`, `winget`, system `PATH`).
+- **No silent no-ops in `oxide-platform`.** Every contract function in `crates/oxide-platform/src/{fs,process,system,terminal,env}.rs` must deliver equivalent behaviour on macOS, Linux, and Windows. An empty implementation on an OS is allowed *only* for a documented OS-convention adaptation (such as `set_dev_dock_icon` or `flash_menu_bar_title`) whose contract rustdoc explicitly explains why that OS has no equivalent. If an upstream or OS limitation temporarily blocks full parity for a user-facing capability, it must either provide an explicit cross-platform fallback or be listed in the tracked parity gaps table of [docs/platform-parity.md](../platform-parity.md) with a linked issue.
+- **Parameterize OS-branching logic so every OS tests all three.** When pure logic in `oxide-app`, `oxide-core`, or `oxide-platform` varies by OS (shortcut bindings and formatting, path normalization and shell quoting, PTY input encoding, scroll/gesture interpretation, update installer arguments, menu construction), pass the OS or platform flags into the function from a thin outer boundary instead of calling `cfg!(...)` inside the logic. Unit tests must assert the macOS, Linux, and Windows cases unconditionally on every host, so running `cargo nextest` on macOS catches Windows and Linux logic regressions locally before pushing.
+- **Cross-platform tests across all three layers.**
+  - *Platform contract tests (`crates/oxide-platform/tests/`):* `process`, `system`, `terminal`, `fs`, and `env` contracts are covered by OS-agnostic tests running on `rust (macos)`, `rust (windows)`, and `rust (linux)`. New tests must not silently skip non-host assertions with `#[cfg(unix)]` or `#[cfg(windows)]`.
+  - *Core integration tests (`crates/oxide-core/tests/`):* new Core behaviour is covered by headless tests running on all three CI OS lanes, including Windows path shapes (`\`, drive letters, `\\?\` verbatim prefixes) and PowerShell / POSIX parity where applicable.
+  - *UI integration tests (`crates/oxide-app/tests/ui_integration.rs`):* new UI interactions (shortcuts, focus, modals, gestures, paste, drag-and-drop, titlebar/menu bar, sidebar, Surfaces, Code workspace) have `#[gpui_kit::test]` tests that run on all three CI OS lanes and exercise both macOS and Windows/Linux input semantics (for example `Cmd` and `Ctrl`, `ScrollDelta::Pixels` and `ScrollDelta::Lines`).
+  - *Local cross-check and CI authority:* changes to `crates/oxide-platform/src/imp/windows/` or any platform contract still run `node tools/check.mjs windows` locally on macOS/Linux, and CI's three OS lanes (`rust (macos)`, `rust (windows)`, `rust (linux)` with `startup-check.mjs`) remain the merge authority.
+- **Parity checklist on every pull request.** Contributors and coding agents consult the hazard checklist in [docs/platform-parity.md](../platform-parity.md) while designing and verifying a change, and confirm cross-platform parity in the pull request template. Changes to native window chrome, OS-level input/gestures, ConPTY/shell integration, or packaging/updates also call out whether a real Windows or Linux smoke test (using the `bundle (windows)` / `bundle (linux)` CI artifacts) is needed before merge or release.
+
+## Considered options
+
+- **Rely on CI compilation plus manual testing on Windows/Linux after merge.** Rejected: CI only proves what tests assert. Unparameterized `cfg!()` branches, no-op stubs, and macOS-only scroll/input assumptions pass green in CI and still break as soon as the app is opened on Windows.
+- **Ban `cfg!()` outside `oxide-platform` altogether.** Rejected: `if cfg!(windows)` at thin outer boundaries for labels, modifier symbols, or passing a platform flag into a parameterized helper is clear and type-checked on every OS. The real failure mode is unparameterized behavioural branching that cannot be unit-tested from another OS.
+- **Add automated visual screenshot diffing on Windows and Linux VMs in CI.** Rejected for now: GPUI renders on software Vulkan/headless environments in CI where font rasterization and window decorations differ across runners, making pixel diffs slow and flaky. Parameterized unit tests, OS contract tests, headless `#[gpui_kit::test]` suites, and `startup-check.mjs` catch behavioural regressions deterministically, while visual/hardware-dependent chrome and trackpad changes are surfaced explicitly for smoke testing.
+
+## Consequences
+
+- Features built on macOS require upfront design for Windows and Linux (ConPTY/PowerShell semantics, `Ctrl` shortcuts with Terminal priority, Windows paths, non-macOS titlebar/menu bar, and non-AppKit scroll/input events) rather than reactive bug-fix PRs afterward.
+- Existing parity gaps discovered during the audit (such as `subscribe_dropped_files` on Windows and Linux, the two `#[cfg(unix)]` tests in `process_contract.rs`, missing contract test files for `terminal`, `fs`, and `env`, and unparameterized `cfg!()` sites in `oxide-app`/`oxide-core`) are recorded explicitly in [docs/platform-parity.md](../platform-parity.md) so they can be closed systematically rather than drifting further.
+- Coding agents and human contributors share one concrete standard wired into [AGENTS.md](../../AGENTS.md), [docs/agents/engineering.md](../agents/engineering.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [.github/copilot-instructions.md](../../.github/copilot-instructions.md), and [.github/pull_request_template.md](../../.github/pull_request_template.md).
+- Revisit if Oxide adopts automated GUI snapshot testing on real desktop compositors or changes the set of supported operating systems.
