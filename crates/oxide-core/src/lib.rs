@@ -72,6 +72,7 @@ pub use memory::{MemoryUsage, TerminalMemory};
 pub use oxide_platform::ProcessRow;
 pub use oxide_platform::{AvailableShell, ShellKind};
 pub use place::TerminalPlace;
+pub use ssh_hosts::{SshHost, SshHostDraft};
 pub use ssh_upload::{
     SSH_VALUE_FLAGS, SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress,
     SshUploadTarget, normalize_command_token, parse_ssh_upload_target, remote_upload_command,

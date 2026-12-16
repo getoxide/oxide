@@ -1,10 +1,89 @@
 //! The SSH hosts of the Footer and the command that connects to one (ADR-0031).
 
 use oxide_platform::terminal::ShellKind;
+use rusqlite::{Connection, OptionalExtension as _};
+use serde::{Deserialize, Serialize};
 
-use crate::{Core, Error, Result};
+use crate::{Core, Error, LockExt as _, Result};
+
+/// The `app_state` key holding the hosts added in Oxide.
+const SAVED_HOSTS: &str = "ssh_hosts";
+
+/// A host added in Oxide: Oxide's own private data (ADR-0031). It never holds a password, a
+/// passphrase or any other secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshHost {
+    pub alias: String,
+    pub address: String,
+    pub user: Option<String>,
+    pub port: u16,
+    /// The canonical path of a key file under `~/.ssh`.
+    pub key_file: Option<String>,
+}
+
+/// The fields of a host as they were typed, before [`Core::save_ssh_host`] checks them. An empty
+/// `user` or `key_file` means none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshHostDraft {
+    pub alias: String,
+    pub address: String,
+    pub user: String,
+    pub port: String,
+    pub key_file: String,
+}
+
+impl From<&SshHost> for SshHostDraft {
+    fn from(host: &SshHost) -> Self {
+        Self {
+            alias: host.alias.clone(),
+            address: host.address.clone(),
+            user: host.user.clone().unwrap_or_default(),
+            port: host.port.to_string(),
+            key_file: host.key_file.clone().unwrap_or_default(),
+        }
+    }
+}
 
 impl Core {
+    /// The hosts added in Oxide, in the order they were added.
+    pub fn oxide_ssh_hosts(&self) -> Result<Vec<SshHost>> {
+        saved_hosts(&self.db.lock_recover())
+    }
+
+    /// Adds a host, or replaces the one called `previous`. Nothing is written under `~/.ssh`.
+    pub fn save_ssh_host(&self, previous: Option<&str>, draft: &SshHostDraft) -> Result<SshHost> {
+        let host = SshHost {
+            alias: draft.alias.clone(),
+            address: draft.address.clone(),
+            user: (!draft.user.is_empty()).then(|| draft.user.clone()),
+            port: draft.port.parse().unwrap_or_default(),
+            key_file: (!draft.key_file.is_empty()).then(|| draft.key_file.clone()),
+        };
+        let db = self.db.lock_recover();
+        let mut hosts = saved_hosts(&db)?;
+        match previous {
+            Some(previous) => {
+                let index = hosts
+                    .iter()
+                    .position(|saved| saved.alias == previous)
+                    .ok_or_else(|| Error::SshHost(format!("{previous:?} no longer exists.")))?;
+                hosts[index] = host.clone();
+            }
+            None => hosts.push(host.clone()),
+        }
+        store_hosts(&db, &hosts)?;
+        Ok(host)
+    }
+
+    /// Forgets a host added in Oxide.
+    pub fn delete_ssh_host(&self, alias: &str) -> Result<()> {
+        let db = self.db.lock_recover();
+        let mut hosts = saved_hosts(&db)?;
+        hosts.retain(|host| host.alias != alias);
+        store_hosts(&db, &hosts)
+    }
+
     /// The non-wildcard `Host` aliases of `~/.ssh/config` and the files it includes, in the order
     /// they are written. Read-only and bounded; reads files, so call it off the UI thread.
     pub fn ssh_hosts(&self) -> Vec<String> {
@@ -23,6 +102,35 @@ impl Core {
         let alias = quote_argument(alias, self.terminal_settings()?.shell)?;
         Ok(format!("ssh -- {alias}"))
     }
+}
+
+fn saved_hosts(db: &Connection) -> Result<Vec<SshHost>> {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT value FROM app_state WHERE key = ?1",
+            [SAVED_HOSTS],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // An unreadable list is an error, not an empty one: the next save would replace it.
+    stored.map_or_else(
+        || Ok(Vec::new()),
+        |raw| {
+            serde_json::from_str(&raw)
+                .map_err(|error| Error::SshHost(format!("Saved SSH hosts are unreadable: {error}")))
+        },
+    )
+}
+
+fn store_hosts(db: &Connection, hosts: &[SshHost]) -> Result<()> {
+    let encoded = serde_json::to_string(hosts)
+        .map_err(|error| Error::SshHost(format!("encode SSH hosts: {error}")))?;
+    db.execute(
+        "INSERT INTO app_state (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SAVED_HOSTS, &encoded],
+    )?;
+    Ok(())
 }
 
 /// `argument` as one literal word of `shell`.

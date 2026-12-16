@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use oxide_core::Core;
+use oxide_core::{Core, SshHost, SshHostDraft};
 
 fn open(config: &str) -> (tempfile::TempDir, tempfile::TempDir, Core) {
     let home = tempfile::tempdir().unwrap();
@@ -97,4 +97,73 @@ fn a_hostile_alias_stays_one_argument_in_a_real_shell() {
     core.close_all_terminals();
     assert!(seen.contains(&expected), "{seen:?}");
     assert!(!user_home.path().join("pwned").exists());
+}
+
+fn draft(alias: &str) -> SshHostDraft {
+    SshHostDraft {
+        alias: alias.into(),
+        address: "example.com".into(),
+        user: String::new(),
+        port: "22".into(),
+        key_file: String::new(),
+    }
+}
+
+#[test]
+fn an_added_host_is_edited_and_deleted_across_reopens() {
+    let (home, user_home, core) = open("Host prod\n");
+    assert_eq!(core.oxide_ssh_hosts().unwrap(), []);
+
+    let saved = core.save_ssh_host(None, &draft("box")).unwrap();
+    assert_eq!(
+        saved,
+        SshHost {
+            alias: "box".into(),
+            address: "example.com".into(),
+            user: None,
+            port: 22,
+            key_file: None,
+        }
+    );
+    core.save_ssh_host(None, &draft("other")).unwrap();
+    drop(core);
+
+    let reopen = || Core::open_with_user_home(home.path(), user_home.path()).unwrap();
+    let core = reopen();
+    assert_eq!(core.oxide_ssh_hosts().unwrap()[0], saved);
+
+    let mut edited = draft("renamed");
+    edited.user = "deploy".into();
+    edited.port = "2222".into();
+    core.save_ssh_host(Some("box"), &edited).unwrap();
+    drop(core);
+
+    let core = reopen();
+    let hosts = core.oxide_ssh_hosts().unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(
+        (
+            hosts[0].alias.as_str(),
+            hosts[0].user.as_deref(),
+            hosts[0].port
+        ),
+        ("renamed", Some("deploy"), 2222)
+    );
+
+    core.delete_ssh_host("renamed").unwrap();
+    drop(core);
+    let aliases: Vec<_> = reopen()
+        .oxide_ssh_hosts()
+        .unwrap()
+        .into_iter()
+        .map(|host| host.alias)
+        .collect();
+    assert_eq!(aliases, ["other"]);
+    assert_eq!(
+        std::fs::read_dir(user_home.path().join(".ssh"))
+            .unwrap()
+            .count(),
+        1,
+        "nothing is written under ~/.ssh"
+    );
 }
