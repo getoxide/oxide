@@ -9,7 +9,7 @@ impl CodeWorkbenchView {
     /// diagnostics).
     pub fn all_problems_diagnostics(&self) -> Vec<FileDiagnostic> {
         let mut out = self.lsp.all_diagnostics();
-        for tab in &self.tabs {
+        for tab in self.model.tabs() {
             if self.should_suppress_syntax_fallback(tab) {
                 continue;
             }
@@ -35,7 +35,7 @@ impl CodeWorkbenchView {
             &all,
             self.problems_severity_filter,
             self.problems_scope_filter,
-            self.active_path.as_deref(),
+            self.model.active_path(),
         )
     }
 
@@ -44,7 +44,8 @@ impl CodeWorkbenchView {
             return;
         }
         let open_docs: Vec<(String, String, String, String)> = self
-            .tabs
+            .model
+            .tabs()
             .iter()
             .filter_map(|tab| {
                 if tab.binary || tab.loading {
@@ -178,35 +179,34 @@ impl CodeWorkbenchView {
             (s.value().to_string(), s.cursor())
         };
         let key = self.dirty_key(rel_path);
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.path == rel_path) else {
+        let Some(change) = self.model.apply_text(rel_path, &current) else {
             return;
         };
-        if tab.loading {
+        let Some(tab) = self.model.tab_mut(rel_path) else {
             return;
-        }
-        let prev_text = std::mem::replace(&mut tab.last_text, current.clone());
-        if let Some(mut session) = tab.snippet_session.take() {
-            if session.apply_text_change(&prev_text, &current) {
-                tab.snippet_session = Some(session);
+        };
+        if let Some(mut session) = tab.buffer.snippet_session.take() {
+            if session.apply_text_change(&change.previous, &current) {
+                tab.buffer.snippet_session = Some(session);
             }
-        } else if let Some((insert_start, parsed)) =
-            detect_inserted_snippet(&prev_text, &current, cursor, &tab.snippets.snapshot())
-        {
+        } else if let Some((insert_start, parsed)) = detect_inserted_snippet(
+            &change.previous,
+            &current,
+            cursor,
+            &tab.buffer.snippets.snapshot(),
+        ) {
             let (session, initial_sel) = SnippetSession::start(&parsed, insert_start);
-            tab.snippet_session = session;
+            tab.buffer.snippet_session = session;
             state.update(cx, |s, cx| s.set_selected_range(initial_sel, cx));
         }
-
-        let dirty = current != tab.saved_content;
-        let was_unpinned = tab.unpinned;
-        if dirty && tab.unpinned {
-            tab.unpinned = false;
-        }
-        let dirty_changed = tab.dirty != dirty;
-        tab.dirty = dirty;
-        tab.symbols_dirty = true;
         let effective_lang = tab.effective_language();
         let srv = self.server_language_for(&effective_lang);
+        let model::TextChange {
+            dirty,
+            dirty_changed,
+            was_unpinned,
+            ..
+        } = change;
         if dirty_changed {
             CoreGlobal::read(cx).core.set_editor_dirty(key, dirty);
         }
@@ -222,7 +222,7 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn sync_all_tabs_visuals(&mut self, force_colors: bool, cx: &mut Context<Self>) {
-        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let paths: Vec<String> = self.model.tabs().iter().map(|t| t.path.clone()).collect();
         for path in paths {
             self.sync_tab_visuals(&path, true, force_colors, cx);
         }
@@ -237,21 +237,24 @@ impl CodeWorkbenchView {
     ) {
         let palette = OxideTheme::read(cx).palette;
         let colorize = self.settings.bracket_pair_colorization;
-        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+        let Some(tab_idx) = self.model.tabs().iter().position(|t| t.path == rel_path) else {
             return;
         };
-        if self.tabs[tab_idx].loading || self.tabs[tab_idx].binary {
+        if self.model.tabs()[tab_idx].loading || self.model.tabs()[tab_idx].binary {
             return;
         }
-        let lang = self.tabs[tab_idx].effective_language();
+        let lang = self.model.tabs()[tab_idx].effective_language();
         let (text, sel) = {
-            let state = self.tabs[tab_idx].editor_state.read(cx);
+            let state = self.model.tabs()[tab_idx].buffer.editor_state.read(cx);
             (state.value().to_string(), state.selected_range())
         };
 
         if full_rescan {
             let pairs = scan_brackets(&text, &lang);
-            let color_coll = self.tabs[tab_idx].bracket_color_decorations.clone();
+            let color_coll = self.model.tabs()[tab_idx]
+                .buffer
+                .bracket_color_decorations
+                .clone();
             if colorize {
                 let colors = bracket_pair_colors(&palette);
                 let mut decs = Vec::with_capacity(pairs.len() * 2);
@@ -268,19 +271,27 @@ impl CodeWorkbenchView {
             } else {
                 color_coll.clear(cx);
             }
-            self.tabs[tab_idx].cached_bracket_pairs = pairs;
+            self.model.tabs_mut()[tab_idx].buffer.cached_bracket_pairs = pairs;
         }
 
         let match_ranges = if sel.is_empty() {
-            find_matching_bracket_in_pairs(&self.tabs[tab_idx].cached_bracket_pairs, sel.start)
-                .map(|m| vec![m.bracket, m.matching])
-                .unwrap_or_default()
+            find_matching_bracket_in_pairs(
+                &self.model.tabs()[tab_idx].buffer.cached_bracket_pairs,
+                sel.start,
+            )
+            .map(|m| vec![m.bracket, m.matching])
+            .unwrap_or_default()
         } else {
             Vec::new()
         };
 
-        if force_colors || match_ranges != self.tabs[tab_idx].last_bracket_match_ranges {
-            let match_coll = self.tabs[tab_idx].bracket_match_decorations.clone();
+        if force_colors
+            || match_ranges != self.model.tabs()[tab_idx].buffer.last_bracket_match_ranges
+        {
+            let match_coll = self.model.tabs()[tab_idx]
+                .buffer
+                .bracket_match_decorations
+                .clone();
             let decs = match_ranges
                 .iter()
                 .cloned()
@@ -291,12 +302,22 @@ impl CodeWorkbenchView {
                 })
                 .collect();
             match_coll.set(decs, cx);
-            self.tabs[tab_idx].last_bracket_match_ranges = match_ranges;
+            self.model.tabs_mut()[tab_idx]
+                .buffer
+                .last_bracket_match_ranges = match_ranges;
         }
 
         let word_ranges = find_word_occurrences(&text, sel.clone());
-        if force_colors || word_ranges != self.tabs[tab_idx].last_word_occurrence_ranges {
-            let word_coll = self.tabs[tab_idx].word_occurrence_decorations.clone();
+        if force_colors
+            || word_ranges
+                != self.model.tabs()[tab_idx]
+                    .buffer
+                    .last_word_occurrence_ranges
+        {
+            let word_coll = self.model.tabs()[tab_idx]
+                .buffer
+                .word_occurrence_decorations
+                .clone();
             let fill = Hsla {
                 a: 0.16,
                 ..palette.text_accent
@@ -311,10 +332,12 @@ impl CodeWorkbenchView {
                 })
                 .collect();
             word_coll.set(decs, cx);
-            self.tabs[tab_idx].last_word_occurrence_ranges = word_ranges;
+            self.model.tabs_mut()[tab_idx]
+                .buffer
+                .last_word_occurrence_ranges = word_ranges;
         }
 
-        self.tabs[tab_idx].last_selection = sel;
+        self.model.tabs_mut()[tab_idx].buffer.last_selection = sel;
     }
 
     fn should_suppress_syntax_fallback(&self, tab: &EditorTab) -> bool {
@@ -354,7 +377,7 @@ impl CodeWorkbenchView {
         let warning = cx.theme().warning;
         let info = cx.theme().info;
 
-        let rope = tab.editor_state.update(cx, |s, _| {
+        let rope = tab.buffer.editor_state.update(cx, |s, _| {
             let rope = s.text().clone();
             if let Some(diag_set) = s.diagnostics_mut() {
                 diag_set.reset(&rope);
@@ -373,35 +396,35 @@ impl CodeWorkbenchView {
             LspSeverity::WARNING => warning,
             _ => info,
         });
-        tab.gutter_decorations.set(gutter, cx);
-        tab.overview_decorations.set(overview, cx);
+        tab.buffer.gutter_decorations.set(gutter, cx);
+        tab.buffer.overview_decorations.set(overview, cx);
     }
 
     fn schedule_syntax_diagnostics_for_open_tabs(&mut self, cx: &mut Context<Self>) {
-        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let paths: Vec<String> = self.model.tabs().iter().map(|t| t.path.clone()).collect();
         for path in paths {
             self.schedule_syntax_diagnostics(&path, cx);
         }
     }
 
     pub(super) fn schedule_syntax_diagnostics(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+        let Some(idx) = self.model.tabs().iter().position(|t| t.path == rel_path) else {
             return;
         };
-        if self.should_suppress_syntax_fallback(&self.tabs[idx]) {
-            let had_syntax = !self.tabs[idx].syntax_diagnostics.is_empty();
-            self.tabs[idx].syntax_diagnostics.clear();
-            self.tabs[idx]._syntax_diag_task = None;
+        if self.should_suppress_syntax_fallback(&self.model.tabs()[idx]) {
+            let had_syntax = !self.model.tabs()[idx].syntax_diagnostics.is_empty();
+            self.model.tabs_mut()[idx].syntax_diagnostics.clear();
+            self.model.tabs_mut()[idx].buffer._syntax_diag_task = None;
             if had_syntax {
-                let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
-                Self::sync_tab_diagnostics(&self.tabs[idx], &diags, cx);
+                let diags = self.effective_diagnostics_for_tab(&self.model.tabs()[idx]);
+                Self::sync_tab_diagnostics(&self.model.tabs()[idx], &diags, cx);
                 cx.notify();
             }
             return;
         }
 
-        let lang = self.tabs[idx].effective_language();
-        let text = self.tabs[idx].editor_text(cx);
+        let lang = self.model.tabs()[idx].effective_language();
+        let text = self.model.tabs()[idx].editor_text(cx);
         let path_owned = rel_path.to_string();
 
         let task = cx.spawn(async move |view, cx| {
@@ -417,29 +440,29 @@ impl CodeWorkbenchView {
                 .await;
 
             let _updated = view.update(cx, |this, cx| {
-                let Some(idx) = this.tabs.iter().position(|t| t.path == path_owned) else {
+                let Some(idx) = this.model.tabs().iter().position(|t| t.path == path_owned) else {
                     return;
                 };
-                if this.should_suppress_syntax_fallback(&this.tabs[idx]) {
-                    this.tabs[idx].syntax_diagnostics.clear();
-                    let effective = this.effective_diagnostics_for_tab(&this.tabs[idx]);
-                    Self::sync_tab_diagnostics(&this.tabs[idx], &effective, cx);
+                if this.should_suppress_syntax_fallback(&this.model.tabs()[idx]) {
+                    this.model.tabs_mut()[idx].syntax_diagnostics.clear();
+                    let effective = this.effective_diagnostics_for_tab(&this.model.tabs()[idx]);
+                    Self::sync_tab_diagnostics(&this.model.tabs()[idx], &effective, cx);
                     cx.notify();
                     return;
                 }
-                if this.tabs[idx].effective_language() != lang
-                    || this.tabs[idx].editor_state.read(cx).value() != text
+                if this.model.tabs()[idx].effective_language() != lang
+                    || this.model.tabs()[idx].buffer.editor_state.read(cx).value() != text
                 {
                     return;
                 }
-                this.tabs[idx].syntax_diagnostics = diags;
-                let effective = this.effective_diagnostics_for_tab(&this.tabs[idx]);
-                Self::sync_tab_diagnostics(&this.tabs[idx], &effective, cx);
+                this.model.tabs_mut()[idx].syntax_diagnostics = diags;
+                let effective = this.effective_diagnostics_for_tab(&this.model.tabs()[idx]);
+                Self::sync_tab_diagnostics(&this.model.tabs()[idx], &effective, cx);
                 cx.notify();
             });
         });
 
-        self.tabs[idx]._syntax_diag_task = Some(task);
+        self.model.tabs_mut()[idx].buffer._syntax_diag_task = Some(task);
     }
 
     pub(super) fn sync_lsp_to_tabs(&mut self, cx: &mut Context<Self>) {
@@ -451,75 +474,75 @@ impl CodeWorkbenchView {
             view.update(cx, |this, cx| this.apply_workspace_edit(&edit, window, cx))
         });
 
-        for idx in 0..self.tabs.len() {
-            let suppress = self.should_suppress_syntax_fallback(&self.tabs[idx]);
+        for idx in 0..self.model.tabs().len() {
+            let suppress = self.should_suppress_syntax_fallback(&self.model.tabs()[idx]);
             if suppress {
-                self.tabs[idx].syntax_diagnostics.clear();
-                self.tabs[idx]._syntax_diag_task = None;
+                self.model.tabs_mut()[idx].syntax_diagnostics.clear();
+                self.model.tabs_mut()[idx].buffer._syntax_diag_task = None;
             }
-            let effective_lang = self.tabs[idx].effective_language();
+            let effective_lang = self.model.tabs()[idx].effective_language();
             let srv = self.server_language_for(&effective_lang);
-            let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
+            let diags = self.effective_diagnostics_for_tab(&self.model.tabs()[idx]);
             let lsp_provider = srv.as_deref().and_then(|s| {
                 self.lsp
-                    .provider_for(s, &self.tabs[idx].path, Some(applier.clone()))
+                    .provider_for(s, &self.model.tabs()[idx].path, Some(applier.clone()))
             });
-            let completion_provider = (!self.tabs[idx].binary).then(|| {
+            let completion_provider = (!self.model.tabs()[idx].binary).then(|| {
                 Rc::new(OxideCompositeCompletionProvider::new(
                     lsp_provider.clone(),
                     effective_lang.clone(),
-                    self.tabs[idx].snippets.clone(),
+                    self.model.tabs()[idx].buffer.snippets.clone(),
                 )) as Rc<dyn gpui_kit::component::input::CompletionProvider>
             });
             let provider = lsp_provider.map(Rc::new);
 
-            Self::sync_tab_diagnostics(&self.tabs[idx], &diags, cx);
-            self.tabs[idx].editor_state.update(cx, |s, cx| {
-                let lsp_cfg = s.lsp_mut();
-                let had_semantic = lsp_cfg.semantic_tokens_provider.is_some();
-                let had_colors = lsp_cfg.document_color_provider.is_some();
-                let mut want_refresh = false;
-                lsp_cfg.completion_provider = completion_provider;
-                if let Some(p) = provider {
-                    let caps = p.capabilities();
-                    let want_semantic = caps.semantic_tokens_legend.is_some()
-                        && (caps.semantic_tokens_range || caps.semantic_tokens_full);
-                    let want_colors = caps.document_color_provider;
-                    want_refresh = (!had_semantic && want_semantic) || (!had_colors && want_colors);
-                    lsp_cfg.hover_provider = Some(p.clone());
-                    lsp_cfg.definition_provider = Some(p.clone());
-                    lsp_cfg.code_action_providers = vec![p.clone()];
-                    lsp_cfg.semantic_tokens_provider = want_semantic
-                        .then(|| p.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
-                    lsp_cfg.document_color_provider =
-                        want_colors.then_some(p as Rc<dyn DocumentColorProvider>);
-                } else {
-                    lsp_cfg.hover_provider = None;
-                    lsp_cfg.definition_provider = None;
-                    lsp_cfg.code_action_providers.clear();
-                    lsp_cfg.semantic_tokens_provider = None;
-                    lsp_cfg.document_color_provider = None;
-                }
-                if want_refresh {
-                    s.refresh(cx);
-                }
-            });
+            Self::sync_tab_diagnostics(&self.model.tabs()[idx], &diags, cx);
+            self.model.tabs()[idx]
+                .buffer
+                .editor_state
+                .update(cx, |s, cx| {
+                    let lsp_cfg = s.lsp_mut();
+                    let had_semantic = lsp_cfg.semantic_tokens_provider.is_some();
+                    let had_colors = lsp_cfg.document_color_provider.is_some();
+                    let mut want_refresh = false;
+                    lsp_cfg.completion_provider = completion_provider;
+                    if let Some(p) = provider {
+                        let caps = p.capabilities();
+                        let want_semantic = caps.semantic_tokens_legend.is_some()
+                            && (caps.semantic_tokens_range || caps.semantic_tokens_full);
+                        let want_colors = caps.document_color_provider;
+                        want_refresh =
+                            (!had_semantic && want_semantic) || (!had_colors && want_colors);
+                        lsp_cfg.hover_provider = Some(p.clone());
+                        lsp_cfg.definition_provider = Some(p.clone());
+                        lsp_cfg.code_action_providers = vec![p.clone()];
+                        lsp_cfg.semantic_tokens_provider = want_semantic
+                            .then(|| p.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
+                        lsp_cfg.document_color_provider =
+                            want_colors.then_some(p as Rc<dyn DocumentColorProvider>);
+                    } else {
+                        lsp_cfg.hover_provider = None;
+                        lsp_cfg.definition_provider = None;
+                        lsp_cfg.code_action_providers.clear();
+                        lsp_cfg.semantic_tokens_provider = None;
+                        lsp_cfg.document_color_provider = None;
+                    }
+                    if want_refresh {
+                        s.refresh(cx);
+                    }
+                });
         }
 
-        if let Some(active) = self.active_path.clone() {
-            let should_refresh = self
-                .tabs
-                .iter()
-                .find(|t| t.path == active)
-                .is_some_and(|t| {
-                    !t.loading
-                        && !t.binary
-                        && (t.symbols_dirty || t.symbols.is_empty())
-                        && t.symbols_task.is_none()
-                        && self
-                            .server_language_for(&t.effective_language())
-                            .is_some_and(|s| self.lsp.supports_document_symbols(&s))
-                });
+        if let Some(active) = self.model.active_path().map(str::to_string) {
+            let should_refresh = self.model.tab(&active).is_some_and(|t| {
+                !t.loading
+                    && !t.binary
+                    && (t.symbols_dirty || t.symbols.is_empty())
+                    && t.buffer.symbols_task.is_none()
+                    && self
+                        .server_language_for(&t.effective_language())
+                        .is_some_and(|s| self.lsp.supports_document_symbols(&s))
+            });
             if should_refresh {
                 self.refresh_tab_symbols(&active, cx);
             }
@@ -527,20 +550,20 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn refresh_tab_symbols(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+        let Some(tab_idx) = self.model.tabs().iter().position(|t| t.path == rel_path) else {
             return;
         };
-        if self.tabs[tab_idx].loading || self.tabs[tab_idx].binary {
+        if self.model.tabs()[tab_idx].loading || self.model.tabs()[tab_idx].binary {
             return;
         }
-        let effective_lang = self.tabs[tab_idx].effective_language();
+        let effective_lang = self.model.tabs()[tab_idx].effective_language();
         let Some(srv) = self.server_language_for(&effective_lang) else {
             return;
         };
         if !self.lsp.supports_document_symbols(&srv) {
             return;
         }
-        let current_text = self.tabs[tab_idx].editor_text(cx);
+        let current_text = self.model.tabs()[tab_idx].editor_text(cx);
         let req = self
             .lsp
             .request_document_symbols(&srv, rel_path, Some(&current_text), cx);
@@ -548,8 +571,8 @@ impl CodeWorkbenchView {
         let task = cx.spawn(async move |this, cx| {
             let res = req.await;
             let _updated = this.update(cx, |this, cx| {
-                if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
-                    tab.symbols_task = None;
+                if let Some(tab) = this.model.tab_mut(&path) {
+                    tab.buffer.symbols_task = None;
                     if let Ok(symbols) = res {
                         tab.symbols = symbols;
                         tab.symbols_dirty = false;
@@ -558,14 +581,14 @@ impl CodeWorkbenchView {
                 }
             });
         });
-        self.tabs[tab_idx].symbols_task = Some(task);
+        self.model.tabs_mut()[tab_idx].buffer.symbols_task = Some(task);
     }
 
     fn refresh_tab_symbols_debounced(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+        let Some(tab_idx) = self.model.tabs().iter().position(|t| t.path == rel_path) else {
             return;
         };
-        let effective_lang = self.tabs[tab_idx].effective_language();
+        let effective_lang = self.model.tabs()[tab_idx].effective_language();
         let Some(srv) = self.server_language_for(&effective_lang) else {
             return;
         };
@@ -578,13 +601,13 @@ impl CodeWorkbenchView {
                 .timer(Duration::from_millis(200))
                 .await;
             let _updated = this.update(cx, |this, cx| {
-                if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
-                    tab.symbols_task = None;
+                if let Some(tab) = this.model.tab_mut(&path) {
+                    tab.buffer.symbols_task = None;
                 }
                 this.refresh_tab_symbols(&path, cx);
             });
         });
-        self.tabs[tab_idx].symbols_task = Some(task);
+        self.model.tabs_mut()[tab_idx].buffer.symbols_task = Some(task);
     }
 
     pub(super) fn on_open_language_popover_action(
@@ -633,24 +656,18 @@ impl CodeWorkbenchView {
     ) {
         let mut opened_for_lsp = None;
         let srv_for_lang = self.server_language_for(lang);
-        if let Some(active) = self.active_path.clone()
-            && let Some(tab) = self.tabs.iter_mut().find(|t| t.path == active)
+        if let Some(active) = self.model.active_path().map(str::to_string)
+            && let Some(tab) = self.model.tab_mut(&active)
         {
-            tab.language_override = Some(lang.to_string());
-            tab.preview_capability = preview_capability(&tab.path, Some(lang));
-            tab.refresh_delimited_table();
-            if !tab.preview_capability.is_dual_mode() {
-                tab.view_mode = FileViewMode::Code;
-                tab.split_requested = false;
-            }
-            tab.editor_state.update(cx, |s, cx| {
+            tab.set_language(lang);
+            tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_highlighter(lang.to_string(), cx);
             });
             if !tab.binary
                 && !tab.loading
                 && let Some(srv) = srv_for_lang
             {
-                let content = tab.editor_state.read(cx).value().to_string();
+                let content = tab.buffer.editor_state.read(cx).value().to_string();
                 opened_for_lsp = Some((tab.path.clone(), srv, content));
             }
             self.sync_tab_visuals(&active, true, false, cx);
@@ -671,7 +688,7 @@ impl CodeWorkbenchView {
             }
         }
         self.sync_lsp_to_tabs(cx);
-        if let Some(active) = self.active_path.clone() {
+        if let Some(active) = self.model.active_path().map(str::to_string) {
             self.schedule_syntax_diagnostics(&active, cx);
         }
         self.focus(window, cx);

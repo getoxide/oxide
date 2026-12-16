@@ -63,12 +63,12 @@ impl CodeWorkbenchView {
                 let mut unopened_entries = Vec::new();
 
                 for (rel_path, edits) in validated {
-                    if let Some(tab) = this.tabs.iter().find(|t| t.path == rel_path) {
+                    if let Some(tab) = this.model.tab(&rel_path) {
                         let current_text = tab.editor_text(cx);
                         let single_edit =
                             workspace_edit::coalesce_edits_for_editor(&current_text, &edits)?;
                         open_plans.push(OpenTabPlan {
-                            editor_state: tab.editor_state.clone(),
+                            editor_state: tab.buffer.editor_state.clone(),
                             expected_text: current_text,
                             single_edit,
                         });
@@ -323,14 +323,16 @@ impl CodeWorkbenchView {
             return;
         };
         let new_name = prompt.input.read(cx).value().trim().to_string();
-        if let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) {
-            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        if let Some(tab) = self.model.tab(&prompt.rel_path) {
+            tab.buffer
+                .editor_state
+                .update(cx, |s, cx| s.focus(window, cx));
         }
         if new_name.is_empty() {
             cx.notify();
             return;
         }
-        let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) else {
+        let Some(tab) = self.model.tab(&prompt.rel_path) else {
             cx.notify();
             return;
         };
@@ -380,8 +382,10 @@ impl CodeWorkbenchView {
         let Some(prompt) = self.rename_prompt.take() else {
             return false;
         };
-        if let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) {
-            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        if let Some(tab) = self.model.tab(&prompt.rel_path) {
+            tab.buffer
+                .editor_state
+                .update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
         true
@@ -457,7 +461,7 @@ impl CodeWorkbenchView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.active_path.clone() else {
+        let Some(path) = self.model.active_path().map(str::to_string) else {
             return;
         };
         let Some(tab) = self.active_tab() else {
@@ -483,10 +487,10 @@ impl CodeWorkbenchView {
         ev: &InputEditsEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.active_path.as_deref() != Some(rel_path) {
+        if self.model.active_path() != Some(rel_path) {
             return;
         }
-        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+        let Some(tab) = self.model.tab(&rel_path) else {
             return;
         };
         if tab.loading || tab.binary || tab.truncated {
@@ -552,7 +556,7 @@ impl CodeWorkbenchView {
         is_retrigger: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+        let Some(tab) = self.model.tab(&rel_path) else {
             return;
         };
         let Some(srv) = self.server_language_for(&tab.effective_language()) else {
@@ -565,7 +569,7 @@ impl CodeWorkbenchView {
             return;
         }
         let (text, cursor) = {
-            let s = tab.editor_state.read(cx);
+            let s = tab.buffer.editor_state.read(cx);
             (s.text().clone(), s.cursor())
         };
         let active_help = self.signature_help.as_ref().map(|s| &s.help);
@@ -586,7 +590,7 @@ impl CodeWorkbenchView {
         self._signature_help_task = cx.spawn(async move |this, cx| {
             let result = task.await;
             let _updated = this.update(cx, |view, cx| {
-                if view.signature_help_seq != seq || view.active_path.as_deref() != Some(&path) {
+                if view.signature_help_seq != seq || view.model.active_path() != Some(&path) {
                     return;
                 }
                 match result {

@@ -124,7 +124,7 @@ impl CodeWorkbenchView {
             return;
         }
         let (current_line, total_lines) = {
-            let s = tab.editor_state.read(cx);
+            let s = tab.buffer.editor_state.read(cx);
             let pos = s.cursor_position();
             let text = s.value();
             let lines = text.split('\n').count().max(1) as u32;

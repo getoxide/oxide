@@ -85,8 +85,7 @@ use super::lsp::{
 use super::mermaid::{MermaidCacheKey, cache_key, render_cached};
 use super::preview::{
     FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, find_markdown_heading,
-    markdown_image_format, normalize_markdown_image, normalize_markdown_link, preview_capability,
-    svg_dimensions,
+    markdown_image_format, normalize_markdown_image, normalize_markdown_link, svg_dimensions,
 };
 use super::preview_render::human_readable_size;
 use super::preview_state::{
@@ -132,6 +131,7 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
+use model::WorkbenchModel;
 
 mod code_actions;
 mod editing;
@@ -140,36 +140,21 @@ mod go_to_symbol;
 mod language;
 mod markdown_preview;
 mod middle_scroll;
+mod model;
 mod navigation;
 mod previews;
 mod quick_open;
 mod render;
 mod tabs;
 
-struct EditorTab {
-    path: String,
-    unpinned: bool,
-    loading: bool,
-    saved_content: String,
-    dirty: bool,
-    externally_modified: bool,
-    binary: bool,
-    truncated: bool,
-    size: u64,
-    line_ending: LineEnding,
-    language_override: Option<String>,
-    preview_capability: PreviewCapability,
-    view_mode: FileViewMode,
-    split_requested: bool,
-    preview_state: PreviewState,
+/// What the view keeps for a tab's buffer.
+struct TabBuffer {
     code_middle_scroll: Option<MiddleScrollState>,
     code_middle_scroll_tick: bool,
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
-    syntax_diagnostics: Vec<lsp_types::Diagnostic>,
     _syntax_diag_task: Option<Task<()>>,
-    last_text: String,
     snippets: SnippetRegistry,
     snippet_session: Option<SnippetSession>,
     bracket_match_decorations: RangeDecorationCollection,
@@ -179,13 +164,13 @@ struct EditorTab {
     cached_bracket_pairs: Vec<BracketPairInfo>,
     last_bracket_match_ranges: Vec<Range<usize>>,
     last_word_occurrence_ranges: Vec<Range<usize>>,
-    symbols: Vec<DocumentSymbolItem>,
-    symbols_dirty: bool,
     symbols_task: Option<Task<()>>,
     _sub: Subscription,
     _observe_sub: Subscription,
     _edits_sub: Subscription,
 }
+
+type EditorTab = model::EditorTab<TabBuffer>;
 
 #[derive(Clone, Debug)]
 pub struct SignatureHelpState {
@@ -223,23 +208,8 @@ fn documentation_text(doc: &Documentation) -> &str {
 }
 
 impl EditorTab {
-    fn has_text_buffer(&self) -> bool {
-        !self.binary && !self.preview_capability.is_preview_only()
-    }
-
     fn editor_text(&self, cx: &App) -> String {
-        self.editor_state.read(cx).value().to_string()
-    }
-
-    fn effective_language(&self) -> String {
-        self.language_override
-            .clone()
-            .unwrap_or_else(|| editor_language(&self.path).to_string())
-    }
-
-    fn refresh_delimited_table(&mut self) {
-        self.preview_state
-            .refresh_delimited_table(self.preview_capability.delimited_kind());
+        self.buffer.editor_state.read(cx).value().to_string()
     }
 }
 
@@ -304,8 +274,7 @@ pub struct CodeWorkbenchView {
     trust_state: ProjectTrustState,
     trust_prompt_open: bool,
     lsp: LspManager,
-    tabs: Vec<EditorTab>,
-    active_path: Option<String>,
+    model: WorkbenchModel<TabBuffer>,
     pending_jump: Option<PendingJump>,
     nav_back: VecDeque<NavLocation>,
     nav_forward: Vec<NavLocation>,
@@ -321,7 +290,6 @@ pub struct CodeWorkbenchView {
     rename_prompt: Option<RenamePrompt>,
     settings: CodeEditorSettings,
     custom_server_languages: Vec<String>,
-    maximized_code: bool,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
     focus_handle: FocusHandle,
     split_preview_focus: FocusHandle,
@@ -402,7 +370,12 @@ impl CodeWorkbenchView {
 
         let theme_sub = cx.observe_global::<OxideTheme>(|this, cx| {
             this.sync_all_tabs_visuals(true, cx);
-            let paths: Vec<String> = this.tabs.iter().map(|tab| tab.path.clone()).collect();
+            let paths: Vec<String> = this
+                .model
+                .tabs()
+                .iter()
+                .map(|tab| tab.path.clone())
+                .collect();
             for path in paths {
                 this.reconcile_mermaid_diagrams(&path, cx);
                 this.refresh_vector_preview(&path, cx);
@@ -416,8 +389,7 @@ impl CodeWorkbenchView {
             trust_state,
             trust_prompt_open: false,
             lsp,
-            tabs: Vec::new(),
-            active_path: None,
+            model: WorkbenchModel::default(),
             pending_jump: None,
             nav_back: VecDeque::new(),
             nav_forward: Vec::new(),
@@ -433,7 +405,6 @@ impl CodeWorkbenchView {
             rename_prompt: None,
             settings,
             custom_server_languages,
-            maximized_code: false,
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             focus_handle: cx.focus_handle(),
             split_preview_focus: cx.focus_handle(),
@@ -497,15 +468,15 @@ impl CodeWorkbenchView {
     }
 
     pub fn active_path(&self) -> Option<&str> {
-        self.active_path.as_deref()
+        self.model.active_path()
     }
 
     pub fn has_open_tabs(&self) -> bool {
-        !self.tabs.is_empty()
+        !self.model.tabs().is_empty()
     }
 
     pub fn active_editor_state(&self) -> Option<&Entity<EditorState>> {
-        self.active_tab().map(|t| &t.editor_state)
+        self.active_tab().map(|t| &t.buffer.editor_state)
     }
 
     pub fn active_view_mode(&self) -> Option<FileViewMode> {
@@ -523,7 +494,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn open_tab_count(&self) -> usize {
-        self.tabs.len()
+        self.model.tabs().len()
     }
 
     pub fn split_preview_has_focus(&self, window: &Window) -> bool {
@@ -559,33 +530,33 @@ impl CodeWorkbenchView {
 
     pub fn active_bracket_match_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.active_tab()
-            .map(|t| t.bracket_match_decorations.get_ranges(cx))
+            .map(|t| t.buffer.bracket_match_decorations.get_ranges(cx))
             .unwrap_or_default()
     }
 
     pub fn active_bracket_color_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.active_tab()
-            .map(|t| t.bracket_color_decorations.get_ranges(cx))
+            .map(|t| t.buffer.bracket_color_decorations.get_ranges(cx))
             .unwrap_or_default()
     }
 
     pub fn active_word_occurrence_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.active_tab()
-            .map(|t| t.word_occurrence_decorations.get_ranges(cx))
+            .map(|t| t.buffer.word_occurrence_decorations.get_ranges(cx))
             .unwrap_or_default()
     }
 
     /// Returns the gutter decoration byte ranges for the active tab.
     pub fn active_gutter_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.active_tab()
-            .map(|t| t.gutter_decorations.get_ranges(cx))
+            .map(|t| t.buffer.gutter_decorations.get_ranges(cx))
             .unwrap_or_default()
     }
 
     /// Returns the overview-ruler decoration byte ranges for the active tab.
     pub fn active_overview_ruler_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.active_tab()
-            .map(|t| t.overview_decorations.get_ranges(cx))
+            .map(|t| t.buffer.overview_decorations.get_ranges(cx))
             .unwrap_or_default()
     }
 
@@ -614,7 +585,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn dirty_count(&self) -> usize {
-        self.tabs.iter().filter(|t| t.dirty).count()
+        self.model.dirty_count()
     }
 
     pub fn settings(&self) -> &CodeEditorSettings {
@@ -639,8 +610,8 @@ impl CodeWorkbenchView {
             tab_size: usize::from(self.settings.tab_size),
             hard_tabs: !self.settings.insert_spaces,
         };
-        for open_tab in &self.tabs {
-            open_tab.editor_state.update(cx, |s, cx| {
+        for open_tab in self.model.tabs() {
+            open_tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_tab_size(tab, cx);
             });
         }
@@ -648,15 +619,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn set_maximized_code(&mut self, maximized: bool, cx: &mut Context<Self>) {
-        if self.maximized_code != maximized {
-            self.maximized_code = maximized;
-            for tab in &mut self.tabs {
-                if !maximized && tab.view_mode == FileViewMode::Split {
-                    tab.view_mode = FileViewMode::Preview;
-                } else if maximized && tab.split_requested {
-                    tab.view_mode = FileViewMode::Split;
-                }
-            }
+        if self.model.set_maximized_code(maximized) {
             cx.notify();
         }
     }
@@ -697,8 +660,8 @@ impl CodeWorkbenchView {
         } else {
             Some(0)
         };
-        for tab in &self.tabs {
-            tab.editor_state.update(cx, |s, cx| {
+        for tab in self.model.tabs() {
+            tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_soft_wrap(soft_wrap, window, cx);
                 s.set_line_number(line_numbers, window, cx);
                 s.set_tab_size(tab_size, cx);
@@ -714,13 +677,11 @@ impl CodeWorkbenchView {
     }
 
     fn active_tab(&self) -> Option<&EditorTab> {
-        let active = self.active_path.as_deref()?;
-        self.tabs.iter().find(|t| t.path == active)
+        self.model.active_tab()
     }
 
     fn active_tab_mut(&mut self) -> Option<&mut EditorTab> {
-        let active = self.active_path.as_deref()?;
-        self.tabs.iter_mut().find(|t| t.path == active)
+        self.model.active_tab_mut()
     }
 
     fn dirty_key(&self, rel_path: &str) -> String {
@@ -799,7 +760,11 @@ impl CodeWorkbenchView {
             && tab.view_mode != FileViewMode::Preview
             && !tab.loading
         {
-            tab.editor_state.read(cx).focus_handle(cx).focus(window, cx);
+            tab.buffer
+                .editor_state
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
         } else {
             self.focus_handle.focus(window, cx);
         }
@@ -816,10 +781,13 @@ impl CodeWorkbenchView {
 
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.contains_focused(window, cx)
-            || self
-                .tabs
-                .iter()
-                .any(|t| t.editor_state.read(cx).focus_handle(cx).is_focused(window))
+            || self.model.tabs().iter().any(|t| {
+                t.buffer
+                    .editor_state
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
     }
 
     pub fn error_notice(&self) -> Option<&str> {
@@ -842,7 +810,7 @@ impl CodeWorkbenchView {
             .into_iter()
             .map(str::to_string)
             .collect();
-        let pos = tab.editor_state.read(cx).cursor_position();
+        let pos = tab.buffer.editor_state.read(cx).cursor_position();
         let symbol_chain = enclosing_symbol_chain(&tab.symbols, pos.line, pos.character)
             .into_iter()
             .map(|s| (s.name.clone(), symbol_kind_label(s.kind)))
@@ -854,13 +822,13 @@ impl CodeWorkbenchView {
         let settings = &self.settings;
         let trackpad_scroll_filter = &self.trackpad_scroll_filter;
         let palette = OxideTheme::read(cx).palette;
-        let paste_state = tab.editor_state.clone();
+        let paste_state = tab.buffer.editor_state.clone();
         let format_on_paste = settings.format_on_paste;
         let tab_truncated = tab.truncated;
         let line_height = settings.line_height;
         let bounds_cell = Rc::clone(&self.code_editor_bounds);
         let viewport_bounds = bounds_cell.get();
-        let middle_scroll = tab.code_middle_scroll;
+        let middle_scroll = tab.buffer.code_middle_scroll;
         let view_down = view.clone();
         let view_move = view.clone();
         let view_up = view.clone();
@@ -935,7 +903,7 @@ impl CodeWorkbenchView {
             )
             .child(CodeScrollFilterElement::new(
                 trackpad_scroll_filter,
-                Editor::new(&tab.editor_state)
+                Editor::new(&tab.buffer.editor_state)
                     .bordered(false)
                     .appearance(false)
                     .readonly(tab.truncated)

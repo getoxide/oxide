@@ -22,7 +22,8 @@ impl CodeWorkbenchView {
             return;
         }
         if let Some(tab) = self.active_tab() {
-            tab.editor_state
+            tab.buffer
+                .editor_state
                 .update(cx, |s, cx| s.open_search(false, cx));
         }
     }
@@ -37,15 +38,22 @@ impl CodeWorkbenchView {
             return;
         }
         if let Some(tab) = self.active_tab() {
-            tab.editor_state.update(cx, |s, cx| s.open_search(true, cx));
+            tab.buffer
+                .editor_state
+                .update(cx, |s, cx| s.open_search(true, cx));
         }
     }
 
     fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(tab) = self.active_tab()
-            && tab.editor_state.read(cx).completion_menu_state().open
+            && tab
+                .buffer
+                .editor_state
+                .read(cx)
+                .completion_menu_state()
+                .open
         {
-            return tab.editor_state.update(cx, |s, cx| {
+            return tab.buffer.editor_state.update(cx, |s, cx| {
                 s.route_overlay_action(
                     Box::new(Enter {
                         secondary: false,
@@ -128,11 +136,10 @@ impl CodeWorkbenchView {
             return false;
         }
         let sel = editor_state.read(cx).selected_range();
-        let active_path = self.active_path.as_deref();
-        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+        let Some(tab) = self.model.active_tab_mut() else {
             return false;
         };
-        let Some(mut session) = tab.snippet_session.take() else {
+        let Some(mut session) = tab.buffer.snippet_session.take() else {
             return false;
         };
         if !session.contains_selection(&sel) {
@@ -140,7 +147,7 @@ impl CodeWorkbenchView {
         }
         let (next_sel, keep) = session.advance();
         if keep {
-            tab.snippet_session = Some(session);
+            tab.buffer.snippet_session = Some(session);
         }
         editor_state.update(cx, |s, cx| s.set_selected_range(next_sel, cx));
         true
@@ -154,15 +161,14 @@ impl CodeWorkbenchView {
             return false;
         }
         let sel = editor_state.read(cx).selected_range();
-        let active_path = self.active_path.as_deref();
-        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+        let Some(tab) = self.model.active_tab_mut() else {
             return false;
         };
-        let Some(session) = tab.snippet_session.as_mut() else {
+        let Some(session) = tab.buffer.snippet_session.as_mut() else {
             return false;
         };
         if !session.contains_selection(&sel) {
-            tab.snippet_session = None;
+            tab.buffer.snippet_session = None;
             return false;
         }
         let prev_sel = session.retreat();
@@ -177,11 +183,10 @@ impl CodeWorkbenchView {
         if editor_state.read(cx).completion_menu_state().open {
             return false;
         }
-        let active_path = self.active_path.as_deref();
-        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+        let Some(tab) = self.model.active_tab_mut() else {
             return false;
         };
-        if tab.snippet_session.take().is_some() {
+        if tab.buffer.snippet_session.take().is_some() {
             let cursor = editor_state.read(cx).cursor();
             editor_state.update(cx, |s, cx| s.set_selected_range(cursor..cursor, cx));
             return true;
@@ -234,6 +239,7 @@ impl CodeWorkbenchView {
             return None;
         }
         if !tab
+            .buffer
             .editor_state
             .read(cx)
             .focus_handle(cx)
@@ -241,7 +247,7 @@ impl CodeWorkbenchView {
         {
             return None;
         }
-        Some((tab.editor_state.clone(), tab.truncated))
+        Some((tab.buffer.editor_state.clone(), tab.truncated))
     }
 
     /// Runs `f` on the active focused editor when it is editable and not in IME

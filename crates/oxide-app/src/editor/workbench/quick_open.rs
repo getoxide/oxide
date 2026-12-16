@@ -365,7 +365,7 @@ impl CodeWorkbenchView {
         let weak_pick = cx.entity().downgrade();
         let weak_goto = cx.entity().downgrade();
         let weak_close = cx.entity().downgrade();
-        let active_path = self.active_path.clone();
+        let active_path = self.model.active_path().map(str::to_string);
         let modal = cx.new(|cx| {
             QuickOpenModal::new(
                 self.project_id,

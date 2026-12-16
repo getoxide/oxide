@@ -7,29 +7,29 @@ impl CodeWorkbenchView {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        if tab.code_middle_scroll.is_none() || tab.code_middle_scroll_tick {
+        if tab.buffer.code_middle_scroll.is_none() || tab.buffer.code_middle_scroll_tick {
             return;
         }
-        tab.code_middle_scroll_tick = true;
+        tab.buffer.code_middle_scroll_tick = true;
         let view = cx.entity().downgrade();
         let path = tab.path.clone();
         window.on_next_frame(move |window, cx| {
             let _updated = view.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) else {
+                let Some(tab) = this.model.tab_mut(&path) else {
                     return;
                 };
-                tab.code_middle_scroll_tick = false;
-                let Some(ms) = tab.code_middle_scroll else {
+                tab.buffer.code_middle_scroll_tick = false;
+                let Some(ms) = tab.buffer.code_middle_scroll else {
                     return;
                 };
                 let (vx, vy) = middle_scroll_velocity(ms, true, true);
                 if vx != 0.0 || vy != 0.0 {
-                    let offset = tab.editor_state.read(cx).scroll_offset();
-                    tab.editor_state.update(cx, |state, cx| {
+                    let offset = tab.buffer.editor_state.read(cx).scroll_offset();
+                    tab.buffer.editor_state.update(cx, |state, cx| {
                         state.set_scroll_offset(point(offset.x - px(vx), offset.y - px(vy)), cx);
                     });
                 }
-                if tab.code_middle_scroll.is_some() {
+                if tab.buffer.code_middle_scroll.is_some() {
                     this.schedule_code_middle_scroll_tick(window, cx);
                 }
             });
@@ -43,8 +43,8 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.active_tab_mut() {
-            Self::toggle_middle_scroll_slot(&mut tab.code_middle_scroll, position);
-            if tab.code_middle_scroll.is_some() {
+            Self::toggle_middle_scroll_slot(&mut tab.buffer.code_middle_scroll, position);
+            if tab.buffer.code_middle_scroll.is_some() {
                 self.schedule_code_middle_scroll_tick(window, cx);
             }
             cx.notify();
@@ -53,7 +53,7 @@ impl CodeWorkbenchView {
 
     pub(super) fn clear_code_middle_scroll(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab_mut()
-            && tab.code_middle_scroll.take().is_some()
+            && tab.buffer.code_middle_scroll.take().is_some()
         {
             cx.notify();
         }
@@ -67,7 +67,11 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.active_tab_mut()
-            && Self::update_middle_scroll_slot(&mut tab.code_middle_scroll, position, middle_held)
+            && Self::update_middle_scroll_slot(
+                &mut tab.buffer.code_middle_scroll,
+                position,
+                middle_held,
+            )
         {
             self.schedule_code_middle_scroll_tick(window, cx);
             cx.notify();
@@ -76,7 +80,7 @@ impl CodeWorkbenchView {
 
     pub(super) fn finish_code_middle_scroll(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab_mut()
-            && Self::finish_middle_scroll_slot(&mut tab.code_middle_scroll)
+            && Self::finish_middle_scroll_slot(&mut tab.buffer.code_middle_scroll)
         {
             cx.notify();
         }

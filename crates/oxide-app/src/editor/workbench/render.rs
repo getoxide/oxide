@@ -77,7 +77,7 @@ impl Render for CodeWorkbenchView {
             self.focus_language_popover_on_next_render = false;
             lang_popover_focus.focus(window, cx);
         }
-        let tab_focuses: Vec<FocusHandle> = (0..self.tabs.len())
+        let tab_focuses: Vec<FocusHandle> = (0..self.model.tabs().len())
             .map(|idx| {
                 window
                     .use_keyed_state(("code-tab-focus", idx), cx, |_, cx| {
@@ -126,7 +126,7 @@ impl Render for CodeWorkbenchView {
         let server_state = active_server_lang.as_deref().map(|s| self.lsp.state_for(s));
         let cursor_pos = active_tab
             .filter(|_| active_shows_editor)
-            .map(|tab| tab.editor_state.read(cx).cursor_position());
+            .map(|tab| tab.buffer.editor_state.read(cx).cursor_position());
         let all_diags = self.all_problems_diagnostics();
         let error_count = all_diags
             .iter()
@@ -140,7 +140,7 @@ impl Render for CodeWorkbenchView {
             &all_diags,
             self.problems_severity_filter,
             self.problems_scope_filter,
-            self.active_path.as_deref(),
+            self.model.active_path(),
         );
         let diag_count = filtered_diags.len();
 
@@ -233,7 +233,7 @@ impl Render for CodeWorkbenchView {
                             handled = true;
                             cx.stop_propagation();
                         }
-                        if tab.code_middle_scroll.take().is_some() {
+                        if tab.buffer.code_middle_scroll.take().is_some() {
                             handled = true;
                             cx.stop_propagation();
                         }
@@ -271,11 +271,11 @@ impl Render for CodeWorkbenchView {
                             .min_w_0()
                             .items_stretch()
                             .overflow_x_scrollbar()
-                            .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
+                            .children(self.model.tabs().iter().enumerate().map(|(idx, tab)| {
                                 let path = tab.path.clone();
                                 let name =
                                     tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
-                                let is_active = self.active_path.as_deref() == Some(path.as_str());
+                                let is_active = self.model.active_path() == Some(path.as_str());
                                 let is_dirty = tab.dirty;
                                 let is_unpinned = tab.unpinned;
                                 let p_select = path.clone();
@@ -531,7 +531,7 @@ impl Render for CodeWorkbenchView {
                                                         })),
                                                 ),
                                             )
-                                            .when(self.maximized_code, |modes| {
+                                            .when(self.model.maximized_code(), |modes| {
                                                 modes.child(
                                                     div().id("split-view-mode").test_support().child(
                                                         Button::new("split-view-mode-inner")
@@ -570,13 +570,13 @@ impl Render for CodeWorkbenchView {
                                 Button::new("code-maximize-toggle")
                                     .ghost()
                                     .xsmall()
-                                    .selected(self.maximized_code)
-                                    .icon(if self.maximized_code {
+                                    .selected(self.model.maximized_code())
+                                    .icon(if self.model.maximized_code() {
                                         IconName::Minimize
                                     } else {
                                         IconName::Maximize
                                     })
-                                    .tooltip(if self.maximized_code {
+                                    .tooltip(if self.model.maximized_code() {
                                         "Restore split"
                                     } else {
                                         "Maximize Code"
@@ -781,7 +781,7 @@ impl Render for CodeWorkbenchView {
                                         .icon(IconName::Close)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(tab) =
-                                                this.tabs.iter_mut().find(|t| t.path == dismiss_path)
+                                                this.model.tab_mut(&dismiss_path)
                                             {
                                                 tab.externally_modified = false;
                                                 cx.notify();
@@ -1936,10 +1936,10 @@ impl Render for CodeWorkbenchView {
             .when_some(
                 self.signature_help
                     .as_ref()
-                    .filter(|sig| self.active_path.as_deref() == Some(sig.path.as_str()))
+                    .filter(|sig| self.model.active_path() == Some(sig.path.as_str()))
                     .and_then(|sig| {
                         let tab = self.active_tab()?;
-                        let state = tab.editor_state.read(cx);
+                        let state = tab.buffer.editor_state.read(cx);
                         let cursor = state.cursor();
                         let bounds = state
                             .range_to_bounds(&(cursor..cursor))

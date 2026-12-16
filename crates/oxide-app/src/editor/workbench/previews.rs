@@ -50,28 +50,20 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.model.accepts_view_mode(mode) {
+            return;
+        }
         let focus_handle = self.focus_handle.clone();
-        let maximized_code = self.maximized_code;
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        if !tab.preview_capability.is_dual_mode()
-            || (mode == FileViewMode::Split && !maximized_code)
-        {
-            return;
-        }
-        tab.split_requested = mode == FileViewMode::Split;
-        if matches!(mode, FileViewMode::Preview | FileViewMode::Split) {
-            tab.preview_state.content = tab.editor_text(cx);
-            tab.refresh_delimited_table();
-        }
+        let editor = tab.buffer.editor_state.clone();
+        tab.set_view_mode(mode, || editor.read(cx).value().to_string());
         if mode == FileViewMode::Preview {
             focus_handle.focus(window, cx);
         } else {
-            let editor = tab.editor_state.clone();
             editor.update(cx, |state, cx| state.focus(window, cx));
         }
-        tab.view_mode = mode;
         let is_svg = tab.preview_capability.is_svg();
         let is_mermaid = tab.preview_capability.is_mermaid();
         let rel_path = tab.path.clone();
@@ -99,11 +91,8 @@ impl CodeWorkbenchView {
         if !tab.has_text_buffer() {
             return false;
         }
-        if tab.view_mode == FileViewMode::Preview {
-            tab.view_mode = FileViewMode::Code;
-            tab.split_requested = false;
-        }
-        let editor = tab.editor_state.clone();
+        tab.leave_preview();
+        let editor = tab.buffer.editor_state.clone();
         editor.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
         true
@@ -134,6 +123,7 @@ impl CodeWorkbenchView {
             FileViewMode::Split => {
                 self.focus_handle.contains_focused(window, cx)
                     && !tab
+                        .buffer
                         .editor_state
                         .read(cx)
                         .focus_handle(cx)
@@ -210,7 +200,7 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn refresh_vector_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+        let Some(tab) = self.model.tab_mut(&rel_path) else {
             return;
         };
         let kind = match tab.preview_capability {
@@ -241,7 +231,7 @@ impl CodeWorkbenchView {
                 })
                 .await;
             let _updated = this.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
+                let Some(tab) = this.model.tab_mut(&path) else {
                     return;
                 };
                 if tab.preview_state.vector_generation != generation {
@@ -266,7 +256,7 @@ impl CodeWorkbenchView {
                 cx.notify();
             });
         });
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
+        if let Some(tab) = self.model.tab_mut(&rel_path) {
             tab.preview_state.vector_task = Some(task);
         }
     }
@@ -275,7 +265,7 @@ impl CodeWorkbenchView {
         let palette = OxideTheme::read(cx).palette;
         let mut loads = Vec::new();
         {
-            let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+            let Some(tab) = self.model.tab_mut(&rel_path) else {
                 return;
             };
             if !tab.preview_capability.is_markdown() {
@@ -349,7 +339,7 @@ impl CodeWorkbenchView {
                 .background_spawn(async move { render_mermaid_frame(&source, palette, &renderer) })
                 .await;
             let _updated = this.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == markdown_path) else {
+                let Some(tab) = this.model.tab_mut(&markdown_path) else {
                     return;
                 };
                 if !matches!(
@@ -378,7 +368,7 @@ impl CodeWorkbenchView {
 
     pub(super) fn reconcile_markdown_images(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         let mut loads = Vec::new();
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+        let Some(tab) = self.model.tab_mut(&rel_path) else {
             return;
         };
         if !tab.preview_capability.is_markdown() {
@@ -453,7 +443,7 @@ impl CodeWorkbenchView {
                 }
             },
             move |this, result, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == markdown_path) else {
+                let Some(tab) = this.model.tab_mut(&markdown_path) else {
                     return;
                 };
                 if !matches!(
@@ -477,14 +467,13 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn schedule_dual_mode_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+        let Some(tab) = self.model.tab_mut(&rel_path) else {
             return;
         };
         if tab.view_mode != FileViewMode::Split {
             return;
         }
-        tab.preview_state.update_generation = tab.preview_state.update_generation.wrapping_add(1);
-        let generation = tab.preview_state.update_generation;
+        let generation = tab.next_preview_generation();
         let content = tab.editor_text(cx);
         tab.preview_state.update_task = None;
         let path = rel_path.to_string();
@@ -493,14 +482,10 @@ impl CodeWorkbenchView {
                 .timer(Duration::from_millis(PREVIEW_DEBOUNCE_MS))
                 .await;
             let _updated = this.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
+                let Some(tab) = this.model.tab_mut(&path) else {
                     return;
                 };
-                if tab.preview_state.update_generation == generation
-                    && tab.view_mode == FileViewMode::Split
-                {
-                    tab.preview_state.content = content;
-                    tab.refresh_delimited_table();
+                if tab.apply_debounced_preview(generation, content) {
                     this.reconcile_markdown_images(&path, cx);
                     this.reconcile_mermaid_diagrams(&path, cx);
                     this.refresh_vector_preview(&path, cx);
@@ -508,7 +493,7 @@ impl CodeWorkbenchView {
                 }
             });
         });
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
+        if let Some(tab) = self.model.tab_mut(&rel_path) {
             tab.preview_state.update_task = Some(task);
         }
     }
@@ -525,7 +510,7 @@ impl CodeWorkbenchView {
         if tab.view_mode != FileViewMode::Split {
             return;
         }
-        let editor_focus = tab.editor_state.read(cx).focus_handle(cx);
+        let editor_focus = tab.buffer.editor_state.read(cx).focus_handle(cx);
         if editor_focus.contains_focused(window, cx) {
             if let Some(inspection) = &tab.preview_state.image_inspection {
                 let insp_focus = inspection.read(cx).focus_handle().clone();
@@ -562,7 +547,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.maximized_code {
+        if !self.model.maximized_code() {
             return;
         }
         let next = if self.active_view_mode() == Some(FileViewMode::Split) {

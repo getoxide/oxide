@@ -4,7 +4,7 @@ use super::*;
 
 impl CodeWorkbenchView {
     pub fn open_markdown_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(markdown_path) = self.active_path.clone() else {
+        let Some(markdown_path) = self.model.active_path().map(str::to_string) else {
             return;
         };
         match normalize_markdown_link(&markdown_path, href) {
@@ -35,7 +35,7 @@ impl CodeWorkbenchView {
                 .detach();
             }
             Some(MarkdownLink::Anchor(slug)) => {
-                if let Some(tab) = self.tabs.iter().find(|t| t.path == markdown_path) {
+                if let Some(tab) = self.model.tab(&markdown_path) {
                     if slug.is_empty() {
                         start_smooth_scroll(
                             &tab.preview_state.markdown_smooth_scroll,
@@ -96,7 +96,7 @@ impl CodeWorkbenchView {
         if !tab.has_text_buffer() {
             return None;
         }
-        let pos = tab.editor_state.read(cx).cursor_position();
+        let pos = tab.buffer.editor_state.read(cx).cursor_position();
         Some(NavLocation {
             path: tab.path.clone(),
             line: pos.line,
@@ -186,20 +186,16 @@ impl CodeWorkbenchView {
     ) {
         self.open_file(rel_path.to_string(), true, window, cx);
         if self
-            .tabs
-            .iter()
-            .find(|tab| tab.path == rel_path)
+            .model
+            .tab(&rel_path)
             .is_none_or(|tab| !tab.has_text_buffer())
         {
             return;
         }
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path)
-            && tab.view_mode == FileViewMode::Preview
-        {
-            tab.view_mode = FileViewMode::Code;
-            tab.split_requested = false;
+        if let Some(tab) = self.model.tab_mut(rel_path) {
+            tab.leave_preview();
         }
-        if let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) {
+        if let Some(tab) = self.model.tab(&rel_path) {
             if tab.loading {
                 self.pending_jump = Some(PendingJump {
                     path: rel_path.to_string(),
@@ -208,7 +204,7 @@ impl CodeWorkbenchView {
                 });
             } else {
                 let pos = EditorPosition::new(line, col);
-                tab.editor_state.update(cx, |s, cx| {
+                tab.buffer.editor_state.update(cx, |s, cx| {
                     s.unfold_at(pos, cx);
                     s.set_cursor_position(pos, window, cx);
                     s.focus(window, cx);
@@ -226,11 +222,11 @@ impl CodeWorkbenchView {
             return;
         };
         let diags = self.effective_diagnostics_for_tab(tab);
-        let cursor = tab.editor_state.read(cx).cursor_position();
+        let cursor = tab.buffer.editor_state.read(cx).cursor_position();
         let Some(target) = next_problem_target(&diags, cursor, forward) else {
             return;
         };
-        tab.editor_state.update(cx, |s, cx| {
+        tab.buffer.editor_state.update(cx, |s, cx| {
             s.unfold_at(target, cx);
             s.set_cursor_position(target, window, cx);
         });

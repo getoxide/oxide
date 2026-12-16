@@ -7,7 +7,7 @@ impl CodeWorkbenchView {
         let Some(pid) = self.project_id else {
             return;
         };
-        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let paths: Vec<String> = self.model.tabs().iter().map(|t| t.path.clone()).collect();
         CoreGlobal::read(cx)
             .storage
             .write(&keys::code_tabs(&pid.to_string()), &paths);
@@ -20,13 +20,13 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing) = self.tabs.iter_mut().find(|t| t.path == rel_path) {
-            if pin {
-                existing.unpinned = false;
-            }
-            let is_preview = existing.view_mode == FileViewMode::Preview;
-            let needs_symbols = existing.symbols_dirty || existing.symbols.is_empty();
-            self.active_path = Some(rel_path.clone());
+        if self.model.activate_existing(&rel_path, pin) {
+            let (is_preview, needs_symbols) = self.active_tab().map_or((false, false), |tab| {
+                (
+                    tab.view_mode == FileViewMode::Preview,
+                    tab.symbols_dirty || tab.symbols.is_empty(),
+                )
+            });
             self.save_error = None;
             if is_preview {
                 self.focus_handle.focus(window, cx);
@@ -39,12 +39,6 @@ impl CodeWorkbenchView {
         }
 
         let lang = editor_language(&rel_path).to_string();
-        let capability = preview_capability(&rel_path, None);
-        let view_mode = if capability.is_dual_mode() || capability.is_preview_only() {
-            FileViewMode::Preview
-        } else {
-            FileViewMode::Code
-        };
         let editor_state = self.create_editor_state(&lang, window, cx);
         let (
             bracket_match_decorations,
@@ -79,10 +73,14 @@ impl CodeWorkbenchView {
         let observe_sub = cx.observe(&editor_state, move |this, state, cx| {
             let sel = state.read(cx).selected_range();
             let (changed, has_symbols) = this
-                .tabs
-                .iter()
-                .find(|t| t.path == path_for_obs)
-                .map(|t| (!t.loading && t.last_selection != sel, !t.symbols.is_empty()))
+                .model
+                .tab(&path_for_obs)
+                .map(|t| {
+                    (
+                        !t.loading && t.buffer.last_selection != sel,
+                        !t.symbols.is_empty(),
+                    )
+                })
                 .unwrap_or((false, false));
             if changed {
                 this.sync_tab_visuals(&path_for_obs, false, false, cx);
@@ -92,7 +90,7 @@ impl CodeWorkbenchView {
             }
             if let Some(sig) = &this.signature_help
                 && sig.path == path_for_obs
-                && this.active_path.as_deref() == Some(path_for_obs.as_str())
+                && this.model.active_path() == Some(path_for_obs.as_str())
             {
                 let s = state.read(cx);
                 let cursor = s.cursor();
@@ -103,30 +101,13 @@ impl CodeWorkbenchView {
             }
         });
 
-        let new_tab = EditorTab {
-            path: rel_path.clone(),
-            unpinned: !pin,
-            loading: true,
-            saved_content: String::new(),
-            dirty: false,
-            externally_modified: false,
-            binary: false,
-            truncated: false,
-            size: 0,
-            line_ending: LineEnding::Lf,
-            language_override: None,
-            preview_capability: capability,
-            view_mode,
-            split_requested: false,
-            preview_state: PreviewState::default(),
+        let buffer = TabBuffer {
             code_middle_scroll: None,
             code_middle_scroll_tick: false,
             editor_state,
             gutter_decorations,
             overview_decorations,
-            syntax_diagnostics: Vec::new(),
             _syntax_diag_task: None,
-            last_text: String::new(),
             snippets: SnippetRegistry::default(),
             snippet_session: None,
             bracket_match_decorations,
@@ -136,24 +117,20 @@ impl CodeWorkbenchView {
             cached_bracket_pairs: Vec::new(),
             last_bracket_match_ranges: Vec::new(),
             last_word_occurrence_ranges: Vec::new(),
-            symbols: Vec::new(),
-            symbols_dirty: true,
             symbols_task: None,
             _sub: sub,
             _observe_sub: observe_sub,
             _edits_sub: edits_sub,
         };
+        let new_tab = EditorTab::new(&rel_path, pin, buffer);
+        let capability = new_tab.preview_capability;
+        let view_mode = new_tab.view_mode;
 
-        if !pin && let Some(unpinned_ix) = self.tabs.iter().position(|t| t.unpinned && !t.dirty) {
-            let removed = self.tabs.remove(unpinned_ix);
+        if let Some(removed) = self.model.insert(new_tab, pin) {
             let srv = self.server_language_for(&removed.effective_language());
             self.lsp.did_close(&removed.path, srv.as_deref());
-            self.tabs.insert(unpinned_ix, new_tab);
-        } else {
-            self.tabs.push(new_tab);
         }
 
-        self.active_path = Some(rel_path.clone());
         self.save_error = None;
         if view_mode == FileViewMode::Preview {
             self.focus_handle.focus(window, cx);
@@ -178,24 +155,16 @@ impl CodeWorkbenchView {
                 None => core.read_folder_file(&root_path, &path_for_work),
             },
             move |this, result, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|t| t.path == rel_path) else {
+                let Some(tab) = this.model.tab_mut(&rel_path) else {
                     return;
                 };
                 tab.loading = false;
                 match result {
                     Ok(fc) => {
-                        tab.binary = fc.binary;
-                        tab.truncated = fc.truncated;
-                        tab.size = fc.size;
-                        tab.line_ending = LineEnding::detect(&fc.content);
-                        tab.saved_content = fc.content.clone();
-                        tab.last_text = fc.content.clone();
-                        tab.preview_state.content = fc.content.clone();
-                        tab.refresh_delimited_table();
-                        tab.dirty = false;
-                        tab.externally_modified = false;
+                        tab.load(&fc);
+                        tab.set_preview_content(fc.content.clone());
                         let is_preview = tab.view_mode == FileViewMode::Preview;
-                        let editor_state = tab.editor_state.clone();
+                        let editor_state = tab.buffer.editor_state.clone();
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
                         let srv = this.server_language_for(&effective_lang);
@@ -211,7 +180,7 @@ impl CodeWorkbenchView {
                         let should_focus_editor = !fc.binary
                             && !fc.truncated
                             && !is_preview
-                            && this.active_path.as_deref() == Some(rel_path.as_str());
+                            && this.model.active_path() == Some(rel_path.as_str());
                         let workbench_focus_handle = this.focus_handle.clone();
                         let _updated = window_handle.update(cx, |_, window, cx| {
                             let focus_in_workbench =
@@ -306,7 +275,7 @@ impl CodeWorkbenchView {
                 }
             },
             move |this, result, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+                let Some(tab) = this.model.tab_mut(&rel_path) else {
                     return;
                 };
                 tab.loading = false;
@@ -344,20 +313,14 @@ impl CodeWorkbenchView {
         if self.active_tab().is_none_or(|tab| !tab.has_text_buffer()) {
             return;
         }
-        let Some(active) = self.active_path.clone() else {
+        let Some(active) = self.model.active_path().map(str::to_string) else {
             return;
         };
         self.save_file(&active, false, window, cx);
     }
 
     pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dirty_paths: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| t.dirty && !t.binary && !t.truncated)
-            .map(|t| t.path.clone())
-            .collect();
-        for path in dirty_paths {
+        for path in self.model.paths_to_save() {
             self.save_file(&path, false, window, cx);
         }
     }
@@ -369,7 +332,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+        let Some(tab) = self.model.tab(&rel_path) else {
             return;
         };
         if tab.binary || tab.truncated || !tab.dirty {
@@ -380,7 +343,7 @@ impl CodeWorkbenchView {
         }
         let expected = tab.saved_content.clone();
         let current = tab.editor_text(cx);
-        let editor_state = tab.editor_state.clone();
+        let editor_state = tab.buffer.editor_state.clone();
         let srv = self.server_language_for(&tab.effective_language());
 
         if self.settings.format_on_save
@@ -448,11 +411,9 @@ impl CodeWorkbenchView {
                 Ok(()) => {
                     let key = this.dirty_key(&path_owned);
                     CoreGlobal::read(cx).core.set_editor_dirty(key, false);
-                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path_owned) {
-                        tab.saved_content = current.clone();
+                    if let Some(tab) = this.model.tab_mut(&path_owned) {
                         let now_value = tab.editor_text(cx);
-                        tab.dirty = now_value != tab.saved_content;
-                        tab.externally_modified = false;
+                        tab.mark_saved(&current, &now_value);
                         let effective_lang = tab.effective_language();
                         let srv = this.server_language_for(&effective_lang);
                         this.lsp.did_save(&path_owned, srv.as_deref(), &current);
@@ -478,11 +439,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_dirty = self
-            .tabs
-            .iter()
-            .find(|t| t.path == rel_path)
-            .is_some_and(|t| t.dirty);
+        let is_dirty = self.model.tab(&rel_path).is_some_and(|t| t.dirty);
         if !is_dirty {
             self.force_close_tab(rel_path, cx);
             return;
@@ -556,23 +513,13 @@ impl CodeWorkbenchView {
     }
 
     fn force_close_tab(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+        let Some(removed) = self.model.remove(rel_path) else {
             return;
         };
-        let removed = self.tabs.remove(idx);
         let key = self.dirty_key(rel_path);
         CoreGlobal::read(cx).core.set_editor_dirty(key, false);
         let srv = self.server_language_for(&removed.effective_language());
         self.lsp.did_close(rel_path, srv.as_deref());
-
-        if self.active_path.as_deref() == Some(rel_path) {
-            self.active_path = if self.tabs.is_empty() {
-                None
-            } else {
-                let next_idx = idx.min(self.tabs.len() - 1);
-                Some(self.tabs[next_idx].path.clone())
-            };
-        }
         self.persist_open_tabs(cx);
         self.rewatch_open_tabs(cx);
         cx.notify();
@@ -580,18 +527,7 @@ impl CodeWorkbenchView {
 
     fn rewatch_open_tabs(&mut self, cx: &mut Context<Self>) {
         self.watch_generation += 1;
-        let mut dirs: Vec<String> = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                tab.path
-                    .rsplit_once('/')
-                    .map(|(dir, _)| dir.to_string())
-                    .unwrap_or_default()
-            })
-            .collect();
-        dirs.sort_unstable();
-        dirs.dedup();
+        let dirs = self.model.watched_folders();
         if dirs.is_empty() {
             self.watcher = None;
             return;
@@ -615,12 +551,7 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn check_open_tabs_on_disk(&mut self, cx: &mut Context<Self>) {
-        let tabs_to_check: Vec<(String, String)> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.loading && !t.binary)
-            .map(|t| (t.path.clone(), t.saved_content.clone()))
-            .collect();
+        let tabs_to_check = self.model.tabs_to_check();
         if tabs_to_check.is_empty() {
             return;
         }
@@ -653,14 +584,9 @@ impl CodeWorkbenchView {
                 };
                 let mut changed = false;
                 for (path, checked_saved, modified) in updates {
-                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path)
-                        && !tab.loading
-                        && tab.saved_content == checked_saved
-                        && tab.externally_modified != modified
-                    {
-                        tab.externally_modified = modified;
-                        changed = true;
-                    }
+                    changed |= this
+                        .model
+                        .set_externally_modified(&path, &checked_saved, modified);
                 }
                 if changed {
                     cx.notify();
@@ -671,7 +597,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn reload_tab(&mut self, rel_path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.path == rel_path) else {
+        let Some(tab) = self.model.tab_mut(&rel_path) else {
             return;
         };
         if tab.loading {
@@ -695,23 +621,16 @@ impl CodeWorkbenchView {
             },
             move |this, result, cx| {
                 let key = this.dirty_key(&rel_path);
-                let Some(tab) = this.tabs.iter_mut().find(|t| t.path == rel_path) else {
+                let Some(tab) = this.model.tab_mut(&rel_path) else {
                     return;
                 };
                 tab.loading = false;
                 match result {
                     Ok(fc) => {
-                        tab.binary = fc.binary;
-                        tab.truncated = fc.truncated;
-                        tab.size = fc.size;
-                        tab.line_ending = LineEnding::detect(&fc.content);
-                        tab.saved_content = fc.content.clone();
-                        tab.last_text = fc.content.clone();
-                        tab.dirty = false;
-                        tab.externally_modified = false;
+                        tab.load(&fc);
                         CoreGlobal::read(cx).core.set_editor_dirty(key, false);
 
-                        let editor_state = tab.editor_state.clone();
+                        let editor_state = tab.buffer.editor_state.clone();
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
                         let srv = this.server_language_for(&effective_lang);
@@ -750,25 +669,13 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn close_other_tabs(&mut self, keep_path: &str, cx: &mut Context<Self>) {
-        let to_close: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| t.path != keep_path && !t.dirty)
-            .map(|t| t.path.clone())
-            .collect();
-        for p in to_close {
+        for p in self.model.clean_paths_except(Some(keep_path)) {
             self.force_close_tab(&p, cx);
         }
     }
 
     pub(super) fn close_all_clean_tabs(&mut self, cx: &mut Context<Self>) {
-        let to_close: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.dirty)
-            .map(|t| t.path.clone())
-            .collect();
-        for p in to_close {
+        for p in self.model.clean_paths_except(None) {
             self.force_close_tab(&p, cx);
         }
     }
@@ -797,8 +704,8 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = self.tabs.get(index).map(|t| t.path.clone()) {
-            self.active_path = Some(path);
+        if let Some(path) = self.model.tabs().get(index).map(|t| t.path.clone()) {
+            self.model.activate(&path);
             self.save_error = None;
             self.focus(window, cx);
             cx.notify();
@@ -811,7 +718,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(active) = self.active_path.clone() {
+        if let Some(active) = self.model.active_path().map(str::to_string) {
             self.request_close_tab(&active, window, cx);
         }
     }
@@ -822,16 +729,9 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs.len() < 2 {
-            return;
+        if let Some(next) = self.model.adjacent_index(true) {
+            self.activate_tab_by_index(next, window, cx);
         }
-        let current = self
-            .active_path
-            .as_deref()
-            .and_then(|p| self.tabs.iter().position(|t| t.path == p))
-            .unwrap_or(0);
-        let next = (current + 1) % self.tabs.len();
-        self.activate_tab_by_index(next, window, cx);
     }
 
     pub(super) fn on_previous_file_tab_action(
@@ -840,20 +740,9 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs.len() < 2 {
-            return;
+        if let Some(prev) = self.model.adjacent_index(false) {
+            self.activate_tab_by_index(prev, window, cx);
         }
-        let current = self
-            .active_path
-            .as_deref()
-            .and_then(|p| self.tabs.iter().position(|t| t.path == p))
-            .unwrap_or(0);
-        let prev = if current == 0 {
-            self.tabs.len() - 1
-        } else {
-            current - 1
-        };
-        self.activate_tab_by_index(prev, window, cx);
     }
 
     pub(super) fn on_pin_file_tab_action(
@@ -934,7 +823,7 @@ mod tests {
 
         view.read_with(window, |v, cx| {
             let tab = v.active_tab().expect("active tab");
-            assert_eq!(tab.editor_state.read(cx).value(), "hello v1\n");
+            assert_eq!(tab.buffer.editor_state.read(cx).value(), "hello v1\n");
             assert!(!tab.externally_modified);
         });
         window.update(|win, cx| {
@@ -969,7 +858,7 @@ mod tests {
                 !tab.externally_modified,
                 "reload button should have cleared externally_modified"
             );
-            assert_eq!(tab.editor_state.read(cx).value(), "hello v2\n");
+            assert_eq!(tab.buffer.editor_state.read(cx).value(), "hello v2\n");
             assert!(!tab.dirty);
         });
         cx.update_window(handle, |_, win, cx| {
