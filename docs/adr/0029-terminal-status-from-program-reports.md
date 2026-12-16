@@ -1,10 +1,10 @@
 # A Terminal's status comes from what its program reports
 
-Status: Accepted. Date: 2026-12-07.
+Status: Superseded by [ADR-0033](0033-terminal-sidebar-labels-and-status.md). Date: 2026-12-07.
 
 > Amends [ADR-0018](0018-projects-and-plain-terminals.md) (a Terminal's sidebar row has a status).
 > Amended by [ADR-0030](0030-full-screen-programs-are-not-working.md) (a command on the alternate screen has no `working` mark).
-> Amended by [ADR-0031](0031-new-pull-requests-open-themselves.md) (the end of a reported turn also looks for a new pull request).
+> Superseded by [ADR-0033](0033-terminal-sidebar-labels-and-status.md) (consolidated with ADR-0028 and ADR-0030 into one Terminal sidebar labels and status ADR).
 
 The sidebar showed one still blue dot for any running command, so an agent CLI waiting for a prompt looked busy and nothing said when work had ended or failed.
 

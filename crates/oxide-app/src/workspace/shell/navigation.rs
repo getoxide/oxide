@@ -28,15 +28,23 @@ impl WorkspaceShell {
         }
     }
 
+    fn has_open_code_tabs(&self, cx: &App) -> bool {
+        self.active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_open_tabs())
+    }
+
     fn is_terminal_visible(&self, cx: &App) -> bool {
         let m = self.model.read(cx);
         if m.show_settings {
             return false;
         }
-        let is_max_code = m
+        // The layout remembers a maximized Code half after its last file closes, when the
+        // half is no longer on screen and hides nothing.
+        let code_open = self.has_open_code_tabs(cx);
+        let maximized = m
             .active_code_target()
-            .is_some_and(|t| m.layout_for_target(&t).maximized == Some(Half::Code));
-        !is_max_code
+            .and_then(|t| m.layout_for_target(&t).maximized);
+        visible_mode(split_mode(true, code_open), maximized) != SplitMode::Code
     }
 
     pub(super) fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -86,9 +94,7 @@ impl WorkspaceShell {
         }
 
         let terminals_open = self.active_terminal_view(cx).is_some();
-        let code_open = self
-            .active_code_view(cx)
-            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        let code_open = self.has_open_code_tabs(cx);
         let raw_mode = split_mode(terminals_open, code_open);
         let active_target = m.active_code_target();
         let layout_for_project = active_target
@@ -321,9 +327,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let code_open = self
-            .active_code_view(cx)
-            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        let code_open = self.has_open_code_tabs(cx);
         if !code_open {
             return;
         }
@@ -342,9 +346,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let code_open = self
-            .active_code_view(cx)
-            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        let code_open = self.has_open_code_tabs(cx);
         if !code_open {
             self.on_focus_terminal_half(&FocusTerminalHalf, window, cx);
             return;

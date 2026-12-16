@@ -1,10 +1,10 @@
 # Terminal and Code
 
 The centre shows the selected Terminal: a shell in the home folder or in a
-Project's folder (ADR-0018, ADR-0023). Opening a file from the **Files view** shows that Project's Code
+Project's folder (ADR-0018, ADR-0032). Opening a file from the **Files view** shows that Project's Code
 workspace in a half beside the Terminal, with a divider and maximize/restore
 buttons; switching keeps open buffers and terminal processes alive. The Files view,
-the lower part of the sidebar below the Terminals (ADR-0026), is the navigator for the
+the lower part of the sidebar below the Terminals (ADR-0032), is the navigator for the
 selected Terminal's current folder, not an editor: it follows the shell's `cd`, a single
 click selects a file, and a double click (or Enter/Space on a focused row) opens it in
 the Code half of the Project holding it.

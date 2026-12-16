@@ -8,7 +8,11 @@
 >
 > Amended by [ADR-0029](0029-terminal-status-from-program-reports.md) (a Terminal's sidebar row has a status mark, from OSC 7501 reports or the command's exit status).
 >
-> Amended by [ADR-0031](0031-new-pull-requests-open-themselves.md) (each Terminal has its own right dock, which opens on a new pull request the Terminal shows).
+> Amended by [ADR-0032](0032-workspace-layout-and-terminal-place.md) (consolidates ADR-0020, ADR-0023, ADR-0026, and ADR-0027 for the split sidebar, split Terminal | Code centre, and folder-following Terminal place).
+>
+> Amended by [ADR-0033](0033-terminal-sidebar-labels-and-status.md) (consolidates ADR-0028, ADR-0029, and ADR-0030 for agent CLI row labels and Terminal status marks).
+>
+> Amended by [ADR-0034](0034-new-pull-requests-open-themselves.md) (each Terminal has its own right dock, which opens on a new pull request the Terminal shows).
 
 Oxide is stripped down to its base: Projects and plain terminals. The sidebar lists the Open Projects and, under each, its Terminals; the centre of the window is one large Terminal; the right dock keeps Files, Issues and Pull request. Oxide no longer knows about agents. If the user wants one, they type `claude`, `codex` or anything else in a Terminal like any other command. This reverses most of ADR-0017 and supersedes or amends ADR-0004, ADR-0005, ADR-0009, ADR-0010, ADR-0011 and ADR-0012.
 

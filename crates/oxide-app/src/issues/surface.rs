@@ -384,6 +384,7 @@ pub struct IssuesSurface {
     detail_cache: Option<IssueDetailCache>,
     detail_slots: Vec<IssueDetailSlot>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
+    back_swipe: Rc<RefCell<crate::shared::back_swipe::BackSwipeGesture>>,
     detail_loading: bool,
     detail_request_id: u64,
     detail_scroll_generation: u64,
@@ -580,6 +581,9 @@ impl IssuesSurface {
             detail_cache: None,
             detail_slots: Vec::new(),
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
+            back_swipe: Rc::new(RefCell::new(
+                crate::shared::back_swipe::BackSwipeGesture::default(),
+            )),
             detail_loading: false,
             detail_request_id: 0,
             detail_scroll_generation: 0,
@@ -1474,6 +1478,30 @@ impl IssuesSurface {
             self.issue_stack.push(number);
         }
         self.fetch_detail(number, cx);
+    }
+
+    fn navigate_back_from_gesture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            IssuesMode::List => {}
+            IssuesMode::Detail(_) => self.navigate_back_from_detail(Some(window), cx),
+            IssuesMode::Create => {
+                if self.submitting {
+                    return;
+                }
+                let has_templates = self
+                    .templates
+                    .as_ref()
+                    .is_some_and(|t| !t.templates.is_empty());
+                if has_templates && self.chosen_template.is_some() {
+                    self.chosen_template = None;
+                    self.pending_create_focus = true;
+                } else {
+                    self.mode = IssuesMode::List;
+                    self.focus_handle.focus(window, cx);
+                }
+                cx.notify();
+            }
+        }
     }
 
     fn navigate_back_from_detail(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -2703,7 +2731,9 @@ impl Render for IssuesSurface {
                 .into_any_element();
         }
 
-        match self.mode {
+        let can_go_back = !matches!(self.mode, IssuesMode::List) && !self.submitting;
+        let entity = cx.entity();
+        let content = match self.mode {
             IssuesMode::List => {
                 let surface_entity = cx.entity();
                 let closed_filter = self.closed_filter;
@@ -3039,7 +3069,20 @@ impl Render for IssuesSurface {
             IssuesMode::Create => self.render_create(window, cx),
 
             IssuesMode::Detail(number) => self.render_detail(number, window, cx),
-        }
+        };
+        crate::shared::back_swipe::wrap_with_back_swipe(
+            can_go_back,
+            &self.back_swipe,
+            &palette,
+            window,
+            cx,
+            move |window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.navigate_back_from_gesture(window, cx);
+                });
+            },
+            content,
+        )
     }
 }
 
@@ -6110,6 +6153,86 @@ mod tests {
             });
             window.render_frame(cx);
             assert_eq!(surface.read(cx).mode, IssuesMode::List);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_detail(1, "Issue One", "Body one");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_issues_list(
+                        1,
+                        (false, false, String::new()),
+                        vec![sample_summary(1, "Issue One")],
+                    );
+                    cache.put_issue_detail(1, 1, d1);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::Detail(1));
+
+            let pos = window.find("issues-surface").bounds().center();
+
+            // Vertical scroll must not show the back-swipe indicator or leave detail.
+            for (phase, dx, dy) in [
+                (gpui_kit::TouchPhase::Started, 2.0, -14.0),
+                (gpui_kit::TouchPhase::Moved, 40.0, -4.0),
+                (gpui_kit::TouchPhase::Ended, 0.0, 0.0),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position: pos,
+                        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(dx), px(dy))),
+                        touch_phase: phase,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            assert!(window.try_find("back-swipe-indicator").is_none());
+            assert_eq!(surface.read(cx).mode, IssuesMode::Detail(1));
+
+            // Rightward trackpad swipe shows the indicator and navigates back on release.
+            for (phase, dx, dy) in [
+                (gpui_kit::TouchPhase::Started, 24.0, 0.0),
+                (gpui_kit::TouchPhase::Moved, 90.0, 0.0),
+            ] {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position: pos,
+                        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(dx), px(dy))),
+                        touch_phase: phase,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            assert!(window.try_find("back-swipe-indicator").is_some());
+
+            window.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                    position: pos,
+                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(0.0))),
+                    touch_phase: gpui_kit::TouchPhase::Ended,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::List);
+            assert!(window.try_find("back-swipe-indicator").is_none());
         })
         .unwrap();
     }

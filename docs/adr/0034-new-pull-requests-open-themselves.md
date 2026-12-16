@@ -3,8 +3,8 @@
 Status: Accepted. Date: 2026-12-16.
 
 > Amends [ADR-0018](0018-projects-and-plain-terminals.md) (each Terminal has its own right dock, and Oxide acts on a link a Terminal prints).
-> Amends [ADR-0028](0028-agent-clis-name-their-terminal-row.md) (recognising an agent is no longer only cosmetic).
-> Amends [ADR-0029](0029-terminal-status-from-program-reports.md) (the end of a reported turn does more than change the row's mark).
+> Amends [ADR-0032](0032-workspace-layout-and-terminal-place.md) (the right dock belongs to the Terminal, not to the Project).
+> Amends [ADR-0033](0033-terminal-sidebar-labels-and-status.md) (recognising an agent and the end of a reported turn are no longer only cosmetic).
 
 A pull request an agent CLI opens from inside its session went unnoticed until the user looked for it, and the right dock, shared by the Terminals of a Project, could not stay open beside one of them only.
 

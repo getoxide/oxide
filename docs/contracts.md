@@ -4,7 +4,7 @@ What Oxide reads from systems it does not own, and what it does when that input 
 
 ## The `gh` CLI
 
-Core runs `gh` as a child process in a Project's folder through one hardened builder (`Gh::command` in `crates/oxide-core/src/github.rs`, ADR-0016). `gh` resolves the repository from the checkout and keeps the token; Oxide never sees it. There is no polling of GitHub in the background: apart from what the user asks, `gh` runs only to check a pull request link a Project's Terminal showed, and to look for the branch's pull request when an agent's turn ends (ADR-0031).
+Core runs `gh` as a child process in a Project's folder through one hardened builder (`Gh::command` in `crates/oxide-core/src/github.rs`, ADR-0016). `gh` resolves the repository from the checkout and keeps the token; Oxide never sees it. There is no polling of GitHub in the background: apart from what the user asks, `gh` runs only to check a pull request link a Project's Terminal showed, and to look for the branch's pull request when an agent's turn ends (ADR-0034).
 
 - **Finding `gh`:** the search path is `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin` (a GUI app inherits a minimal `PATH`), then the folders of `git` and `gh` that `desktop_tools::resolve` finds. No minimum `gh` version is checked.
 - **Environment:** `GH_PROMPT_DISABLED=1`, `NO_COLOR=1`, the Git hardening variables, no standard input. Windows only: a multi-line `--body` is sent as `--body-file -` on stdin.

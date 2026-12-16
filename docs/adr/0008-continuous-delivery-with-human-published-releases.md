@@ -1,5 +1,7 @@
 # Continuous delivery with human-published releases
 
+> Amended by [ADR-0024](0024-native-gpui-frontend.md) and [ADR-0025](0025-native-packaging-without-bundler.md) (release bundles and updater signing are built by Oxide's native GPUI packaging scripts, not `tauri build`).
+
 Oxide verifies every `main` commit and keeps every one releasable, but only a human turns a commit into a release, and publishing is a human click. The pipeline is **continuous delivery, not continuous deployment**. The guide that operates it is [docs/devops.md](../devops.md).
 
 ## Decisions

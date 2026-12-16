@@ -1,8 +1,9 @@
 # A full-screen program is not working just because it is open
 
-Status: Accepted. Date: 2026-12-14.
+Status: Superseded by [ADR-0033](0033-terminal-sidebar-labels-and-status.md). Date: 2026-12-14.
 
 > Amends [ADR-0029](0029-terminal-status-from-program-reports.md) (a command on the alternate screen has no `working` mark).
+> Superseded by [ADR-0033](0033-terminal-sidebar-labels-and-status.md) (consolidated with ADR-0028 and ADR-0029 into one Terminal sidebar labels and status ADR).
 
 An editor left open turned the sidebar's working arc for as long as it stayed open, though it was only waiting for the user.
 
