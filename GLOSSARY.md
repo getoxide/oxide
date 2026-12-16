@@ -28,6 +28,10 @@ _Avoid_: Project palette, Project switcher, quick open
 One command entered in a Terminal, grouped with its output and exit status. It belongs to a persistent shell session, so its working directory and shell variables carry into the next Command block.
 _Avoid_: Turn, Thread, agent message
 
+**SSH host**:
+A server the user connects to with `ssh`, listed by the **Footer**. It is either a non-wildcard `Host` alias from `~/.ssh/config` and the files it includes, read-only in Oxide, or a host added in Oxide (alias, address, user, port and an optional key file), kept in Oxide's own data, editable and deletable, and never written to `~/.ssh`. Choosing one opens a new Terminal in the home folder, named after it, whose first Command block runs the connection. Oxide stores no password or passphrase: `ssh` asks for them in the Terminal.
+_Avoid_: Remote, server, connection
+
 ## Layout
 
 **Surface**:
