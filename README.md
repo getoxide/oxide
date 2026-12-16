@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A terminal app that knows your GitHub Projects.</strong><br />
-  Plain shells, grouped by the repo they're in, with the repo's issues, pull requests and files one click away.
+  Your own shells, grouped by Project, with its issues, pull requests and files one click away. No account, no telemetry.
 </p>
 
 <p align="center">
@@ -47,7 +47,7 @@ The terminals themselves are left alone. It's your shell, with your aliases and 
 No account, no telemetry. MIT licensed, written in Rust on [GPUI](https://www.gpui.rs).
 
 > [!NOTE]
-> Oxide is young and moving fast. Expect rough edges, and breaking changes between versions.
+> Oxide is young: expect rough edges, Linux most of all, and breaking changes between versions.
 
 ## Features
 
@@ -63,7 +63,7 @@ No account, no telemetry. MIT licensed, written in Rust on [GPUI](https://www.gp
 
 - **Issues.** List, read and open issues for the Project you're in, through the [GitHub CLI](https://cli.github.com). Drag one onto a terminal and its URL is typed there, ready to hand to whatever is running.
 - **Pull requests.** Read, create, review and merge pull requests and follow their checks, or turn on auto-merge and get back to work.
-- **Files.** The lower half of the sidebar shows the selected terminal's folder and follows its `cd`. Open a file and it shows up in a built-in editor beside the terminal, with tree-sitter highlighting and language servers for Rust, TypeScript/JavaScript, Python and C/C++, downloaded only when you click Install.
+- **Files.** The lower half of the sidebar shows the selected terminal's folder and follows its `cd`. Open a file and it shows up in the Code workspace, a built-in editor beside the terminal, with tree-sitter highlighting and language servers for Rust, TypeScript/JavaScript, Python and C/C++, downloaded only when you click Install.
 
 <!-- /site:features -->
 
@@ -95,7 +95,7 @@ Oxide isn't in the Apple Developer Program and its Windows installer has no Auth
 
 - **macOS:** builds are ad-hoc signed and not notarized. Open Oxide once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Or from a terminal: `xattr -dr com.apple.quarantine /Applications/Oxide.app`.
 - **Windows:** SmartScreen may warn on the first run. Choose **More info → Run anyway**.
-- **Linux:** `chmod +x Oxide-x64.AppImage` and run it, or install the package with `sudo apt install ./Oxide-x64.deb` or `sudo dnf install ./Oxide-x64.rpm`. The `.rpm` is signed and the `.deb` is covered by the signed APT repository; the AppImage isn't signed. Oxide needs Wayland or X11, Vulkan, `libxkbcommon` and `fontconfig`, which any modern desktop distribution ships.
+- **Linux:** `chmod +x Oxide-x64.AppImage` and run it, or install the package with `sudo apt install ./Oxide-x64.deb` or `sudo dnf install ./Oxide-x64.rpm`. The `.rpm` is signed and the `.deb` is covered by the signed APT repository; the AppImage isn't signed, so check it against the release's checksums. Oxide needs Wayland or X11, Vulkan, `libxkbcommon` and `fontconfig`, which any modern desktop distribution ships; the packages are built on Ubuntu 22.04.
 
 Want to check what you downloaded first? See [Verifying a download](#verifying-a-download).
 
@@ -106,7 +106,7 @@ Want to check what you downloaded first? See [Verifying a download](#verifying-a
 1. Launch Oxide. You get a terminal in your home folder.
 2. Press **⌘N** (**Ctrl+N** on Windows and Linux) for another one. Pick a Project, or add one: an existing folder, a new folder with `git init`, or a clone of one of your GitHub repositories.
 3. Run whatever you want in it: `npm run dev`, `cargo watch`, `claude`, `codex`. It's your shell.
-4. Press **⌘\\** (**Ctrl+\\**) for the Project's **Issues** and **Pull request**. Its files are already in the lower half of the sidebar.
+4. Press **⌘⇧I** for the Project's **Issues** and **⌘⇧G** for its **Pull requests** (**Ctrl+Shift+I** and **Ctrl+Shift+G** on Windows and Linux). Its files are already in the lower half of the sidebar.
 
 <!-- /site:quick-start -->
 
@@ -115,13 +115,13 @@ Want to check what you downloaded first? See [Verifying a download](#verifying-a
 <!-- site:faq -->
 
 **Is Oxide an AI coding tool?**
-No. Oxide doesn't run, prompt or configure agents. A terminal is a plain shell: type `claude`, `codex` or anything else, like any other command. Oxide only reads the name and status those tools print, to label their terminal in the sidebar.
+No. Oxide doesn't run, prompt or configure agents. A terminal is a plain shell: type `claude`, `codex` or anything else, like any other command. Oxide only looks at the command and what it prints, to label its terminal in the sidebar and show whether it's working or waiting for you.
 
 **Do I need an account or an API key?**
 No. Oxide has no account and no key. Whatever you run in a terminal uses its own login, exactly as it does anywhere else.
 
 **Does Oxide send my code anywhere?**
-No. Oxide has no telemetry and no server. It talks to GitHub only through your own `gh` login, when you open Issues or Pull request.
+No. Oxide has no telemetry and no server. It talks to GitHub only through your own `gh` login, when you open Issues or Pull request. Its only other connections are update checks and the language-server downloads you approve.
 
 **Which platforms are supported?**
 macOS on Apple Silicon, Windows (x64 and arm64) and Linux (x64 and arm64, as an AppImage, `.deb` and `.rpm`). Linux is the newest, so expect more rough edges there.
@@ -136,7 +136,7 @@ No. Oxide is an independent project, not affiliated with Oxide Computer Company.
 
 ## Updates
 
-Oxide checks for a new release at launch and every few hours. When there is one, an **Update** button appears in the top-right corner with the release notes. **Install update** downloads it and checks its signature against Oxide's release key: a bad signature is refused and nothing is installed. Oxide then asks to restart. Running programs in your terminals end, unsaved files are asked about as on a normal quit, and with Session restore on your Projects, terminals and open files come back. **Later** keeps you working; the new version starts next time.
+Oxide checks for a new release at launch and every few hours. When there is one, an **Update** button appears in the top-right corner with the release notes. **Install update** downloads it and checks its signature against Oxide's release key: a bad signature is refused and nothing is installed. Oxide then asks to restart. Running programs in your terminals end, unsaved files are asked about as on a normal quit, and with Session restore on your Projects, terminals and open files come back. **Later** keeps you working: on macOS and the AppImage the new version starts at the next launch. A version several releases behind goes straight to the latest.
 
 | Installed from | How it updates |
 | --- | --- |
@@ -210,10 +210,10 @@ git clone https://github.com/getoxide/oxide.git
 cd oxide
 
 cargo run -p oxide-app                         # development build
-cargo build --release --locked -p oxide-app    # release binary in target/release/
+cargo build --release --locked -p oxide-app    # release binary: target/release/oxide-app
 ```
 
-A development build shows up as **Oxide Dev**, with an amber band on its icon, and keeps its data in `~/.oxide-dev`, so it runs happily next to your installed Oxide, even from one of its terminals.
+A development build shows up as **Oxide Dev**, with an amber band on its icon, and keeps its data in `~/.oxide-dev`, so it runs next to your installed Oxide, even from one of its terminals.
 
 ### Tests and checks
 
