@@ -39,15 +39,15 @@ One of the two tools in the right dock: Issues or Pull request. They are plain G
 _Avoid_: Tab, pane, widget
 
 **Footer**:
-The thin bar along the bottom of the window, below the sidebar, the centre and the right dock. Its right side holds, from left to right, **Caffeinate**, the memory of Oxide and everything running in it (split by Terminal on click), **Local servers** and the **SSH hosts**. Its left side is empty. A Settings switch (*Show footer*, on by default) hides the whole bar. Its items are reached with the keyboard like the rest of Oxide.
+The thin bar along the bottom of the window, below the sidebar, the centre and the right dock. Its right side holds, from left to right, **Oxygen**, the memory of Oxide and everything running in it (split by Terminal on click), **Local servers** and the **SSH hosts**, the last shown as its mark and the word *SSH* only. Its left side is empty. A Settings switch (*Show footer*, on by default) hides the whole bar. Its items are reached with the keyboard like the rest of Oxide.
 _Avoid_: Status bar (that is the Code workspace's own bar), bottom bar
 
-**Caffeinate**:
-The **Footer** control that keeps the computer from sleeping on idle: *Off* (the default), *On*, or *While working* (only while a Terminal's **Terminal status** is working). The display may still sleep. Its dot is lit while Oxide is keeping the computer awake. The mode is remembered across launches.
-_Avoid_: Keep awake, no-sleep, Agent mode
+**Oxygen**:
+The **Footer** control that keeps the computer from sleeping on idle: *Off* (the default), *Always*, or *While working* (only while a Terminal's **Terminal status** is working). The display may still sleep. Its mark, two oxygen atoms drawn as one, fills and turns to the accent while Oxide is keeping the computer awake. The mode is remembered across launches.
+_Avoid_: Caffeinate, keep awake, no-sleep, Agent mode
 
 **Local servers**:
-The **Footer** item listing what listens on TCP ports on the machine. Under *In Oxide*: every program running in an Oxide Terminal (background jobs and programs with no port included), with its ports. These can be opened in the browser, have their URL copied, be jumped to, or be stopped as Ctrl+C would after a confirmation. Under *Other local servers*: the user's own processes started outside Oxide that listen on a port, which can be opened or copied and which Oxide never stops. Its badge counts listening ports.
+The **Footer** item listing what listens on TCP ports on the machine. Under *In Oxide*: every program running in an Oxide Terminal (background jobs and programs with no port included), with its ports. These can be opened in the browser, have their URL copied, be jumped to, or be stopped as Ctrl+C would after a confirmation. Under *Outside Oxide*, shown only once the user turns on *Show servers started outside Oxide* (off by default, remembered across launches): the user's own processes started outside Oxide that listen on a port, which can be opened or copied and which Oxide never stops. Its badge counts only the ports listening in Oxide's Terminals.
 _Avoid_: Ports panel, services, Project Services (removed, ADR-0018)
 
 **Terminals view**:

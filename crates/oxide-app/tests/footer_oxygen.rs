@@ -1,4 +1,4 @@
-//! UI integration tests of the Footer's Caffeinate item.
+//! UI integration tests of the Footer's Oxygen item.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -134,42 +134,39 @@ impl Harness {
         }
     }
 
-    /// Opens the menu with the pointer and picks the mode at `index`.
+    /// Opens the popover with the pointer and picks the mode at `index`.
     fn pick(&self, cx: &mut TestAppContext, index: usize) {
-        self.update(cx, |window, cx| window.click("footer-caffeinate", cx));
-        self.update(cx, |window, cx| {
-            window.within("popup-menu").click(index, cx)
-        });
+        self.update(cx, |window, cx| window.click("footer-oxygen", cx));
+        self.update(cx, |window, cx| window.click(MODES[index].0, cx));
     }
 
-    /// Checks the label, the dot and what is held.
+    /// Checks the label, the mark and what is held.
     #[track_caller]
     fn assert_shows(&self, cx: &mut TestAppContext, mode: &str, awake: bool) {
         self.update(cx, |window, _| {
-            assert_eq!(window.find("footer-caffeinate").label(), Some(mode));
-            assert_eq!(
-                window.try_find("footer-caffeinate-dot-lit").is_some(),
-                awake
-            );
-            assert_eq!(window.try_find("footer-caffeinate-dot").is_some(), !awake);
+            let label = format!("Oxygen: {mode}");
+            assert_eq!(window.find("footer-oxygen").label(), Some(label.as_str()));
+            assert_eq!(window.try_find("footer-oxygen-mark-lit").is_some(), awake);
+            assert_eq!(window.try_find("footer-oxygen-mark").is_some(), !awake);
         });
         assert_eq!(self.held.load(Ordering::SeqCst), usize::from(awake));
     }
 
-    /// The modes the open menu lists, with whether each is marked.
+    /// The modes the open popover lists, with whether each is chosen.
     fn menu(&self, cx: &mut TestAppContext) -> Vec<(String, bool)> {
         self.update(cx, |window, _| {
-            if window.try_find("popup-menu").is_none() {
+            if window.try_find("footer-oxygen-modes").is_none() {
                 return Vec::new();
             }
-            let menu = window.within("popup-menu");
-            (0..3usize)
-                .map(|index| {
-                    let row = menu.find(index);
-                    (
-                        row.label().unwrap_or_default().to_string(),
-                        row.checked() == Some(true),
-                    )
+            MODES
+                .iter()
+                .map(|(id, _)| {
+                    let card = window.find(*id);
+                    let chosen = window
+                        .within(*id)
+                        .try_find("footer-oxygen-chosen")
+                        .is_some();
+                    (card.label().unwrap_or_default().to_string(), chosen)
                 })
                 .collect()
         })
@@ -184,34 +181,41 @@ impl Harness {
 
     fn focused(&self, cx: &mut TestAppContext) -> bool {
         self.update(cx, |window, _| {
-            window.find("footer-caffeinate").focused() == Some(true)
+            window.find("footer-oxygen").focused() == Some(true)
         })
     }
 }
 
+/// The cards of the popover, by element id, and the mode each sets.
+const MODES: [(&str, &str); 3] = [
+    ("footer-oxygen-mode-off", "Off"),
+    ("footer-oxygen-mode-always", "Always"),
+    ("footer-oxygen-mode-while-working", "While working"),
+];
+
 fn marked(mode: usize) -> Vec<(String, bool)> {
-    ["Off", "On", "While working"]
+    MODES
         .iter()
         .enumerate()
-        .map(|(index, label)| (label.to_string(), index == mode))
+        .map(|(index, (_, label))| (label.to_string(), index == mode))
         .collect()
 }
 
 #[gpui_kit::test]
-fn caffeinate_starts_off_at_the_left_of_the_footers_right_side(cx: &mut TestAppContext) {
+fn oxygen_starts_off_at_the_left_of_the_footers_right_side(cx: &mut TestAppContext) {
     let harness = harness(cx);
 
     harness.assert_shows(cx, "Off", false);
     harness.update(cx, |window, _| {
         assert!(
-            window.find("footer-caffeinate").bounds().right()
+            window.find("footer-oxygen").bounds().right()
                 <= window.find("footer-memory").bounds().left()
         );
     });
 }
 
 #[gpui_kit::test]
-fn the_caffeinate_menu_is_used_with_the_keyboard(cx: &mut TestAppContext) {
+fn the_oxygen_popover_is_used_with_the_keyboard(cx: &mut TestAppContext) {
     let harness = harness(cx);
     // F6 cycles the regions; the Footer is entered at its first item.
     let mut focused = false;
@@ -222,12 +226,13 @@ fn the_caffeinate_menu_is_used_with_the_keyboard(cx: &mut TestAppContext) {
             break;
         }
     }
-    assert!(focused, "F6 never reached Caffeinate");
+    assert!(focused, "F6 never reached Oxygen");
 
     harness.press(cx, "enter");
     assert_eq!(harness.menu(cx), marked(0));
-    harness.press(cx, "down down enter");
-    harness.assert_shows(cx, "On", true);
+    // The popover opens on the chosen mode.
+    harness.press(cx, "down enter");
+    harness.assert_shows(cx, "Always", true);
     assert_eq!(harness.menu(cx), Vec::new());
     assert!(harness.focused(cx), "focus after picking");
 
@@ -236,7 +241,7 @@ fn the_caffeinate_menu_is_used_with_the_keyboard(cx: &mut TestAppContext) {
     harness.press(cx, "escape");
     assert_eq!(harness.menu(cx), Vec::new());
     assert!(harness.focused(cx), "focus after Esc");
-    harness.assert_shows(cx, "On", true);
+    harness.assert_shows(cx, "Always", true);
 }
 
 #[gpui_kit::test]
@@ -263,7 +268,7 @@ fn while_working_holds_the_assertion_only_while_a_terminal_is_working(cx: &mut T
 }
 
 #[gpui_kit::test]
-fn caffeinate_keeps_following_the_terminals_while_the_footer_is_hidden(cx: &mut TestAppContext) {
+fn oxygen_keeps_following_the_terminals_while_the_footer_is_hidden(cx: &mut TestAppContext) {
     let harness = harness(cx);
     harness.pick(cx, 2);
     harness.update(cx, |window, cx| window.click("titlebar-open-settings", cx));
@@ -281,17 +286,17 @@ fn caffeinate_keeps_following_the_terminals_while_the_footer_is_hidden(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn the_caffeinate_mode_is_remembered_across_launches(cx: &mut TestAppContext) {
+fn the_oxygen_mode_is_remembered_across_launches(cx: &mut TestAppContext) {
     let first = harness_with(cx, false, UiStorage::in_memory());
     first.pick(cx, 1);
-    first.assert_shows(cx, "On", true);
+    first.assert_shows(cx, "Always", true);
 
     let second = harness_with(cx, false, first.storage.clone());
-    second.assert_shows(cx, "On", true);
+    second.assert_shows(cx, "Always", true);
 }
 
 #[gpui_kit::test]
-fn the_command_palette_sets_each_caffeinate_mode(cx: &mut TestAppContext) {
+fn the_command_palette_sets_each_oxygen_mode(cx: &mut TestAppContext) {
     let harness = harness(cx);
     let palette = if cfg!(target_os = "macos") {
         "cmd-shift-p"
@@ -299,16 +304,16 @@ fn the_command_palette_sets_each_caffeinate_mode(cx: &mut TestAppContext) {
         "ctrl-shift-p"
     };
 
-    for (mode, awake) in [("On", true), ("While working", false), ("Off", false)] {
+    for (mode, awake) in [("Always", true), ("While working", false), ("Off", false)] {
         harness.press(cx, palette);
-        cx.simulate_input(harness.handle, &format!("Caffeinate: {mode}"));
+        cx.simulate_input(harness.handle, &format!("Oxygen: {mode}"));
         harness.press(cx, "enter");
         harness.assert_shows(cx, mode, awake);
     }
 }
 
 #[gpui_kit::test]
-fn caffeinate_says_it_is_unavailable_where_sleep_cannot_be_prevented(cx: &mut TestAppContext) {
+fn oxygen_says_it_is_unavailable_where_sleep_cannot_be_prevented(cx: &mut TestAppContext) {
     let harness = harness_with(cx, true, UiStorage::in_memory());
     harness.assert_shows(cx, "Unavailable", false);
     harness.pick(cx, 1);

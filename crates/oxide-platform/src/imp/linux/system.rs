@@ -53,7 +53,7 @@ pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
         .args([
             "--what=sleep",
             "--who=Oxide",
-            "--why=Caffeinate is on",
+            "--why=Oxygen is on",
             "--mode=block",
             "/bin/cat",
         ])

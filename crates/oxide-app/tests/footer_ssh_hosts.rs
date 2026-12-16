@@ -153,7 +153,10 @@ fn the_item_counts_the_hosts_and_the_list_marks_their_source(cx: &mut TestAppCon
     let harness = harness(cx);
 
     harness.update(cx, |window, cx| {
-        assert_eq!(window.find("footer-ssh-hosts").label(), Some("2"));
+        assert_eq!(
+            window.find("footer-ssh-hosts").label(),
+            Some("SSH hosts, 2")
+        );
         window.click("footer-ssh-hosts", cx);
     });
     harness.update(cx, |window, _| {
@@ -174,7 +177,10 @@ fn a_host_added_to_the_config_shows_up(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     harness.update(cx, |window, _| {
-        assert_eq!(window.find("footer-ssh-hosts").label(), Some("1"));
+        assert_eq!(
+            window.find("footer-ssh-hosts").label(),
+            Some("SSH hosts, 1")
+        );
     });
 }
 
@@ -211,7 +217,7 @@ fn the_list_is_reached_and_used_with_the_keyboard(cx: &mut TestAppContext) {
     for _ in 0..8 {
         harness.keys(cx, "f6");
         if harness.update(cx, |window, _| {
-            window.find("footer-caffeinate").focused() == Some(true)
+            window.find("footer-oxygen").focused() == Some(true)
         }) {
             break;
         }
@@ -239,6 +245,33 @@ fn the_list_is_reached_and_used_with_the_keyboard(cx: &mut TestAppContext) {
     harness.keys(cx, "space");
     harness.update(cx, |_, _| {});
     harness.keys(cx, "down up down enter");
+    harness.update(cx, |_, _| {});
+    harness.assert_connected_to(cx, "prod");
+}
+
+#[gpui_kit::test]
+fn typing_filters_the_list_and_backspace_widens_it_again(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.update(cx, |window, cx| window.click("footer-ssh-hosts", cx));
+    let shown = |harness: &Harness, cx: &mut TestAppContext| {
+        harness.update(cx, |window, _| {
+            ["footer-ssh-host-oxide-test", "footer-ssh-host-prod"]
+                .map(|id| window.try_find(id).is_some())
+        })
+    };
+
+    harness.keys(cx, "p r o");
+    assert_eq!(shown(&harness, cx), [false, true]);
+    harness.keys(cx, "backspace backspace backspace");
+    assert_eq!(shown(&harness, cx), [true, true]);
+    harness.keys(cx, "z");
+    assert_eq!(shown(&harness, cx), [false, false]);
+    harness.update(cx, |window, _| {
+        assert!(window.try_find("footer-ssh-add-host").is_some());
+    });
+
+    // The first match is highlighted, and Enter connects to it.
+    harness.keys(cx, "backspace p r o enter");
     harness.update(cx, |_, _| {});
     harness.assert_connected_to(cx, "prod");
 }
@@ -453,7 +486,10 @@ fn enter_on_cancel_saves_nothing(cx: &mut TestAppContext) {
 fn an_oxide_host_is_marked_and_connects_like_any_host(cx: &mut TestAppContext) {
     let harness = harness_with_box(cx);
     harness.update(cx, |window, cx| {
-        assert_eq!(window.find("footer-ssh-hosts").label(), Some("3"));
+        assert_eq!(
+            window.find("footer-ssh-hosts").label(),
+            Some("SSH hosts, 3")
+        );
         window.click("footer-ssh-hosts", cx);
     });
     harness.update(cx, |window, cx| {
@@ -510,7 +546,10 @@ fn an_oxide_host_is_edited_and_deleted_from_the_list_by_keyboard(cx: &mut TestAp
     harness.press(cx, "enter");
     assert_eq!(harness.saved(), []);
     harness.update(cx, |window, _| {
-        assert_eq!(window.find("footer-ssh-hosts").label(), Some("2"));
+        assert_eq!(
+            window.find("footer-ssh-hosts").label(),
+            Some("SSH hosts, 2")
+        );
     });
     assert_eq!(harness.config_snapshot(), before);
 }

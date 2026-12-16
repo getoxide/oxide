@@ -5,17 +5,17 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AsyncApp, Context, ElementId, Entity, FocusHandle, Focusable,
+    Anchor, App, AsyncApp, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, px,
+    TestSupportExt as _, Window, div, px, relative,
 };
 use oxide_core::MemoryUsage;
 
-use super::{FooterShown, SelectTerminal, footer_shown};
+use super::{FooterShown, SelectTerminal, footer_shown, panel};
 use crate::assets::LucideIcon;
 use crate::bridge::CoreGlobal;
 use crate::shared::step_list_index;
@@ -193,11 +193,6 @@ impl Render for MemoryItem {
             .usage
             .as_ref()
             .map_or_else(|| "–".to_string(), |usage| format_memory(usage.total()));
-        let rows = self.rows(cx);
-        let highlighted = self.highlighted.min(rows.len().saturating_sub(1));
-        let palette = OxideTheme::read(cx).palette;
-        let scroll = self.scroll.clone();
-        let popover_focus = self.popover_focus.clone();
         let item = cx.entity();
         let toggled = item.clone();
 
@@ -208,28 +203,85 @@ impl Render for MemoryItem {
             .on_open_change(move |open, _, cx| {
                 toggled.update(cx, |this, cx| this.set_open(*open, cx));
             })
-            .w(px(260.0))
+            .w(px(panel::WIDTH))
             .p_1()
             .trigger(
                 Button::new("footer-memory")
                     .ghost()
                     .xsmall()
-                    .icon(LucideIcon::MemoryStick)
+                    .icon(LucideIcon::Gauge)
                     .label(total)
                     .tooltip("Memory used by Oxide and everything running in it")
                     .track_focus(&self.focus_handle),
             )
-            .content(move |_, _, _| {
-                let keys = item.clone();
+            .content(move |_, _, cx| Self::breakdown(&item, cx))
+    }
+}
+
+impl MemoryItem {
+    /// The popover: the total, a bar split by share, then one row per part, largest first.
+    fn breakdown(item: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
+        let this = item.read(cx);
+        let palette = OxideTheme::read(cx).palette;
+        let mono = cx.theme().mono_font_family.clone();
+        let rows = this.rows(cx);
+        let total: u64 = rows.iter().map(|row| row.bytes).sum();
+        let share = |bytes: u64| {
+            if total == 0 {
+                0.0
+            } else {
+                bytes as f32 / total as f32
+            }
+        };
+        let highlighted = this.highlighted.min(rows.len().saturating_sub(1));
+        let keys = item.clone();
+        let figure = div()
+            .flex_none()
+            .font_family(mono.clone())
+            .text_size(px(16.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette.text_bright)
+            .child(if this.usage.is_some() {
+                format_memory(total)
+            } else {
+                "–".to_string()
+            });
+
+        v_flex()
+            .w_full()
+            .child(panel::header(
+                panel::icon_tile(LucideIcon::Gauge, false, cx),
+                "Memory",
+                "Oxide and everything running in it",
+                Some(figure.into_any_element()),
+                cx,
+            ))
+            .child(
+                h_flex().mx_2().mb_2().h(px(8.0)).gap(px(2.0)).children(
+                    rows.iter()
+                        .enumerate()
+                        .filter(|(_, row)| row.bytes > 0)
+                        .map(|(index, row)| {
+                            div()
+                                .h_full()
+                                .rounded(px(2.0))
+                                .w(relative(share(row.bytes)))
+                                .bg(panel::shade(index, cx))
+                        }),
+                ),
+            )
+            .child(panel::divider(cx))
+            .child(
                 v_flex()
                     .id("footer-memory-breakdown")
                     .test_support()
-                    .track_focus(&popover_focus)
-                    .track_scroll(&scroll)
+                    .track_focus(&this.popover_focus)
+                    .track_scroll(&this.scroll)
                     .overflow_y_scroll()
-                    .max_h(px(320.0))
+                    .max_h(px(300.0))
                     .w_full()
-                    .text_size(px(12.0))
+                    .p_1()
+                    .text_size(px(panel::ROW_TEXT))
                     .on_key_down(move |event, window, cx| {
                         keys.update(cx, |this, cx| this.on_key_down(event, window, cx));
                     })
@@ -242,26 +294,18 @@ impl Render for MemoryItem {
                         );
                         let item = item.clone();
                         let terminal = row.terminal;
-                        h_flex()
-                            .id(id)
-                            .test_support()
-                            .role(Role::ListItem)
-                            .aria_label(SharedString::from(label))
+                        let line = h_flex()
                             .flex_none()
                             .w_full()
                             .min_h(px(28.0))
                             .px_2()
                             .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(if index == highlighted {
-                                palette.focus_ring
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .when(index == highlighted, |el| el.bg(palette.element_hover))
+                            .items_center();
+                        panel::highlight(line, index == highlighted, cx)
+                            .id(id)
+                            .test_support()
+                            .role(Role::ListItem)
+                            .aria_label(SharedString::from(label))
                             .when_some(terminal, |el, tab_id| {
                                 el.cursor_pointer()
                                     .hover(|style| style.bg(palette.element_hover))
@@ -270,15 +314,36 @@ impl Render for MemoryItem {
                                         item.update(cx, |this, cx| this.select(tab_id, window, cx));
                                     })
                             })
-                            .child(div().min_w_0().truncate().child(row.title.clone()))
                             .child(
                                 div()
                                     .flex_none()
+                                    .size(px(8.0))
+                                    .rounded(px(2.0))
+                                    .bg(panel::shade(index, cx)),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(36.0))
+                                    .flex()
+                                    .justify_end()
+                                    .font_family(mono.clone())
+                                    .text_size(px(panel::DETAIL_TEXT))
                                     .text_color(palette.text_muted)
+                                    .child(format!("{:.0}%", share(row.bytes) * 100.0)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(64.0))
+                                    .flex()
+                                    .justify_end()
+                                    .font_family(mono.clone())
                                     .child(value),
                             )
-                    }))
-            })
+                    })),
+            )
     }
 }
 

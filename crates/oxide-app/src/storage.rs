@@ -14,9 +14,10 @@ use serde_json::Value;
 /// Typed keys matching the persisted UI state schema.
 pub mod keys {
     pub const APPEARANCE: &str = "oxide:appearance:v1";
-    pub const CAFFEINATE: &str = "oxide:caffeinate:v1";
     pub const CODE_EDITOR: &str = "oxide:code-editor:v1";
+    pub const LOCAL_SERVERS_OTHERS: &str = "oxide:local-servers-others:v1";
     pub const MERGED_PR_LINGER_SECS: &str = "oxide:merged-pr-linger-secs:v1";
+    pub const OXYGEN: &str = "oxide:oxygen:v1";
     pub const SPLIT_LAYOUTS: &str = "oxide:split-layouts:v1";
     pub const RESTORE_SESSION: &str = "oxide:restore-session:v1";
     pub const SESSION: &str = "oxide:session:v2";

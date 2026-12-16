@@ -8,18 +8,18 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{Confirm, DialogButtonProps, DialogId};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, px,
+    Anchor, AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, TestSupportExt as _, Window, div, px,
 };
 use oxide_core::SshHost;
 
 use super::ssh_host_form::{self, FormEvent};
-use super::{FooterShown, footer_shown};
+use super::{FooterShown, footer_shown, panel};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core_in};
 use crate::shared::step_list_index;
@@ -77,10 +77,21 @@ impl Hosts {
     }
 }
 
+/// A row of the list of hosts, as the filter lets it through.
+#[derive(Clone)]
+enum Row {
+    Config(String),
+    Oxide(SshHost),
+    /// *Add host…*, always last and never filtered out.
+    Add,
+}
+
 /// The list of hosts, shown in the item's popover, or in a dialog while the Footer is hidden.
-/// *Add host…* is its last row.
+/// Typing filters it; *Add host…* is its last row.
 struct HostList {
     hosts: Hosts,
+    /// What was typed to filter the list.
+    query: String,
     highlighted: usize,
     column: usize,
     focus_handle: FocusHandle,
@@ -88,44 +99,114 @@ struct HostList {
     on_action: ListHandler,
 }
 
+/// `host` as `ssh` would reach it: `user@address:port`, the port left out when it is 22.
+fn host_address(host: &SshHost) -> String {
+    let user = host
+        .user
+        .as_ref()
+        .map_or_else(String::new, |user| format!("{user}@"));
+    if host.port == 22 {
+        format!("{user}{}", host.address)
+    } else {
+        format!("{user}{}:{}", host.address, host.port)
+    }
+}
+
 impl HostList {
-    fn on_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let row = self.highlighted.min(self.hosts.len());
+    /// The hosts the filter lets through, config hosts first, then *Add host…*.
+    fn rows(&self) -> Vec<Row> {
+        let query = self.query.to_lowercase();
+        let matches = |text: &str| text.to_lowercase().contains(&query);
+        let config = self
+            .hosts
+            .config
+            .iter()
+            .filter(|alias| matches(alias))
+            .cloned()
+            .map(Row::Config);
+        let oxide = self
+            .hosts
+            .oxide
+            .iter()
+            .filter(|host| matches(&host.alias) || matches(&host_address(host)))
+            .cloned()
+            .map(Row::Oxide);
+        config.chain(oxide).chain([Row::Add]).collect()
+    }
+
+    /// Where `row` sits among the scrolling list's children, after the section labels.
+    fn child_index(rows: &[Row], row: usize) -> usize {
+        let config = rows.iter().filter(|r| matches!(r, Row::Config(_))).count();
+        let labels = match rows.get(row) {
+            Some(Row::Config(_)) => 1,
+            Some(Row::Oxide(_)) => 1 + usize::from(config > 0),
+            _ => 0,
+        };
+        row + labels
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let rows = self.rows();
+        let row = self.highlighted.min(rows.len() - 1);
         match key {
             "up" | "down" => {
                 let delta = if key == "up" { -1 } else { 1 };
-                if let Some(next) = step_list_index(row, self.hosts.len() + 1, delta) {
+                if let Some(next) = step_list_index(row, rows.len(), delta) {
                     self.highlighted = next;
-                    self.scroll.scroll_to_item(next);
+                    self.column = 0;
+                    if !matches!(rows[next], Row::Add) {
+                        self.scroll.scroll_to_item(Self::child_index(&rows, next));
+                    }
                 }
             }
             "left" | "right" => {
                 let delta = if key == "left" { -1 } else { 1 };
-                let oxide_row = row >= self.hosts.config.len() && row < self.hosts.len();
-                let columns = if oxide_row { COLUMNS.len() } else { 1 };
+                let columns = if matches!(rows[row], Row::Oxide(_)) {
+                    COLUMNS.len()
+                } else {
+                    1
+                };
                 if let Some(next) = step_list_index(self.column, columns, delta) {
                     self.column = next;
                 }
             }
-            "enter" | "space" => self.run(row, self.column, window, cx),
-            _ => return,
+            "enter" | "space" => self.run(&rows[row], self.column, window, cx),
+            "backspace" if !self.query.is_empty() => {
+                self.query.pop();
+                self.highlighted = 0;
+                self.column = 0;
+            }
+            _ => {
+                let modifiers = &event.keystroke.modifiers;
+                let typed = event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|_| !modifiers.control && !modifiers.platform && !modifiers.alt)
+                    .filter(|text| !text.is_empty() && !text.chars().any(char::is_control));
+                let Some(text) = typed else {
+                    return;
+                };
+                self.query.push_str(text);
+                self.highlighted = 0;
+                self.column = 0;
+            }
         }
         cx.notify();
         cx.stop_propagation();
     }
 
     /// Runs what `column` of `row` does.
-    fn run(&self, row: usize, column: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let action = if let Some(alias) = self.hosts.config.get(row) {
-            ListAction::Connect(SshHostRef::Config(alias.clone()))
-        } else if let Some(host) = self.hosts.oxide.get(row - self.hosts.config.len()) {
-            match COLUMNS.get(column).copied().unwrap_or(Column::Connect) {
+    fn run(&self, row: &Row, column: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let action = match row {
+            Row::Config(alias) => ListAction::Connect(SshHostRef::Config(alias.clone())),
+            Row::Oxide(host) => match COLUMNS.get(column).copied().unwrap_or(Column::Connect) {
                 Column::Connect => ListAction::Connect(SshHostRef::Oxide(host.alias.clone())),
                 Column::Edit => ListAction::Edit(host.clone()),
                 Column::Delete => ListAction::Delete(host.alias.clone()),
-            }
-        } else {
-            ListAction::Add
+            },
+            Row::Add => ListAction::Add,
         };
         let on_action = Rc::clone(&self.on_action);
         // Deferred: the action closes what holds this list.
@@ -137,48 +218,95 @@ impl HostList {
         &self,
         id: String,
         label: String,
+        row: Row,
         index: usize,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let palette = OxideTheme::read(cx).palette;
-        let highlighted = index == self.highlighted.min(self.hosts.len());
-        h_flex()
+        let highlighted = index == self.highlighted;
+        let line = h_flex()
+            .flex_none()
+            .w_full()
+            .min_h(px(32.0))
+            .px_2()
+            .gap_2()
+            .items_center();
+        panel::highlight(line, highlighted && self.column == 0, cx)
+            .when(highlighted, |line| line.bg(palette.element_hover))
             .id(SharedString::from(id))
             .role(Role::ListItem)
             .aria_label(SharedString::from(label))
-            .flex_none()
-            .w_full()
-            .min_h(px(28.0))
-            .px_2()
-            .gap_2()
-            .items_center()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if highlighted && self.column == 0 {
-                palette.focus_ring
-            } else {
-                gpui_kit::transparent_black()
-            })
-            .when(highlighted, |row| row.bg(palette.element_hover))
             .cursor_pointer()
             .hover(|style| style.bg(palette.element_hover))
             .active(|style| style.bg(palette.element_active))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.run(index, 0, window, cx);
+                this.run(&row, 0, window, cx);
             }))
     }
 
-    /// The Edit or Delete button of the Oxide host in the row `index`.
+    /// A host's initial in a small tile, then its alias over how it is reached.
+    fn identity(alias: &str, detail: String, cx: &App) -> [AnyElement; 2] {
+        let palette = OxideTheme::read(cx).palette;
+        let initial = alias
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default();
+        [
+            div()
+                .flex_none()
+                .size(px(22.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .bg(palette.tint(palette.accent, 0.14))
+                .text_color(palette.text_accent)
+                .text_size(px(panel::DETAIL_TEXT))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(initial)
+                .into_any_element(),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(palette.text_bright)
+                        .child(alias.to_owned()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(10.5))
+                        .text_color(palette.text_muted)
+                        .child(detail),
+                )
+                .into_any_element(),
+        ]
+    }
+
+    /// The Edit (`column` 1) or Delete (2) button of the Oxide host in the row `index`.
     fn row_button(
         &self,
-        id: String,
-        name: String,
-        icon: LucideIcon,
+        id: &str,
+        row: Row,
         index: usize,
         column: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = OxideTheme::read(cx).palette;
+        let alias = match &row {
+            Row::Oxide(host) => host.alias.as_str(),
+            _ => "",
+        };
+        let (suffix, name, icon) = if column == 1 {
+            ("edit", format!("Edit “{alias}”"), LucideIcon::Pencil)
+        } else {
+            ("delete", format!("Delete “{alias}”"), LucideIcon::Trash)
+        };
+        let id = format!("{id}-{suffix}");
         let highlighted = index == self.highlighted && column == self.column;
         div()
             .flex_none()
@@ -201,7 +329,7 @@ impl HostList {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         // Not a click on the row, which connects.
                         cx.stop_propagation();
-                        this.run(index, column, window, cx);
+                        this.run(&row, column, window, cx);
                     })),
             )
     }
@@ -210,94 +338,136 @@ impl HostList {
 impl Render for HostList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = OxideTheme::read(cx).palette;
-        let source = |source: &'static str| {
-            div()
-                .flex_none()
-                .text_color(palette.text_muted)
-                .child(source)
-        };
-        let name = |name: &str| div().flex_1().min_w_0().truncate().child(name.to_owned());
-        let mut rows = Vec::new();
-        for (index, alias) in self.hosts.config.iter().enumerate() {
-            let id = format!("footer-ssh-host-{alias}");
-            rows.push(
-                self.row(id, format!("{alias}, {SSH_CONFIG}"), index, cx)
-                    .test_support()
-                    .child(name(alias))
-                    .child(source(SSH_CONFIG))
-                    .into_any_element(),
-            );
+        let rows = self.rows();
+        self.highlighted = self.highlighted.min(rows.len() - 1);
+        let mut lines = Vec::new();
+        let mut add = None;
+        for (index, row) in rows.iter().enumerate() {
+            match row {
+                Row::Config(alias) => {
+                    if index == 0 {
+                        lines.push(panel::section(SSH_CONFIG, cx).into_any_element());
+                    }
+                    let id = format!("footer-ssh-host-{alias}");
+                    lines.push(
+                        self.row(id, format!("{alias}, {SSH_CONFIG}"), row.clone(), index, cx)
+                            .test_support()
+                            .children(Self::identity(alias, format!("ssh {alias}"), cx))
+                            .into_any_element(),
+                    );
+                }
+                Row::Oxide(host) => {
+                    if !matches!(rows.get(index.wrapping_sub(1)), Some(Row::Oxide(_))) {
+                        lines.push(panel::section("Added in Oxide", cx).into_any_element());
+                    }
+                    let alias = &host.alias;
+                    let id = format!("footer-ssh-oxide-host-{alias}");
+                    let edit = self.row_button(&id, row.clone(), index, 1, cx);
+                    let delete = self.row_button(&id, row.clone(), index, 2, cx);
+                    lines.push(
+                        self.row(id, format!("{alias}, {OXIDE}"), row.clone(), index, cx)
+                            .test_support()
+                            .children(Self::identity(alias, host_address(host), cx))
+                            .child(h_flex().flex_none().child(edit).child(delete))
+                            .into_any_element(),
+                    );
+                }
+                Row::Add => {
+                    add = Some(
+                        self.row(
+                            "footer-ssh-add-host".into(),
+                            "Add host…".into(),
+                            Row::Add,
+                            index,
+                            cx,
+                        )
+                        .test_support()
+                        .child(
+                            Icon::new(LucideIcon::Plus)
+                                .small()
+                                .text_color(palette.text_muted),
+                        )
+                        .child(div().text_color(palette.text).child("Add host…")),
+                    );
+                }
+            }
         }
-        for (offset, host) in self.hosts.oxide.iter().enumerate() {
-            let index = self.hosts.config.len() + offset;
-            let alias = &host.alias;
-            let id = format!("footer-ssh-oxide-host-{alias}");
-            let edit = self.row_button(
-                format!("{id}-edit"),
-                format!("Edit “{alias}”"),
-                LucideIcon::Pencil,
-                index,
-                1,
-                cx,
-            );
-            let delete = self.row_button(
-                format!("{id}-delete"),
-                format!("Delete “{alias}”"),
-                LucideIcon::Trash,
-                index,
-                2,
-                cx,
-            );
-            rows.push(
-                self.row(id, format!("{alias}, {OXIDE}"), index, cx)
-                    .test_support()
-                    .child(name(alias))
-                    .child(source(OXIDE))
-                    .child(h_flex().flex_none().child(edit).child(delete))
-                    .into_any_element(),
-            );
-        }
-        rows.push(
-            self.row(
-                "footer-ssh-add-host".into(),
-                "Add host…".into(),
-                self.hosts.len(),
-                cx,
-            )
+        let note = self.hosts.error.clone().or_else(|| {
+            if self.hosts.len() == 0 {
+                Some("No SSH hosts yet.".to_owned())
+            } else if rows.len() == 1 {
+                Some(format!("No host matches “{}”.", self.query))
+            } else {
+                None
+            }
+        });
+        let filter = h_flex()
+            .id("footer-ssh-filter")
             .test_support()
-            .child("Add host…")
-            .into_any_element(),
-        );
-        let note = self
-            .hosts
-            .error
-            .clone()
-            .or_else(|| (self.hosts.len() == 0).then(|| "No SSH hosts yet.".to_owned()));
+            .flex_none()
+            .w_full()
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(palette.border)
+            .child(
+                Icon::new(LucideIcon::Search)
+                    .xsmall()
+                    .text_color(palette.text_muted),
+            )
+            .child(if self.query.is_empty() {
+                div().text_color(palette.text_muted).child("Type to filter")
+            } else {
+                div()
+                    .text_color(palette.text_bright)
+                    .child(self.query.clone())
+            });
 
         v_flex()
             .id("footer-ssh-host-list")
             .test_support()
             .track_focus(&self.focus_handle)
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll()
-            .max_h(px(320.0))
             .w_full()
-            .text_size(px(12.0))
+            .text_size(px(panel::ROW_TEXT))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.on_key(event.keystroke.key.as_str(), window, cx);
+                this.on_key(event, window, cx);
             }))
             // In a dialog, Enter arrives as its Confirm action and would only close it.
             .on_action(cx.listener(|this, _: &Confirm, window, cx| {
-                this.on_key("enter", window, cx);
+                let rows = this.rows();
+                let row = this.highlighted.min(rows.len() - 1);
+                this.run(&rows[row], this.column, window, cx);
             }))
-            .children(rows)
-            .children(note.map(|note| {
+            .child(filter)
+            .child(
+                v_flex()
+                    .id("footer-ssh-host-rows")
+                    .track_scroll(&self.scroll)
+                    .overflow_y_scroll()
+                    .max_h(px(300.0))
+                    .w_full()
+                    .p_1()
+                    .children(lines)
+                    .children(note.map(|note| {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(px(panel::DETAIL_TEXT))
+                            .text_color(palette.text_muted)
+                            .child(note)
+                    })),
+            )
+            .child(
                 div()
-                    .px_2()
-                    .py_1()
-                    .text_color(palette.text_muted)
-                    .child(note)
-            }))
+                    .flex_none()
+                    .w_full()
+                    .p_1()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .children(add),
+            )
     }
 }
 
@@ -325,6 +495,7 @@ impl SshHostsItem {
             let item = cx.entity().downgrade();
             cx.new(|cx| HostList {
                 hosts: Hosts::default(),
+                query: String::new(),
                 highlighted: 0,
                 column: 0,
                 focus_handle: cx.focus_handle(),
@@ -465,6 +636,7 @@ impl SshHostsItem {
 
     fn reset_list(&self, cx: &mut Context<Self>) {
         self.list.update(cx, |list, cx| {
+            list.query.clear();
             list.highlighted = 0;
             list.column = 0;
             list.scroll.scroll_to_item(0);
@@ -524,7 +696,8 @@ impl SshHostsItem {
 
 impl Render for SshHostsItem {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.list.read(cx).hosts.len().to_string();
+        let palette = OxideTheme::read(cx).palette;
+        let count = self.list.read(cx).hosts.len();
         let list_focus = self.list.read(cx).focus_handle.clone();
         let list = self.list.clone();
         let item = cx.entity();
@@ -536,17 +709,46 @@ impl Render for SshHostsItem {
             .on_open_change(move |open, _, cx| {
                 item.update(cx, |this, cx| this.set_open(*open, cx));
             })
-            .w(px(260.0))
+            .w(px(panel::WIDTH))
             .p_1()
+            // Its mark and its name only, a little larger than the other items: the hosts are
+            // counted in the popover.
             .trigger(
                 Button::new("footer-ssh-hosts")
                     .ghost()
                     .xsmall()
-                    .icon(LucideIcon::Server)
-                    .label(count)
+                    .child(
+                        Icon::new(LucideIcon::Server)
+                            .size(px(15.0))
+                            .text_color(palette.text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text)
+                            .child("SSH"),
+                    )
                     .tooltip("SSH hosts")
+                    .accessibility_label(SharedString::from(format!("SSH hosts, {count}")))
                     .track_focus(&self.focus_handle),
             )
-            .content(move |_, _, _| list.clone())
+            .content(move |_, _, cx| {
+                let count = list.read(cx).hosts.len();
+                let status = match count {
+                    1 => "1 host · each opens in a new Terminal".to_string(),
+                    _ => format!("{count} hosts · each opens in a new Terminal"),
+                };
+                v_flex()
+                    .w_full()
+                    .child(panel::header(
+                        panel::icon_tile(LucideIcon::Server, false, cx),
+                        "SSH hosts",
+                        status,
+                        None,
+                        cx,
+                    ))
+                    .child(list.clone())
+            })
     }
 }

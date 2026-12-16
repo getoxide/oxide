@@ -12918,7 +12918,7 @@ fn f6_and_shift_f6_cycle_across_visible_working_regions(cx: &mut TestAppContext)
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            window.find("footer-caffeinate").focused(),
+            window.find("footer-oxygen").focused(),
             Some(true),
             "F6 from Right dock must focus the Footer"
         );
@@ -12979,7 +12979,7 @@ fn f6_and_shift_f6_cycle_across_visible_working_regions(cx: &mut TestAppContext)
     cx.simulate_keystrokes(handle, "shift-f6");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find("footer-caffeinate").focused(), Some(true));
+        assert_eq!(window.find("footer-oxygen").focused(), Some(true));
     })
     .expect("update window");
 

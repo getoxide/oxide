@@ -2,16 +2,14 @@
 //! its right side holds its items, one module each. An item is a view with a focus handle on its
 //! trigger; a new one is added to the list in [`FooterView::new`], at its place from the left.
 
-mod caffeinate;
 mod local_servers;
 mod memory;
+mod oxygen;
+mod panel;
 mod ssh_host_form;
 mod ssh_hosts;
 
 use std::rc::Rc;
-
-use caffeinate::CaffeinateItem;
-pub(crate) use caffeinate::CaffeinateMode;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
@@ -26,6 +24,8 @@ use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 use local_servers::LocalServersItem;
 use memory::MemoryItem;
+use oxygen::OxygenItem;
+pub(crate) use oxygen::OxygenMode;
 pub(crate) use ssh_hosts::SshHostRef;
 use ssh_hosts::{ConnectHost, SshHostsItem};
 
@@ -77,7 +77,7 @@ pub(crate) struct FooterView {
     /// From left to right.
     items: Vec<FooterItem>,
     /// Also in `items`; the command palette sets its mode.
-    caffeinate: Entity<CaffeinateItem>,
+    oxygen: Entity<OxygenItem>,
     /// Also in `items`; the command palette opens their lists.
     local_servers: Entity<LocalServersItem>,
     ssh_hosts: Entity<SshHostsItem>,
@@ -90,7 +90,7 @@ impl FooterView {
         connect_ssh_host: impl Fn(SshHostRef, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
-        let caffeinate = cx.new(|cx| CaffeinateItem::new(model.clone(), cx));
+        let oxygen = cx.new(|cx| OxygenItem::new(model.clone(), cx));
         let select_terminal: SelectTerminal = Rc::new(select_terminal);
         let memory = cx.new(|cx| MemoryItem::new(model.clone(), select_terminal.clone(), cx));
         let local_servers = cx.new(|cx| LocalServersItem::new(model, select_terminal, cx));
@@ -99,21 +99,20 @@ impl FooterView {
         Self {
             focus_handle: cx.focus_handle(),
             items: vec![
-                FooterItem::new(caffeinate.clone(), cx),
+                FooterItem::new(oxygen.clone(), cx),
                 FooterItem::new(memory, cx),
                 FooterItem::new(local_servers.clone(), cx),
                 FooterItem::new(ssh_hosts.clone(), cx),
             ],
-            caffeinate,
+            oxygen,
             local_servers,
             ssh_hosts,
         }
     }
 
-    /// Sets the Caffeinate mode, the Footer shown or not.
-    pub(crate) fn set_caffeinate(&self, mode: CaffeinateMode, cx: &mut App) {
-        self.caffeinate
-            .update(cx, |item, cx| item.set_mode(mode, cx));
+    /// Sets the Oxygen mode, the Footer shown or not.
+    pub(crate) fn set_oxygen(&self, mode: OxygenMode, cx: &mut App) {
+        self.oxygen.update(cx, |item, cx| item.set_mode(mode, cx));
     }
 
     /// Opens the Local servers list, the Footer shown or not.

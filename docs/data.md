@@ -86,7 +86,8 @@ Owner: `oxide-app` (`crates/oxide-app/src/storage.rs`, `UiStorage`). One JSON ob
 | `oxide:code-editor:v1` | `CodeEditorSettings` (`crates/oxide-app/src/editor/settings.rs`): tab size, spaces, wrapping, line numbers, minimap and the other editor options; normalised on load | Live | `CodeEditorSettings::save`, from Settings |
 | `oxide:merged-pr-linger-secs:v1` | u64; seconds a newly merged PR stays visible in the PR list before disappearing (`0`, `3`, `5`, `10`, `15` or `30`; default `5`) | Live | `set_merged_pr_linger_secs`, from Settings -> GitHub |
 | `oxide:shortcuts:v1` | `ShortcutOverrides`: map of shortcut action id to key string | Live | Settings, when the user changes a shortcut |
-| `oxide:caffeinate:v1` | `off`, `on` or `while-working`; absent means off | Live; read at launch | The Footer's Caffeinate menu and the command palette |
+| `oxide:oxygen:v1` | `off`, `always` or `while-working`; absent means off | Live; read at launch | The Footer's Oxygen popover and the command palette |
+| `oxide:local-servers-others:v1` | bool; absent or `false` means hidden | Live; read at launch | The *Show servers started outside Oxide* switch of the Footer's Local servers |
 | `oxide:show-footer:v1` | bool; absent or `true` means shown | Live; read at launch | Settings, when the user switches *Show footer* or restores the Appearance defaults |
 | `oxide:restore-session:v1` | bool; absent or `true` means on | Live | `set_restore_session`; turning it off also removes `oxide:session:v2` and every `oxide:terminal-session:` key |
 | `oxide:session:v2` | `SessionSnapshot` (`crates/oxide-app/src/workspace/session.rs`): `terminals` (`tabs`, `selectedId`, `nextId`), `code`, `lastHalf`, `folded` | Live; read at launch only when restore is on | `write_session`, as the workbench changes, only when restore is on |

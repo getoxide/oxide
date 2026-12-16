@@ -287,7 +287,7 @@ fn the_memory_item_is_reached_and_used_with_the_keyboard(cx: &mut TestAppContext
     for _ in 0..8 {
         cx.simulate_keystrokes(harness.handle, "f6");
         focused = harness.update(cx, |window, _| {
-            window.find("footer-caffeinate").focused() == Some(true)
+            window.find("footer-oxygen").focused() == Some(true)
         });
         if focused {
             break;
@@ -409,29 +409,43 @@ fn press(harness: &Harness, cx: &mut TestAppContext, keystrokes: &str) {
 }
 
 #[gpui_kit::test]
-fn the_local_servers_badge_counts_listening_ports_and_is_blank_with_none(cx: &mut TestAppContext) {
+fn the_local_servers_badge_counts_only_ports_in_oxide_and_is_blank_with_none(
+    cx: &mut TestAppContext,
+) {
     let harness = harness(cx);
     harness.update(cx, |window, _| {
         let memory = window.find("footer-memory").bounds();
         let servers = window.find("footer-local-servers");
         assert!(memory.right() <= servers.bounds().left());
-        assert_eq!(servers.label(), Some("Local servers: no port listening"));
-    });
-
-    harness.local_servers(cx);
-    harness.update(cx, |window, _| {
         assert_eq!(
-            window.find("footer-local-servers").label(),
-            Some("Local servers: 2 ports listening")
+            servers.label(),
+            Some("Local servers: no port listening in Oxide")
         );
     });
+
+    // The database started outside Oxide does not count, shown or not.
+    harness.local_servers(cx);
+    let one_port = |harness: &Harness, cx: &mut TestAppContext| {
+        harness.update(cx, |window, _| {
+            assert_eq!(
+                window.find("footer-local-servers").label(),
+                Some("Local servers: 1 port listening in Oxide")
+            );
+        });
+    };
+    one_port(&harness, cx);
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    harness.update(cx, |window, cx| {
+        window.click("footer-local-servers-others", cx)
+    });
+    one_port(&harness, cx);
 
     harness.processes.set_servers(&[], &[]);
     harness.refresh(cx);
     harness.update(cx, |window, _| {
         assert_eq!(
             window.find("footer-local-servers").label(),
-            Some("Local servers: no port listening")
+            Some("Local servers: no port listening in Oxide")
         );
     });
 }
@@ -444,7 +458,24 @@ fn the_local_servers_popover_lists_both_sections_and_runs_their_actions(cx: &mut
     let sleep = format!("footer-local-server-{SLEEP}");
     let postgres = entry(POSTGRES, 5432);
 
+    // What runs outside Oxide waits behind its switch.
     harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    harness.update(cx, |window, _| {
+        assert!(
+            window
+                .try_find(SharedString::from(python.clone()))
+                .is_some()
+        );
+        assert!(window.try_find("footer-local-servers-other").is_none());
+        assert!(
+            window
+                .try_find(SharedString::from(postgres.clone()))
+                .is_none()
+        );
+    });
+    harness.update(cx, |window, cx| {
+        window.click("footer-local-servers-others", cx)
+    });
     harness.update(cx, |window, _| {
         let top = |id: String| window.find(SharedString::from(id)).bounds().top();
         let order = [
@@ -502,6 +533,37 @@ fn the_local_servers_popover_lists_both_sections_and_runs_their_actions(cx: &mut
 }
 
 #[gpui_kit::test]
+fn the_choice_to_show_servers_outside_oxide_is_remembered(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.local_servers(cx);
+    let postgres = SharedString::from(entry(POSTGRES, 5432));
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    harness.update(cx, |window, cx| {
+        window.click("footer-local-servers-others", cx)
+    });
+    harness.update(cx, |window, _| {
+        assert!(window.try_find(postgres.clone()).is_some());
+    });
+
+    // The next launch lists them at once.
+    cx.update(|cx| init_app(&harness.core, harness.storage.clone(), cx));
+    let (next, _) = open_window(cx);
+    cx.update_window(next, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("footer-local-servers", cx);
+    })
+    .expect("update window");
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    cx.update_window(next, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("footer-local-servers-other").is_some());
+        assert!(window.try_find(postgres.clone()).is_some());
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
 fn the_local_servers_item_and_its_actions_are_used_with_the_keyboard(cx: &mut TestAppContext) {
     let harness = harness(cx);
     harness.local_servers(cx);
@@ -511,7 +573,7 @@ fn the_local_servers_item_and_its_actions_are_used_with_the_keyboard(cx: &mut Te
     for _ in 0..8 {
         press(&harness, cx, "f6");
         focused = harness.update(cx, |window, _| {
-            window.find("footer-caffeinate").focused() == Some(true)
+            window.find("footer-oxygen").focused() == Some(true)
         });
         if focused {
             break;
@@ -538,7 +600,7 @@ fn the_local_servers_item_and_its_actions_are_used_with_the_keyboard(cx: &mut Te
         Some("http://localhost:8123")
     );
 
-    // Down past `sleep` to the database, up again, and on to `sleep`'s Terminal.
+    // Down past `sleep` to the switch, up again, and on to `sleep`'s Terminal.
     press(&harness, cx, "enter down down up enter");
     assert_eq!(harness.selected(cx), Some(2));
     assert!(!harness.popover(cx).0);
@@ -550,8 +612,8 @@ fn the_highlighted_entry_stays_highlighted_when_the_list_changes(cx: &mut TestAp
     let harness = harness(cx);
     let shells = harness.local_servers(cx);
     harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
-    // To the database, the last entry.
-    press(&harness, cx, "down down");
+    // The switch, last, shows the database, which comes just above it.
+    press(&harness, cx, "down down enter up");
 
     // The server in Terminal 1 ends, so every entry after it moves up.
     let own = std::process::id();
@@ -644,7 +706,15 @@ fn stop_is_confirmed_or_cancelled_with_the_keyboard_and_is_not_offered_outside_o
     let harness = harness(cx);
     let shells = harness.local_servers(cx);
     harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    harness.update(cx, |window, cx| {
+        window.click("footer-local-servers-others", cx)
+    });
     harness.update(cx, |window, _| {
+        assert!(
+            window
+                .try_find(SharedString::from(entry(POSTGRES, 5432)))
+                .is_some()
+        );
         let offered = |id: String| {
             window
                 .try_find(SharedString::from(format!("{id}-stop")))

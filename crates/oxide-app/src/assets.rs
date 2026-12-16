@@ -64,12 +64,12 @@ icon_assets!(
         Download,
         Check,
         MessageSquareWarning,
-        MemoryStick,
         Server,
         ExternalLink,
         Copy,
         RadioTower,
-        Coffee,
+        Gauge,
+        Circle,
     ]
 );
 
@@ -193,6 +193,14 @@ const STATUS_ICONS: &[(&str, &[u8])] = &[
     (
         "status-icons/issue-in-review.svg",
         include_bytes!("../assets/status-icons/issue-in-review.svg"),
+    ),
+    (
+        "status-icons/oxygen.svg",
+        include_bytes!("../assets/status-icons/oxygen.svg"),
+    ),
+    (
+        "status-icons/oxygen-lit.svg",
+        include_bytes!("../assets/status-icons/oxygen-lit.svg"),
     ),
 ];
 

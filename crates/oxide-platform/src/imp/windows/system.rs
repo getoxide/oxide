@@ -26,7 +26,7 @@ pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
     let (release, released) = mpsc::channel::<()>();
     let (answer, answered) = mpsc::channel();
     let holder = std::thread::Builder::new()
-        .name("oxide-caffeinate".into())
+        .name("oxide-oxygen".into())
         .spawn(move || {
             // SAFETY: takes flags only and changes the calling thread's execution state.
             let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };

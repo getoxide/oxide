@@ -8,7 +8,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, Context, ParentElement as _, Window, px};
 
 use super::{FocusCallback, WorkspaceShell};
-use crate::footer::CaffeinateMode;
+use crate::footer::OxygenMode;
 use crate::settings::view::SettingsSectionId;
 use crate::shortcuts::{
     CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,
@@ -750,9 +750,9 @@ impl WorkspaceShell {
                 }),
             ));
         }
-        for mode in CaffeinateMode::ALL {
-            let label = format!("Caffeinate: {}", mode.label());
-            let id = format!("caffeinate-{}", mode.label().to_lowercase());
+        for mode in OxygenMode::ALL {
+            let label = format!("Oxygen: {}", mode.label());
+            let id = format!("oxygen-{}", mode.label().to_lowercase().replace(' ', "-"));
             entries.push(shell_cmd(
                 &id,
                 "View",
@@ -761,7 +761,7 @@ impl WorkspaceShell {
                 Rc::new(move |s, w, cx| {
                     s.restore_workspace_focus(w, cx);
                     s.footer
-                        .update(cx, |footer, cx| footer.set_caffeinate(mode, cx));
+                        .update(cx, |footer, cx| footer.set_oxygen(mode, cx));
                 }),
             ));
         }

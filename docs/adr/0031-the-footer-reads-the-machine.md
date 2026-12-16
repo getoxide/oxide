@@ -15,7 +15,7 @@ The Footer (#861) shows the memory of Oxide and of everything running in it, the
 - Memory is resident memory (RSS; the working set on Windows), summed. Pages shared between processes count once per process, so the figure can be higher than Activity Monitor's.
 - Core attributes a process to a Terminal when it descends from the Terminal's shell or, on Unix, sits in the shell's session. Everything else under Oxide (language servers, `git`, `gh`) is Oxide itself, so the rows always add up to the total.
 - **Stop** takes a Terminal id and a pid, never a path or a command. Core reads the table again and acts only when the pid belongs to that Terminal and is not its shell. It sends SIGINT to the program's process group, which is what Ctrl+C does for a foreground job and also reaches a background job. Windows has no such signal for a console program, so the program's process tree ends. Oxide never signals a process outside its Terminals. The existing foreground force-interrupt, which kills the whole session, is not used for Stop.
-- **Caffeinate** holds an idle system sleep assertion only, never a display one: an IOKit power assertion named after Oxide on macOS, `SetThreadExecutionState` with `ES_SYSTEM_REQUIRED` on Windows, a `systemd-inhibit --what=sleep` child that ends with Oxide on Linux (unavailable without systemd). It is released as soon as the mode no longer needs it, and when Oxide quits.
+- **Oxygen** holds an idle system sleep assertion only, never a display one: an IOKit power assertion named after Oxide on macOS, `SetThreadExecutionState` with `ES_SYSTEM_REQUIRED` on Windows, a `systemd-inhibit --what=sleep` child that ends with Oxide on Linux (unavailable without systemd). It is released as soon as the mode no longer needs it, and when Oxide quits.
 - **SSH hosts** added in Oxide are Oxide's own private data, validated in Core (alias, address, user, port, an existing key file under `~/.ssh`), and never contain a password or passphrase. Nothing under `~/.ssh` is written. Connecting to an SSH host is the one command Oxide types into a Terminal itself: an `ssh` argument list built in Core from the validated fields (or `ssh -- <alias>` for a `~/.ssh/config` host), each argument quoted for the Terminal's shell, run as the Terminal's first Command block.
 
 ## Considered options
@@ -27,4 +27,4 @@ The Footer (#861) shows the memory of Oxide and of everything running in it, the
 
 ## Consequences
 
-A double-forked daemon that leaves the shell's session no longer counts towards its Terminal. Programs started outside Oxide that listen on no port do not appear. On Linux without systemd, Caffeinate shows it is unavailable.
+A double-forked daemon that leaves the shell's session no longer counts towards its Terminal. Programs started outside Oxide that listen on no port do not appear. On Linux without systemd, Oxygen shows it is unavailable.

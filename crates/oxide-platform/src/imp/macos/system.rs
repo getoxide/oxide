@@ -46,7 +46,7 @@ pub fn idle_sleep_preventable() -> bool {
 
 pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
     let kind = NSString::from_str("PreventUserIdleSystemSleep");
-    let name = NSString::from_str("Oxide Caffeinate");
+    let name = NSString::from_str("Oxide Oxygen");
     let mut id = 0;
     // SAFETY: both strings outlive the call, which copies them, and `id` is a valid out pointer.
     let status = unsafe {

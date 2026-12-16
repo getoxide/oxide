@@ -8,7 +8,8 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{Confirm, DialogId};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -18,10 +19,11 @@ use gpui_kit::{
 };
 use oxide_core::{LocalProgram, LocalServers, local_server_url};
 
-use super::{FooterShown, SelectTerminal, footer_shown};
+use super::{FooterShown, SelectTerminal, footer_shown, panel};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core_in};
 use crate::shared::step_list_index;
+use crate::storage::keys;
 use crate::terminal::sidebar_entries::terminal_display_title;
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
@@ -37,6 +39,8 @@ enum Action {
     GoToTerminal(u32),
     /// Stop a program, by its Terminal's Core id and its pid.
     Stop(u32, u32),
+    /// Show or hide the servers started outside Oxide.
+    ShowOthers,
 }
 
 impl Action {
@@ -45,6 +49,11 @@ impl Action {
             Self::Open(_) => ("open", "Open in browser", LucideIcon::ExternalLink),
             Self::Copy(_) => ("copy", "Copy URL", LucideIcon::Copy),
             Self::GoToTerminal(_) => ("terminal", "Go to Terminal", LucideIcon::SquareTerminal),
+            Self::ShowOthers => (
+                "others",
+                "Show servers started outside Oxide",
+                LucideIcon::Eye,
+            ),
             Self::Stop(..) => ("stop", "Stop", LucideIcon::Square),
         }
     }
@@ -53,17 +62,28 @@ impl Action {
 /// What tells one entry from another between readings: its process and port.
 type EntryKey = (u32, Option<u16>);
 
-/// One line of the list that can be acted on: a program, once per port it listens on.
+/// The key of the switch that shows the servers started outside Oxide, which no process has.
+const OTHERS_KEY: EntryKey = (u32::MAX, None);
+
+/// One line of the list that can be acted on: a program, once per port it listens on, or the
+/// switch that shows the servers started outside Oxide.
 struct Entry {
     key: EntryKey,
     name: SharedString,
+    /// Whether it runs in an Oxide Terminal, which its port chip shows.
+    in_oxide: bool,
     actions: Vec<Action>,
 }
 
 enum Line {
     Section(&'static str, &'static str),
-    Terminal { tab_id: u32, title: SharedString },
+    Terminal {
+        tab_id: u32,
+        title: SharedString,
+    },
     Entry(Entry),
+    /// Said where a section has nothing to list.
+    Note(&'static str),
 }
 
 /// The entries of one program. `terminal` is the Terminal it runs in, if any, as its tab id and
@@ -85,9 +105,21 @@ fn entries(program: &LocalProgram, terminal: Option<(u32, u32)>) -> impl Iterato
         Line::Entry(Entry {
             key: (program.pid, port),
             name: program.name.clone().into(),
+            in_oxide: terminal.is_some(),
             actions: browse.chain(go_to).chain(stop).collect(),
         })
     })
+}
+
+/// The distinct ports `programs` listen on.
+fn port_count<'a>(programs: impl IntoIterator<Item = &'a LocalProgram>) -> usize {
+    let mut ports: Vec<u16> = programs
+        .into_iter()
+        .flat_map(|program| program.ports.iter().copied())
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports.len()
 }
 
 pub(super) struct LocalServersItem {
@@ -102,6 +134,8 @@ pub(super) struct LocalServersItem {
     /// The highlighted action of that entry.
     column: usize,
     servers: Option<LocalServers>,
+    /// Whether the servers started outside Oxide are listed; remembered across launches.
+    show_others: bool,
     /// The dialog that holds the list while the Footer is hidden.
     dialog: Option<DialogId>,
     /// Reads while the list or its item is shown; dropping it stops the reads.
@@ -136,6 +170,10 @@ impl LocalServersItem {
             highlighted: (None, 0),
             column: 0,
             servers: None,
+            show_others: CoreGlobal::read(cx)
+                .storage
+                .read::<bool>(keys::LOCAL_SERVERS_OTHERS)
+                .unwrap_or(false),
             dialog: None,
             reading: None,
             _subscriptions,
@@ -208,41 +246,76 @@ impl LocalServersItem {
         }
     }
 
-    /// The list, section by section. A Terminal of Core without a tab is in no section.
+    /// The Terminals that run something, in Core's order, as tab id, Core id and title, with
+    /// what runs in each. A Terminal of Core without a tab is left out.
+    fn terminals<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (u32, u32, SharedString, &'a [LocalProgram])> + 'a {
+        let tabs = &self.model.read(cx).tabs;
+        self.servers
+            .iter()
+            .flat_map(|servers| &servers.terminals)
+            .filter_map(move |terminal| {
+                let tab = tabs
+                    .iter()
+                    .find(|tab| tab.shell_id == Some(terminal.terminal_id))?;
+                Some((
+                    tab.id,
+                    terminal.terminal_id,
+                    terminal_display_title(tab).into(),
+                    terminal.programs.as_slice(),
+                ))
+            })
+    }
+
+    /// The ports listening in Oxide's Terminals, which the item's badge counts.
+    fn oxide_port_count(&self, cx: &App) -> usize {
+        port_count(
+            self.terminals(cx)
+                .flat_map(|(_, _, _, programs)| programs.iter()),
+        )
+    }
+
+    /// The list, section by section, then the switch for the servers started outside Oxide.
     fn lines(&self, cx: &App) -> Vec<Line> {
         let Some(servers) = &self.servers else {
             return Vec::new();
         };
-        let tabs = &self.model.read(cx).tabs;
-        let mut lines = Vec::new();
-        for terminal in &servers.terminals {
-            let Some(tab) = tabs
-                .iter()
-                .find(|tab| tab.shell_id == Some(terminal.terminal_id))
-            else {
-                continue;
-            };
-            if lines.is_empty() {
-                lines.push(Line::Section("footer-local-servers-in-oxide", "In Oxide"));
-            }
-            lines.push(Line::Terminal {
-                tab_id: tab.id,
-                title: terminal_display_title(tab).into(),
-            });
-            for program in &terminal.programs {
-                lines.extend(entries(program, Some((tab.id, terminal.terminal_id))));
+        let mut lines = vec![Line::Section("footer-local-servers-in-oxide", "In Oxide")];
+        for (tab_id, terminal_id, title, programs) in self.terminals(cx) {
+            lines.push(Line::Terminal { tab_id, title });
+            for program in programs {
+                lines.extend(entries(program, Some((tab_id, terminal_id))));
             }
         }
-        if !servers.others.is_empty() {
-            lines.push(Line::Section(
-                "footer-local-servers-other",
-                "Other local servers",
-            ));
+        if lines.len() == 1 {
+            lines.push(Line::Note("Nothing is running in your Terminals."));
+        }
+        if self.show_others {
+            lines.push(Line::Section("footer-local-servers-other", "Outside Oxide"));
+            if servers.others.is_empty() {
+                lines.push(Line::Note("Nothing else is listening."));
+            }
             for program in &servers.others {
                 lines.extend(entries(program, None));
             }
         }
+        lines.push(Line::Entry(Entry {
+            key: OTHERS_KEY,
+            name: "Show servers started outside Oxide".into(),
+            in_oxide: false,
+            actions: vec![Action::ShowOthers],
+        }));
         lines
+    }
+
+    fn set_show_others(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_others = show;
+        CoreGlobal::read(cx)
+            .storage
+            .write(keys::LOCAL_SERVERS_OTHERS, &show);
+        cx.notify();
     }
 
     /// The index among `entries` of the highlighted one.
@@ -352,6 +425,11 @@ impl LocalServersItem {
     }
 
     fn run(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // The switch keeps the list open.
+        if let Action::ShowOthers = action {
+            self.set_show_others(!self.show_others, cx);
+            return;
+        }
         // Read before the list is closed, which forgets the last reading.
         if let Action::Stop(terminal_id, pid) = action {
             self.confirm_stop(terminal_id, pid, window, cx);
@@ -362,7 +440,7 @@ impl LocalServersItem {
             self.sync_reading(cx);
         }
         match action {
-            Action::Stop(..) => {}
+            Action::Stop(..) | Action::ShowOthers => {}
             Action::Open(port) => CoreGlobal::read(cx).core.open_local_server(port),
             Action::Copy(port) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(local_server_url(port)));
@@ -398,9 +476,11 @@ impl LocalServersItem {
                 let delta = if key == "up" { -1 } else { 1 };
                 if let Some(next) = step_list_index(index, entries.len(), delta) {
                     self.highlighted = (Some(entries[next].key), next);
-                    if let Some(line) = lines.iter().position(
-                        |line| matches!(line, Line::Entry(entry) if entry.key == entries[next].key),
-                    ) {
+                    // The switch sits below the scrolling list.
+                    if let Some(line) = lines.iter().position(|line| {
+                        matches!(line, Line::Entry(entry)
+                            if entry.key == entries[next].key && entry.key != OTHERS_KEY)
+                    }) {
                         self.scroll.scroll_to_item(line);
                     }
                 }
@@ -422,14 +502,20 @@ impl LocalServersItem {
         cx.stop_propagation();
     }
 
-    /// The list itself, in the popover or the dialog.
+    /// The list itself, in the popover or the dialog: the sections, then the switch for the
+    /// servers started outside Oxide.
     fn list(item: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
         let this = item.read(cx);
         let scroll = this.scroll.clone();
         let popover_focus = this.popover_focus.clone();
-        let lines = this.lines(cx);
+        let mut lines = this.lines(cx);
+        let switch = match lines.last() {
+            Some(Line::Entry(entry)) if entry.key == OTHERS_KEY => lines.pop(),
+            _ => None,
+        };
         let entries: Vec<&Entry> = lines
             .iter()
+            .chain(switch.as_ref())
             .filter_map(|line| match line {
                 Line::Entry(entry) => Some(entry),
                 _ => None,
@@ -438,23 +524,21 @@ impl LocalServersItem {
         let highlighted = entries
             .get(this.highlighted_index(&entries))
             .map(|entry| (entry.key, this.column.min(entry.actions.len() - 1)));
-        let empty = match this.servers {
-            None => Some("Reading ports…"),
-            Some(_) if lines.is_empty() => Some("Nothing is running or listening"),
-            Some(_) => None,
-        };
+        let others = this
+            .servers
+            .as_ref()
+            .map_or(0, |servers| port_count(&servers.others));
+        let show_others = this.show_others;
         let palette = OxideTheme::read(cx).palette;
         let keys = item.clone();
         let confirm = item.clone();
+        let toggle = item.clone();
         v_flex()
             .id("footer-local-servers-list")
             .test_support()
             .track_focus(&popover_focus)
-            .track_scroll(&scroll)
-            .overflow_y_scroll()
-            .max_h(px(360.0))
             .w_full()
-            .text_size(px(12.0))
+            .text_size(px(panel::ROW_TEXT))
             .on_key_down(move |event, window, cx| {
                 keys.update(cx, |this, cx| this.on_key_down(event, window, cx));
             })
@@ -462,42 +546,104 @@ impl LocalServersItem {
             .on_action(move |_: &Confirm, window, cx| {
                 confirm.update(cx, |this, cx| this.on_key("enter", window, cx));
             })
-            .children(empty.map(|text| {
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_color(palette.text_muted)
-                    .child(text)
-            }))
-            .children(lines.iter().map(|line| {
-                match line {
-                    Line::Section(id, title) => div()
-                        .id(*id)
-                        .test_support()
-                        .flex_none()
-                        .px_2()
-                        .py_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(*title)
-                        .into_any_element(),
-                    Line::Terminal { tab_id, title } => div()
-                        .id(SharedString::from(format!(
-                            "footer-local-servers-terminal-{tab_id}"
-                        )))
-                        .test_support()
-                        .flex_none()
-                        .px_2()
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(title.clone())
-                        .into_any_element(),
-                    Line::Entry(entry) => Self::render_entry(
-                        entry,
-                        highlighted.and_then(|(key, column)| (key == entry.key).then_some(column)),
-                        item,
-                        cx,
-                    ),
-                }
+            .child(
+                v_flex()
+                    .id("footer-local-servers-lines")
+                    .track_scroll(&scroll)
+                    .overflow_y_scroll()
+                    .max_h(px(340.0))
+                    .w_full()
+                    .p_1()
+                    .when(this.servers.is_none(), |list| {
+                        list.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_color(palette.text_muted)
+                                .child("Reading ports…"),
+                        )
+                    })
+                    .children(lines.iter().map(|line| {
+                        match line {
+                            Line::Section(id, title) => panel::section(title, cx)
+                                .id(*id)
+                                .test_support()
+                                .into_any_element(),
+                            Line::Terminal { tab_id, title } => h_flex()
+                                .id(SharedString::from(format!(
+                                    "footer-local-servers-terminal-{tab_id}"
+                                )))
+                                .test_support()
+                                .flex_none()
+                                .w_full()
+                                .px_2()
+                                .pt_1p5()
+                                .pb_1()
+                                .gap_1p5()
+                                .items_center()
+                                .text_size(px(panel::DETAIL_TEXT))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text)
+                                .child(
+                                    Icon::new(LucideIcon::SquareTerminal)
+                                        .xsmall()
+                                        .text_color(palette.text_muted),
+                                )
+                                .child(div().min_w_0().truncate().child(title.clone()))
+                                .into_any_element(),
+                            Line::Entry(entry) => Self::render_entry(
+                                entry,
+                                highlighted
+                                    .and_then(|(key, column)| (key == entry.key).then_some(column)),
+                                item,
+                                cx,
+                            ),
+                            Line::Note(text) => div()
+                                .px_2()
+                                .py_1()
+                                .text_size(px(panel::DETAIL_TEXT))
+                                .text_color(palette.text_muted)
+                                .child(*text)
+                                .into_any_element(),
+                        }
+                    })),
+            )
+            .children(switch.map(|_| {
+                let on = highlighted.is_some_and(|(key, _)| key == OTHERS_KEY);
+                let band = panel::footer_band(cx);
+                panel::highlight(band, on, cx)
+                    .id("footer-local-servers-others")
+                    .test_support()
+                    .role(Role::Switch)
+                    .aria_label(SharedString::from(if show_others {
+                        "Showing servers started outside Oxide"
+                    } else {
+                        "Show servers started outside Oxide"
+                    }))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        toggle.update(cx, |this, cx| this.run(Action::ShowOthers, window, cx));
+                    })
+                    .child(
+                        Switch::new("footer-local-servers-others-switch")
+                            .checked(show_others)
+                            .tab_stop(false)
+                            .small(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(palette.text)
+                            .child("Show servers started outside Oxide"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded(px(4.0))
+                            .bg(palette.element)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(others.to_string()),
+                    )
             }))
     }
 
@@ -517,32 +663,28 @@ impl LocalServersItem {
             Some(port) => format!("{}, port {port}", entry.name),
             None => entry.name.to_string(),
         };
-        h_flex()
-            .id(SharedString::from(id.clone()))
-            .test_support()
-            .role(Role::ListItem)
-            .aria_label(SharedString::from(label))
+        let row = h_flex()
             .flex_none()
             .w_full()
             .min_h(px(28.0))
             .px_2()
             .gap_2()
-            .items_center()
-            .rounded(px(6.0))
-            .when(highlighted.is_some(), |el| el.bg(palette.element_hover))
+            .items_center();
+        panel::highlight(row, false, cx)
+            .when(highlighted.is_some(), |row| row.bg(palette.element_hover))
+            .id(SharedString::from(id.clone()))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(SharedString::from(label))
+            .child(panel::port_chip(port, entry.in_oxide, cx))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .text_color(palette.text)
                     .child(entry.name.clone()),
             )
-            .children(port.map(|port| {
-                div()
-                    .flex_none()
-                    .text_color(palette.text_muted)
-                    .child(format!(":{port}"))
-            }))
             .child(
                 h_flex()
                     .flex_none()
@@ -577,11 +719,16 @@ impl LocalServersItem {
 
 impl Render for LocalServersItem {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.servers.as_ref().map_or(0, LocalServers::port_count);
+        let count = self.oxide_port_count(cx);
         let description = match count {
-            0 => "Local servers: no port listening".to_string(),
-            1 => "Local servers: 1 port listening".to_string(),
-            _ => format!("Local servers: {count} ports listening"),
+            0 => "Local servers: no port listening in Oxide".to_string(),
+            1 => "Local servers: 1 port listening in Oxide".to_string(),
+            _ => format!("Local servers: {count} ports listening in Oxide"),
+        };
+        let status = match count {
+            0 => "Nothing listening in Oxide".to_string(),
+            1 => "1 port listening in Oxide".to_string(),
+            _ => format!("{count} ports listening in Oxide"),
         };
         let muted = OxideTheme::read(cx).palette.text_muted;
         let icon = Icon::new(LucideIcon::RadioTower)
@@ -596,7 +743,7 @@ impl Render for LocalServersItem {
             .on_open_change(move |open, _, cx| {
                 toggled.update(cx, |this, cx| this.set_open(*open, cx));
             })
-            .w(px(320.0))
+            .w(px(360.0))
             .p_1()
             .trigger(
                 Button::new("footer-local-servers")
@@ -608,6 +755,18 @@ impl Render for LocalServersItem {
                     .accessibility_label(description)
                     .track_focus(&self.focus_handle),
             )
-            .content(move |_, _, cx| Self::list(&item, cx))
+            .content(move |_, _, cx| {
+                v_flex()
+                    .w_full()
+                    .child(panel::header(
+                        panel::icon_tile(LucideIcon::RadioTower, count > 0, cx),
+                        "Local servers",
+                        status.clone(),
+                        None,
+                        cx,
+                    ))
+                    .child(panel::divider(cx))
+                    .child(Self::list(&item, cx))
+            })
     }
 }
