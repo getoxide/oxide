@@ -15,6 +15,22 @@ use oxide_core::{Core, ShellKind, TerminalSettings, TerminalSummary};
 
 const WAIT: Duration = Duration::from_secs(30);
 
+/// A server that listens on a free loopback port until Ctrl+C. Not `http.server`, which looks its
+/// host name up first and hung for over 30 seconds on CI's macOS runner.
+const SERVER: &str = "\
+import socket
+import time
+
+server = socket.socket()
+server.bind(('127.0.0.1', 0))
+server.listen()
+print('Listening', flush=True)
+try:
+    time.sleep(600)
+except KeyboardInterrupt:
+    print('Interrupted', flush=True)
+";
+
 /// Bash, and zsh where it is installed: CI's Linux runner has none.
 fn shells() -> Vec<ShellKind> {
     let tmp = tempfile::tempdir().unwrap();
@@ -53,6 +69,7 @@ impl Shell {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("user");
         std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("server.py"), SERVER).unwrap();
         let core = Core::open_with_user_home(tmp.path().join("oxide"), &home).unwrap();
         core.set_terminal_settings(TerminalSettings {
             shell: kind,
@@ -140,10 +157,8 @@ fn stopping_a_foreground_server_returns_the_shell_to_its_prompt() {
     }
     for kind in shells() {
         let mut shell = Shell::start(kind);
-        // Bound to the loopback: on the wildcard address the server first looks its host name
-        // up, which can hang for long on CI's macOS runners.
-        shell.run("python3 -u -m http.server --bind 127.0.0.1 0", "server");
-        shell.wait_for("Serving HTTP");
+        shell.run("python3 -u server.py", "server");
+        shell.wait_for("Listening");
         let mut server = Vec::new();
         shell.wait_until("the server never listened", |shell| {
             let servers = shell.core.local_servers().unwrap();
@@ -162,8 +177,8 @@ fn stopping_a_foreground_server_returns_the_shell_to_its_prompt() {
             .stop_program(shell.terminal.id, server[0])
             .unwrap();
 
-        // Python answers the interrupt itself, so the block ends as it does on Ctrl+C.
-        shell.wait_for("Keyboard interrupt received");
+        // The server answers the interrupt itself, so the block ends as it does on Ctrl+C.
+        shell.wait_for("Interrupted");
         shell.wait_for("server;end;");
         shell.run("echo still-$((40+2))", "after");
         shell.wait_for("still-42");
