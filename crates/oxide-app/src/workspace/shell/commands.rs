@@ -736,6 +736,23 @@ impl WorkspaceShell {
             ));
         }
         entries.push(shell_cmd(
+            "show-local-servers",
+            "View",
+            "Show local servers",
+            None,
+            Rc::new(|_, w, cx| {
+                // After the palette's dialog has closed and let go of the focus.
+                let shell = cx.entity().downgrade();
+                w.defer(cx, move |w, cx| {
+                    let _updated = shell.update(cx, |shell, cx| {
+                        shell
+                            .footer
+                            .update(cx, |footer, cx| footer.show_local_servers(w, cx));
+                    });
+                });
+            }),
+        ));
+        entries.push(shell_cmd(
             "check-for-updates",
             "Oxide",
             "Check for Updates…",

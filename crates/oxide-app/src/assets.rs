@@ -65,6 +65,9 @@ icon_assets!(
         Check,
         MessageSquareWarning,
         MemoryStick,
+        Server,
+        ExternalLink,
+        Copy,
     ]
 );
 

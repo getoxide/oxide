@@ -14,13 +14,13 @@ use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
-    px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, SharedString, TestAppContext, WindowBounds,
+    WindowOptions, px, size,
 };
 use oxide_app_lib::init_app;
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
-use oxide_core::{Core, LockExt as _, ProcessRow, TerminalSummary};
+use oxide_core::{Core, ListeningPort, LockExt as _, ProcessRow, TerminalSummary};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -29,12 +29,22 @@ const MIB: u64 = 1024 * 1024;
 struct FakeProcesses {
     rows: Mutex<Vec<ProcessRow>>,
     reads: AtomicUsize,
+    ports: Mutex<Vec<ListeningPort>>,
+    opened: Mutex<Vec<String>>,
 }
 
 impl oxide_core::System for FakeProcesses {
     fn process_table(&self) -> io::Result<Vec<ProcessRow>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.rows.lock_recover().clone())
+    }
+
+    fn listening_ports(&self) -> io::Result<Vec<ListeningPort>> {
+        Ok(self.ports.lock_recover().clone())
+    }
+
+    fn open_url(&self, url: &str) {
+        self.opened.lock_recover().push(url.to_string());
     }
 }
 
@@ -298,4 +308,285 @@ fn the_memory_item_is_reached_and_used_with_the_keyboard(cx: &mut TestAppContext
         assert!(window.try_find("footer-memory-breakdown").is_none());
     });
     assert_eq!(harness.selected(cx), Some(2));
+}
+
+impl FakeProcesses {
+    /// Sets the table from (pid, parent, name) and the listening ports from (pid, port).
+    fn set_servers(&self, rows: &[(u32, u32, &str)], ports: &[(u32, u16)]) {
+        *self.rows.lock_recover() = rows
+            .iter()
+            .map(|&(pid, parent, name)| ProcessRow {
+                pid,
+                parent,
+                session: None,
+                group: None,
+                name: name.into(),
+                memory: MIB,
+            })
+            .collect();
+        *self.ports.lock_recover() = ports
+            .iter()
+            .map(|&(pid, port)| ListeningPort { pid, port })
+            .collect();
+    }
+
+    fn opened(&self) -> Vec<String> {
+        std::mem::take(&mut *self.opened.lock_recover())
+    }
+}
+
+/// Pids no real process has, for the programs of the tables below.
+const PYTHON: u32 = u32::MAX - 11;
+const SLEEP: u32 = u32::MAX - 12;
+const POSTGRES: u32 = u32::MAX - 13;
+const LANGUAGE_SERVER: u32 = u32::MAX - 14;
+
+impl Harness {
+    /// Two Terminals: a server on 8123 in Terminal 1 and a `sleep` in Terminal 2, a database
+    /// started outside Oxide on 5432 and a language server of Oxide's own.
+    fn local_servers(&self, cx: &mut TestAppContext) -> [TerminalSummary; 2] {
+        let shells = self.two_terminals(cx);
+        let own = std::process::id();
+        self.processes.set_servers(
+            &[
+                (own, 0, "oxide"),
+                (shells[0].pid, own, "zsh"),
+                (shells[1].pid, own, "zsh"),
+                (PYTHON, shells[0].pid, "python3"),
+                (SLEEP, shells[1].pid, "sleep"),
+                (POSTGRES, 1, "postgres"),
+                (LANGUAGE_SERVER, own, "rust-analyzer"),
+            ],
+            &[(PYTHON, 8123), (POSTGRES, 5432), (LANGUAGE_SERVER, 9257)],
+        );
+        self.refresh(cx);
+        shells
+    }
+
+    fn refresh(&self, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+    }
+
+    /// Whether the popover is open and, if not, whether its item has the focus again.
+    fn popover(&self, cx: &mut TestAppContext) -> (bool, bool) {
+        self.update(cx, |window, _| {
+            (
+                window.try_find("footer-local-servers-list").is_some(),
+                window.find("footer-local-servers").focused() == Some(true),
+            )
+        })
+    }
+
+    fn clipboard(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.update(cx, |_, cx| {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        })
+    }
+}
+
+fn entry(pid: u32, port: u16) -> String {
+    format!("footer-local-server-{pid}-{port}")
+}
+
+/// Sends the keystrokes one at a time, drawing a frame after each.
+fn press(harness: &Harness, cx: &mut TestAppContext, keystrokes: &str) {
+    for keystroke in keystrokes.split(' ') {
+        cx.simulate_keystrokes(harness.handle, keystroke);
+        harness.update(cx, |_, _| {});
+    }
+}
+
+#[gpui_kit::test]
+fn the_local_servers_badge_counts_listening_ports_and_is_blank_with_none(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.update(cx, |window, _| {
+        let memory = window.find("footer-memory").bounds();
+        let servers = window.find("footer-local-servers");
+        assert!(memory.right() <= servers.bounds().left());
+        assert_eq!(servers.label(), Some("Local servers: no port listening"));
+    });
+
+    harness.local_servers(cx);
+    harness.update(cx, |window, _| {
+        assert_eq!(
+            window.find("footer-local-servers").label(),
+            Some("Local servers: 2 ports listening")
+        );
+    });
+
+    harness.processes.set_servers(&[], &[]);
+    harness.refresh(cx);
+    harness.update(cx, |window, _| {
+        assert_eq!(
+            window.find("footer-local-servers").label(),
+            Some("Local servers: no port listening")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn the_local_servers_popover_lists_both_sections_and_runs_their_actions(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.local_servers(cx);
+    let python = entry(PYTHON, 8123);
+    let sleep = format!("footer-local-server-{SLEEP}");
+    let postgres = entry(POSTGRES, 5432);
+
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    harness.update(cx, |window, _| {
+        let top = |id: String| window.find(SharedString::from(id)).bounds().top();
+        let order = [
+            top("footer-local-servers-in-oxide".into()),
+            top("footer-local-servers-terminal-1".into()),
+            top(python.clone()),
+            top("footer-local-servers-terminal-2".into()),
+            top(sleep.clone()),
+            top("footer-local-servers-other".into()),
+            top(postgres.clone()),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        for (id, label) in [
+            (&python, "python3, port 8123"),
+            (&sleep, "sleep"),
+            (&postgres, "postgres, port 5432"),
+        ] {
+            assert_eq!(
+                window.find(SharedString::from(id.clone())).label(),
+                Some(label)
+            );
+        }
+        assert!(
+            window
+                .try_find(SharedString::from(entry(LANGUAGE_SERVER, 9257)))
+                .is_none()
+        );
+        // No port, nothing to open; outside Oxide, no Terminal to go to.
+        let absent = |id: String| window.try_find(SharedString::from(id)).is_none();
+        assert!(absent(format!("{sleep}-open")));
+        assert!(absent(format!("{sleep}-copy")));
+        assert!(absent(format!("{postgres}-terminal")));
+    });
+
+    harness.update(cx, |window, cx| {
+        window.click(SharedString::from(format!("{postgres}-open")), cx)
+    });
+    assert_eq!(harness.processes.opened(), ["http://localhost:5432"]);
+
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    harness.update(cx, |window, cx| {
+        window.click(SharedString::from(format!("{python}-copy")), cx)
+    });
+    assert_eq!(
+        harness.clipboard(cx).as_deref(),
+        Some("http://localhost:8123")
+    );
+
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    harness.update(cx, |window, cx| {
+        window.click(SharedString::from(format!("{sleep}-terminal")), cx)
+    });
+    assert_eq!(harness.selected(cx), Some(2));
+    assert!(!harness.popover(cx).0);
+}
+
+#[gpui_kit::test]
+fn the_local_servers_item_and_its_actions_are_used_with_the_keyboard(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.local_servers(cx);
+
+    // F6 enters the Footer on its first item and Tab moves to the next.
+    let mut focused = false;
+    for _ in 0..8 {
+        press(&harness, cx, "f6");
+        focused = harness.update(cx, |window, _| {
+            window.find("footer-memory").focused() == Some(true)
+        });
+        if focused {
+            break;
+        }
+    }
+    assert!(focused, "F6 never reached the Footer");
+    press(&harness, cx, "tab");
+    assert_eq!(harness.popover(cx), (false, true));
+
+    press(&harness, cx, "enter");
+    assert!(harness.popover(cx).0);
+    press(&harness, cx, "escape");
+    assert_eq!(harness.popover(cx), (false, true));
+
+    // The first action of the first entry: open in browser.
+    press(&harness, cx, "space enter");
+    assert_eq!(harness.processes.opened(), ["http://localhost:8123"]);
+    assert_eq!(harness.popover(cx), (false, true));
+
+    // Right to Copy URL.
+    press(&harness, cx, "enter right enter");
+    assert_eq!(
+        harness.clipboard(cx).as_deref(),
+        Some("http://localhost:8123")
+    );
+
+    // Down past `sleep` to the database, up again, and on to `sleep`'s Terminal.
+    press(&harness, cx, "enter down down up enter");
+    assert_eq!(harness.selected(cx), Some(2));
+    assert!(!harness.popover(cx).0);
+    assert!(harness.processes.opened().is_empty());
+}
+
+#[gpui_kit::test]
+fn the_highlighted_entry_stays_highlighted_when_the_list_changes(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    let shells = harness.local_servers(cx);
+    harness.update(cx, |window, cx| window.click("footer-local-servers", cx));
+    // To the database, the last entry.
+    press(&harness, cx, "down down");
+
+    // The server in Terminal 1 ends, so every entry after it moves up.
+    let own = std::process::id();
+    harness.processes.set_servers(
+        &[
+            (own, 0, "oxide"),
+            (shells[1].pid, own, "zsh"),
+            (SLEEP, shells[1].pid, "sleep"),
+            (POSTGRES, 1, "postgres"),
+        ],
+        &[(POSTGRES, 5432)],
+    );
+    harness.refresh(cx);
+    press(&harness, cx, "enter");
+
+    assert_eq!(harness.processes.opened(), ["http://localhost:5432"]);
+}
+
+#[gpui_kit::test]
+fn show_local_servers_in_the_command_palette_opens_the_popover(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.local_servers(cx);
+    let palette = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+
+    for hidden in [false, true] {
+        if hidden {
+            harness.update(cx, |window, cx| window.click("titlebar-open-settings", cx));
+            harness.update(cx, |window, cx| {
+                window.click("settings-show-footer-switch", cx)
+            });
+        }
+        press(&harness, cx, palette);
+        cx.simulate_input(harness.handle, "Show local servers");
+        press(&harness, cx, "enter");
+        assert!(harness.popover(cx).0, "hidden footer: {hidden}");
+
+        // The list has the focus, and Esc hands it to the item.
+        press(&harness, cx, "enter");
+        assert_eq!(harness.processes.opened(), ["http://localhost:8123"]);
+        press(&harness, cx, palette);
+        cx.simulate_input(harness.handle, "Show local servers");
+        press(&harness, cx, "enter escape");
+        assert_eq!(harness.popover(cx), (false, true));
+    }
 }
