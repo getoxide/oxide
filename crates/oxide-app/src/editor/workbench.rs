@@ -3,7 +3,7 @@
 //! Problems, and native LSP integration.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -131,7 +131,7 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
-use model::WorkbenchModel;
+use model::{NavLocation, WorkbenchModel};
 
 mod code_actions;
 mod editing;
@@ -236,21 +236,6 @@ type ExternalLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
 
-const NAV_HISTORY_CAP: usize = 64;
-
-#[derive(Clone, PartialEq, Eq)]
-struct NavLocation {
-    path: String,
-    line: u32,
-    col: u32,
-}
-
-struct PendingJump {
-    path: String,
-    line: u32,
-    col: u32,
-}
-
 struct RenamePrompt {
     rel_path: String,
     position: lsp_types::Position,
@@ -275,9 +260,6 @@ pub struct CodeWorkbenchView {
     trust_prompt_open: bool,
     lsp: LspManager,
     model: WorkbenchModel<TabBuffer>,
-    pending_jump: Option<PendingJump>,
-    nav_back: VecDeque<NavLocation>,
-    nav_forward: Vec<NavLocation>,
     problems_open: bool,
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
@@ -390,9 +372,6 @@ impl CodeWorkbenchView {
             trust_prompt_open: false,
             lsp,
             model: WorkbenchModel::default(),
-            pending_jump: None,
-            nav_back: VecDeque::new(),
-            nav_forward: Vec::new(),
             problems_open: false,
             problems_severity_filter: ProblemsSeverityFilter::default(),
             problems_scope_filter: ProblemsScopeFilter::default(),

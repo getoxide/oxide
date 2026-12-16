@@ -228,3 +228,63 @@ fn choosing_a_language_without_a_preview_returns_the_tab_to_code() {
     assert_eq!(tab.effective_language(), "rust");
     assert_eq!(tab.view_mode, FileViewMode::Code);
 }
+
+fn at(path: &str, line: u32) -> NavLocation {
+    NavLocation {
+        path: path.to_string(),
+        line,
+        col: 0,
+    }
+}
+
+#[test]
+fn back_and_forward_retrace_the_jumps() {
+    let mut model = WorkbenchModel::<()>::default();
+    model.record_jump(Some(at("a.rs", 1)), &at("b.rs", 2));
+    model.record_jump(Some(at("b.rs", 2)), &at("c.rs", 3));
+
+    assert_eq!(model.go_back(Some(at("c.rs", 3))), Some(at("b.rs", 2)));
+    assert_eq!(model.go_back(Some(at("b.rs", 2))), Some(at("a.rs", 1)));
+    assert_eq!(model.go_back(Some(at("a.rs", 1))), None);
+    assert_eq!(model.go_forward(Some(at("a.rs", 1))), Some(at("b.rs", 2)));
+    assert_eq!(model.go_forward(Some(at("b.rs", 2))), Some(at("c.rs", 3)));
+    assert_eq!(model.go_forward(Some(at("c.rs", 3))), None);
+}
+
+#[test]
+fn a_new_jump_forgets_the_forward_history() {
+    let mut model = WorkbenchModel::<()>::default();
+    model.record_jump(Some(at("a.rs", 1)), &at("b.rs", 2));
+    model.go_back(Some(at("b.rs", 2)));
+    model.record_jump(Some(at("a.rs", 1)), &at("c.rs", 3));
+    assert_eq!(model.go_forward(Some(at("c.rs", 3))), None);
+}
+
+#[test]
+fn a_jump_to_where_the_cursor_is_keeps_the_history() {
+    let mut model = WorkbenchModel::<()>::default();
+    model.record_jump(Some(at("a.rs", 1)), &at("a.rs", 1));
+    assert_eq!(model.go_back(None), None);
+}
+
+#[test]
+fn history_keeps_the_latest_64_places() {
+    let mut model = WorkbenchModel::<()>::default();
+    for line in 0..70 {
+        model.record_jump(Some(at("a.rs", line)), &at("b.rs", 0));
+    }
+    let places: Vec<u32> = std::iter::from_fn(|| model.go_back(None))
+        .map(|place| place.line)
+        .collect();
+    assert_eq!(places.len(), 64);
+    assert_eq!((places.first(), places.last()), (Some(&69), Some(&6)));
+}
+
+#[test]
+fn a_jump_into_a_loading_file_waits_for_that_file() {
+    let mut model = WorkbenchModel::<()>::default();
+    model.queue_jump(at("a.rs", 4));
+    assert_eq!(model.take_pending_jump("b.rs"), None);
+    assert_eq!(model.take_pending_jump("a.rs"), Some(at("a.rs", 4)));
+    assert_eq!(model.take_pending_jump("a.rs"), None);
+}

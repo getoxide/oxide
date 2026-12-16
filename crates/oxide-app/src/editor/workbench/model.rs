@@ -2,6 +2,8 @@
 //! rename and signature-help state and preview state. It opens no window: the view owns it and
 //! keeps focus, scroll, drag, popovers, input handling and drawing.
 
+use std::collections::VecDeque;
+
 use lsp_types::Diagnostic;
 use oxide_code::indentation::LineEnding;
 use oxide_code::languages::editor_language;
@@ -10,6 +12,16 @@ use oxide_core::FileContent;
 
 use crate::editor::preview::{FileViewMode, PreviewCapability, preview_capability};
 use crate::editor::preview_state::PreviewState;
+
+const NAV_HISTORY_CAP: usize = 64;
+
+/// A place in a file, zero-based.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NavLocation {
+    pub(super) path: String,
+    pub(super) line: u32,
+    pub(super) col: u32,
+}
 
 /// One open file. `B` is what the view keeps for the tab's buffer: the editor, its decorations,
 /// subscriptions and background tasks.
@@ -169,6 +181,10 @@ pub(super) struct WorkbenchModel<B = ()> {
     tabs: Vec<EditorTab<B>>,
     active_path: Option<String>,
     maximized_code: bool,
+    /// Where to put the cursor once the file it is in has loaded.
+    pending_jump: Option<NavLocation>,
+    nav_back: VecDeque<NavLocation>,
+    nav_forward: Vec<NavLocation>,
 }
 
 impl<B> Default for WorkbenchModel<B> {
@@ -177,6 +193,9 @@ impl<B> Default for WorkbenchModel<B> {
             tabs: Vec::new(),
             active_path: None,
             maximized_code: false,
+            pending_jump: None,
+            nav_back: VecDeque::new(),
+            nav_forward: Vec::new(),
         }
     }
 }
@@ -352,6 +371,60 @@ impl<B> WorkbenchModel<B> {
         folders.sort_unstable();
         folders.dedup();
         folders
+    }
+
+    /// Remembers `origin` when the cursor is about to leave it for `target`, which starts a new
+    /// branch of history: there is nothing to go forward to.
+    pub(super) fn record_jump(&mut self, origin: Option<NavLocation>, target: &NavLocation) {
+        if let Some(origin) = origin
+            && origin != *target
+        {
+            self.push_nav_back(origin);
+            self.nav_forward.clear();
+        }
+    }
+
+    /// The place to go back to, keeping `current` to come forward to.
+    pub(super) fn go_back(&mut self, current: Option<NavLocation>) -> Option<NavLocation> {
+        let target = self.nav_back.pop_back()?;
+        if let Some(current) = current
+            && self.nav_forward.last() != Some(&current)
+        {
+            if self.nav_forward.len() >= NAV_HISTORY_CAP {
+                self.nav_forward.remove(0);
+            }
+            self.nav_forward.push(current);
+        }
+        Some(target)
+    }
+
+    /// The place to go forward to, keeping `current` to come back to.
+    pub(super) fn go_forward(&mut self, current: Option<NavLocation>) -> Option<NavLocation> {
+        let target = self.nav_forward.pop()?;
+        if let Some(current) = current {
+            self.push_nav_back(current);
+        }
+        Some(target)
+    }
+
+    fn push_nav_back(&mut self, location: NavLocation) {
+        if self.nav_back.back() == Some(&location) {
+            return;
+        }
+        if self.nav_back.len() >= NAV_HISTORY_CAP {
+            self.nav_back.pop_front();
+        }
+        self.nav_back.push_back(location);
+    }
+
+    /// Keeps a jump into a file that is still loading.
+    pub(super) fn queue_jump(&mut self, jump: NavLocation) {
+        self.pending_jump = Some(jump);
+    }
+
+    /// The jump waiting for `path`, now that it has loaded.
+    pub(super) fn take_pending_jump(&mut self, path: &str) -> Option<NavLocation> {
+        self.pending_jump.take_if(|jump| jump.path == path)
     }
 
     pub(super) fn maximized_code(&self) -> bool {

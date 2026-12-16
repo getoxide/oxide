@@ -168,15 +168,7 @@ impl CodeWorkbenchView {
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
                         let srv = this.server_language_for(&effective_lang);
-                        let pending = if this
-                            .pending_jump
-                            .as_ref()
-                            .is_some_and(|j| j.path == rel_path)
-                        {
-                            this.pending_jump.take()
-                        } else {
-                            None
-                        };
+                        let pending = this.model.take_pending_jump(&rel_path);
                         let should_focus_editor = !fc.binary
                             && !fc.truncated
                             && !is_preview

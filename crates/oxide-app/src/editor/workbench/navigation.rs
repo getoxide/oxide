@@ -104,26 +104,6 @@ impl CodeWorkbenchView {
         })
     }
 
-    fn push_nav_back(&mut self, loc: NavLocation) {
-        if self.nav_back.back() == Some(&loc) {
-            return;
-        }
-        if self.nav_back.len() >= NAV_HISTORY_CAP {
-            self.nav_back.pop_front();
-        }
-        self.nav_back.push_back(loc);
-    }
-
-    fn push_nav_forward(&mut self, loc: NavLocation) {
-        if self.nav_forward.last() == Some(&loc) {
-            return;
-        }
-        if self.nav_forward.len() >= NAV_HISTORY_CAP {
-            self.nav_forward.remove(0);
-        }
-        self.nav_forward.push(loc);
-    }
-
     pub(super) fn handle_show_document(
         &mut self,
         params: &lsp_types::ShowDocumentParams,
@@ -167,12 +147,8 @@ impl CodeWorkbenchView {
             line,
             col,
         };
-        if let Some(origin) = self.current_nav_location(cx)
-            && origin != target
-        {
-            self.push_nav_back(origin);
-            self.nav_forward.clear();
-        }
+        let origin = self.current_nav_location(cx);
+        self.model.record_jump(origin, &target);
         self.jump_to_internal(rel_path, line, col, window, cx);
     }
 
@@ -197,7 +173,7 @@ impl CodeWorkbenchView {
         }
         if let Some(tab) = self.model.tab(&rel_path) {
             if tab.loading {
-                self.pending_jump = Some(PendingJump {
+                self.model.queue_jump(NavLocation {
                     path: rel_path.to_string(),
                     line,
                     col,
@@ -304,12 +280,10 @@ impl CodeWorkbenchView {
             cx.propagate();
             return;
         }
-        let Some(target) = self.nav_back.pop_back() else {
+        let current = self.current_nav_location(cx);
+        let Some(target) = self.model.go_back(current) else {
             return;
         };
-        if let Some(current) = self.current_nav_location(cx) {
-            self.push_nav_forward(current);
-        }
         self.jump_to_internal(&target.path, target.line, target.col, window, cx);
     }
 
@@ -328,12 +302,10 @@ impl CodeWorkbenchView {
             cx.propagate();
             return;
         }
-        let Some(target) = self.nav_forward.pop() else {
+        let current = self.current_nav_location(cx);
+        let Some(target) = self.model.go_forward(current) else {
             return;
         };
-        if let Some(current) = self.current_nav_location(cx) {
-            self.push_nav_back(current);
-        }
         self.jump_to_internal(&target.path, target.line, target.col, window, cx);
     }
 }
