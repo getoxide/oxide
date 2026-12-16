@@ -56,6 +56,21 @@ fn normalize_windows_drive_uri_inplace(uri: &mut String) {
     }
 }
 
+/// The `file://` URI of a path, also when `Url` cannot express it.
+pub(super) fn path_uri(path: &Path) -> String {
+    let simplified = simplify_verbatim_path(path);
+    Url::from_file_path(&simplified)
+        .map(|u| canonical_uri_key(u.as_str()))
+        .unwrap_or_else(|()| {
+            let raw = simplified.to_string_lossy().replace('\\', "/");
+            if raw.starts_with('/') {
+                format!("file://{raw}")
+            } else {
+                format!("file:///{raw}")
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
