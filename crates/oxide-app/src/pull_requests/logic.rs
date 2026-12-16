@@ -399,16 +399,10 @@ pub fn merge_box_as(
         (f, p) => Some(format!("{f} to fix · {p} pending")),
     };
     let (headline, summary) = match verdict {
-        Verdict::Ready => (
-            "Ready to merge",
-            "Everything required is in place".to_string(),
-        ),
+        Verdict::Ready => ("Ready to merge", String::new()),
         Verdict::Waiting => ("Waiting", count_summary.unwrap_or_default()),
         Verdict::Blocked => ("Blocked", count_summary.unwrap_or_default()),
-        Verdict::Draft => (
-            "Draft",
-            count_summary.unwrap_or_else(|| "Everything required is in place".to_string()),
-        ),
+        Verdict::Draft => ("Draft", count_summary.unwrap_or_default()),
     };
     MergeBox {
         verdict,
@@ -508,6 +502,7 @@ mod tests {
             Some(ReviewDecision::Approved),
         );
         assert_eq!(mb.verdict, Verdict::Ready);
+        assert_eq!(mb.summary, "");
         assert_eq!(
             mb.rows.iter().map(|r| r.kind).collect::<Vec<_>>(),
             vec![
@@ -527,6 +522,7 @@ mod tests {
         ];
         let mb = merge_box(PullRequestPhase::Open, &checks, MergeState::Clean, None);
         assert_eq!(mb.verdict, Verdict::Ready);
+        assert_eq!(mb.summary, "");
         assert_eq!(mb.rows[2].state, RowState::NotApplicable);
         assert_eq!(mb.rows[0].title, "CI · 1 failed · 1 passed");
     }
