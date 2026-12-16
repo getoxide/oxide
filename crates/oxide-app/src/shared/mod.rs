@@ -8,6 +8,7 @@ pub mod github_cache;
 pub mod github_link_drag;
 pub mod image_inspection;
 pub mod images;
+pub mod links;
 pub mod loading;
 pub mod markdown;
 pub mod markdown_editor;

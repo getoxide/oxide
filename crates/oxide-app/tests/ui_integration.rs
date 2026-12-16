@@ -1012,13 +1012,11 @@ fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) 
     let bytes = synthetic_raster_bytes(image::ImageFormat::Png);
     let (handle, _) = open_test_window(cx, 1000., 700., |_, cx| cx.new(|_| LightboxHost));
     cx.update_window(handle, |_, window, cx| {
-        let workspace_model = cx.new(WorkspaceModel::new);
         open_image_lightbox(
             Arc::new(GpuiImage::from_bytes(GpuiImageFormat::Png, bytes)),
             Some((2, 3)),
             "Pixel".to_string(),
             "https://example.com/pixel.png".to_string(),
-            workspace_model,
             window,
             cx,
         );

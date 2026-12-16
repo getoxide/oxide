@@ -47,6 +47,7 @@ use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs}
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::github_link_drag::{DraggedGithubLink, GithubLinkDragExt as _};
 use crate::shared::images::GithubImageCache;
+use crate::shared::links::open_external_link;
 use crate::shared::loading::{
     ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_compact_spinner,
     render_github_list_skeleton, render_pr_detail_skeleton,
@@ -65,7 +66,6 @@ use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
 use crate::theme::{FontRole, OxideTheme};
-use crate::workspace::model::WorkspaceModel;
 
 const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 15;
@@ -420,7 +420,6 @@ pub struct PullRequestsSurface {
     /// The Terminal whose dock the surface shows.
     terminal_id: Option<u32>,
     project_id: Option<u32>,
-    workspace_model: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
     detail_tabs_focus: FocusHandle,
     active: bool,
@@ -525,11 +524,7 @@ pub struct PullRequestsSurface {
 }
 
 impl PullRequestsSurface {
-    pub fn new(
-        workspace_model: Entity<WorkspaceModel>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search pull requests…"));
         let comment_input = cx.new(|cx| {
@@ -672,7 +667,6 @@ impl PullRequestsSurface {
         Self {
             terminal_id: None,
             project_id: None,
-            workspace_model,
             focus_handle,
             detail_tabs_focus: cx.focus_handle().tab_stop(true),
             active: false,
@@ -3380,7 +3374,6 @@ impl PullRequestsSurface {
         let md_ctx = MarkdownContext {
             project_id: self.project_id,
             signed_images: &[],
-            workspace_model: self.workspace_model.clone(),
             text_views: None,
         };
         let same_branch = !self.create_head.is_empty() && self.create_head == self.create_base;
@@ -3806,7 +3799,6 @@ impl PullRequestsSurface {
             .when_some(header_url, |row, url| {
                 let url_copy = url.clone();
                 let url_open = url;
-                let wm = self.workspace_model.clone();
                 row.child(
                     h_flex()
                         .gap(px(2.0))
@@ -3837,9 +3829,7 @@ impl PullRequestsSurface {
                                 .icon(LucideIcon::Github)
                                 .tooltip("Open this pull request on GitHub")
                                 .on_click(move |_, window, cx| {
-                                    wm.update(cx, |m, cx| {
-                                        m.open_external_link(&url_open, window, cx)
-                                    });
+                                    open_external_link(&url_open, window, cx);
                                 }),
                         ),
                 )
@@ -4042,7 +4032,6 @@ impl PullRequestsSurface {
                 let md_ctx = MarkdownContext {
                     project_id: pid,
                     signed_images: &d.signed_images,
-                    workspace_model: self.workspace_model.clone(),
                     text_views: Some(Rc::clone(&self.markdown_views)),
                 };
                 let block_id = SharedString::from(format!("pr-desc-md-{number}-{block_idx}"));
@@ -4169,7 +4158,6 @@ impl PullRequestsSurface {
                     root_author: &pr.author,
                     viewer: &d.viewer,
                     signed_images: &d.signed_images,
-                    workspace_model: &self.workspace_model,
                     text_views: Some(Rc::clone(&self.markdown_views)),
                     editing_comment: editing_ref,
                     collapsed_comments: &self.collapsed_comments,
@@ -4201,7 +4189,6 @@ impl PullRequestsSurface {
                         d.timeline.len(),
                         timeline_rows,
                         &pr.url,
-                        &self.workspace_model,
                         cx,
                     ))
                     .into_any_element()
@@ -4223,7 +4210,6 @@ impl PullRequestsSurface {
         let md_ctx = MarkdownContext {
             project_id: pid,
             signed_images: &d.signed_images,
-            workspace_model: self.workspace_model.clone(),
             text_views: Some(Rc::clone(&self.markdown_views)),
         };
         let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
@@ -4303,7 +4289,6 @@ impl PullRequestsSurface {
             CheckState::Skipped => palette.text_disabled,
         };
         let url = chk.url.clone();
-        let wm = self.workspace_model.clone();
 
         h_flex()
             .id(SharedString::from(id.to_string()))
@@ -4323,7 +4308,7 @@ impl PullRequestsSurface {
                     .hover(|s| s.bg(palette.elevated))
                     .active(|s| s.bg(palette.element_active))
                     .on_click(move |_, window, cx| {
-                        wm.update(cx, |m, cx| m.open_external_link(&u, window, cx));
+                        open_external_link(&u, window, cx);
                     })
             })
             .child(render_check_icon(id, chk.state, cx))
@@ -5227,10 +5212,7 @@ mod tests {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
-                    let model = cx.new(WorkspaceModel::new);
-                    cx.new(|cx| PullRequestsSurface::new(model, window, cx))
-                },
+                |window, cx| cx.new(|cx| PullRequestsSurface::new(window, cx)),
             )
         });
         cx.run_until_parked();

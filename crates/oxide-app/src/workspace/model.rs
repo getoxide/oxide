@@ -1367,37 +1367,6 @@ impl WorkspaceModel {
         .detach();
     }
 
-    pub fn open_external_link(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let core = Arc::clone(&CoreGlobal::read(cx).core);
-        match core.open_link(url) {
-            Ok(()) => {}
-            Err(oxide_core::Error::UnlistedLinkHost { host }) => {
-                use gpui_kit::component::WindowExt as _;
-                let url_for_ok = url.to_string();
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    let core = Arc::clone(&core);
-                    let url_inner = url_for_ok.clone();
-                    alert
-                        .title(format!("Open external link to {host}?"))
-                        .description(url_for_ok.clone())
-                        .confirm()
-                        .ok_text("Open")
-                        .on_ok(move |_, _, _| {
-                            oxide_core::diag::best_effort(
-                                "open confirmed link",
-                                core.open_confirmed_link(&url_inner),
-                            );
-                            true
-                        })
-                });
-            }
-            Err(err) => {
-                use gpui_kit::component::WindowExt as _;
-                window.push_notification(err.to_string(), cx);
-            }
-        }
-    }
-
     fn persist_session(&self, storage: &UiStorage) {
         let snapshot = SessionSnapshot {
             terminals: PersistedTerminals {
