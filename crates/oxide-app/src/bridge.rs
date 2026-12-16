@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
@@ -311,7 +311,7 @@ async fn run_deliver_batches<V, T, F, E>(
 
 const BYTE_BRIDGE_SLAB_BYTES: usize = 64 * 1024;
 const BYTE_BRIDGE_MAX_TURN_BYTES: usize = 256 * 1024;
-const BYTE_BRIDGE_MAX_QUEUED_BYTES: usize = 24 * 1024 * 1024;
+const BYTE_BRIDGE_MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct ByteQueueState {
     pub(crate) chunks: VecDeque<Vec<u8>>,
@@ -323,7 +323,6 @@ pub(crate) struct ByteQueueState {
 
 pub(crate) struct ByteQueue {
     pub(crate) state: Mutex<ByteQueueState>,
-    pub(crate) space_available: Condvar,
 }
 
 struct ByteCancelOnDrop {
@@ -335,7 +334,6 @@ impl Drop for ByteCancelOnDrop {
         let mut guard = self.queue.state.lock_recover();
         guard.cancelled = true;
         guard.waker.take();
-        self.queue.space_available.notify_all();
     }
 }
 
@@ -367,7 +365,6 @@ impl Future for NextByteBatchFuture {
             }
             let has_more = !guard.chunks.is_empty();
             let closed_and_empty = !has_more && guard.closed;
-            self.queue.space_available.notify_all();
             return Poll::Ready((out, has_more, closed_and_empty));
         }
         if guard.closed || guard.cancelled {
@@ -375,24 +372,6 @@ impl Future for NextByteBatchFuture {
         }
         guard.waker = Some(cx.waker().clone());
         Poll::Pending
-    }
-}
-
-struct YieldOnce {
-    yielded: bool,
-}
-
-impl Future for YieldOnce {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-        if self.yielded {
-            Poll::Ready(())
-        } else {
-            self.yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
     }
 }
 
@@ -427,16 +406,20 @@ fn spawn_byte_bridge_reader(
 
                         let waker = {
                             let mut guard = queue.state.lock_recover();
-                            while !guard.cancelled
-                                && guard.queued_bytes >= BYTE_BRIDGE_MAX_QUEUED_BYTES
-                            {
-                                guard = queue
-                                    .space_available
-                                    .wait(guard)
-                                    .unwrap_or_else(|e| e.into_inner());
-                            }
                             if guard.cancelled {
                                 break;
+                            }
+                            // Evict the oldest unrendered slabs rather than blocking the reader
+                            // thread, so `oxide-core`'s bounded view channel never fills and drops
+                            // the active terminal view.
+                            while !guard.chunks.is_empty()
+                                && guard.queued_bytes.saturating_add(slab.len())
+                                    > BYTE_BRIDGE_MAX_QUEUED_BYTES
+                            {
+                                if let Some(dropped) = guard.chunks.pop_front() {
+                                    guard.queued_bytes =
+                                        guard.queued_bytes.saturating_sub(dropped.len());
+                                }
                             }
                             guard.queued_bytes += slab.len();
                             guard.chunks.push_back(slab);
@@ -474,7 +457,8 @@ fn spawn_byte_bridge_reader(
 }
 
 /// Streams raw byte chunks from a `crossbeam_channel::Receiver<Vec<u8>>` with 64 KiB slab
-/// coalescing, a 24 MiB bounded queue, and a 256 KiB per-turn UI budget that yields between turns.
+/// coalescing, a 4 MiB ring buffer that evicts stale unrendered slabs under flood, and a 256 KiB
+/// per-turn UI budget that yields briefly to the OS event loop between turns.
 pub fn bridge_byte_channel_until_end<V, F, E>(
     rx: Receiver<Vec<u8>>,
     cx: &mut Context<V>,
@@ -494,7 +478,6 @@ where
             cancelled: false,
             waker: None,
         }),
-        space_available: Condvar::new(),
     });
     diag::best_effort(
         "spawn byte bridge reader",
@@ -538,7 +521,11 @@ where
                 break;
             }
             if has_more {
-                YieldOnce { yielded: false }.await;
+                // Yield briefly to the OS runloop so keyboard interrupts (e.g. Ctrl+C) and frame
+                // draws are never starved by an infinite output flood like `yes`.
+                cx.background_executor()
+                    .timer(Duration::from_millis(2))
+                    .await;
             }
         }
     })
@@ -632,7 +619,6 @@ mod tests {
                 cancelled: false,
                 waker: None,
             }),
-            space_available: Condvar::new(),
         });
         let payload_chunk = vec![b'x'; 16 * 1024];
         for _ in 0..64 {
@@ -672,7 +658,6 @@ mod tests {
                 cancelled: false,
                 waker: None,
             }),
-            space_available: Condvar::new(),
         });
 
         let probe = cx.new(|_| ByteProbe::default());
@@ -690,11 +675,50 @@ mod tests {
             .detach();
         });
         cx.run_until_parked();
+        for _ in 0..8 {
+            if probe.read_with(cx, |probe, _| probe.ended > 0) {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(2));
+            cx.run_until_parked();
+        }
         probe.read_with(cx, |probe, _| {
             assert_eq!(probe.received.len(), 16 * 64 * 1024);
             assert!(probe.max_turn <= BYTE_BRIDGE_MAX_TURN_BYTES);
             assert_eq!(probe.turns, 4);
             assert_eq!(probe.ended, 1);
         });
+    }
+
+    #[test]
+    fn byte_bridge_evicts_oldest_slabs_instead_of_blocking_under_flood() {
+        let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        let queue = Arc::new(ByteQueue {
+            state: Mutex::new(ByteQueueState {
+                chunks: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+                cancelled: false,
+                waker: None,
+            }),
+        });
+
+        // Push 6 MiB of 64 KiB chunks (exceeds BYTE_BRIDGE_MAX_QUEUED_BYTES = 4 MiB), ending with
+        // a distinct tail marker.
+        for _ in 0..96 {
+            tx.send(vec![b'a'; 64 * 1024]).expect("send flood");
+        }
+        tx.send(b"TAIL_MARKER".to_vec()).expect("send tail");
+        drop(tx);
+
+        let handle =
+            spawn_byte_bridge_reader(rx, Arc::clone(&queue)).expect("spawn byte bridge reader");
+        handle.join().expect("reader should exit without blocking");
+
+        let guard = queue.state.lock_recover();
+        assert!(guard.closed);
+        assert!(guard.queued_bytes <= BYTE_BRIDGE_MAX_QUEUED_BYTES);
+        let tail = guard.chunks.back().expect("tail chunk present");
+        assert!(tail.ends_with(b"TAIL_MARKER"));
     }
 }

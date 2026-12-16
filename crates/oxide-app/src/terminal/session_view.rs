@@ -7929,7 +7929,6 @@ mod tests {
                 cancelled: false,
                 waker: None,
             }),
-            space_available: std::sync::Condvar::new(),
         });
 
         let ended = Rc::new(Cell::new(false));
@@ -7952,6 +7951,10 @@ mod tests {
             ));
         });
         window.run_until_parked();
+        while !ended.get() {
+            window.executor().advance_clock(Duration::from_millis(2));
+            window.run_until_parked();
+        }
         assert!(ended.get(), "byte bridge did not finish");
         let max_turn_ms = max_turn.get().as_secs_f64() * 1000.0;
         eprintln!(
