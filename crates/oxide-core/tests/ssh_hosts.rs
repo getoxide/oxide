@@ -61,10 +61,14 @@ fn an_alias_with_a_control_character_is_refused() {
 }
 
 /// The quoted alias reaches the program as one argument in the real shell of a Terminal.
-#[cfg(unix)]
 #[test]
 fn a_hostile_alias_stays_one_argument_in_a_real_shell() {
     use std::time::{Duration, Instant};
+
+    // The line below is for zsh and bash; PowerShell quoting is pinned by the unit test.
+    if cfg!(windows) {
+        return;
+    }
 
     let alias = "a b;$(touch pwned)`id`'q'&|>x!";
     // In double quotes, the config keeps every one of these characters as part of the alias.
