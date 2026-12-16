@@ -15,6 +15,24 @@ use oxide_core::{Core, ShellKind, TerminalSettings, TerminalSummary};
 
 const WAIT: Duration = Duration::from_secs(30);
 
+/// Bash, and zsh where it is installed: CI's Linux runner has none.
+fn shells() -> Vec<ShellKind> {
+    let tmp = tempfile::tempdir().unwrap();
+    let available = Core::open(tmp.path().join("oxide"))
+        .unwrap()
+        .available_shells();
+    [ShellKind::Bash, ShellKind::Zsh]
+        .into_iter()
+        .filter(|kind| {
+            let installed = available.iter().any(|shell| shell.kind == *kind);
+            if !installed {
+                eprintln!("skipped {kind:?}: not installed here");
+            }
+            installed
+        })
+        .collect()
+}
+
 /// A Core and one Terminal running `shell`, with everything it has printed.
 struct Shell {
     core: Core,
@@ -120,7 +138,7 @@ fn stopping_a_foreground_server_returns_the_shell_to_its_prompt() {
     if !support::unix_only("Ctrl+C and job control") {
         return;
     }
-    for kind in [ShellKind::Bash, ShellKind::Zsh] {
+    for kind in shells() {
         let mut shell = Shell::start(kind);
         shell.run("python3 -u -m http.server 0", "server");
         shell.wait_for("Serving HTTP");
@@ -155,7 +173,7 @@ fn a_stopped_foreground_command_ends_its_block_as_interrupted() {
     if !support::unix_only("Ctrl+C and job control") {
         return;
     }
-    for kind in [ShellKind::Bash, ShellKind::Zsh] {
+    for kind in shells() {
         let mut shell = Shell::start(kind);
         shell.run("sleep 61", "sleeper");
         shell.wait_until("sleep never showed", |shell| {
@@ -174,7 +192,7 @@ fn stopping_a_background_job_leaves_the_other_jobs_and_the_foreground_command_ru
     if !support::unix_only("Ctrl+C and job control") {
         return;
     }
-    for kind in [ShellKind::Bash, ShellKind::Zsh] {
+    for kind in shells() {
         let mut shell = Shell::start(kind);
         let first = shell.background("sleep 61 &", "sleep", "first");
         let second = shell.background("sleep 62 &", "sleep", "second");
