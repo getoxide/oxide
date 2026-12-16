@@ -1,0 +1,971 @@
+//! Drawing the Markdown, Mermaid and split previews.
+
+use super::*;
+
+impl CodeWorkbenchView {
+    pub(super) fn render_active_dual_mode_split(
+        &self,
+        view: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let tab = self.active_tab()?;
+        let min_pane_width = rems(15.).to_pixels(window.rem_size());
+        let PreviewCapability::DualMode(kind) = tab.preview_capability else {
+            return None;
+        };
+        let preview = self.render_active_dual_mode_preview(view, window, cx)?;
+        let editor = self.render_editor(tab, view, cx);
+        let palette = OxideTheme::read(cx).palette;
+        let prefix = kind.element_prefix();
+        let split_id = format!("{prefix}-split");
+        let code_pane_id = format!("{prefix}-code-pane");
+        let preview_pane_id = format!("{prefix}-preview-pane");
+        let handle_id = format!("{prefix}-split-handle");
+        let bounds_cell = Rc::clone(&self.preview_split_bounds);
+        let stored_bounds = bounds_cell.get();
+        let total_w = f32::from(stored_bounds.size.width);
+        let min_w = f32::from(min_pane_width).min((total_w * 0.45).max(1.0));
+        let custom_code_w = self.preview_split_ratio.and_then(|ratio| {
+            (total_w > 1.0)
+                .then(|| px((total_w * ratio).clamp(min_w, (total_w - min_w).max(min_w))))
+        });
+        let view_reset = view.clone();
+        let make_apply_split = |view: WeakEntity<Self>, bounds_cell: Rc<Cell<Bounds<Pixels>>>| {
+            move |position: Point<Pixels>, window: &mut Window, cx: &mut App| {
+                let bounds = bounds_cell.get();
+                let width = f32::from(bounds.size.width);
+                if width <= 1.0 {
+                    return;
+                }
+                let min_pane = f32::from(rems(15.0).to_pixels(window.rem_size())).min(width * 0.45);
+                let local_x = f32::from(position.x - bounds.origin.x);
+                let clamped_x = local_x.clamp(min_pane, (width - min_pane).max(min_pane));
+                let _updated = view.update(cx, |this, cx| {
+                    this.preview_split_ratio = Some((clamped_x / width).clamp(0.1, 0.9));
+                    cx.notify();
+                });
+            }
+        };
+        let apply_drag = make_apply_split(view.clone(), Rc::clone(&self.preview_split_bounds));
+        let apply_start = make_apply_split(view.clone(), Rc::clone(&self.preview_split_bounds));
+        Some(
+            h_flex()
+                .id(split_id)
+                .test_support()
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .on_drag_move::<DragPreviewSplit>(
+                    move |ev: &DragMoveEvent<DragPreviewSplit>, window, cx| {
+                        apply_drag(ev.event.position, window, cx);
+                    },
+                )
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_cell.set(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    v_flex()
+                        .id(code_pane_id)
+                        .test_support()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .when_some(custom_code_w, |el, w| el.w(w).flex_shrink_0())
+                        .when(custom_code_w.is_none(), |el| el.flex_1())
+                        .when(tab.truncated, |pane| {
+                            pane.child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(palette.tint(palette.warning, 0.30))
+                                    .bg(palette.tint(palette.warning, 0.12))
+                                    .text_xs()
+                                    .text_color(palette.text)
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .xsmall()
+                                            .text_color(palette.warning),
+                                    )
+                                    .child("File truncated at 1 MiB (read-only)."),
+                            )
+                        })
+                        .child(editor),
+                )
+                .child(
+                    v_flex()
+                        .id(preview_pane_id)
+                        .test_support()
+                        .track_focus(&self.split_preview_focus)
+                        .when(
+                            crate::shared::is_keyboard_focus_visible(cx)
+                                && self.split_preview_focus.is_focused(window),
+                            |el| el.focus_ring_style(window, cx),
+                        )
+                        .relative()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(preview)
+                        .child(
+                            resize_handle(SharedString::from(handle_id), Axis::Horizontal)
+                                .on_drag(DragPreviewSplit, move |drag, _, window, cx| {
+                                    apply_start(window.mouse_position(), window, cx);
+                                    cx.new(|_| drag.clone())
+                                })
+                                .on_double_click(move |_, _, cx| {
+                                    let _updated = view_reset.update(cx, |this, cx| {
+                                        this.preview_split_ratio = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_active_dual_mode_preview(
+        &self,
+        view: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let tab = self.active_tab()?;
+        if tab.preview_capability.delimited_kind().is_some() {
+            crate::editor::preview_render::render_delimited_preview(
+                &tab.preview_state,
+                view,
+                window,
+                cx,
+            )
+        } else if tab.preview_capability.is_svg() {
+            Some(crate::editor::preview_render::render_svg_preview(
+                &tab.preview_state,
+                cx,
+            ))
+        } else if tab.preview_capability.is_mermaid() {
+            Some(crate::editor::preview_render::render_mermaid_preview(
+                &tab.preview_state,
+                cx,
+            ))
+        } else {
+            self.render_active_markdown_preview(view, window, cx)
+        }
+    }
+
+    fn render_active_markdown_preview(
+        &self,
+        view: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let tab = self.active_tab()?;
+        if !tab.preview_capability.is_markdown() {
+            return None;
+        }
+        let palette = OxideTheme::read(cx).palette;
+        let scroll_handle = tab.preview_state.markdown_scroll_handle.clone();
+        let middle_scroll = tab.preview_state.markdown_middle_scroll;
+        if let Some(ms) = middle_scroll
+            && step_middle_scroll(ms, &scroll_handle, false, true)
+        {
+            window.request_animation_frame();
+        }
+        let document = extract_frontmatter(&tab.preview_state.content);
+        let items = cached_local_markdown_items(&document.markdown);
+        let segments: Vec<MarkdownSegment> =
+            items.iter().map(|item| item.segment.clone()).collect();
+        let segment_ids = markdown_segment_ids(&segments);
+
+        let is_inline_remote_item = |url: &str| {
+            parse_shields_badge(url).is_some()
+                || (url::Url::parse(url)
+                    .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+                    && !(self.project_id.is_some() && is_github_image_url(url)))
+        };
+
+        let md_style = obsidian_markdown_text_view_style(cx);
+        let inline_code_style = obsidian_inline_code_style(cx);
+        let blockquote_style = obsidian_blockquote_style(cx);
+        let list_style = obsidian_list_style(cx);
+        let extensions = obsidian_markdown_extensions();
+
+        let mut rendered_blocks: Vec<AnyElement> = Vec::with_capacity(items.len());
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let item = &items[idx];
+            let segment_id = segment_ids[idx];
+            if let Some((links, separator)) = &item.centered_links {
+                let mut row_children: Vec<AnyElement> = Vec::with_capacity(links.len() * 2);
+                for (link_ix, link) in links.iter().enumerate() {
+                    if link_ix > 0 {
+                        row_children.push(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(palette.text_muted)
+                                .child(separator.clone())
+                                .into_any_element(),
+                        );
+                    }
+                    let view = view.clone();
+                    let href = link.href.clone();
+                    row_children.push(
+                        div()
+                            .id(SharedString::from(format!(
+                                "markdown-nav-link:{}:{link_ix}",
+                                segment_id.key()
+                            )))
+                            .test_support()
+                            .aria_label(link.label.clone())
+                            .cursor_pointer()
+                            .text_size(px(14.0))
+                            .text_color(palette.text_accent)
+                            .underline()
+                            .hover(|s| s.text_color(palette.accent_hover))
+                            .on_click(move |_, window, cx| {
+                                let _updated = view.update(cx, |this, cx| {
+                                    this.open_markdown_link(&href, window, cx);
+                                });
+                            })
+                            .child(link.label.clone())
+                            .into_any_element(),
+                    );
+                }
+                rendered_blocks.push(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_center()
+                        .items_center()
+                        .gap_1p5()
+                        .py_1()
+                        .children(row_children)
+                        .into_any_element(),
+                );
+                idx += 1;
+                continue;
+            }
+            match &item.segment {
+                MarkdownSegment::Text(markdown) => {
+                    let key = SharedString::from(format!(
+                        "code-markdown-preview:{}:{}",
+                        tab.path,
+                        segment_id.key()
+                    ));
+                    let state = self
+                        .markdown_views
+                        .borrow_mut()
+                        .get_or_create(key, markdown, cx);
+                    let view = view.clone();
+                    let reveal_scroll = scroll_handle.clone();
+                    let tv = TextView::new(&state)
+                        .style(md_style.clone())
+                        .inline_code_style(inline_code_style.clone())
+                        .blockquote_style(blockquote_style.clone())
+                        .list_style(list_style.clone())
+                        .markdown_extensions(extensions.clone())
+                        .code_block_actions(move |block, _, cx| {
+                            use std::hash::{Hash as _, Hasher as _};
+                            let palette = OxideTheme::read(cx).palette;
+                            let code = block.code();
+                            let lang = block.lang();
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            code.hash(&mut hasher);
+                            let code_hash = hasher.finish();
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .when_some(lang, |row, lang| {
+                                    row.child(
+                                        div().text_xs().text_color(palette.text_muted).child(lang),
+                                    )
+                                })
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "md-copy-code-{code_hash:016x}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy code")
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code.to_string(),
+                                            ));
+                                        },
+                                    ),
+                                )
+                        })
+                        .selectable(true)
+                        .w_full()
+                        .on_reveal(move |line, window, _| {
+                            let viewport = reveal_scroll.bounds();
+                            let max_y = reveal_scroll.max_offset().y;
+                            let target_top = viewport.top() + px(24.0);
+                            let mut offset = reveal_scroll.offset();
+                            offset.y =
+                                (offset.y + (target_top - line.top())).clamp(-max_y, px(0.0));
+                            reveal_scroll.set_offset(offset);
+                            window.refresh();
+                        })
+                        .on_link_click(move |url, _, window, cx| {
+                            let _updated = view.update(cx, |this, cx| {
+                                this.open_markdown_link(url.as_ref(), window, cx);
+                            });
+                        });
+                    rendered_blocks.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(15.0))
+                            .line_height(relative(1.65))
+                            .text_color(palette.text)
+                            .child(tv)
+                            .into_any_element(),
+                    );
+                    idx += 1;
+                }
+                MarkdownSegment::Image { url, .. } if is_inline_remote_item(url) => {
+                    let mut chips = Vec::new();
+                    let mut any_centered = false;
+                    while idx < items.len() {
+                        if let MarkdownSegment::Image { alt, url } = &items[idx].segment
+                            && is_inline_remote_item(url)
+                        {
+                            any_centered |= items[idx].image_hints.centered;
+                            chips.push(self.render_local_markdown_image(
+                                tab,
+                                segment_ids[idx],
+                                (alt, url),
+                                &items[idx].image_hints,
+                                view,
+                                cx,
+                            ));
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    rendered_blocks.push(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when(any_centered, |row| row.justify_center())
+                            .children(chips)
+                            .into_any_element(),
+                    );
+                }
+                MarkdownSegment::Image { alt, url } => {
+                    rendered_blocks.push(self.render_local_markdown_image(
+                        tab,
+                        segment_id,
+                        (alt, url),
+                        &item.image_hints,
+                        view,
+                        cx,
+                    ));
+                    idx += 1;
+                }
+                MarkdownSegment::Mermaid { source } => {
+                    rendered_blocks.push(Self::render_local_mermaid_diagram(
+                        tab, segment_id, source, cx,
+                    ));
+                    idx += 1;
+                }
+            }
+        }
+
+        let theme = cx.theme();
+        let metadata = (!document.metadata.is_empty()).then(|| {
+            let label = document
+                .metadata
+                .iter()
+                .map(|(key, value)| format!("{key}: {value}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let entry_count = document.metadata.len();
+            v_flex()
+                .id("markdown-frontmatter")
+                .test_support()
+                .aria_label(label)
+                .w_full()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .text_xs()
+                        .font_medium()
+                        .text_color(palette.text_muted)
+                        .child(
+                            Icon::new(LucideIcon::Tag)
+                                .xsmall()
+                                .text_color(palette.text_muted),
+                        )
+                        .child("Properties"),
+                )
+                .children(document.metadata.into_iter().enumerate().map(
+                    |(row_ix, (key, value))| {
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_3()
+                            .items_start()
+                            .text_xs()
+                            .when(row_ix + 1 < entry_count, |row| {
+                                row.border_b_1()
+                                    .border_color(palette.tint(palette.border, 0.55))
+                            })
+                            .child(
+                                div()
+                                    .w(rems(9.5))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_medium()
+                                    .text_color(palette.text_muted)
+                                    .child(key),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(palette.text)
+                                    .child(value),
+                            )
+                    },
+                ))
+                .into_any_element()
+        });
+
+        let reading_column = v_flex().w_full().items_center().px_6().py_7().child(
+            v_flex()
+                .w_full()
+                .max_w(rems(48.0))
+                .min_w_0()
+                .gap_3()
+                .when_some(metadata, |col, card| col.child(card))
+                .children(rendered_blocks),
+        );
+
+        let view_down = view.clone();
+        let view_left = view.clone();
+        let view_right = view.clone();
+        let view_move = view.clone();
+        let view_up = view.clone();
+        let view_up_out = view.clone();
+        let scroll_anim = tab.preview_state.markdown_smooth_scroll.clone();
+        let viewport_bounds = scroll_handle.bounds();
+
+        Some(
+            v_flex()
+                .id("markdown-preview")
+                .test_support()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(palette.background)
+                .text_color(palette.text)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("markdown-scroll-area")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll_handle)
+                                .on_scroll(move |_, _, _| {
+                                    cancel_smooth_scroll(&scroll_anim);
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    move |ev: &MouseDownEvent, window, cx| {
+                                        let _res = view_down.update(cx, |this, cx| {
+                                            this.focus_handle.focus(window, cx);
+                                            if let Some(tab) = this.active_tab_mut() {
+                                                cancel_smooth_scroll(
+                                                    &tab.preview_state.markdown_smooth_scroll,
+                                                );
+                                                Self::toggle_middle_scroll_slot(
+                                                    &mut tab.preview_state.markdown_middle_scroll,
+                                                    ev.position,
+                                                );
+                                                cx.notify();
+                                            }
+                                        });
+                                        cx.stop_propagation();
+                                    },
+                                )
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    let _res = view_left.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && tab
+                                                .preview_state
+                                                .markdown_middle_scroll
+                                                .take()
+                                                .is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                                    let _res = view_right.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && tab
+                                                .preview_state
+                                                .markdown_middle_scroll
+                                                .take()
+                                                .is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                                    let _res = view_move.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::update_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                                ev.position,
+                                                ev.pressed_button == Some(MouseButton::Middle),
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_up(MouseButton::Middle, move |_, _, cx| {
+                                    let _res = view_up.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::finish_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_up_out(MouseButton::Middle, move |_, _, cx| {
+                                    let _res = view_up_out.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::finish_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .child(reading_column),
+                        )
+                        .child(Scrollbar::vertical(&scroll_handle))
+                        .when_some(
+                            middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
+                            |el, ms| {
+                                el.child(render_middle_scroll_indicator(
+                                    ms,
+                                    viewport_bounds,
+                                    false,
+                                    true,
+                                    cx,
+                                ))
+                            },
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_local_mermaid_diagram(
+        tab: &EditorTab,
+        segment_id: MarkdownSegmentId,
+        source: &str,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        let segment_key = segment_id.key();
+        match tab.preview_state.mermaid_diagrams.get(&segment_id) {
+            Some(LocalMermaidDiagram::Loaded {
+                image,
+                natural_size,
+                ..
+            }) => {
+                let image_for_click = std::sync::Arc::clone(image);
+                let natural_size = *natural_size;
+                let lightbox_path = format!("{} · diagram {segment_key}", tab.path);
+                Button::new(format!("markdown-mermaid:{segment_key}"))
+                    .ghost()
+                    .accessibility_label(if palette.is_dark {
+                        "Mermaid diagram · Dark theme"
+                    } else {
+                        "Mermaid diagram · Light theme"
+                    })
+                    .tooltip("View full size")
+                    .p_3()
+                    .h_auto()
+                    .relative()
+                    .w_full()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.background)
+                    .overflow_hidden()
+                    .on_click(move |_, window, cx| {
+                        open_local_rendered_image_lightbox(
+                            std::sync::Arc::clone(&image_for_click),
+                            natural_size,
+                            "Mermaid diagram".to_string(),
+                            lightbox_path.clone(),
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(
+                        img(ImageSource::Render(std::sync::Arc::clone(image)))
+                            .w_full()
+                            .max_h(rems(22.5))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right_2()
+                            .bottom_2()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(theme.radius)
+                            .bg(palette.tint(palette.background, 0.85))
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                Icon::new(LucideIcon::Maximize2)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            Some(LocalMermaidDiagram::Failed { error, .. }) => v_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .id(format!("markdown-mermaid-error:{segment_key}"))
+                        .test_support()
+                        .aria_label(format!("Mermaid preview unavailable. {error}"))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded_r(theme.radius)
+                        .border_l(px(3.0))
+                        .border_color(palette.warning)
+                        .bg(palette.tint(palette.warning, 0.10))
+                        .text_xs()
+                        .text_color(palette.text)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(palette.warning),
+                        )
+                        .child(format!("Couldn’t render the Mermaid diagram. {error}")),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .id(format!("markdown-mermaid-source:{segment_key}"))
+                        .test_support()
+                        .aria_label(format!("Mermaid source\n{source}"))
+                        .w_full()
+                        .px_3()
+                        .py_2p5()
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .text_xs()
+                        .text_color(palette.text)
+                        .child(source.to_string()),
+                )
+                .into_any_element(),
+            _ => div()
+                .id(format!("markdown-mermaid-loading:{segment_key}"))
+                .test_support()
+                .aria_label("Rendering Mermaid diagram…")
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child("Rendering Mermaid diagram…")
+                .into_any_element(),
+        }
+    }
+
+    fn render_markdown_image_status(
+        id: String,
+        label: String,
+        status: String,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        h_flex()
+            .id(SharedString::from(id))
+            .test_support()
+            .aria_label(format!("{label}. {status}"))
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .child(
+                Icon::new(LucideIcon::EyeOff)
+                    .xsmall()
+                    .text_color(palette.text_muted),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(palette.text)
+                    .child(label),
+            )
+            .child(div().text_xs().text_color(palette.text_muted).child(status))
+            .into_any_element()
+    }
+
+    fn render_local_markdown_image(
+        &self,
+        tab: &EditorTab,
+        segment_id: MarkdownSegmentId,
+        (alt, url): (&str, &str),
+        hints: &MarkdownImageHints,
+        view: &WeakEntity<Self>,
+        cx: &mut App,
+    ) -> AnyElement {
+        let occurrence = segment_id.occurrence();
+        let label = if alt.trim().is_empty() {
+            url.to_string()
+        } else {
+            alt.to_string()
+        };
+        if let Some(badge) = parse_shields_badge(url) {
+            let on_click = hints.link_href.clone().map(|href| {
+                let view = view.clone();
+                Box::new(
+                    move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _updated = view.update(cx, |this, cx| {
+                            this.open_markdown_link(&href, window, cx);
+                        });
+                    },
+                )
+                    as Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>
+            });
+            return render_shields_badge(
+                SharedString::from(format!("markdown-shields-badge:{url}:{occurrence}")),
+                alt,
+                &badge,
+                on_click,
+                cx,
+            );
+        }
+        if url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https")) {
+            let base_id = ElementId::from(format!("markdown-remote-image:{url}"));
+            return render_markdown_image(
+                &base_id,
+                occurrence,
+                alt,
+                url,
+                &MarkdownImageContext::local(
+                    self.project_id,
+                    Rc::clone(&self.on_open_external_link),
+                ),
+                cx,
+            );
+        }
+
+        let path = normalize_markdown_image(&tab.path, url);
+        let entry = path
+            .as_ref()
+            .and_then(|path| tab.preview_state.markdown_images.get(path));
+        match entry {
+            Some(LocalMarkdownImage::Loaded {
+                image,
+                natural_size,
+            }) => {
+                let image = std::sync::Arc::clone(image);
+                let natural_size = *natural_size;
+                let image_for_click = std::sync::Arc::clone(&image);
+                let title = label.clone();
+                let source = path.clone().unwrap_or_else(|| url.to_string());
+                let theme = cx.theme();
+                let palette = OxideTheme::read(cx).palette;
+
+                let is_compact = hints.width.is_some_and(|w| w <= 192)
+                    || hints.height.is_some_and(|h| h <= 192)
+                    || (hints.width.is_none()
+                        && natural_size.is_some_and(|(w, h)| w <= 192 && h <= 192));
+
+                let img_el = img(ImageSource::Image(image))
+                    .id(format!("markdown-local-image-content:{url}:{occurrence}"))
+                    .max_w_full()
+                    .object_fit(ObjectFit::Contain)
+                    .map(|el| match (hints.width, hints.height) {
+                        (Some(w), Some(h)) => el.w(px(w as f32)).h(px(h as f32)),
+                        (Some(w), None) => el.w(px(w as f32)).max_h(rems(28.0)),
+                        (None, Some(h)) => el.h(px(h as f32)),
+                        (None, None) => {
+                            if let Some((nat_w, _)) = natural_size
+                                && nat_w <= 720
+                            {
+                                el.w(px(nat_w as f32)).max_h(rems(28.0))
+                            } else {
+                                el.w_full().max_h(rems(28.0))
+                            }
+                        }
+                    });
+
+                let button = Button::new(SharedString::from(format!(
+                    "markdown-local-image:{url}:{occurrence}"
+                )))
+                .ghost()
+                .accessibility_label(format!("View {label} full size"))
+                .tooltip("View full size")
+                .p_0()
+                .h_auto()
+                .relative()
+                .max_w_full()
+                .rounded(theme.radius_lg)
+                .overflow_hidden()
+                .when(!is_compact, |btn| {
+                    btn.border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                })
+                .on_click(move |_, window, cx| {
+                    open_local_image_lightbox(
+                        std::sync::Arc::clone(&image_for_click),
+                        natural_size,
+                        title.clone(),
+                        source.clone(),
+                        window,
+                        cx,
+                    );
+                })
+                .child(img_el)
+                .when(!is_compact, |btn| {
+                    btn.child(
+                        div()
+                            .absolute()
+                            .right_2()
+                            .bottom_2()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(theme.radius)
+                            .bg(palette.tint(palette.background, 0.85))
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                Icon::new(LucideIcon::Maximize2)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            ),
+                    )
+                });
+
+                h_flex()
+                    .w_full()
+                    .when(hints.centered, |row| row.justify_center())
+                    .child(button)
+                    .into_any_element()
+            }
+            Some(LocalMarkdownImage::Loading(_)) => Self::render_markdown_image_status(
+                format!("markdown-local-image-loading:{url}:{occurrence}"),
+                label,
+                "Loading image…".to_string(),
+                cx,
+            ),
+            Some(LocalMarkdownImage::Failed(error)) => {
+                let status = match error {
+                    RasterPreviewError::TooLarge { size, limit } => format!(
+                        "Image is too large to preview ({}; limit {}).",
+                        human_readable_size(*size),
+                        human_readable_size(*limit)
+                    ),
+                    RasterPreviewError::Decode(_) => {
+                        "The image is corrupted or cannot be decoded.".to_string()
+                    }
+                    RasterPreviewError::Read(_) => {
+                        "The image is missing or cannot be read safely.".to_string()
+                    }
+                };
+                Self::render_markdown_image_status(
+                    format!("markdown-local-image-fallback:{url}:{occurrence}"),
+                    label,
+                    status,
+                    cx,
+                )
+            }
+            None => {
+                let status = if path.is_none() {
+                    "This image path is outside the current folder or uses an unsupported scheme."
+                        .to_string()
+                } else {
+                    "This image format is not supported.".to_string()
+                };
+                Self::render_markdown_image_status(
+                    format!("markdown-local-image-fallback:{url}:{occurrence}"),
+                    label,
+                    status,
+                    cx,
+                )
+            }
+        }
+    }
+}

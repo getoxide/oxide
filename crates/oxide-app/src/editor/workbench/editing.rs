@@ -1,0 +1,809 @@
+//! Keyboard handling and text edits on the focused editor.
+
+use super::*;
+
+impl CodeWorkbenchView {
+    pub(super) fn on_quick_open_action(
+        &mut self,
+        _: &QuickOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_quick_open(window, cx);
+    }
+
+    pub(super) fn on_find_in_file_action(
+        &mut self,
+        _: &FindInFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state
+                .update(cx, |s, cx| s.open_search(false, cx));
+        }
+    }
+
+    pub(super) fn on_find_and_replace_action(
+        &mut self,
+        _: &FindAndReplace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state.update(cx, |s, cx| s.open_search(true, cx));
+        }
+    }
+
+    fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(tab) = self.active_tab()
+            && tab.editor_state.read(cx).completion_menu_state().open
+        {
+            return tab.editor_state.update(cx, |s, cx| {
+                s.route_overlay_action(
+                    Box::new(Enter {
+                        secondary: false,
+                        shift: false,
+                    }),
+                    window,
+                    cx,
+                )
+            });
+        }
+        false
+    }
+
+    pub(super) fn on_capture_enter(
+        &mut self,
+        action: &Enter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !Enter::is_primary(action) {
+            return;
+        }
+        if self.try_confirm_completion(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let smart_indent = matches!(
+            self.settings.auto_indent,
+            AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
+        );
+        if !smart_indent {
+            return;
+        }
+        let Some((lang, active_path)) = self
+            .active_tab()
+            .map(|t| (t.effective_language(), t.path.clone()))
+        else {
+            return;
+        };
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let tab_size = usize::from(self.settings.tab_size);
+        let insert_spaces = self.settings.insert_spaces;
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() || !state.selected_range().is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let Some(edit) = compute_html_enter_between_tags(
+                &text,
+                cursor,
+                &lang,
+                &active_path,
+                tab_size,
+                insert_spaces,
+            ) else {
+                return false;
+            };
+            state.set_selected_range(cursor..cursor, cx);
+            let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+            state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+            state.set_selected_range(edit.new_selection, cx);
+            true
+        });
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    fn try_advance_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if truncated {
+            return false;
+        }
+        let sel = editor_state.read(cx).selected_range();
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        let Some(mut session) = tab.snippet_session.take() else {
+            return false;
+        };
+        if !session.contains_selection(&sel) {
+            return false;
+        }
+        let (next_sel, keep) = session.advance();
+        if keep {
+            tab.snippet_session = Some(session);
+        }
+        editor_state.update(cx, |s, cx| s.set_selected_range(next_sel, cx));
+        true
+    }
+
+    fn try_retreat_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if truncated {
+            return false;
+        }
+        let sel = editor_state.read(cx).selected_range();
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        let Some(session) = tab.snippet_session.as_mut() else {
+            return false;
+        };
+        if !session.contains_selection(&sel) {
+            tab.snippet_session = None;
+            return false;
+        }
+        let prev_sel = session.retreat();
+        editor_state.update(cx, |s, cx| s.set_selected_range(prev_sel, cx));
+        true
+    }
+
+    fn try_cancel_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if editor_state.read(cx).completion_menu_state().open {
+            return false;
+        }
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        if tab.snippet_session.take().is_some() {
+            let cursor = editor_state.read(cx).cursor();
+            editor_state.update(cx, |s, cx| s.set_selected_range(cursor..cursor, cx));
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn on_capture_indent_inline(
+        &mut self,
+        _: &IndentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_confirm_completion(window, cx) || self.try_advance_snippet(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_capture_outdent_inline(
+        &mut self,
+        _: &OutdentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_retreat_snippet(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_capture_escape(
+        &mut self,
+        _: &InputEscape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cancel_rename_prompt(window, cx) || self.try_cancel_snippet(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Returns the active tab's `EditorState` and `truncated` flag iff that editor
+    /// currently holds window focus (never matching Quick Open or search inputs).
+    pub(super) fn active_focused_editor(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Entity<EditorState>, bool)> {
+        let tab = self.active_tab()?;
+        if !tab.has_text_buffer() || tab.view_mode == FileViewMode::Preview {
+            return None;
+        }
+        if !tab
+            .editor_state
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return None;
+        }
+        Some((tab.editor_state.clone(), tab.truncated))
+    }
+
+    /// Runs `f` on the active focused editor when it is editable and not in IME
+    /// composition. If any guard fails or `f` returns `false`, propagates the action
+    /// so GPUI falls through to `gpui-kit`'s standard `Input` bindings.
+    fn with_intercepted_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(
+            &mut EditorState,
+            &CodeEditorSettings,
+            &mut Window,
+            &mut Context<EditorState>,
+        ) -> bool,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            cx.propagate();
+            return;
+        }
+        let settings = self.settings.clone();
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            f(state, &settings, window, cx)
+        });
+        if !handled {
+            cx.propagate();
+        }
+    }
+
+    pub(super) fn on_editor_capture_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &ev.keystroke.modifiers;
+        if mods.platform || mods.function || (mods.control && !mods.alt) {
+            return;
+        }
+        let Some(key_char) = ev.keystroke.key_char.as_deref() else {
+            return;
+        };
+        if key_char.is_empty() || key_char.chars().any(char::is_control) {
+            return;
+        }
+        let Some((lang, active_path)) = self
+            .active_tab()
+            .map(|t| (t.effective_language(), t.path.clone()))
+        else {
+            return;
+        };
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let settings = self.settings.clone();
+        let auto_close = settings.auto_closing_brackets || settings.auto_closing_quotes;
+        let smart_indent = matches!(
+            settings.auto_indent,
+            AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
+        );
+
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            let orig_sel = state.selected_range();
+
+            // 1. Surround selection with matching bracket/quote pair.
+            if !orig_sel.is_empty()
+                && let Some((open, close)) = surround_pair_for(key_char)
+            {
+                let enabled = if matches!(key_char, "(" | "[" | "{") {
+                    settings.auto_closing_brackets
+                } else {
+                    settings.auto_closing_quotes
+                };
+                if !enabled {
+                    return false;
+                }
+                let text = state.value().to_string();
+                let was_reversed = state.is_selection_reversed();
+                let Some(edit) = compute_surround_edit(&text, orig_sel.clone(), open, close) else {
+                    return false;
+                };
+                state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
+                let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+                state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+                state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+                return true;
+            }
+
+            if !orig_sel.is_empty() {
+                return false;
+            }
+
+            // 2. When one auto-closing category is disabled while the other is enabled,
+            //    insert the disabled category verbatim without gpui-kit pairing.
+            let is_disabled_bracket =
+                !settings.auto_closing_brackets && matches!(key_char, "(" | "[" | "{");
+            let is_disabled_quote =
+                !settings.auto_closing_quotes && matches!(key_char, "\"" | "'" | "`");
+            if auto_close && (is_disabled_bracket || is_disabled_quote) {
+                state.set_auto_close(false, window, cx);
+                state.replace_text_in_range(None, key_char, window, cx);
+                state.set_auto_close(true, window, cx);
+                return true;
+            }
+
+            // 3. Rust lifetime single-quote guard (`&'a`, `<'static>`, `T: 'a`, etc.).
+            if lang == "rust" && key_char == "'" && settings.auto_closing_quotes {
+                let text = state.value().to_string();
+                let cursor = state.cursor();
+                if is_rust_lifetime_context(&text, cursor) && !text[cursor..].starts_with('\'') {
+                    state.set_auto_close(false, window, cx);
+                    state.replace_text_in_range(None, "'", window, cx);
+                    state.set_auto_close(auto_close, window, cx);
+                    return true;
+                }
+            }
+
+            // 4. HTML / JSX tag auto-closing when typing `>`.
+            if key_char == ">" && settings.auto_closing_brackets {
+                let text = state.value().to_string();
+                let cursor = state.cursor();
+                if let Some(edit) = compute_html_auto_close_tag(&text, cursor, &lang, &active_path)
+                {
+                    state.set_selected_range(cursor..cursor, cx);
+                    let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+                    state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+                    state.set_selected_range(edit.new_selection, cx);
+                    return true;
+                }
+            }
+
+            // 5. Electric closing-delimiter outdent (`}`, `]`, `)`).
+            if smart_indent
+                && key_char.len() == 1
+                && let Some(closer) = key_char
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '}' | ']' | ')'))
+            {
+                let text = state.value().to_string();
+                let cursor = state.cursor();
+                if text[cursor..].starts_with(closer) {
+                    return false;
+                }
+                if let Some(edit) =
+                    compute_electric_outdent(&text, cursor, closer, usize::from(settings.tab_size))
+                {
+                    state.set_selected_range(cursor..cursor, cx);
+                    let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+                    state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+                    state.set_selected_range(edit.new_selection, cx);
+                    return true;
+                }
+            }
+
+            false
+        });
+
+        if handled {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_code_backspace_action(
+        &mut self,
+        _: &CodeBackspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            if !settings.insert_spaces || !state.selected_range().is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let Some(range) =
+                soft_tab_backspace_range(&text, cursor, usize::from(settings.tab_size))
+            else {
+                return false;
+            };
+            // Break undo coalescing at the current cursor before deleting so this
+            // soft-tab Backspace is a single atomic undo step.
+            state.set_selected_range(cursor..cursor, cx);
+            let utf16 = byte_range_to_utf16(&text, range);
+            state.replace_text_in_range(Some(utf16), "", window, cx);
+            true
+        });
+    }
+
+    pub(super) fn on_code_indent_action(
+        &mut self,
+        _: &CodeIndent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_confirm_completion(window, cx) || self.try_advance_snippet(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            if !settings.insert_spaces || !state.selected_range().is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let Some(spaces) = aligned_tab_spaces(&text, cursor, usize::from(settings.tab_size))
+            else {
+                return false;
+            };
+            state.set_selected_range(cursor..cursor, cx);
+            let utf16 = byte_range_to_utf16(&text, cursor..cursor);
+            let indent = " ".repeat(spaces);
+            state.replace_text_in_range(Some(utf16), &indent, window, cx);
+            true
+        });
+    }
+
+    pub(super) fn on_code_outdent_action(
+        &mut self,
+        _: &CodeOutdent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_retreat_snippet(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            let text = state.value().to_string();
+            let orig_sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_outdent(
+                &text,
+                orig_sel.clone(),
+                usize::from(settings.tab_size),
+                settings.insert_spaces,
+            ) else {
+                // Return true so we don't redundantly fall through to OutdentInline (also a no-op).
+                return true;
+            };
+            state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
+            let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+            state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+            state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+            true
+        });
+    }
+
+    fn apply_atomic_text_edit(
+        state: &mut EditorState,
+        text: &str,
+        edit: TextEdit,
+        was_reversed: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let orig_sel = state.selected_range();
+        state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
+        let utf16 = byte_range_to_utf16(text, edit.byte_range);
+        state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+        state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+    }
+
+    pub(super) fn with_focused_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut EditorState, &mut Window, &mut Context<EditorState>),
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |state, cx| {
+            f(state, window, cx);
+        });
+    }
+
+    pub(super) fn on_toggle_line_comment_action(
+        &mut self,
+        _: &ToggleLineComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_toggle_line_comment(&text, sel, &lang) else {
+                return true;
+            };
+            Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            true
+        });
+    }
+
+    pub(super) fn on_toggle_block_comment_action(
+        &mut self,
+        _: &ToggleBlockComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_toggle_block_comment(&text, sel, &lang) else {
+                return true;
+            };
+            Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            true
+        });
+    }
+
+    pub(super) fn on_move_line_up_action(
+        &mut self,
+        _: &MoveLineUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_move_lines_up(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    pub(super) fn on_move_line_down_action(
+        &mut self,
+        _: &MoveLineDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_move_lines_down(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    pub(super) fn on_duplicate_line_up_action(
+        &mut self,
+        _: &DuplicateLineUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_duplicate_lines(&text, sel, false) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    pub(super) fn on_duplicate_line_down_action(
+        &mut self,
+        _: &DuplicateLineDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_duplicate_lines(&text, sel, true) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    pub(super) fn on_delete_line_action(
+        &mut self,
+        _: &DeleteLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if let Some(edit) = compute_delete_lines(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            }
+            true
+        });
+    }
+
+    pub(super) fn on_insert_line_below_action(
+        &mut self,
+        _: &InsertLineBelow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let auto_indent = settings.auto_indent != AutoIndentOption::None;
+            let edit = compute_insert_line_below(
+                &text,
+                cursor,
+                &lang,
+                usize::from(settings.tab_size),
+                settings.insert_spaces,
+                auto_indent,
+            );
+            Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            true
+        });
+    }
+
+    pub(super) fn on_select_next_occurrence_action(
+        &mut self,
+        _: &SelectNextOccurrence,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if sel.is_empty() {
+                if let Some(range) = word_range_at(&text, state.cursor()) {
+                    state.set_selected_range(range, cx);
+                }
+            } else {
+                let existing = state.selections();
+                let needle = &text[sel.clone()];
+                let matches = all_occurrences(&text, needle);
+                let last_end = existing.iter().map(|(r, _)| r.end).max().unwrap_or(sel.end);
+                let next = matches
+                    .iter()
+                    .find(|m| m.start >= last_end && !existing.iter().any(|(r, _)| r == *m))
+                    .or_else(|| {
+                        matches
+                            .iter()
+                            .find(|m| !existing.iter().any(|(r, _)| r == *m))
+                    })
+                    .cloned();
+                if let Some(next) = next {
+                    state.add_selection(next, cx);
+                }
+            }
+        });
+    }
+
+    pub(super) fn on_select_all_occurrences_action(
+        &mut self,
+        _: &SelectAllOccurrences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let target = if sel.is_empty() {
+                word_range_at(&text, state.cursor())
+            } else {
+                Some(sel)
+            };
+            let Some(range) = target else {
+                return;
+            };
+            let matches = all_occurrences(&text, &text[range]);
+            if !matches.is_empty() {
+                let selections: Vec<(Range<usize>, bool)> =
+                    matches.into_iter().map(|r| (r, false)).collect();
+                state.set_selections(selections, cx);
+            }
+        });
+    }
+
+    pub(super) fn on_fold_action(&mut self, _: &Fold, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let line = state.cursor_position().line as usize;
+            let candidate = state
+                .fold_candidates()
+                .iter()
+                .filter(|c| c.start_line <= line && line <= c.end_line)
+                .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
+                .map(|c| c.start_line);
+            if let Some(start_line) = candidate {
+                state.set_folded(start_line, true, cx);
+            }
+        });
+    }
+
+    pub(super) fn on_unfold_action(
+        &mut self,
+        _: &Unfold,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let line = state.cursor_position().line as usize;
+            state.unfold_at(EditorPosition::new(line as u32, 0), cx);
+            let boundary_starts: Vec<usize> = state
+                .fold_candidates()
+                .iter()
+                .filter(|c| c.start_line == line || c.end_line == line)
+                .map(|c| c.start_line)
+                .collect();
+            for start_line in boundary_starts {
+                state.set_folded(start_line, false, cx);
+            }
+        });
+    }
+
+    pub(super) fn on_fold_all_action(
+        &mut self,
+        _: &FoldAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            state.fold_all(cx);
+        });
+    }
+
+    pub(super) fn on_unfold_all_action(
+        &mut self,
+        _: &UnfoldAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            state.unfold_all(cx);
+        });
+    }
+}

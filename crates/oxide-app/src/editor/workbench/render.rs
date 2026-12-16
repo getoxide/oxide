@@ -1,0 +1,2076 @@
+//! Drawing the Code workspace.
+
+use super::*;
+
+fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, String)> {
+    let (status_id, label, byte_size) = match tab.preview_capability {
+        PreviewCapability::PreviewOnly(format) => (
+            "raster-image-status",
+            PreviewState::image_format_label(format),
+            tab.size,
+        ),
+        PreviewCapability::DualMode(crate::editor::preview::PreviewKind::Svg)
+            if tab.view_mode != FileViewMode::Code =>
+        {
+            (
+                "svg-image-status",
+                "SVG",
+                tab.preview_state.content.len() as u64,
+            )
+        }
+        PreviewCapability::DualMode(crate::editor::preview::PreviewKind::Mermaid)
+            if tab.view_mode != FileViewMode::Code =>
+        {
+            (
+                "mermaid-image-status",
+                "Mermaid",
+                tab.preview_state.content.len() as u64,
+            )
+        }
+        _ => return None,
+    };
+    let mut status = format!("{label} · ");
+    if let Some((width, height)) = tab
+        .preview_state
+        .image_inspection
+        .as_ref()
+        .and_then(|inspection| inspection.read(cx).natural_size())
+    {
+        status.push_str(&format!("{width} × {height} px · "));
+    }
+    status.push_str(&human_readable_size(byte_size));
+    if let Some(inspection) = &tab.preview_state.image_inspection {
+        status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
+    }
+    Some((status_id, status))
+}
+
+impl Render for CodeWorkbenchView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_handle.set(Some(window.window_handle()));
+        let view = cx.entity().downgrade();
+        let (dual_mode_preview, dual_mode_split) = match self.active_view_mode() {
+            Some(FileViewMode::Split) => {
+                (None, self.render_active_dual_mode_split(&view, window, cx))
+            }
+            Some(FileViewMode::Preview) => (
+                self.render_active_dual_mode_preview(&view, window, cx),
+                None,
+            ),
+            _ => (None, None),
+        };
+        let indent_popover_focus = window
+            .use_keyed_state("code-indentation-popover-focus", cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
+        let lang_popover_focus = window
+            .use_keyed_state("code-language-popover-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        if self.focus_indentation_popover_on_next_render {
+            self.focus_indentation_popover_on_next_render = false;
+            indent_popover_focus.focus(window, cx);
+        }
+        if self.focus_language_popover_on_next_render {
+            self.focus_language_popover_on_next_render = false;
+            lang_popover_focus.focus(window, cx);
+        }
+        let tab_focuses: Vec<FocusHandle> = (0..self.tabs.len())
+            .map(|idx| {
+                window
+                    .use_keyed_state(("code-tab-focus", idx), cx, |_, cx| {
+                        cx.focus_handle().tab_stop(true)
+                    })
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        let active_tab = self.active_tab();
+        let active_externally_modified = active_tab
+            .filter(|tab| tab.externally_modified && !tab.loading)
+            .map(|tab| (tab.path.clone(), tab.dirty));
+        let active_is_raster =
+            active_tab.is_some_and(|tab| tab.preview_capability.is_preview_only());
+        let active_shows_editor = active_tab.is_some_and(|tab| {
+            !tab.preview_capability.is_preview_only() && tab.view_mode != FileViewMode::Preview
+        });
+        let active_line_ending = active_tab
+            .filter(|_| active_shows_editor)
+            .map(|tab| tab.line_ending);
+        let active_preview_capability = active_tab.map(|tab| tab.preview_capability);
+        let active_view_mode = active_tab.map(|tab| tab.view_mode);
+        let active_image_status = active_tab.and_then(|tab| image_preview_status(tab, cx));
+        let active_delimited_status = active_tab.and_then(|tab| {
+            if tab.view_mode == FileViewMode::Code {
+                return None;
+            }
+            let table = tab.preview_state.delimited_table.as_ref()?;
+            Some(format!(
+                "{} rows · {} columns",
+                table.total_rows(),
+                table.total_columns()
+            ))
+        });
+        let active_lang = active_tab.map(EditorTab::effective_language);
+        let active_server_lang = if active_is_raster {
+            None
+        } else {
+            active_lang
+                .as_deref()
+                .and_then(|lang| self.server_language_for(lang))
+        };
+        let server_state = active_server_lang.as_deref().map(|s| self.lsp.state_for(s));
+        let cursor_pos = active_tab
+            .filter(|_| active_shows_editor)
+            .map(|tab| tab.editor_state.read(cx).cursor_position());
+        let all_diags = self.all_problems_diagnostics();
+        let error_count = all_diags
+            .iter()
+            .filter(|d| d.diagnostic.severity == Some(LspSeverity::ERROR))
+            .count();
+        let warn_count = all_diags
+            .iter()
+            .filter(|d| d.diagnostic.severity == Some(LspSeverity::WARNING))
+            .count();
+        let filtered_diags = filter_file_diagnostics(
+            &all_diags,
+            self.problems_severity_filter,
+            self.problems_scope_filter,
+            self.active_path.as_deref(),
+        );
+        let diag_count = filtered_diags.len();
+
+        let show_install_notice = self.trust_state == ProjectTrustState::Trusted
+            && active_server_lang.as_deref().is_some_and(|srv| {
+                has_builtin_installer(srv)
+                    && !self.dismissed_notices.contains(srv)
+                    && !CoreGlobal::read(cx)
+                        .storage
+                        .read::<bool>(&keys::language_dismissed(srv))
+                        .unwrap_or(false)
+                    && server_state
+                        .as_ref()
+                        .is_some_and(|st| st.status == LanguageServerStatus::NotInstalled)
+            });
+
+        let on_toggle_maximize = Rc::clone(&self.on_toggle_maximize);
+        let entity = cx.entity();
+
+        v_flex()
+            .id(("code-workbench", self.project_id.unwrap_or(0)))
+            .test_support()
+            .key_context(CODE_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::on_editor_capture_key_down))
+            .on_action(cx.listener(Self::on_save_file_action))
+            .on_action(cx.listener(Self::on_save_all_action))
+            .on_action(cx.listener(Self::on_close_file_tab_action))
+            .on_action(cx.listener(Self::on_next_file_tab_action))
+            .on_action(cx.listener(Self::on_previous_file_tab_action))
+            .on_action(cx.listener(Self::on_pin_file_tab_action))
+            .on_action(cx.listener(Self::on_select_file_tab_1))
+            .on_action(cx.listener(Self::on_select_file_tab_2))
+            .on_action(cx.listener(Self::on_select_file_tab_3))
+            .on_action(cx.listener(Self::on_select_file_tab_4))
+            .on_action(cx.listener(Self::on_select_file_tab_5))
+            .on_action(cx.listener(Self::on_select_file_tab_6))
+            .on_action(cx.listener(Self::on_select_file_tab_7))
+            .on_action(cx.listener(Self::on_select_file_tab_8))
+            .on_action(cx.listener(Self::on_select_file_tab_9))
+            .on_action(cx.listener(Self::on_toggle_preview_action))
+            .on_action(cx.listener(Self::on_toggle_split_preview_action))
+            .on_action(cx.listener(Self::on_toggle_split_focus_action))
+            .on_action(cx.listener(Self::on_open_language_popover_action))
+            .on_action(cx.listener(Self::on_open_indentation_popover_action))
+            .on_action(cx.listener(Self::on_quick_open_action))
+            .on_action(cx.listener(Self::on_find_in_file_action))
+            .on_action(cx.listener(Self::on_find_and_replace_action))
+            .on_action(cx.listener(Self::on_toggle_line_comment_action))
+            .on_action(cx.listener(Self::on_toggle_block_comment_action))
+            .on_action(cx.listener(Self::on_move_line_up_action))
+            .on_action(cx.listener(Self::on_move_line_down_action))
+            .on_action(cx.listener(Self::on_duplicate_line_up_action))
+            .on_action(cx.listener(Self::on_duplicate_line_down_action))
+            .on_action(cx.listener(Self::on_delete_line_action))
+            .on_action(cx.listener(Self::on_insert_line_below_action))
+            .on_action(cx.listener(Self::on_select_next_occurrence_action))
+            .on_action(cx.listener(Self::on_select_all_occurrences_action))
+            .on_action(cx.listener(Self::on_fold_action))
+            .on_action(cx.listener(Self::on_unfold_action))
+            .on_action(cx.listener(Self::on_fold_all_action))
+            .on_action(cx.listener(Self::on_unfold_all_action))
+            .on_action(cx.listener(Self::on_trigger_completions_action))
+            .on_action(cx.listener(Self::on_next_problem_action))
+            .on_action(cx.listener(Self::on_previous_problem_action))
+            .on_action(cx.listener(Self::on_quick_fix_action))
+            .on_action(cx.listener(Self::on_jump_to_matching_bracket_action))
+            .on_action(cx.listener(Self::on_go_to_definition_action))
+            .on_action(cx.listener(Self::on_show_hover_action))
+            .on_action(cx.listener(Self::on_navigate_back_action))
+            .on_action(cx.listener(Self::on_navigate_forward_action))
+            .on_action(cx.listener(Self::on_go_to_line_action))
+            .on_action(cx.listener(Self::on_go_to_symbol_action))
+            .on_action(cx.listener(Self::on_rename_symbol_action))
+            .on_action(cx.listener(Self::on_format_document_action))
+            .on_action(cx.listener(Self::on_trigger_signature_help_action))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.handle_preview_scroll_key(ev, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if ev.keystroke.key == "escape" {
+                    let mut handled = this.signature_help.take().is_some();
+                    if let Some(tab) = this.active_tab_mut() {
+                        if tab.preview_state.markdown_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
+                        if tab.preview_state.delimited_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
+                        if tab.code_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
+                    }
+                    if handled {
+                        cx.notify();
+                    }
+                }
+            }))
+            .capture_action(cx.listener(Self::on_capture_enter))
+            .capture_action(cx.listener(Self::on_capture_indent_inline))
+            .capture_action(cx.listener(Self::on_capture_outdent_inline))
+            .capture_action(cx.listener(Self::on_capture_escape))
+            .on_action(cx.listener(Self::on_code_backspace_action))
+            .on_action(cx.listener(Self::on_code_indent_action))
+            .on_action(cx.listener(Self::on_code_outdent_action))
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme.background)
+            // Tab bar (VS Code style, 36px)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(36.0))
+                    .items_stretch()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.tab_bar)
+                    .child(
+                        h_flex()
+                            .id("code-tab-strip")
+                            .flex_1()
+                            .min_w_0()
+                            .items_stretch()
+                            .overflow_x_scrollbar()
+                            .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
+                                let path = tab.path.clone();
+                                let name =
+                                    tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
+                                let is_active = self.active_path.as_deref() == Some(path.as_str());
+                                let is_dirty = tab.dirty;
+                                let is_unpinned = tab.unpinned;
+                                let p_select = path.clone();
+                                let p_key_enter = path.clone();
+                                let p_key_space = path.clone();
+                                let p_key_del = path.clone();
+                                let p_middle_close = path.clone();
+                                let p_close = path.clone();
+                                let p_ctx = path;
+                                let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
+                                let ent_ctx = entity.clone();
+                                let tab_focus = tab_focuses[idx].clone();
+                                let prev_tab_focus = if idx > 0 {
+                                    Some(tab_focuses[idx - 1].clone())
+                                } else {
+                                    tab_focuses.last().cloned()
+                                };
+                                let next_tab_focus = if idx + 1 < tab_focuses.len() {
+                                    Some(tab_focuses[idx + 1].clone())
+                                } else {
+                                    tab_focuses.first().cloned()
+                                };
+                                let tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+                                    && tab_focus.is_focused(window);
+
+                                h_flex()
+                                    .id(("code-tab", idx))
+                                    .test_support()
+                                    .track_focus(&tab_focus)
+                                    .group(tab_group.clone())
+                                    .relative()
+                                    .px_3()
+                                    .gap_2()
+                                    .items_center()
+                                    .border_r_1()
+                                    .border_color(theme.border)
+                                    .when(tab_focused, |el| {
+                                        el.border_b_2().border_color(palette.focus_ring)
+                                    })
+                                    .cursor_pointer()
+                                    .when(is_active, |el| el.bg(theme.tab_active))
+                                    .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
+                                    .active(|h| h.bg(palette.element_active))
+                                    .on_key_down(cx.listener(
+                                        move |this, ev: &KeyDownEvent, window, cx| {
+                                            match ev.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.open_file(
+                                                        p_key_enter.clone(),
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    this.focus(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "space" => {
+                                                    this.open_file(
+                                                        p_key_space.clone(),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }
+                                                "left" => {
+                                                    if let Some(prev) = &prev_tab_focus {
+                                                        prev.focus(window, cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }
+                                                "right" => {
+                                                    if let Some(next) = &next_tab_focus {
+                                                        next.focus(window, cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }
+                                                "delete" | "backspace" => {
+                                                    this.request_close_tab(&p_key_del, window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(
+                                        move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                            this.open_file(
+                                                p_select.clone(),
+                                                ev.click_count() >= 2,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.request_close_tab(&p_middle_close, window, cx);
+                                        }),
+                                    )
+                                    .context_menu(move |menu, _, _| {
+                                        let pc1 = p_ctx.clone();
+                                        let pc2 = p_ctx.clone();
+                                        let pc3 = p_ctx.clone();
+                                        let e1 = ent_ctx.clone();
+                                        let e2 = ent_ctx.clone();
+                                        let e3 = ent_ctx.clone();
+                                        menu.item(context_menu_item(
+                                            ("ctx-tab-close", idx),
+                                            "Close",
+                                            None,
+                                            true,
+                                            move |_, window, cx| {
+                                                e1.update(cx, |this, cx| {
+                                                    this.request_close_tab(&pc1, window, cx);
+                                                });
+                                            },
+                                        ))
+                                        .item(context_menu_item(
+                                            ("ctx-tab-close-others", idx),
+                                            "Close others",
+                                            None,
+                                            true,
+                                            move |_, _, cx| {
+                                                e2.update(cx, |this, cx| {
+                                                    this.close_other_tabs(&pc2, cx);
+                                                });
+                                            },
+                                        ))
+                                        .item(context_menu_item(
+                                            ("ctx-tab-close-all", idx),
+                                            "Close all",
+                                            None,
+                                            true,
+                                            move |_, _, cx| {
+                                                e3.update(cx, |this, cx| {
+                                                    this.close_all_clean_tabs(cx);
+                                                });
+                                            },
+                                        ))
+                                        .separator()
+                                        .item(context_menu_item(
+                                            ("ctx-tab-copy", idx),
+                                            "Copy path",
+                                            Some(IconName::Copy),
+                                            true,
+                                            move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    pc3.clone(),
+                                                ));
+                                            },
+                                        ))
+                                    })
+                                    .occlude(true)
+                                    .when(is_dirty, |row| {
+                                        row.child(
+                                            div()
+                                                .w_1p5()
+                                                .h_1p5()
+                                                .rounded_full()
+                                                .bg(palette.text_accent),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .max_w(px(180.))
+                                            .truncate()
+                                            .when(is_unpinned, |el| el.italic())
+                                            .text_color(if is_active {
+                                                theme.tab_active_foreground
+                                            } else {
+                                                theme.tab_foreground
+                                            })
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .when(!is_active, |d| {
+                                                d.opacity(0.0)
+                                                    .group_hover(tab_group, |s| s.opacity(1.0))
+                                            })
+                                            .child(
+                                                Button::new(("code-tab-close", idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Close)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.request_close_tab(
+                                                                &p_close, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .px_1p5()
+                            .gap_1()
+                            .items_center()
+                            .when(
+                                active_preview_capability.is_some_and(PreviewCapability::is_dual_mode),
+                                |el| {
+                                    el.child(
+                                        h_flex()
+                                            .id("file-view-mode-toggle")
+                                            .test_support()
+                                            .items_center()
+                                            .p(px(2.0))
+                                            .gap(px(2.0))
+                                            .rounded(theme.radius)
+                                            .bg(palette.background)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .child(
+                                                div().id("code-view-mode").test_support().child(
+                                                    Button::new("code-view-mode-inner")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .selected(active_view_mode == Some(FileViewMode::Code))
+                                                        .label("Code")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.set_active_view_mode(
+                                                                FileViewMode::Code,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                            )
+                                            .child(
+                                                div().id("preview-view-mode").test_support().child(
+                                                    Button::new("preview-view-mode-inner")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .selected(active_view_mode == Some(FileViewMode::Preview))
+                                                        .label("Preview")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.set_active_view_mode(
+                                                                FileViewMode::Preview,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                            )
+                                            .when(self.maximized_code, |modes| {
+                                                modes.child(
+                                                    div().id("split-view-mode").test_support().child(
+                                                        Button::new("split-view-mode-inner")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(active_view_mode == Some(FileViewMode::Split))
+                                                            .label("Split")
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.set_active_view_mode(
+                                                                    FileViewMode::Split,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    ),
+                                                )
+                                            }),
+                                    )
+                                    .child(div().w(px(1.0)).h_3p5().bg(palette.border).mx_0p5())
+                                },
+                            )
+                            .when(self.is_active_dirty(), |el| {
+                                el.child(
+                                    div().id("code-save-btn").test_support().child(
+                                        Button::new("code-save-btn-inner")
+                                            .primary()
+                                            .xsmall()
+                                            .label("Save")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_active(window, cx);
+                                            })),
+                                    ),
+                                )
+                            })
+                            .child(
+                                Button::new("code-maximize-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.maximized_code)
+                                    .icon(if self.maximized_code {
+                                        IconName::Minimize
+                                    } else {
+                                        IconName::Maximize
+                                    })
+                                    .tooltip(if self.maximized_code {
+                                        "Restore split"
+                                    } else {
+                                        "Maximize Code"
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        on_toggle_maximize(window, cx);
+                                    }),
+                            ),
+                    ),
+            )
+            // Breadcrumb bar
+            .when_some(
+                self.active_breadcrumb_parts(cx)
+                    .filter(|(segments, symbol_chain)| {
+                        active_view_mode == Some(FileViewMode::Code)
+                            && (segments.len() > 1 || !symbol_chain.is_empty())
+                    }),
+                |this, (segments, symbol_chain)| {
+                let seg_count = segments.len();
+
+                this.child(
+                    h_flex()
+                        .id("code-breadcrumb-bar")
+                        .test_support()
+                        .w_full()
+                        .h(px(24.0))
+                        .px_3()
+                        .gap_1()
+                        .items_center()
+                        .overflow_hidden()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .children(segments.into_iter().enumerate().flat_map(|(idx, seg)| {
+                            let is_last = idx + 1 == seg_count;
+                            let mut items = Vec::new();
+                            if idx > 0 {
+                                items.push(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("›")
+                                        .into_any_element(),
+                                );
+                            }
+                            items.push(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_last && symbol_chain.is_empty() {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(seg)
+                                    .into_any_element(),
+                            );
+                            items
+                        }))
+                        .children(symbol_chain.into_iter().flat_map(|(name, kind)| {
+                            vec![
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("›")
+                                    .into_any_element(),
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_accent)
+                                    .child(kind)
+                                    .into_any_element(),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(name)
+                                    .into_any_element(),
+                            ]
+                        })),
+                )
+            })
+            // Language support install notice
+            .when(show_install_notice, |this| {
+                let srv = active_server_lang.clone().unwrap_or_default();
+                let srv_install = srv.clone();
+                let srv_dismiss = srv.clone();
+                this.child(
+                    h_flex()
+                        .id("lsp-install-notice")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(format!(
+                                    "{} language server is not installed.",
+                                    server_language_display_name(&srv)
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("lsp-install-notice-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(self.installing_language.is_some())
+                                        .material_loading(
+                                            "lsp-install-notice-spinner",
+                                            self.installing_language.is_some(),
+                                            None,
+                                            "Install support",
+                                            Size::XSmall,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.install_language_support(srv_install.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("lsp-dismiss-notice-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dismissed_notices.insert(srv_dismiss.clone());
+                                            CoreGlobal::read(cx).storage.write(
+                                                &keys::language_dismissed(&srv_dismiss),
+                                                &true,
+                                            );
+                                            this.focus(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // External file modification banner
+            .when_some(active_externally_modified, |this, (mod_path, mod_dirty)| {
+                let reload_path = mod_path.clone();
+                let dismiss_path = mod_path;
+                let notice = if mod_dirty {
+                    "This file was modified on disk. Reloading will discard your unsaved changes."
+                } else {
+                    "This file was modified on disk."
+                };
+                this.child(
+                    h_flex()
+                        .id("code-externally-modified-banner")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(notice),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("code-reload-modified-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Reload")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.reload_tab(&reload_path, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("code-dismiss-modified-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(tab) =
+                                                this.tabs.iter_mut().find(|t| t.path == dismiss_path)
+                                            {
+                                                tab.externally_modified = false;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Save error banner
+            .when_some(self.save_error.clone(), |this, err| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .justify_between()
+                        .items_center()
+                        .bg(theme.danger)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.danger_foreground)
+                                .child(err),
+                        )
+                        .child(
+                            Button::new("code-error-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // Editor body
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .when_some(self.rename_prompt.as_ref(), |this, prompt| {
+                        this.child(
+                            v_flex()
+                                .id("code-rename-prompt")
+                                .test_support()
+                                .absolute()
+                                .top_2()
+                                .right_4()
+                                .w(px(280.0))
+                                .p_2()
+                                .gap_1p5()
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .shadow_md()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child("Rename Symbol"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Enter to rename · Esc to cancel"),
+                                        ),
+                                )
+                                .child(Input::new(&prompt.input).small()),
+                        )
+                    })
+                    .child(if let Some(tab) = self.active_tab() {
+                        if tab.preview_capability.is_preview_only() {
+                            crate::editor::preview_render::render_raster_preview(
+                                &tab.preview_state,
+                                tab.loading,
+                                cx,
+                            )
+                        } else if tab.binary {
+                            v_flex()
+                                .id("binary-file-card")
+                                .test_support()
+                                .aria_label(format!("Binary file ({} bytes)", tab.size))
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Binary file ({} bytes)", tab.size)),
+                                )
+                                .into_any_element()
+                        } else if tab.loading {
+                            v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Loading file…"),
+                                )
+                                .into_any_element()
+                        } else if tab.view_mode == FileViewMode::Preview {
+                            dual_mode_preview.unwrap_or_else(|| {
+                                v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .child("Preview unavailable")
+                                    .into_any_element()
+                            })
+                        } else if tab.view_mode == FileViewMode::Split {
+                            dual_mode_split.unwrap_or_else(|| {
+                                div()
+                                    .size_full()
+                                    .child("Split preview unavailable")
+                                    .into_any_element()
+                            })
+                        } else {
+                            v_flex()
+                                .size_full()
+                                .when(tab.truncated, |el| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .px_3()
+                                            .py_1()
+                                            .text_xs()
+                                            .bg(theme.warning)
+                                            .text_color(theme.warning_foreground)
+                                            .child("File truncated at 1 MiB (read-only)."),
+                                    )
+                                })
+                                .child(self.render_editor(tab, &view, cx))
+                                .into_any_element()
+                        }
+                    } else {
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Open a file from the Files sidebar or quick-open."),
+                            )
+                            .child(
+                                Button::new("code-empty-find-file")
+                                    .outline()
+                                    .small()
+                                    .label("Find file")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_quick_open(window, cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    }),
+            )
+            // Problems drawer
+            .when(self.problems_open, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .h(px(180.0))
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_1()
+                                .justify_between()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(format!("Problems ({diag_count})")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div().id("problems-filter-all").test_support().child(
+                                                        Button::new("problems-filter-all-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_severity_filter
+                                                                    == ProblemsSeverityFilter::All,
+                                                            )
+                                                            .label("All")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.problems_severity_filter =
+                                                                    ProblemsSeverityFilter::All;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-errors")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new("problems-filter-errors-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .selected(
+                                                                    self.problems_severity_filter
+                                                                        == ProblemsSeverityFilter::Errors,
+                                                                )
+                                                                .label("Errors")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.problems_severity_filter =
+                                                                            ProblemsSeverityFilter::Errors;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-warnings")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new(
+                                                                "problems-filter-warnings-btn",
+                                                            )
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_severity_filter
+                                                                    == ProblemsSeverityFilter::Warnings,
+                                                            )
+                                                            .label("Warnings")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.problems_severity_filter =
+                                                                        ProblemsSeverityFilter::Warnings;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-info")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new("problems-filter-info-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .selected(
+                                                                    self.problems_severity_filter
+                                                                        == ProblemsSeverityFilter::Info,
+                                                                )
+                                                                .label("Info")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.problems_severity_filter =
+                                                                            ProblemsSeverityFilter::Info;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div().id("problems-scope-all").test_support().child(
+                                                        Button::new("problems-scope-all-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_scope_filter
+                                                                    == ProblemsScopeFilter::AllFiles,
+                                                            )
+                                                            .label("All files")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.problems_scope_filter =
+                                                                    ProblemsScopeFilter::AllFiles;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-scope-current")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new(
+                                                                "problems-scope-current-btn",
+                                                            )
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_scope_filter
+                                                                    == ProblemsScopeFilter::CurrentFile,
+                                                            )
+                                                            .label("Current file")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.problems_scope_filter =
+                                                                        ProblemsScopeFilter::CurrentFile;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("problems-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.problems_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .id("problems-list")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .p_1p5()
+                                .gap_0p5()
+                                .children(filtered_diags.into_iter().enumerate().map(|(idx, item)| {
+                                    let (sev_icon, sev_color) = match item.diagnostic.severity {
+                                        Some(LspSeverity::ERROR) => {
+                                            (IconName::CircleX, theme.danger)
+                                        }
+                                        Some(LspSeverity::WARNING) => {
+                                            (IconName::TriangleAlert, theme.warning)
+                                        }
+                                        _ => (IconName::Info, theme.info),
+                                    };
+                                    let line = item.diagnostic.range.start.line;
+                                    let col = item.diagnostic.range.start.character;
+                                    let p = item.path.clone();
+                                    let meta = format_diagnostic_metadata(&item.diagnostic);
+                                    h_flex()
+                                        .id(("problem-row", idx))
+                                        .test_support()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded(theme.radius)
+                                        .cursor_pointer()
+                                        .hover(|el| el.bg(theme.list_hover))
+                                        .active(|el| el.bg(palette.element_active))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.jump_to(&p, line, col, window, cx);
+                                        }))
+                                        .child(Icon::new(sev_icon).xsmall().text_color(sev_color))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(item.diagnostic.message),
+                                        )
+                                        .when_some(meta, |el, meta| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(meta),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "{}:{}:{}",
+                                                    item.path,
+                                                    line + 1,
+                                                    col + 1
+                                                )),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            // Status bar
+            .child({
+                let current_lang = active_lang
+                    .clone()
+                    .unwrap_or_else(|| "plaintext".to_string());
+                let srv_opt = active_server_lang;
+                let lang_label = active_lang
+                    .as_deref()
+                    .map(language_display_label)
+                    .unwrap_or("Plain Text");
+                let lang_btn_text = if self.trust_state != ProjectTrustState::Trusted
+                    && srv_opt.is_some()
+                {
+                    format!("{lang_label} · Restricted Mode")
+                } else if let Some(st) = server_state {
+                    format!("{lang_label} · LSP {}", st.status.label())
+                } else {
+                    lang_label.to_string()
+                };
+                let is_trusted = self.trust_state == ProjectTrustState::Trusted;
+                let srv_state_snapshot =
+                    is_trusted
+                        .then_some(srv_opt.as_ref())
+                        .flatten()
+                        .map(|s| (s.clone(), self.lsp.state_for(s)));
+                let view_for_lang = entity.clone();
+                let view_for_indent = entity;
+                let indent_label = if self.settings.insert_spaces {
+                    format!("Spaces: {}", self.settings.tab_size)
+                } else {
+                    format!("Tabs: {}", self.settings.tab_size)
+                };
+                let insert_spaces = self.settings.insert_spaces;
+                let current_tab_size = self.settings.tab_size;
+
+                StatusBar::new()
+                    .left(
+                        h_flex()
+                            .flex_none()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div().id("code-problems-toggle").test_support().child(
+                                    Button::new("code-problems-toggle-inner")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(self.problems_open)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.problems_open = !this.problems_open;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(IconName::CircleX)
+                                                        .xsmall()
+                                                        .text_color(if error_count > 0 {
+                                                            theme.danger
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        }),
+                                                )
+                                                .child(format!("{error_count}"))
+                                                .child(
+                                                    Icon::new(IconName::TriangleAlert)
+                                                        .xsmall()
+                                                        .text_color(if warn_count > 0 {
+                                                            theme.warning
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        }),
+                                                )
+                                                .child(format!("{warn_count}")),
+                                        ),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .justify_end()
+                            .gap_2()
+                            .items_center()
+                            .when_some(self.install_progress.clone(), |el, msg| {
+                                el.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(msg),
+                                )
+                            })
+                            .when_some(active_delimited_status, |el, status| {
+                                el.child(
+                                    div()
+                                        .id("delimited-table-status")
+                                        .test_support()
+                                        .aria_label(status.clone())
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                            })
+                            .when_some(active_image_status, |el, (id, status)| {
+                                el.child(
+                                    div()
+                                        .id(id)
+                                        .test_support()
+                                        .aria_label(status.clone())
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                            })
+                            .when_some(cursor_pos, |el, pos| {
+                                el.child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
+                                )
+                            })
+                            .when(active_shows_editor, |el| {
+                                el.child(
+                                div().flex_none().child({
+                                    let indent_popover_focus_content = indent_popover_focus.clone();
+                                    let v_indent_esc = view_for_indent.clone();
+                                    Popover::new("code-indentation-popover")
+                                        .track_focus(&indent_popover_focus)
+                                        .open(self.indentation_popover_open)
+                                        .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                                            this.indentation_popover_open = *open;
+                                            if *open {
+                                                this.focus_indentation_popover_on_next_render = true;
+                                                this.restore_editor_focus_on_popover_close = true;
+                                            } else if std::mem::take(
+                                                &mut this.restore_editor_focus_on_popover_close,
+                                            ) {
+                                                this.focus(window, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .trigger(
+                                            Button::new("code-indentation-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(indent_label),
+                                        )
+                                        .content(move |_, _, cx| {
+                                            let v_spaces = view_for_indent.clone();
+                                            let v_tabs = view_for_indent.clone();
+                                            let v_esc = v_indent_esc.clone();
+                                            v_flex()
+                                                .w(px(210.))
+                                                .gap_2()
+                                                .track_focus(&indent_popover_focus_content)
+                                                .on_key_down(move |ev, window, cx| {
+                                                    match ev.keystroke.key.as_str() {
+                                                        "down" | "right" => {
+                                                            window.focus_next(cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                        "up" | "left" => {
+                                                            window.focus_prev(cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                        "escape" => {
+                                                            v_esc.update(cx, |this, cx| {
+                                                                this.indentation_popover_open =
+                                                                    false;
+                                                                this.restore_editor_focus_on_popover_close = false;
+                                                                this.focus(window, cx);
+                                                                cx.notify();
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .child("Indentation"),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("indent-mode-spaces")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .flex_1()
+                                                                .selected(insert_spaces)
+                                                                .label("Spaces")
+                                                                .on_click(move |_, _, cx| {
+                                                                    v_spaces.update(cx, |this, cx| {
+                                                                        this.apply_indentation_settings(
+                                                                            true,
+                                                                            current_tab_size,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("indent-mode-tabs")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .flex_1()
+                                                                .selected(!insert_spaces)
+                                                                .label("Tabs")
+                                                                .on_click(move |_, _, cx| {
+                                                                    v_tabs.update(cx, |this, cx| {
+                                                                        this.apply_indentation_settings(
+                                                                            false,
+                                                                            current_tab_size,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Tab size"),
+                                                )
+                                                .child(
+                                                    h_flex().gap_1().children(
+                                                        TAB_SIZE_OPTIONS.iter().copied().map(|size| {
+                                                            let v_size = view_for_indent.clone();
+                                                            let id = match size {
+                                                                2 => "indent-size-2",
+                                                                4 => "indent-size-4",
+                                                                _ => "indent-size-8",
+                                                            };
+                                                            Button::new(id)
+                                                                .outline()
+                                                                .xsmall()
+                                                                .flex_1()
+                                                                .selected(current_tab_size == size)
+                                                                .label(size.to_string())
+                                                                .on_click(move |_, window, cx| {
+                                                                    v_size.update(cx, |this, cx| {
+                                                                        this.indentation_popover_open =
+                                                                            false;
+                                                                        this.restore_editor_focus_on_popover_close = false;
+                                                                        this.apply_indentation_settings(
+                                                                            insert_spaces,
+                                                                            size,
+                                                                            cx,
+                                                                        );
+                                                                        this.focus(window, cx);
+                                                                    });
+                                                                })
+                                                        }),
+                                                    ),
+                                                )
+                                        })
+                                }),
+                                )
+                            })
+                            .when_some(active_line_ending, |el, ending| {
+                                el.child(
+                                    div()
+                                        .id("code-encoding-label")
+                                        .test_support()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("UTF-8"),
+                                )
+                                .child(
+                                    div()
+                                        .id("code-line-ending-label")
+                                        .test_support()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(ending.label()),
+                                )
+                            }),
+                    )
+                    .right(
+                        h_flex().flex_none().items_center().when(!active_is_raster, |row| row.child({
+                            let installing = self.installing_language.is_some();
+                            let lang_popover_focus_content = lang_popover_focus.clone();
+                            let v_lang_esc = view_for_lang.clone();
+                            Popover::new("code-language-popover")
+                                    .track_focus(&lang_popover_focus)
+                                    .open(self.language_popover_open)
+                                    .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                                        this.language_popover_open = *open;
+                                        if *open {
+                                            this.focus_language_popover_on_next_render = true;
+                                            this.restore_editor_focus_on_popover_close = true;
+                                        } else if std::mem::take(
+                                            &mut this.restore_editor_focus_on_popover_close,
+                                        ) {
+                                            this.focus(window, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .w(px(296.))
+                                    .p(px(0.))
+                                    .trigger(
+                                        Button::new("code-language-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(LucideIcon::Code)
+                                            .label(lang_btn_text),
+                                    )
+                                    .content(move |_, window, cx| {
+                                        let palette = OxideTheme::read(cx).palette;
+                                        let mono_font = cx.theme().mono_font_family.clone();
+                                        let srv_snap = srv_state_snapshot.clone();
+                                        let v_lang = view_for_lang.clone();
+                                        let v_trust = view_for_lang.clone();
+                                        let cur_l = current_lang.clone();
+                                        let trust_color = if is_trusted {
+                                            palette.success
+                                        } else {
+                                            palette.warning
+                                        };
+                                        v_flex()
+                                            .w_full()
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .px(px(8.))
+                                                    .py(px(10.))
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .px(px(8.))
+                                                            .text_size(px(11.))
+                                                            .font_semibold()
+                                                            .text_color(palette.text_muted)
+                                                            .child("Language mode"),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .w_full()
+                                                            .max_h(px(208.))
+                                                            .overflow_y_scrollbar()
+                                                            .gap(px(2.))
+                                                            .track_focus(&lang_popover_focus_content)
+                                                            .on_key_down({
+                                                                let v_lang_esc = v_lang_esc.clone();
+                                                                move |ev, window, cx| {
+                                                                    match ev.keystroke.key.as_str() {
+                                                                        "down" => {
+                                                                            window.focus_next(cx);
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                        "up" => {
+                                                                            window.focus_prev(cx);
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                        "escape" => {
+                                                                            v_lang_esc.update(cx, |this, cx| {
+                                                                                this.language_popover_open = false;
+                                                                                this.restore_editor_focus_on_popover_close = false;
+                                                                                this.focus(window, cx);
+                                                                                cx.notify();
+                                                                            });
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                        _ => {}
+                                                                    }
+                                                                }
+                                                            })
+                                                            .children(ALL_EDITOR_LANGUAGES.iter().enumerate().map(
+                                                                |(idx, &lang)| {
+                                                                    let is_cur = lang == cur_l;
+                                                                    let v_set = v_lang.clone();
+                                                                    let lang_focus = window
+                                                                        .use_keyed_state(
+                                                                            ("lang-mode-focus", idx),
+                                                                            cx,
+                                                                            |_, cx| {
+                                                                                cx.focus_handle()
+                                                                                    .tab_stop(true)
+                                                                            },
+                                                                        )
+                                                                        .read(cx)
+                                                                        .clone();
+                                                                    let lang_focused = crate::shared::is_keyboard_focus_visible(cx)
+                                                                        && lang_focus.is_focused(window);
+                                                                    h_flex()
+                                                                        .id(("lang-mode", idx))
+                                                                        .test_support()
+                                                                        .track_focus(&lang_focus)
+                                                                        .w_full()
+                                                                        .h(px(28.))
+                                                                        .px(px(8.))
+                                                                        .gap(px(8.))
+                                                                        .rounded(px(6.))
+                                                                        .justify_between()
+                                                                        .items_center()
+                                                                        .cursor_pointer()
+                                                                        .text_xs()
+                                                                        .when(is_cur, |el| {
+                                                                            el.bg(palette.element)
+                                                                                .text_color(palette.text_bright)
+                                                                                .font_semibold()
+                                                                        })
+                                                                        .when(!is_cur, |el| {
+                                                                            el.text_color(palette.text)
+                                                                                .hover(move |s| {
+                                                                                    s.bg(palette.element_hover)
+                                                                                        .text_color(palette.text_bright)
+                                                                                })
+                                                                                .active(move |s| {
+                                                                                    s.bg(palette.element_active)
+                                                                                        .text_color(palette.text_bright)
+                                                                                })
+                                                                        })
+                                                                        .when(lang_focused, |el| {
+                                                                            el.bg(palette.element_hover)
+                                                                                .focus_ring_style(window, cx)
+                                                                        })
+                                                                        .child(language_display_label(lang))
+                                                                        .when(is_cur, |el| {
+                                                                            el.child(
+                                                                                Icon::new(IconName::Check)
+                                                                                    .with_size(px(13.))
+                                                                                    .text_color(palette.text_accent),
+                                                                            )
+                                                                        })
+                                                                        .on_key_down({
+                                                                            let v_key = v_set.clone();
+                                                                            move |ev, window, cx| {
+                                                                                if matches!(
+                                                                                    ev.keystroke.key.as_str(),
+                                                                                    "enter" | "space"
+                                                                                ) {
+                                                                                    v_key.update(cx, |this, cx| {
+                                                                                        this.select_language_mode(
+                                                                                            lang,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    });
+                                                                                    cx.stop_propagation();
+                                                                                }
+                                                                            }
+                                                                        })
+                                                                        .on_click(move |_, window, cx| {
+                                                                            v_set.update(cx, |this, cx| {
+                                                                                this.select_language_mode(
+                                                                                    lang,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            });
+                                                                        })
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .when_some(srv_snap, |el, (srv, st)| {
+                                                let srv_install = srv.clone();
+                                                let srv_restart = srv.clone();
+                                                let v_inst = v_lang.clone();
+                                                let v_rest = v_lang.clone();
+                                                let status_color = match st.status {
+                                                    LanguageServerStatus::Ready => palette.success,
+                                                    LanguageServerStatus::Stopped => palette.error,
+                                                    LanguageServerStatus::NotInstalled => palette.warning,
+                                                    LanguageServerStatus::Connecting => palette.text_accent,
+                                                };
+                                                let err_msg = st
+                                                    .message
+                                                    .clone()
+                                                    .filter(|m| !m.trim().is_empty());
+                                                el.child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .px(px(16.))
+                                                        .py(px(12.))
+                                                        .gap(px(8.))
+                                                        .border_t_1()
+                                                        .border_color(palette.border)
+                                                        .bg(palette.surface)
+                                                        .child(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .text_color(palette.text_bright)
+                                                                        .child(format!(
+                                                                            "{} LSP",
+                                                                            server_language_display_name(&srv)
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    h_flex()
+                                                                        .px(px(7.))
+                                                                        .py(px(2.))
+                                                                        .rounded_full()
+                                                                        .gap(px(5.))
+                                                                        .items_center()
+                                                                        .bg(palette.tint(status_color, 0.14))
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(6.))
+                                                                                .h(px(6.))
+                                                                                .rounded_full()
+                                                                                .bg(status_color),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(11.))
+                                                                                .font_medium()
+                                                                                .text_color(status_color)
+                                                                                .child(st.status.label()),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .when_some(err_msg, |el, msg| {
+                                                            let (callout_bg, callout_border, callout_fg) =
+                                                                match st.status {
+                                                                    LanguageServerStatus::NotInstalled => (
+                                                                        palette.tint(palette.warning, 0.10),
+                                                                        palette.tint(palette.warning, 0.28),
+                                                                        palette.text,
+                                                                    ),
+                                                                    LanguageServerStatus::Stopped => (
+                                                                        palette.tint(palette.error, 0.10),
+                                                                        palette.tint(palette.error, 0.28),
+                                                                        palette.red_on_tint(),
+                                                                    ),
+                                                                    _ => (
+                                                                        palette.elevated,
+                                                                        palette.border,
+                                                                        palette.text_muted,
+                                                                    ),
+                                                                };
+                                                            el.child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .px(px(10.))
+                                                                    .py(px(7.))
+                                                                    .rounded(px(6.))
+                                                                    .border_1()
+                                                                    .border_color(callout_border)
+                                                                    .bg(callout_bg)
+                                                                    .text_xs()
+                                                                    .text_color(callout_fg)
+                                                                    .child(msg),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(px(11.))
+                                                                        .font_family(mono_font)
+                                                                        .text_color(palette.text_muted)
+                                                                        .child(server_binary_display_name(&srv)),
+                                                                )
+                                                                .child(
+                                                                    h_flex()
+                                                                        .gap_1p5()
+                                                                        .items_center()
+                                                                        .flex_none()
+                                                                        .when(
+                                                                            st.status == LanguageServerStatus::NotInstalled
+                                                                                && has_builtin_installer(&srv),
+                                                                            |b| {
+                                                                                b.child(
+                                                                                    Button::new("lsp-pop-install")
+                                                                                        .primary()
+                                                                                        .xsmall()
+                                                                                        .disabled(installing)
+                                                                                        .material_loading(
+                                                                                            "lsp-pop-install-spinner",
+                                                                                            installing,
+                                                                                            None,
+                                                                                            "Install support",
+                                                                                            Size::XSmall,
+                                                                                        )
+                                                                                        .on_click(move |_, _, cx| {
+                                                                                            v_inst.update(cx, |this, cx| {
+                                                                                                this.install_language_support(
+                                                                                                    srv_install.clone(),
+                                                                                                    cx,
+                                                                                                );
+                                                                                            });
+                                                                                        }),
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                        .child(
+                                                                            Button::new("lsp-pop-restart")
+                                                                                .outline()
+                                                                                .xsmall()
+                                                                                .icon(LucideIcon::RotateCcw)
+                                                                                .label("Restart")
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    v_rest.update(cx, |this, cx| {
+                                                                                        this.lsp.restart_server(
+                                                                                            &srv_restart,
+                                                                                            cx,
+                                                                                            |v| &mut v.lsp,
+                                                                                        );
+                                                                                    });
+                                                                                }),
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .px(px(16.))
+                                                    .py(px(12.))
+                                                    .gap(px(6.))
+                                                    .border_t_1()
+                                                    .border_color(palette.border)
+                                                    .bg(palette.surface)
+                                                    .rounded_b(cx.theme().radius)
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .text_color(palette.text_bright)
+                                                                    .child("Project trust"),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .px(px(7.))
+                                                                    .py(px(2.))
+                                                                    .rounded_full()
+                                                                    .bg(palette.tint(trust_color, 0.14))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.))
+                                                                            .font_medium()
+                                                                            .text_color(trust_color)
+                                                                            .child(if is_trusted {
+                                                                                "Trusted"
+                                                                            } else {
+                                                                                "Restricted"
+                                                                            }),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .gap_3()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .text_xs()
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(if is_trusted {
+                                                                        "Build scripts and LSPs enabled."
+                                                                    } else {
+                                                                        "LSPs disabled in restricted mode."
+                                                                    }),
+                                                            )
+                                                            .child(if is_trusted {
+                                                                Button::new("lsp-pop-restrict")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label("Restrict")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        v_trust.update(cx, |this, cx| {
+                                                                            this.language_popover_open = false;
+                                                                            this.revoke_project_trust(cx);
+                                                                        });
+                                                                    })
+                                                            } else {
+                                                                Button::new("lsp-pop-trust")
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .label("Trust")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        v_trust.update(cx, |this, cx| {
+                                                                            this.language_popover_open = false;
+                                                                            this.trust_project(cx);
+                                                                        });
+                                                                    })
+                                                            }),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    })
+                        })),
+                    )
+            })
+            .when_some(
+                self.signature_help
+                    .as_ref()
+                    .filter(|sig| self.active_path.as_deref() == Some(sig.path.as_str()))
+                    .and_then(|sig| {
+                        let tab = self.active_tab()?;
+                        let state = tab.editor_state.read(cx);
+                        let cursor = state.cursor();
+                        let bounds = state
+                            .range_to_bounds(&(cursor..cursor))
+                            .or_else(|| state.cursor_layout().map(|(b, _)| b))
+                            .unwrap_or_else(|| state.input_bounds());
+                        let active_sig = sig.help.signatures.get(sig.active_signature)?;
+                        Some((sig.clone(), active_sig.clone(), bounds))
+                    }),
+                |this, (sig_state, active_sig, caret_bounds)| {
+                    let total = sig_state.help.signatures.len();
+                    let active_idx = sig_state.active_signature + 1;
+                    let active_param = active_sig
+                        .active_parameter
+                        .or(sig_state.help.active_parameter);
+                    let active_range = active_parameter_byte_range(&active_sig, active_param);
+                    let doc_text = active_param
+                        .and_then(|idx| active_sig.parameters.as_ref()?.get(idx as usize))
+                        .and_then(|p| p.documentation.as_ref())
+                        .or(active_sig.documentation.as_ref())
+                        .map(|d| documentation_text(d).to_string());
+
+                    let pos_x = caret_bounds.left().max(px(8.0));
+                    let pos_y = if caret_bounds.top() > px(80.0) {
+                        caret_bounds.top() - px(44.0)
+                    } else {
+                        caret_bounds.bottom() + px(4.0)
+                    };
+
+                    this.child(
+                        deferred(
+                            v_flex()
+                                .id("signature-help-popover")
+                                .test_support()
+                                .occlude()
+                                .absolute()
+                                .left(pos_x)
+                                .top(pos_y)
+                                .max_w(px(520.0))
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .shadow_md()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(total > 1, |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-prev")
+                                                            .cursor_pointer()
+                                                            .px_1()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_signature_overload(-1, cx);
+                                                            }))
+                                                            .child("‹"),
+                                                    )
+                                                    .child(format!("{active_idx}/{total}"))
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-next")
+                                                            .cursor_pointer()
+                                                            .px_1()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_signature_overload(1, cx);
+                                                            }))
+                                                            .child("›"),
+                                                    ),
+                                            )
+                                        })
+                                        .child({
+                                            let label = &active_sig.label;
+                                            let mono = theme.mono_font_family.clone();
+                                            if let Some(range) = active_range {
+                                                let before = label[..range.start].to_string();
+                                                let active_part = label[range.clone()].to_string();
+                                                let after = label[range.end..].to_string();
+                                                h_flex()
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.foreground)
+                                                            .child(before),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-active-param")
+                                                            .test_support()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme.accent)
+                                                            .child(active_part),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.foreground)
+                                                            .child(after),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .child(label.clone())
+                                                    .into_any_element()
+                                            }
+                                        }),
+                                )
+                                .when_some(doc_text.filter(|d| !d.is_empty()), |col, doc| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(doc),
+                                    )
+                                }),
+                        )
+                        .with_priority(2),
+                    )
+                },
+            )
+    }
+}
