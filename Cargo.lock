@@ -5285,6 +5285,7 @@ version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",
+ "dunce",
  "embed-resource",
  "flate2",
  "gpui-kit",
