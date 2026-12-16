@@ -228,7 +228,7 @@ The Rust tests run with [cargo-nextest](https://nexte.st) (`cargo install --lock
 
 ```mermaid
 flowchart LR
-  App["oxide-app<br/>native GPUI + gpui-kit app"] --> Core["oxide-core<br/>Projects, terminals,<br/>Git, GitHub, LSP"]
+  App["oxide-app<br/>native GPUI + gpui-kit app"] --> Core["oxide-core<br/>Projects, terminals,<br/>Git, GitHub, LSP, updates"]
   App --> Platform["oxide-platform<br/>OS-specific code, process,<br/>lock and diagnostics primitives"]
   Core --> Platform
   Core --> Tools["git · gh · language servers"]
@@ -237,7 +237,7 @@ flowchart LR
 ```
 
 - **`oxide-platform`** is the only crate with OS-specific code: a contract module per area at its root, one private implementation per OS under `src/imp/` ([ADR-0031](docs/adr/0031-platform-layer-and-cross-platform-parity.md)). It also holds the process, lock and diagnostics primitives.
-- **`oxide-core`** owns Projects, SQLite storage, terminals and their shells, files, Git, GitHub and language servers, behind path canonicalisation, hardened process builders and input validation ([ADR-0016](docs/adr/0016-security-boundaries.md)). It has no UI dependency.
+- **`oxide-core`** owns Projects, SQLite storage, terminals and their shells, files, Git, GitHub, language servers and in-app updates, behind path canonicalisation, hardened process builders and input validation ([ADR-0016](docs/adr/0016-security-boundaries.md)). It has no UI dependency.
 - **`oxide-code`** owns the Code workspace's rules that do not draw: comments and line commands, indentation and auto-closed pairs, snippets, symbol navigation and a language server's workspace edits. It has no UI dependency ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-app`** is the native GPUI + `gpui-kit` app: a custom GPU-accelerated `vt100` terminal grid, the `gpui-kit` editor with tree-sitter, and the GitHub Surfaces, all in Rust, with blocking work kept off the UI thread.
 

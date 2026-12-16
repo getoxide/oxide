@@ -1,4 +1,4 @@
-//! Oxide Core: all application logic, with no dependency on the UI framework.
+//! Oxide Core: all application logic, in-app updates included, with no dependency on the UI framework.
 //! The GPUI App shell calls [`Core`] directly in-process; tests drive it headless.
 
 mod branch;
