@@ -5,7 +5,58 @@ use crate::system::DetectedBundle;
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::mpsc;
+use windows_sys::Win32::System::Power::{
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+/// `SetThreadExecutionState` holds for the thread that called it, so a thread of its own sets it
+/// and keeps it until it is told to clear it.
+pub struct IdleSleepAssertion {
+    release: Option<mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+pub fn idle_sleep_preventable() -> bool {
+    true
+}
+
+pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+    let (release, released) = mpsc::channel::<()>();
+    let (answer, answered) = mpsc::channel();
+    let holder = std::thread::Builder::new()
+        .name("oxide-caffeinate".into())
+        .spawn(move || {
+            // SAFETY: takes flags only and changes the calling thread's execution state.
+            let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+            diag::best_effort("answer the sleep request", answer.send(previous != 0));
+            if previous != 0 {
+                // Returns once the assertion is dropped.
+                let _dropped = released.recv();
+                // SAFETY: as above; this clears what the same thread set.
+                unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            }
+        })?;
+    if answered.recv() != Ok(true) {
+        return Err(std::io::Error::other("SetThreadExecutionState failed"));
+    }
+    Ok(IdleSleepAssertion {
+        release: Some(release),
+        holder: Some(holder),
+    })
+}
+
+impl Drop for IdleSleepAssertion {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(holder) = self.holder.take()
+            && holder.join().is_err()
+        {
+            diag::best_effort::<(), _>("clear the sleep request", Err("its thread panicked"));
+        }
+    }
+}
 
 pub fn detected_bundle_kind() -> Option<DetectedBundle> {
     let exe = std::env::current_exe().ok()?;

@@ -82,6 +82,29 @@ pub fn llvm_dirs() -> Vec<std::path::PathBuf> {
     imp::llvm_dirs()
 }
 
+/// Keeps the computer from sleeping on idle while it lives; dropping it lets the computer sleep
+/// again, and so does Oxide ending, however it ends. The display may still sleep.
+pub struct IdleSleepAssertion {
+    _held: imp::IdleSleepAssertion,
+}
+
+/// Whether this system can be kept from sleeping: always on macOS and Windows; on Linux only
+/// with systemd and `systemd-inhibit`.
+pub fn idle_sleep_preventable() -> bool {
+    imp::idle_sleep_preventable()
+}
+
+/// Takes an idle system sleep assertion (ADR-0031), never a display one.
+///
+/// - macOS: an IOKit power assertion named after Oxide, which `pmset -g assertions` lists.
+/// - Windows: `SetThreadExecutionState` with `ES_SYSTEM_REQUIRED`, held by a thread of its own.
+/// - Linux: a `systemd-inhibit --what=sleep` child that ends when its input does.
+///
+/// It can wait on the system's power service, so call it off the UI thread.
+pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+    imp::prevent_idle_sleep().map(|held| IdleSleepAssertion { _held: held })
+}
+
 /// Applies platform-native window chrome and drag-and-drop integrations to open Oxide windows.
 ///
 /// - macOS: attaches an empty unified-compact `NSToolbar` (`titlebarAppearsTransparent`,

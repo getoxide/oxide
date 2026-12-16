@@ -19,6 +19,59 @@ fn current_app_bundle() -> Option<std::path::PathBuf> {
     (app_dir.extension().and_then(|ext| ext.to_str()) == Some("app")).then(|| app_dir.to_path_buf())
 }
 
+use objc2::rc::Retained;
+use objc2_foundation::NSString;
+
+// The power service of IOKit (`IOKit/pwr_mgt/IOPMLib.h`). A `CFStringRef` is toll-free bridged
+// with `NSString`, so it is passed as a pointer to one.
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMAssertionCreateWithName(
+        assertion_type: *const NSString,
+        level: u32,
+        name: *const NSString,
+        id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(id: u32) -> i32;
+}
+
+/// `kIOPMAssertionLevelOn`.
+const ASSERTION_ON: u32 = 255;
+
+pub struct IdleSleepAssertion(u32);
+
+pub fn idle_sleep_preventable() -> bool {
+    true
+}
+
+pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+    let kind = NSString::from_str("PreventUserIdleSystemSleep");
+    let name = NSString::from_str("Oxide Caffeinate");
+    let mut id = 0;
+    // SAFETY: both strings outlive the call, which copies them, and `id` is a valid out pointer.
+    let status = unsafe {
+        IOPMAssertionCreateWithName(
+            Retained::as_ptr(&kind),
+            ASSERTION_ON,
+            Retained::as_ptr(&name),
+            &raw mut id,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::other(format!(
+            "IOPMAssertionCreateWithName failed: {status:#x}"
+        )));
+    }
+    Ok(IdleSleepAssertion(id))
+}
+
+impl Drop for IdleSleepAssertion {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an assertion this process created and releases once.
+        unsafe { IOPMAssertionRelease(self.0) };
+    }
+}
+
 pub fn detected_bundle_kind() -> Option<DetectedBundle> {
     current_app_bundle().map(|_| DetectedBundle::App)
 }
@@ -433,7 +486,7 @@ fn install_drag_hooks(window: &objc2_app_kit::NSWindow) {
 
 fn pasteboard_from_dragging_info(
     dragging_info: *mut objc2::runtime::AnyObject,
-) -> Option<objc2::rc::Retained<objc2_app_kit::NSPasteboard>> {
+) -> Option<Retained<objc2_app_kit::NSPasteboard>> {
     use objc2::msg_send;
     if dragging_info.is_null() {
         return None;

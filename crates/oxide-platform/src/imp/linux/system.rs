@@ -36,6 +36,49 @@ fn spawn_detached_reaped(label: &'static str, mut command: std::process::Command
     }
 }
 
+/// A running `systemd-inhibit`, which holds the lock for as long as its child runs. The child is
+/// `cat` on a pipe from Oxide: closing the pipe ends both, and the OS closes it when Oxide ends.
+pub struct IdleSleepAssertion(std::process::Child);
+
+pub fn idle_sleep_preventable() -> bool {
+    let tool = crate::command::os_tool("systemd-inhibit");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    Path::new("/run/systemd/system").is_dir()
+        && crate::command::find_in(&path, tool.as_os_str(), None).is_some()
+}
+
+pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+    let mut command = crate::command::os_command("systemd-inhibit");
+    command
+        .args([
+            "--what=sleep",
+            "--who=Oxide",
+            "--why=Caffeinate is on",
+            "--mode=block",
+            "/bin/cat",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    clear_appimage_env(&mut command);
+    let mut held = IdleSleepAssertion(command.spawn()?);
+    // `cat` starts only once the lock is taken, so its echo says it is held.
+    let echoed = match (held.0.stdin.as_mut(), held.0.stdout.as_mut()) {
+        (Some(input), Some(output)) => input
+            .write_all(b"\n")
+            .and_then(|()| std::io::Read::read_exact(output, &mut [0])),
+        _ => Err(std::io::Error::other("systemd-inhibit has no pipes")),
+    };
+    echoed.map(|()| held)
+}
+
+impl Drop for IdleSleepAssertion {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        diag::best_effort("wait for systemd-inhibit", self.0.wait());
+    }
+}
+
 pub fn detected_bundle_kind() -> Option<DetectedBundle> {
     if appimage_path().is_some() {
         return Some(DetectedBundle::AppImage);
