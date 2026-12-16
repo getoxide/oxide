@@ -140,7 +140,9 @@ fn stopping_a_foreground_server_returns_the_shell_to_its_prompt() {
     }
     for kind in shells() {
         let mut shell = Shell::start(kind);
-        shell.run("python3 -u -m http.server 0", "server");
+        // Bound to the loopback: on the wildcard address the server first looks its host name
+        // up, which can hang for long on CI's macOS runners.
+        shell.run("python3 -u -m http.server --bind 127.0.0.1 0", "server");
         shell.wait_for("Serving HTTP");
         let mut server = Vec::new();
         shell.wait_until("the server never listened", |shell| {
