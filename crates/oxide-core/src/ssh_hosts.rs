@@ -1,7 +1,7 @@
 //! The SSH hosts of the Footer and the command that connects to one (ADR-0031).
 
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use oxide_platform::terminal::ShellKind;
 use rusqlite::{Connection, OptionalExtension as _};
