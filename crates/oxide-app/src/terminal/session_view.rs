@@ -803,6 +803,8 @@ pub struct TerminalSessionView {
     link_hover_state: Rc<Cell<bool>>,
     mouse_track: MouseTrackState,
     scroll_handle: ScrollHandle,
+    /// Whether incoming inline PTY output should keep `scroll_handle` pinned to the bottom.
+    follow_output: bool,
     /// The candidates Tab offered for the command line's word, while they are open.
     completion: Option<CompletionMenu>,
     /// The completion menu's list, scrolled to keep the chosen candidate in view.
@@ -1136,6 +1138,7 @@ impl TerminalSessionView {
                             this.completion = None;
                         }
                         // Typing brings the command line's end into view, as a terminal does.
+                        this.follow_output = true;
                         this.scroll_handle.scroll_to_bottom();
                         cx.notify();
                     }
@@ -1245,6 +1248,7 @@ impl TerminalSessionView {
             link_hover_state: Rc::new(Cell::new(false)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
             scroll_handle: ScrollHandle::new(),
+            follow_output: true,
             completion: None,
             completion_scroll: ScrollHandle::new(),
             pty_rows,
@@ -1459,8 +1463,12 @@ impl TerminalSessionView {
         queue.enqueue(bytes, Arc::clone(&CoreGlobal::read(cx).core), cx);
     }
 
-    /// The block list shows its end, so new output should keep it there.
+    /// Whether incoming inline output should auto-scroll to the bottom.
     fn follows_output(&self) -> bool {
+        self.follow_output
+    }
+
+    fn is_inline_at_bottom(&self) -> bool {
         let max = self.scroll_handle.max_offset().y;
         self.scroll_handle.offset().y <= -max + px(4.)
     }
@@ -1602,6 +1610,9 @@ impl TerminalSessionView {
                             let max_y = f32::from(this.scroll_handle.max_offset().y).max(0.0);
                             let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
                             this.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                            if this.is_inline_at_bottom() {
+                                this.follow_output = true;
+                            }
                             cx.notify();
                             (next_y >= 0.0 && delta > 0.0) || (next_y <= -max_y && delta < 0.0)
                         }
@@ -2682,6 +2693,7 @@ impl TerminalSessionView {
             input.set_value("", window, cx);
         });
         self.focus_handle.focus(window, cx);
+        self.follow_output = true;
         self.scroll_handle.scroll_to_bottom();
         self.persist_terminal_state(cx);
         cx.notify();
@@ -3588,15 +3600,21 @@ impl TerminalSessionView {
             let max_y = f32::from(self.scroll_handle.max_offset().y).max(0.0);
             match key {
                 "pageup" => {
+                    self.follow_output = false;
                     self.inline_scroll_ease.push(viewport_h * 0.9, now);
                 }
                 "pagedown" => {
                     self.inline_scroll_ease.push(-viewport_h * 0.9, now);
+                    if cur_y - viewport_h * 0.9 <= -max_y + 4.0 {
+                        self.follow_output = true;
+                    }
                 }
                 "home" => {
+                    self.follow_output = false;
                     self.inline_scroll_ease.set_target(0.0 - cur_y, now);
                 }
                 "end" => {
+                    self.follow_output = true;
                     self.inline_scroll_ease.set_target(-max_y - cur_y, now);
                 }
                 _ => return,
@@ -3606,6 +3624,9 @@ impl TerminalSessionView {
                     let cur = self.scroll_handle.offset();
                     let next_y = (f32::from(cur.y) + delta_y).clamp(-max_y, 0.0);
                     self.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                    if next_y <= -max_y + 4.0 {
+                        self.follow_output = true;
+                    }
                     cx.notify();
                 }
             } else {
@@ -3777,6 +3798,7 @@ impl TerminalSessionView {
             self.snap_fullscreen_to_bottom(cx);
             self.mark_ssh_user_interacted();
             self.write_bytes(bytes, cx);
+            self.follow_output = true;
             self.scroll_handle.scroll_to_bottom();
             cx.stop_propagation();
             return;
@@ -3839,6 +3861,7 @@ impl TerminalSessionView {
                 b"\t".to_vec()
             };
             self.write_bytes(bytes, cx);
+            self.follow_output = true;
             self.scroll_handle.scroll_to_bottom();
         } else if let Some(menu) = self.completion.as_mut() {
             menu.step(back);
@@ -5120,8 +5143,21 @@ impl Render for TerminalSessionView {
                             // macOS bounce.
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
-                            .on_scroll(cx.listener(|this, _event: &ScrollEvent, _, _| {
+                            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, _| {
                                 this.inline_scroll_ease.cancel();
+                                let line_h = terminal_cell_line_height(term_font_size);
+                                let delta_y = f32::from(event.delta.pixel_delta(px(line_h)).y);
+                                if delta_y > 0.0 {
+                                    this.follow_output = false;
+                                } else if delta_y < 0.0 {
+                                    let max_y =
+                                        f32::from(this.scroll_handle.max_offset().y).max(0.0);
+                                    let projected_y =
+                                        f32::from(this.scroll_handle.offset().y) + delta_y;
+                                    if projected_y <= -max_y + 4.0 {
+                                        this.follow_output = true;
+                                    }
+                                }
                             }))
                             .pt(px(4.))
                             .context_menu(move |menu, _, _| {
@@ -10498,6 +10534,75 @@ mod tests {
             assert!(
                 block.screen_cache.is_some(),
                 "finished block should populate compacted screen_cache"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn inline_scroll_up_pauses_auto_follow_and_scrolling_to_bottom_resumes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update(window, |v, cx| {
+            start_block(v, "yes", cx);
+            let mut batch = String::new();
+            for i in 1..=200 {
+                batch.push_str(&format!("line-{i:04}\r\n"));
+            }
+            v.process_pty_bytes(batch.as_bytes(), cx);
+        });
+        window.run_until_parked();
+
+        let scroll_bounds = view.read_with(window, |v, _| {
+            assert!(v.follows_output());
+            v.scroll_handle.bounds()
+        });
+        let center = scroll_bounds.center();
+
+        // Scroll up: auto-follow must stop immediately and stay paused across more output.
+        window.simulate_event(ScrollEvent {
+            position: center,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(120.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        window.run_until_parked();
+
+        let paused_y = view.read_with(window, |v, _| {
+            assert!(!v.follows_output(), "scrolling up must pause auto-follow");
+            f32::from(v.scroll_handle.offset().y)
+        });
+
+        view.update(window, |v, cx| {
+            v.process_pty_bytes(b"more-output-1\r\nmore-output-2\r\n", cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(!v.follows_output());
+            assert!(
+                (f32::from(v.scroll_handle.offset().y) - paused_y).abs() < 1.0,
+                "new output must not jump viewport while paused"
+            );
+        });
+
+        // Scroll back to the bottom: auto-follow must resume.
+        let max_y = view.read_with(window, |v, _| f32::from(v.scroll_handle.max_offset().y));
+        window.simulate_event(ScrollEvent {
+            position: center,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-(max_y + 200.0)))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(
+                v.follows_output(),
+                "scrolling back to the bottom must resume auto-follow"
             );
         });
     }
