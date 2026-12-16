@@ -9,6 +9,8 @@ publish.workspace = true
 lsp-types = { workspace = true }
 oxide-core = { path = "../oxide-core" }
 regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 url = "2"
 
 [dev-dependencies]

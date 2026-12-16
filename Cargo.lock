@@ -5316,6 +5316,8 @@ dependencies = [
  "lsp-types",
  "oxide-core",
  "regex",
+ "serde",
+ "serde_json",
  "tempfile",
  "url",
 ]

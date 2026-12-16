@@ -25,6 +25,7 @@ pub mod editing;
 pub mod indentation;
 pub mod language_rules;
 pub mod languages;
+pub mod lsp;
 pub mod navigation;
 pub mod occurrences;
 pub mod snippets;
