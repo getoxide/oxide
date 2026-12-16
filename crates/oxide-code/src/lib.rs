@@ -7,6 +7,8 @@
 //!   word under the cursor and the occurrences of a selection;
 //! - [`indentation`]: line endings, soft tabs, outdent, surround, HTML and JSX tag closing, and
 //!   re-indenting pasted text;
+//! - [`language_rules`]: the bracket pairs, auto-closed pairs and indentation patterns of each
+//!   language;
 //! - [`brackets`] and [`occurrences`]: what the editor highlights and jumps to;
 //! - [`snippets`]: snippet parsing and tab-stop sessions;
 //! - [`navigation`]: Go to Line, Go to Symbol and breadcrumbs over document symbols;
@@ -21,6 +23,7 @@
 pub mod brackets;
 pub mod editing;
 pub mod indentation;
+pub mod language_rules;
 pub mod languages;
 pub mod navigation;
 pub mod occurrences;

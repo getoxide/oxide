@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 lsp-types = { workspace = true }
 oxide-core = { path = "../oxide-core" }
+regex = "1"
 url = "2"
 
 [dev-dependencies]
