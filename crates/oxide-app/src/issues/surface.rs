@@ -25,14 +25,12 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, Window, div, list, px,
 };
 use oxide_core::{
-    GithubAvailability, IssueCloseReason, IssueDetail, IssueEdit, IssueStatus, IssueSummary,
-    IssuesState, LinkedIssue, PullRequestCandidates, PullRequestLabel, ReactionContent,
-};
-
-use super::templates::{
-    FormAnswer, FormAnswers, FormElement, IssueTemplateSet, ParsedIssueTemplate, initial_answers,
+    FormAnswer, FormAnswers, FormElement, GithubAvailability, IssueCloseReason, IssueDetail,
+    IssueEdit, IssueStatus, IssueSummary, IssueTemplateSet, IssuesState, LinkedIssue,
+    ParsedIssueTemplate, PullRequestCandidates, PullRequestLabel, ReactionContent, initial_answers,
     missing_required, parse_issue_templates, render_form_body,
 };
+
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::shared::avatar::render_avatar;

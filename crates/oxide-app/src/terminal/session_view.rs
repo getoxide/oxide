@@ -32,20 +32,18 @@ use gpui_kit::{
     px,
 };
 use oxide_core::{
-    BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
-    TerminalPlace, diag, pull_request_link,
+    AltScreenFilter, BlockEvent, BlockParser, BranchChoice, LockExt as _, SshUploadCancel,
+    SshUploadItem, SshUploadProgress, TerminalBranch, TerminalPlace, diag, normalize_vt_sequences,
+    pull_request_link,
 };
 
 use super::agent_icons::{
     CliAgent, detect_cli_agent, detect_cli_agent_in_output, detect_cli_agent_process, session_name,
 };
-use super::block_parser::{
-    AltScreenFilter, BlockEvent, BlockParser, CommandHistory, history_matches,
-    normalize_vt_sequences,
-};
 use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
+use super::history::{CommandHistory, history_matches};
 
 #[derive(Clone, Copy)]
 enum ScrollTarget {

@@ -51,14 +51,17 @@ pub use files::{
 };
 pub use git::FETCH_INTERVAL;
 pub use github::{
-    CheckState, GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason,
-    IssueDetail, IssueEdit, IssueStatus, IssueSummary, IssueTemplateFile, IssuesState, LinkedIssue,
-    MergeMethod, MergeState, NewPullRequest, PullRequest, PullRequestCandidates, PullRequestCheck,
-    PullRequestDetail, PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel,
-    PullRequestListStatus, PullRequestPhase, PullRequestReviewer, ReactionContent, ReactionGroup,
-    ReviewDecision, ReviewState, SignedImage, TimelineAction, TimelineClosed, TimelineComment,
-    TimelineCommit, TimelineForcePush, TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson,
-    TimelineReference, TimelineRename, TimelineReview, pull_request_link,
+    CheckState, CheckboxOption, ContactLink, FormAnswer, FormAnswers, FormElement,
+    GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason, IssueDetail,
+    IssueEdit, IssueStatus, IssueSummary, IssueTemplateFile, IssueTemplateSet, IssuesState,
+    LinkedIssue, MergeMethod, MergeState, NewPullRequest, ParsedIssueTemplate, PullRequest,
+    PullRequestCandidates, PullRequestCheck, PullRequestDetail, PullRequestDraft, PullRequestEdit,
+    PullRequestInput, PullRequestLabel, PullRequestListStatus, PullRequestPhase,
+    PullRequestReviewer, ReactionContent, ReactionGroup, ReviewDecision, ReviewState, SignedImage,
+    TimelineAction, TimelineClosed, TimelineComment, TimelineCommit, TimelineForcePush,
+    TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson, TimelineReference, TimelineRename,
+    TimelineReview, initial_answers, missing_required, parse_issue_templates, pull_request_link,
+    render_form_body,
 };
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
 pub use local_servers::{LocalProgram, LocalServers, TerminalPrograms, local_server_url};
@@ -75,8 +78,9 @@ pub use ssh_upload::{
 };
 pub use system::{SleepAssertion, System, system_fonts};
 pub use terminal::{
-    DEFAULT_SSH_UPLOAD_MAX_MB, MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, TerminalSettings,
-    TerminalSummary, validate_terminal_url,
+    AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, DEFAULT_SSH_UPLOAD_MAX_MB,
+    MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, TerminalSettings, TerminalSummary,
+    normalize_vt_sequences, validate_terminal_url,
 };
 pub use updates::{
     AvailableUpdate, BundleKind, CHECK_INTERVAL, DebugOverride, InstallChannel, InstallLocation,

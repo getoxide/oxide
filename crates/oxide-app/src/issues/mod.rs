@@ -1,4 +1,3 @@
-//! Native GitHub Issues right-dock surface and `.github/ISSUE_TEMPLATE` parser.
+//! Native GitHub Issues right-dock surface.
 
 pub mod surface;
-pub mod templates;

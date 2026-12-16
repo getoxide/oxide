@@ -17,7 +17,7 @@ use gpui_kit::{
     uniform_list,
 };
 
-use super::block_parser::{CommandHistory, history_matches};
+use super::history::{CommandHistory, history_matches};
 use crate::theme::OxideTheme;
 
 const ROW_HEIGHT: f32 = 32.0;
