@@ -3269,6 +3269,7 @@ impl TerminalSessionView {
         if self.ssh_session.is_some() {
             return None;
         }
+        let raw = strip_windows_verbatim_prefix(raw);
         let expanded = if raw == "~" || raw.starts_with("~/") {
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
@@ -3279,7 +3280,7 @@ impl TerminalSessionView {
                 home.join(&raw[2..])
             }
         } else {
-            let p = std::path::Path::new(raw);
+            let p = std::path::Path::new(raw.as_ref());
             if p.is_absolute() {
                 p.to_path_buf()
             } else {
@@ -3287,7 +3288,7 @@ impl TerminalSessionView {
                 std::path::Path::new(base).join(p)
             }
         };
-        std::fs::canonicalize(&expanded).ok()
+        dunce::canonicalize(&expanded).ok()
     }
 
     pub fn cancel_ssh_upload(&mut self, cx: &mut Context<Self>) {
@@ -5804,8 +5805,19 @@ impl TerminalSessionView {
         cx.notify();
     }
 
-    fn open_link_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hint) = self.link_hint.take() else {
+    fn take_link_hint_for_open(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(TerminalLinkHint, Option<OpenLocalFileCallback>)> {
+        let hint = self.link_hint.take()?;
+        let on_open_file = self.on_open_file.clone();
+        cx.notify();
+        Some((hint, on_open_file))
+    }
+
+    fn open_link_hint_action(view: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let taken = view.update(cx, |this, cx| this.take_link_hint_for_open(cx));
+        let Some((hint, on_open_file)) = taken else {
             return;
         };
         match hint.target {
@@ -5816,12 +5828,11 @@ impl TerminalSessionView {
                 );
             }
             TerminalLinkTarget::File(_) => {
-                if let (Some(cb), Some(path)) = (&self.on_open_file, hint.resolved_path) {
+                if let (Some(cb), Some(path)) = (on_open_file, hint.resolved_path) {
                     cb(path, window, cx);
                 }
             }
         }
-        cx.notify();
     }
 
     fn render_link_hint_popover(
@@ -5918,22 +5929,42 @@ impl TerminalSessionView {
                                         .child(Kbd::label(modifier_label))
                                         .child("Click to open"),
                                 )
-                                .child(
+                                .child({
+                                    let view_open = cx.entity();
                                     Button::new(("terminal-link-hint-open", self.tab_id))
                                         .outline()
                                         .xsmall()
                                         .h(px(20.))
                                         .px(px(8.))
                                         .label("Open")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_link_hint(window, cx);
-                                        })),
-                                ),
+                                        .on_click(move |_, window, cx| {
+                                            Self::open_link_hint_action(&view_open, window, cx);
+                                        })
+                                }),
                         ),
                 ),
         )
         .into_any_element()
     }
+}
+
+fn strip_windows_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !cfg!(windows) {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix("//?/UNC/"))
+    {
+        return std::borrow::Cow::Owned(format!(r"\\{unc}"));
+    }
+    if let Some(local) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        return std::borrow::Cow::Borrowed(local);
+    }
+    std::borrow::Cow::Borrowed(raw)
 }
 
 fn history_popup_layout(pane_width: f32, cursor_col: u32, char_width: f32) -> (f32, f32) {
@@ -8728,7 +8759,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let target_file = tmp.path().join("notes.md");
         std::fs::write(&target_file, "# hi").expect("write file");
-        let canonical = std::fs::canonicalize(&target_file).expect("canonicalize");
+        let canonical = dunce::canonicalize(&target_file).expect("canonicalize");
 
         let (view, window, _) = view_reporting_running(cx);
         view.update(window, |v, _| {
@@ -8738,6 +8769,16 @@ mod tests {
         let resolved_local =
             view.read_with(window, |v, _| v.resolve_local_path_candidate("notes.md"));
         assert_eq!(resolved_local.as_ref(), Some(&canonical));
+        let rendered = canonical.to_string_lossy();
+        assert!(!rendered.starts_with(r"\\?\") && !rendered.starts_with("//?/"));
+
+        if cfg!(windows) {
+            let forward_verbatim = format!("//?/{}", rendered.replace('\\', "/"));
+            let resolved_verbatim = view.read_with(window, |v, _| {
+                v.resolve_local_path_candidate(&forward_verbatim)
+            });
+            assert_eq!(resolved_verbatim.as_ref(), Some(&canonical));
+        }
 
         view.update(window, |v, cx| start_block(v, "ssh prod.example", cx));
         let resolved_ssh =
