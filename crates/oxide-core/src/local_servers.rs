@@ -10,6 +10,8 @@ pub struct LocalProgram {
     pub pid: u32,
     pub name: String,
     pub ports: Vec<u16>,
+    /// Whether it is a Terminal's shell, listed because it listens itself; never stopped.
+    pub shell: bool,
 }
 
 /// The programs running in one Terminal besides its shell.
@@ -91,12 +93,11 @@ pub(crate) fn collect(
             pid: row.pid,
             name: row.name.clone(),
             ports,
+            shell: terminal_of.contains_key(&row.pid),
         };
         match owner(row, &rows, own, &terminal_of) {
             // The shell is the Terminal, not a program in it, unless it listens itself.
-            Some(Owner::Terminal(id))
-                if !terminal_of.contains_key(&row.pid) || !program.ports.is_empty() =>
-            {
+            Some(Owner::Terminal(id)) if !program.shell || !program.ports.is_empty() => {
                 terminals.entry(id).or_default().push(program);
             }
             None if !program.ports.is_empty() => others.push(program),
@@ -172,6 +173,7 @@ mod tests {
             pid,
             name: name.to_string(),
             ports: ports.to_vec(),
+            shell: false,
         }
     }
 
@@ -232,7 +234,10 @@ mod tests {
             found.terminals,
             vec![TerminalPrograms {
                 terminal_id: 1,
-                programs: vec![program(200, "zsh", &[8000])],
+                programs: vec![LocalProgram {
+                    shell: true,
+                    ..program(200, "zsh", &[8000])
+                }],
             }]
         );
     }
