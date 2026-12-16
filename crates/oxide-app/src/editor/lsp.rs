@@ -21,11 +21,12 @@ use lsp_types::{
     ServerCapabilities, SignatureHelp, SignatureHelpTriggerKind, SignatureInformation, TextEdit,
     WorkspaceEdit,
 };
+use oxide_code::navigation::{DocumentSymbolItem, flatten_document_symbols};
+use oxide_code::workspace_edit;
 use oxide_core::{Core, LockExt as _};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::navigation::{DocumentSymbolItem, flatten_document_symbols};
 use crate::bridge::{CoreGlobal, bridge_channel};
 
 fn simplify_verbatim_path(path: &Path) -> std::path::PathBuf {
@@ -804,13 +805,13 @@ impl LspManager {
 
     /// Resolves a `file://` URI to a relative path inside `root_path`.
     ///
-    /// Delegates to [`super::workspace_edit::resolve_project_uri`] so ADR-0016
+    /// Delegates to [`workspace_edit::resolve_project_uri`] so ADR-0016
     /// path containment and regular-file checks live in one place.
     pub fn resolve_project_file_uri(
         root_path: &str,
         uri: &lsp_types::Uri,
     ) -> Result<String, String> {
-        super::workspace_edit::resolve_project_uri(root_path, uri)
+        workspace_edit::resolve_project_uri(root_path, uri)
     }
 
     fn next_generation(&mut self, language: &str) -> u64 {

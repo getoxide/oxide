@@ -9,7 +9,7 @@ use gpui_kit::component::input::{
 };
 use regex::Regex;
 
-use super::languages::ALL_EDITOR_LANGUAGES;
+use oxide_code::languages::ALL_EDITOR_LANGUAGES;
 
 /// Registers Oxide's declarative `LanguageConfig` rules for every supported editor
 /// language at application startup.

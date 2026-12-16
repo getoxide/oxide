@@ -5293,6 +5293,7 @@ dependencies = [
  "lsp-types",
  "mermaid-rs-renderer",
  "minisign-verify",
+ "oxide-code",
  "oxide-core",
  "oxide-platform",
  "percent-encoding",
@@ -5307,6 +5308,16 @@ dependencies = [
  "tree-sitter",
  "url",
  "vt100",
+]
+
+[[package]]
+name = "oxide-code"
+version = "1.0.6"
+dependencies = [
+ "lsp-types",
+ "oxide-core",
+ "tempfile",
+ "url",
 ]
 
 [[package]]

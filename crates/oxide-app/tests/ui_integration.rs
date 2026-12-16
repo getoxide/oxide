@@ -4667,8 +4667,8 @@ fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &mut TestAppContext) {
-    use oxide_app_lib::editor::indentation::LineEnding;
     use oxide_app_lib::editor::settings::CodeEditorSettings;
+    use oxide_code::indentation::LineEnding;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -7024,7 +7024,7 @@ fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut 
         assert!(status.success(), "ln -s must succeed");
         let link_url = url::Url::from_file_path(&escape_link).expect("link url");
         let link_uri = lsp_types::Uri::from_str(link_url.as_str()).expect("lsp uri");
-        let err = oxide_app_lib::editor::workspace_edit::resolve_project_uri(
+        let err = oxide_code::workspace_edit::resolve_project_uri(
             repo_dir.to_str().expect("utf8 root"),
             &link_uri,
         )
