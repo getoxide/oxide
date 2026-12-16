@@ -2,6 +2,7 @@
 //! its right side holds its items, one module each. An item is a view with a focus handle on its
 //! trigger; a new one is added to the list in [`FooterView::new`], at its place from the left.
 
+mod local_servers;
 mod memory;
 mod ssh_hosts;
 
@@ -18,6 +19,7 @@ use crate::bridge::CoreGlobal;
 use crate::storage::{UiStorage, keys};
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
+use local_servers::LocalServersItem;
 use memory::MemoryItem;
 use ssh_hosts::{ConnectHost, SshHostsItem};
 
@@ -68,6 +70,8 @@ pub(crate) struct FooterView {
     focus_handle: FocusHandle,
     /// From left to right.
     items: Vec<FooterItem>,
+    /// Also in `items`; the command palette opens their lists.
+    local_servers: Entity<LocalServersItem>,
     ssh_hosts: Entity<SshHostsItem>,
 }
 
@@ -79,17 +83,26 @@ impl FooterView {
         cx: &mut Context<Self>,
     ) -> Self {
         let select_terminal: SelectTerminal = Rc::new(select_terminal);
-        let memory = cx.new(|cx| MemoryItem::new(model, select_terminal, cx));
+        let memory = cx.new(|cx| MemoryItem::new(model.clone(), select_terminal.clone(), cx));
+        let local_servers = cx.new(|cx| LocalServersItem::new(model, select_terminal, cx));
         let connect_ssh_host: ConnectHost = Rc::new(connect_ssh_host);
         let ssh_hosts = cx.new(|cx| SshHostsItem::new(connect_ssh_host, cx));
         Self {
             focus_handle: cx.focus_handle(),
             items: vec![
                 FooterItem::new(memory, cx),
+                FooterItem::new(local_servers.clone(), cx),
                 FooterItem::new(ssh_hosts.clone(), cx),
             ],
+            local_servers,
             ssh_hosts,
         }
+    }
+
+    /// Opens the Local servers list, the Footer shown or not.
+    pub(crate) fn show_local_servers(&self, window: &mut Window, cx: &mut App) {
+        self.local_servers
+            .update(cx, |item, cx| item.show(window, cx));
     }
 
     /// Opens the list of SSH hosts, the Footer shown or not.

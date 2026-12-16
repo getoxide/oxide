@@ -1,10 +1,10 @@
 //! The operating-system side of Core, injected by the App shell.
 
-use oxide_platform::ProcessRow;
+use oxide_platform::{ListeningPort, ProcessRow};
 use std::io;
 use std::path::Path;
 
-/// What Core asks of the host: open a link, show a folder and list the processes.
+/// What Core asks of the host: open a link, show a folder and read the processes and their ports.
 pub trait System: Send + Sync + 'static {
     /// Opens a web page in the user's browser.
     fn open_url(&self, _url: &str) {}
@@ -16,6 +16,11 @@ pub trait System: Send + Sync + 'static {
     /// unless a test replaces it.
     fn process_table(&self) -> io::Result<Vec<ProcessRow>> {
         oxide_platform::process::process_table()
+    }
+    /// The TCP ports the current user's processes listen on. It reads only, like
+    /// [`System::process_table`].
+    fn listening_ports(&self) -> io::Result<Vec<ListeningPort>> {
+        oxide_platform::process::listening_ports()
     }
 }
 

@@ -19,7 +19,7 @@ flowchart LR
   Pkg[("APT and DNF repositories<br/>updates.getoxide.dev")] -- "package manager (8)" --> Installed["installed Oxide"]
   Readme["README.md"] -- "content sync (9)" --> Site[("getoxide/website")]
   Core -. "process group ids (10)" .-> Reg[("processes.json")]
-  Core -- "process table (11)" --> Os["the OS:<br/>ps, procfs or ToolHelp"]
+  Core -- "process and port tables (11)" --> Os["the OS:<br/>ps and lsof, procfs or Win32"]
 ```
 
 All child processes (shells, `git`, `gh`, language servers) are started through `oxide-platform` (ADR-0016, ADR-0019). Core owns files, repositories and shells; the UI never starts one.
@@ -40,7 +40,7 @@ All child processes (shells, `git`, `gh`, language servers) are started through 
 | 8 | Linux package install and upgrade | APT and DNF repositories → the user's package manager | Signed APT flat repository and DNF metadata over HTTPS | Install and upgrade the `.deb` and `.rpm` | [ADR-0021](adr/0021-update-channels-per-platform.md); addresses, key and checks: [docs/devops.md](devops.md) |
 | 9 | Website content sync | `README.md` → `getoxide/website` | The website copies the parts between the `site:` markers | Publish the README's definition, features, install, quick start and FAQ | A comment under the README title: do not remove or rename a marker. What the website does with each part is in its own repository |
 | 10 | Process registry | Core and `oxide-platform` → `processes.json` | JSON file of process group ids | Stop shells and language servers a crash left behind at the next launch | Defined by the code: `crates/oxide-platform/src/registry.rs`. Layout of the file: [docs/data.md](data.md) "processes.json" |
-| 11 | Process table | Core → `oxide-platform` → the OS (`ps` child process on macOS, procfs on Linux, ToolHelp on Windows) | Pid, parent, session, group, program name and resident memory of the user's processes | The memory the Footer shows, split by Terminal | [ADR-0031](adr/0031-the-footer-reads-the-machine.md); fields: `ProcessRow` in `crates/oxide-platform/src/process.rs` |
+| 11 | Process and port tables | Core → `oxide-platform` → the OS (`ps` and `lsof` child processes on macOS, procfs on Linux, ToolHelp and `GetExtendedTcpTable` on Windows) | Pid, parent, session, group, program name and resident memory of the user's processes; the TCP ports they listen on | The memory the Footer shows, split by Terminal, and its Local servers | [ADR-0031](adr/0031-the-footer-reads-the-machine.md); fields: `ProcessRow` and `ListeningPort` in `crates/oxide-platform/src/process.rs` |
 
 The one written contract between crates is the platform contract ([ADR-0022](adr/0022-platform-contract-and-implementations.md)): it is not a flow here, because it is a compile-time boundary, not a running one.
 

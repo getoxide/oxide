@@ -66,6 +66,9 @@ icon_assets!(
         MessageSquareWarning,
         MemoryStick,
         Server,
+        ExternalLink,
+        Copy,
+        RadioTower,
     ]
 );
 

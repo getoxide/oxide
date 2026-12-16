@@ -17,6 +17,7 @@ mod github;
 mod language_install;
 mod language_pins;
 mod language_server;
+mod local_servers;
 mod memory;
 mod place;
 mod private;
@@ -68,9 +69,10 @@ pub use github::{
     TimelineReference, TimelineRename, TimelineReview,
 };
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
+pub use local_servers::{LocalProgram, LocalServers, TerminalPrograms, local_server_url};
 pub use memory::{MemoryUsage, TerminalMemory};
-pub use oxide_platform::ProcessRow;
 pub use oxide_platform::{AvailableShell, ShellKind};
+pub use oxide_platform::{ListeningPort, ProcessRow};
 pub use place::TerminalPlace;
 pub use ssh_hosts::{SshHost, SshHostDraft};
 pub use ssh_upload::{
@@ -789,18 +791,48 @@ impl Core {
     /// The resident memory of Oxide and everything under it, split by running Terminal
     /// (ADR-0031). Reads the process table (`ps` on macOS), so call it off the UI thread.
     pub fn memory_usage(&self) -> Result<MemoryUsage> {
-        let shells: Vec<(u32, u32)> = self
-            .terminals
+        let shells = self.running_shells();
+        let table = self.process_table()?;
+        Ok(memory::attribute(&table, std::process::id(), &shells))
+    }
+
+    /// Every program running in a Terminal with the ports it listens on, and the listening programs
+    /// started outside Oxide (ADR-0031). Reads the process table and the listening ports (`ps` and
+    /// `lsof` on macOS), so call it off the UI thread.
+    pub fn local_servers(&self) -> Result<LocalServers> {
+        let shells = self.running_shells();
+        let ports = self
+            .system()
+            .listening_ports()
+            .map_err(|error| Error::Terminal(format!("cannot read the ports: {error}")))?;
+        let table = self.process_table()?;
+        Ok(local_servers::collect(
+            &table,
+            &ports,
+            std::process::id(),
+            &shells,
+        ))
+    }
+
+    /// Opens a local server, `http://localhost:PORT`, in the system browser.
+    pub fn open_local_server(&self, port: u16) {
+        self.system().open_url(&local_server_url(port));
+    }
+
+    /// Each running Terminal as (Terminal id, shell pid).
+    fn running_shells(&self) -> Vec<(u32, u32)> {
+        self.terminals
             .lock_recover()
             .iter()
             .filter(|(_, session)| !session.output_ended())
             .map(|(&id, session)| (id, session.summary.pid))
-            .collect();
-        let table = self
-            .system()
+            .collect()
+    }
+
+    fn process_table(&self) -> Result<Vec<ProcessRow>> {
+        self.system()
             .process_table()
-            .map_err(|error| Error::Terminal(format!("cannot read the processes: {error}")))?;
-        Ok(memory::attribute(&table, std::process::id(), &shells))
+            .map_err(|error| Error::Terminal(format!("cannot read the processes: {error}")))
     }
 
     /// The programs still running in the Terminals `terminal_ids` besides their shells, sorted and

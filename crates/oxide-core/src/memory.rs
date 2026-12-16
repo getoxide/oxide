@@ -27,6 +27,43 @@ impl MemoryUsage {
     }
 }
 
+/// Whose a process is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owner {
+    Terminal(u32),
+    /// Under Oxide, in no Terminal.
+    Oxide,
+}
+
+/// The owner of `row`, or `None` for a process outside Oxide: it belongs to a Terminal when it
+/// descends from the Terminal's shell or sits in the shell's session (Unix). `rows` is the table by
+/// pid and `terminal_of` the Terminals by shell pid.
+pub(crate) fn owner(
+    row: &ProcessRow,
+    rows: &HashMap<u32, &ProcessRow>,
+    own: u32,
+    terminal_of: &HashMap<u32, u32>,
+) -> Option<Owner> {
+    let mut current = Some(row);
+    // A pid reused while the table was read could make its parents loop.
+    let mut seen = HashSet::new();
+    while let Some(process) = current.filter(|process| seen.insert(process.pid)) {
+        let terminal = terminal_of.get(&process.pid).or_else(|| {
+            process
+                .session
+                .and_then(|session| terminal_of.get(&session))
+        });
+        if let Some(&terminal) = terminal {
+            return Some(Owner::Terminal(terminal));
+        }
+        if process.pid == own {
+            return Some(Owner::Oxide);
+        }
+        current = rows.get(&process.parent).copied();
+    }
+    None
+}
+
 /// Splits `table` into Oxide (the process `own`) and the Terminals of `shells`, given as
 /// (Terminal id, shell pid). A process belongs to a Terminal when it descends from the Terminal's
 /// shell or sits in the shell's session (Unix); anything else under Oxide is Oxide itself, and the
@@ -38,25 +75,13 @@ pub(crate) fn attribute(table: &[ProcessRow], own: u32, shells: &[(u32, u32)]) -
     let mut oxide = 0_u64;
 
     for row in table {
-        let mut current = Some(row);
-        // A pid reused while the table was read could make its parents loop.
-        let mut seen = HashSet::new();
-        while let Some(process) = current.filter(|process| seen.insert(process.pid)) {
-            let terminal = terminal_of.get(&process.pid).or_else(|| {
-                process
-                    .session
-                    .and_then(|session| terminal_of.get(&session))
-            });
-            if let Some(&terminal) = terminal {
+        match owner(row, &rows, own, &terminal_of) {
+            Some(Owner::Terminal(terminal)) => {
                 let sum = bytes.entry(terminal).or_default();
                 *sum = sum.saturating_add(row.memory);
-                break;
             }
-            if process.pid == own {
-                oxide = oxide.saturating_add(row.memory);
-                break;
-            }
-            current = rows.get(&process.parent).copied();
+            Some(Owner::Oxide) => oxide = oxide.saturating_add(row.memory),
+            None => {}
         }
     }
 

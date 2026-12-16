@@ -2,11 +2,11 @@
 
 pub use crate::posix::process::*;
 
-use crate::ProcessRow;
 use crate::bounded_lines::BoundedLines;
 use crate::diag;
 use crate::posix::signal::session_of;
 use crate::posix::terminal::{PS_LINE_CAP, PS_MAX_LINES, program_name};
+use crate::{ListeningPort, ProcessRow};
 use std::io::{self, BufReader};
 use std::process::Stdio;
 
@@ -37,6 +37,47 @@ pub fn process_table() -> io::Result<Vec<ProcessRow>> {
         return Err(io::Error::other("ps listed no process"));
     }
     Ok(rows)
+}
+
+/// Reads the user's listening TCP sockets through one bounded `lsof`, which prints a `p` line per
+/// process followed by an `n` line per socket.
+pub fn listening_ports() -> io::Result<Vec<ListeningPort>> {
+    // SAFETY: `getuid` takes nothing, touches no memory and cannot fail.
+    let user = unsafe { libc::getuid() };
+    let mut command = crate::command::os_command("lsof");
+    command
+        // `-a` joins the user and the socket filters; `-n` and `-P` keep addresses and ports
+        // as numbers, so nothing is looked up.
+        .args(["-a", "-u", &user.to_string(), "-iTCP", "-sTCP:LISTEN"])
+        .args(["-n", "-P", "-F", "pn"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let mut ports = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let mut pid = None;
+        for line in BoundedLines::new(BufReader::new(stdout), PS_LINE_CAP)
+            .take(PS_MAX_LINES)
+            .map_while(Result::ok)
+        {
+            if let Some(value) = line.strip_prefix('p') {
+                pid = value.parse().ok();
+            } else if let Some(address) = line.strip_prefix('n')
+                && let Some(pid) = pid
+                && let Some(port) = address
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse().ok())
+            {
+                ports.push(ListeningPort { pid, port });
+            }
+        }
+    }
+    // An answer past the cap was not read to its end: stop `lsof` instead of waiting on its pipe.
+    // It exits with 1 when nothing listens, so its status says nothing.
+    diag::best_effort("lsof kill", child.kill());
+    diag::best_effort("lsof wait", child.wait());
+    Ok(ports)
 }
 
 /// One line of `ps -o pid=,ppid=,pgid=,rss=,comm=`; the command may hold spaces.
