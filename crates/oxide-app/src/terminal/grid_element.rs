@@ -2560,6 +2560,43 @@ pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<Str
     None
 }
 
+/// Every `http` or `https` URL from the absolute row `from` down, scrollback included, in reading
+/// order. A URL that may run onto the next row is listed both as its row shows it and joined,
+/// since only whoever asks GitHub can tell which one is real.
+pub fn urls_from_row(screen: &mut vt100::Screen, from: u32) -> Vec<String> {
+    let (rows, cols) = screen.size();
+    let cols = cols.get();
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let total_rows = scrollback_len.saturating_add(u32::from(rows.get()));
+    let mut urls: Vec<String> = Vec::new();
+    for row in from..total_rows {
+        let Some(segment) = read_terminal_row_segment(screen, row, scrollback_len, 0, cols, cols)
+        else {
+            continue;
+        };
+        for (at, _) in segment.text.match_indices("http") {
+            let Some(col) = segment.col_offsets.iter().position(|offset| *offset == at) else {
+                continue;
+            };
+            let Ok(col) = u16::try_from(col) else {
+                continue;
+            };
+            let as_shown = (!segment.edge_wrapped).then(|| {
+                let rest = &segment.text[at..];
+                trim_trailing_url_punctuation(&rest[..url_end_offset(rest)]).to_string()
+            });
+            let joined = url_at_cell(screen, row, col);
+            for url in as_shown.into_iter().chain(joined) {
+                if oxide_core::validate_terminal_url(&url).is_ok() && !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    screen.set_scrollback(0);
+    urls
+}
+
 /// Returns a local file path token under `(row, col)` (stripping optional `:line` / `:line:col`
 /// suffixes and surrounding quotes/punctuation), joining soft-wrapped terminal rows.
 pub fn file_path_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<String> {

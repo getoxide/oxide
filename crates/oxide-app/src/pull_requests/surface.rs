@@ -914,6 +914,32 @@ impl PullRequestsSurface {
         }
     }
 
+    /// Opens a pull request its Terminal showed, without moving focus: at once when the surface
+    /// is on that Terminal, else the next time it is.
+    pub fn show_pull_request(
+        &mut self,
+        terminal_id: u32,
+        project_id: u32,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_id == Some(terminal_id) && self.project_id == Some(project_id) {
+            self.park_create(cx);
+            self.open_detail(number, cx);
+        } else {
+            self.open_pr.insert((Some(terminal_id), project_id), number);
+        }
+    }
+
+    pub fn create_title(&self, cx: &App) -> String {
+        self.create_title_input.read(cx).value().to_string()
+    }
+
+    pub fn focus_create_title(&self, window: &mut Window, cx: &mut App) {
+        self.create_title_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     pub fn comment_text(&self, cx: &App) -> String {
         self.comment_input.read(cx).value().to_string()
     }

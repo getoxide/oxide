@@ -2,6 +2,7 @@
 //! alternate-screen TUI mode, history/completion, branch chip, and drag-and-drop.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use gpui_kit::{
 };
 use oxide_core::{
     BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
-    TerminalPlace, diag,
+    TerminalPlace, diag, pull_request_link,
 };
 
 use super::agent_icons::{
@@ -65,7 +66,7 @@ use super::grid_element::{
     TerminalGridScroll, TerminalLineCache, TerminalLinkTarget, TerminalMouseKind,
     TerminalMouseTrack, encode_mouse_event, first_content_row, fullscreen_scroll_window,
     has_visible_content, selected_text, selection_autoscroll_speed_px_per_sec,
-    terminal_cell_line_height, total_content_rows,
+    terminal_cell_line_height, total_content_rows, urls_from_row,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
@@ -533,6 +534,8 @@ pub struct TerminalQueryHandler {
     /// Decoded write-only OSC 52 clipboard payload not yet applied by the view.
     pending_clipboard: Option<String>,
     osc8: Osc8Tracker,
+    /// Links to pull requests that clickable text hides, not yet taken by the view.
+    pull_request_links: Vec<String>,
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
@@ -657,7 +660,16 @@ impl vt100::Callbacks for TerminalQueryHandler {
             }
             [b"7501", b"?"] => self.replies.extend_from_slice(status::QUERY_REPLY),
             [b"7501", body] => self.reports.extend(Report::parse(body)),
-            [b"8", ..] => self.osc8.handle_osc8(screen, params),
+            [b"8", ..] => {
+                if let [_, _, url @ ..] = params
+                    && self.pull_request_links.len() < MAX_PENDING_LINKS
+                    && let Some(link) =
+                        pull_request_link(&String::from_utf8_lossy(&url.join(&b';')))
+                {
+                    self.pull_request_links.push(link);
+                }
+                self.osc8.handle_osc8(screen, params);
+            }
             _ => {}
         }
     }
@@ -678,6 +690,25 @@ pub struct GhPrCommandFinished {
 }
 
 impl EventEmitter<GhPrCommandFinished> for TerminalSessionView {}
+
+/// What the running command showed that may mean the user just opened a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRequestSighting {
+    /// A link to a pull request appeared; `since` is when the command or agent turn started.
+    Link { url: String, since: SystemTime },
+    /// An agent that reports its status ended the turn that started at `since`.
+    TurnEnded { since: SystemTime },
+}
+
+impl EventEmitter<PullRequestSighting> for TerminalSessionView {}
+
+/// How long output settles before the screen is read for links, so a redraw or a link split
+/// across two reads is read whole.
+const LINK_SCAN_DELAY: Duration = Duration::from_millis(150);
+/// The most scrollback rows one scan reads.
+const LINK_SCAN_ROWS: usize = 500;
+/// The most hidden links kept between two scans.
+const MAX_PENDING_LINKS: usize = 64;
 
 /// An active SSH file upload started, progressed, finished, or was cancelled.
 pub struct SshUploadChanged;
@@ -815,6 +846,15 @@ pub struct TerminalSessionView {
     _remote_task: Option<Task<()>>,
     _indicator_task: Option<Task<()>>,
     _sync_flush_task: Option<Task<()>>,
+    /// When the running command started, and the agent turn in it, for telling a new pull
+    /// request from an older one.
+    command_since: SystemTime,
+    turn_since: Option<SystemTime>,
+    /// The pull request links the running command already showed.
+    links_sighted: HashSet<String>,
+    /// The scrollback rows of the running block already read for links.
+    link_scan_rows: usize,
+    _link_scan_task: Option<Task<()>>,
     last_output_notify: Option<Instant>,
     _notify_coalesce_task: Option<Task<()>>,
     rewrap_generation: u64,
@@ -829,7 +869,7 @@ static NEXT_CLIPBOARD_DROP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 fn merge_command_history(base: &[CommandHistory], extra: &[CommandHistory]) -> Vec<CommandHistory> {
     let mut merged = Vec::with_capacity(base.len() + extra.len());
-    let mut seen = std::collections::HashSet::with_capacity(base.len() + extra.len());
+    let mut seen = HashSet::with_capacity(base.len() + extra.len());
     for entry in base.iter().chain(extra.iter()) {
         if seen.insert((entry.at, entry.command.clone())) {
             merged.push(entry.clone());
@@ -1255,6 +1295,11 @@ impl TerminalSessionView {
             _remote_task: remote_task,
             _indicator_task: None,
             _sync_flush_task: None,
+            command_since: SystemTime::now(),
+            turn_since: None,
+            links_sighted: HashSet::new(),
+            link_scan_rows: 0,
+            _link_scan_task: None,
             last_output_notify: None,
             _notify_coalesce_task: None,
             rewrap_generation: 0,
@@ -2071,6 +2116,58 @@ impl TerminalSessionView {
             self.publish_status(cx);
         }
         self.report_running_change(before.as_ref(), cx);
+        self.schedule_link_scan(cx);
+    }
+
+    fn schedule_link_scan(&mut self, cx: &mut Context<Self>) {
+        if !self.running || self.ssh_session.is_some() || self._link_scan_task.is_some() {
+            return;
+        }
+        self._link_scan_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
+            cx.background_executor().timer(LINK_SCAN_DELAY).await;
+            let _updated = this.update(cx, |this, cx| this.scan_links(cx));
+        }));
+    }
+
+    /// Reads what the running command showed since the last scan for links to pull requests.
+    fn scan_links(&mut self, cx: &mut Context<Self>) {
+        self._link_scan_task = None;
+        let mut links =
+            std::mem::take(&mut self.fullscreen_parser.callbacks_mut().pull_request_links);
+        if let Some(parser) = self.active_block_parser().map(Arc::clone) {
+            let mut parser = oxide_core::LockExt::lock_recover(&*parser);
+            links.append(&mut parser.callbacks_mut().pull_request_links);
+            let scrolled = parser.screen().scrollback_len();
+            let from = self
+                .link_scan_rows
+                .min(scrolled)
+                .max(scrolled.saturating_sub(LINK_SCAN_ROWS));
+            self.link_scan_rows = scrolled;
+            links.extend(urls_from_row(
+                parser.screen_mut(),
+                u32::try_from(from).unwrap_or(u32::MAX),
+            ));
+        }
+        if self.fullscreen_parser.screen().alternate_screen() {
+            links.extend(urls_from_row(self.fullscreen_parser.screen_mut(), 0));
+        }
+        for link in links {
+            self.sight_link(&link, cx);
+        }
+    }
+
+    /// Tells of a pull request link the first time the running command shows it. What a remote
+    /// shell shows says nothing about this machine's Projects.
+    fn sight_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if !self.running || self.ssh_session.is_some() {
+            return;
+        }
+        if let Some(url) = pull_request_link(url)
+            && self.links_sighted.insert(url.clone())
+        {
+            let since = self.turn_since.unwrap_or(self.command_since);
+            cx.emit(PullRequestSighting::Link { url, since });
+        }
     }
 
     /// Tells the sidebar row what changed since `before`: the agent CLI, recognised only once a
@@ -2370,6 +2467,7 @@ impl TerminalSessionView {
                 } => {
                     if self.active_token.as_deref() == Some(token.as_str()) {
                         force_notify = true;
+                        self.scan_links(cx);
                         let mut finished_command: Option<String> = None;
                         let ended_ssh = self.ssh_session.take();
                         self.ssh_peek_blocks = false;
@@ -2527,7 +2625,21 @@ impl TerminalSessionView {
             reports.append(&mut parser.callbacks_mut().reports);
         }
         for report in reports {
+            let was_open = self.reports.turn_open();
             self.reports.apply(report);
+            match (was_open, self.reports.turn_open()) {
+                (false, true) => self.turn_since = Some(SystemTime::now()),
+                (true, false) => {
+                    // What the turn showed is told before its end.
+                    self.scan_links(cx);
+                    if self.ssh_session.is_none()
+                        && let Some(since) = self.turn_since
+                    {
+                        cx.emit(PullRequestSighting::TurnEnded { since });
+                    }
+                }
+                _ => {}
+            }
             // One at a time: a turn may start and end within one read.
             self.publish_status(cx);
         }
@@ -2569,6 +2681,10 @@ impl TerminalSessionView {
             return;
         }
         self.reports = Reports::default();
+        self.command_since = SystemTime::now();
+        self.turn_since = None;
+        self.links_sighted.clear();
+        self.link_scan_rows = 0;
         self.outcome = None;
         self.publish_status(cx);
         self.history_modal = None;
@@ -3258,6 +3374,23 @@ impl TerminalSessionView {
 
     pub fn set_on_open_file(&mut self, cb: OpenLocalFileCallback) {
         self.on_open_file = Some(cb);
+    }
+
+    /// Runs `command` as far as the view is concerned and shows `output` from it.
+    #[cfg(test)]
+    pub(crate) fn run_command_for_test(
+        &mut self,
+        command: &str,
+        output: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let token = "blk-test".to_string();
+        let mut block = CommandBlock::new(token.clone(), command.into(), 24, 80);
+        block.started = true;
+        self.blocks.push(block);
+        self.active_token = Some(token);
+        self.set_running(true, command.into(), cx);
+        self.process_pty_bytes(output.as_bytes(), cx);
     }
 
     #[cfg(test)]
@@ -8126,6 +8259,151 @@ mod tests {
             .into_entries()
             .collect();
         assert!(clipboard_paths_from_entries(&text_only).is_empty());
+    }
+
+    fn recorded_sightings(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+    ) -> Arc<std::sync::Mutex<Vec<PullRequestSighting>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        window.update(|_, cx| {
+            cx.subscribe(view, move |_, event: &PullRequestSighting, _| {
+                record.lock_recover().push(event.clone());
+            })
+            .detach();
+        });
+        seen
+    }
+
+    /// Feeds output and lets the link scan run.
+    fn show(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+        bytes: &str,
+    ) {
+        feed(view, window, bytes);
+        window.executor().advance_clock(LINK_SCAN_DELAY * 2);
+        window.run_until_parked();
+    }
+
+    fn linked(seen: &std::sync::Mutex<Vec<PullRequestSighting>>) -> Vec<String> {
+        seen.lock_recover()
+            .iter()
+            .filter_map(|sighting| match sighting {
+                PullRequestSighting::Link { url, .. } => Some(url.clone()),
+                PullRequestSighting::TurnEnded { .. } => None,
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    async fn a_pull_request_link_in_a_commands_output_is_sighted_once(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_sightings(&view, window);
+        start_and_wait(&view, window, "gh pr create --fill");
+
+        show(
+            &view,
+            window,
+            "Creating pull request\r\nhttps://github.com/Octo/Repo/pull/7\r\n",
+        );
+        show(&view, window, "https://github.com/octo/repo/pull/7\r\n");
+
+        assert_eq!(linked(&seen), ["https://github.com/octo/repo/pull/7"]);
+    }
+
+    #[gpui_kit::test]
+    async fn links_an_agent_wraps_or_hides_behind_text_are_sighted(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_sightings(&view, window);
+        start_and_wait(&view, window, "claude");
+
+        // A full-screen interface cuts the link itself and indents the rest.
+        show(
+            &view,
+            window,
+            "\x1b[?1049h\x1b[2J\x1b[3;1H  Opened the pull request: https://github.com/an-organisation/a-long-repo\x1b[4;1H  sitory-name/pull/12",
+        );
+        // Clickable text in place of the URL.
+        show(
+            &view,
+            window,
+            "\x1b[8;1H\x1b]8;;https://github.com/octo/repo/pull/8\x07PR #8\x1b]8;;\x07",
+        );
+
+        let seen = linked(&seen);
+        assert!(
+            seen.contains(
+                &"https://github.com/an-organisation/a-long-repository-name/pull/12".into()
+            ),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&"https://github.com/octo/repo/pull/8".into()),
+            "{seen:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_link_scrolled_away_within_one_read_is_still_sighted(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_sightings(&view, window);
+        start_and_wait(&view, window, "gh pr create --fill && make");
+
+        let noise = "building\r\n".repeat(200);
+        show(
+            &view,
+            window,
+            &format!("https://github.com/octo/repo/pull/7\r\n{noise}"),
+        );
+
+        assert_eq!(linked(&seen), ["https://github.com/octo/repo/pull/7"]);
+    }
+
+    #[gpui_kit::test]
+    async fn a_remote_session_sights_nothing(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_sightings(&view, window);
+        start_and_wait(&view, window, "ssh user@prod");
+
+        show(&view, window, "https://github.com/octo/repo/pull/7\r\n");
+
+        assert!(seen.lock_recover().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn a_reporting_agents_turn_is_sighted_when_it_ends(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_sightings(&view, window);
+        let before = SystemTime::now();
+        start_and_wait(&view, window, "claude");
+
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("blocked"));
+        assert!(
+            seen.lock_recover().is_empty(),
+            "waiting for input is not the end"
+        );
+        show(&view, window, "https://github.com/octo/repo/pull/7\r\n");
+        feed(&view, window, &report("done"));
+
+        let seen = seen.lock_recover().clone();
+        let [
+            PullRequestSighting::Link { since, .. },
+            PullRequestSighting::TurnEnded { since: ended },
+        ] = seen.as_slice()
+        else {
+            panic!("a link, then the end of the turn: {seen:?}");
+        };
+        assert_eq!(since, ended, "both count from the start of the turn");
+        assert!(*since >= before);
     }
 
     #[test]

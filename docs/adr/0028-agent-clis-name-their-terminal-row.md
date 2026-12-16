@@ -3,6 +3,7 @@
 Status: Accepted. Date: 2026-12-07.
 
 > Amends [ADR-0018](0018-projects-and-plain-terminals.md) (the sidebar row of a Terminal running an agent CLI shows the agent's name or session name, not the command).
+> Amended by [ADR-0031](0031-new-pull-requests-open-themselves.md) (the recognised agent also decides which branch a Terminal's new pull request may be read from).
 
 ADR-0018 keeps a Terminal a plain shell, and the sidebar row of a running command shows the program's name. For an agent CLI that name says little: several rows read `claude`, or the user's alias (`cc`, `cx`), while the agent already knows what each session is about and says so in the window title, as any terminal shows it.
 

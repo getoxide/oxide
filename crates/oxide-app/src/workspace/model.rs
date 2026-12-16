@@ -2,9 +2,10 @@
 //! active selection, panel visibility, split layouts, and session persistence.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
-use gpui_kit::{App, AsyncWindowContext, Context, PromptLevel, Task, Window};
+use gpui_kit::{App, AsyncWindowContext, Context, EventEmitter, PromptLevel, Task, Window};
 use oxide_core::{ProjectSummary, TerminalPlace};
 
 use super::session::{
@@ -16,6 +17,7 @@ use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
 use crate::terminal::agent_icons::CliAgent;
+use crate::terminal::session_view::PullRequestSighting;
 use crate::terminal::sidebar_entries::{
     SidebarTopKey, reorder_project_terminal, reorder_top_level_entry, sidebar_entries,
     sidebar_order,
@@ -50,6 +52,24 @@ pub struct TerminalTab {
     /// What the row's status mark says; an alert goes once the Terminal is seen (ADR-0029).
     pub status: Option<TerminalStatus>,
 }
+
+/// Whether a new pull request opens in its Terminal's dock on its own; on until turned off.
+pub fn auto_open_pull_requests_enabled(storage: &UiStorage) -> bool {
+    storage.read::<bool>(keys::AUTO_OPEN_PULL_REQUESTS) != Some(false)
+}
+
+pub fn set_auto_open_pull_requests(storage: &UiStorage, enabled: bool) {
+    storage.write(keys::AUTO_OPEN_PULL_REQUESTS, &enabled);
+}
+
+/// A Terminal's dock was opened on a pull request it showed.
+pub struct PullRequestOpened {
+    pub terminal_id: u32,
+    pub project_id: u32,
+    pub number: u32,
+}
+
+impl EventEmitter<PullRequestOpened> for WorkspaceModel {}
 
 /// What a Terminal's right dock shows.
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +117,10 @@ pub struct WorkspaceModel {
     pub show_sidebar: bool,
     /// Each Terminal's own right dock, by tab id; one never touched is closed, on Issues.
     docks: BTreeMap<Option<u32>, Dock>,
+    /// Links already taken by a Terminal: a pull request opens by itself only once.
+    shown_pull_requests: HashSet<String>,
+    /// The pull request each Terminal's command or turn last opened.
+    opened_by_terminal: BTreeMap<u32, (SystemTime, u32)>,
     pub show_settings: bool,
     pub sidebar_width: Option<f32>,
     /// The Files view's share of the sidebar's height; `None` is [`DEFAULT_FILES_FRACTION`].
@@ -189,6 +213,8 @@ impl WorkspaceModel {
             folded_projects,
             show_sidebar: true,
             docks: BTreeMap::new(),
+            shown_pull_requests: HashSet::new(),
+            opened_by_terminal: BTreeMap::new(),
             show_settings: false,
             sidebar_width,
             files_fraction,
@@ -306,6 +332,165 @@ impl WorkspaceModel {
     pub fn select_tool(&mut self, tool: RightTool, cx: &mut Context<Self>) {
         *self.dock_mut() = Dock { open: true, tool };
         self.show_settings = false;
+        cx.notify();
+    }
+
+    /// Opens the dock of the Terminal that showed a new pull request on it, without selecting
+    /// the Terminal or moving focus.
+    pub fn pull_request_sighted(
+        &mut self,
+        tab_id: u32,
+        sighting: PullRequestSighting,
+        cx: &mut Context<Self>,
+    ) {
+        if !auto_open_pull_requests_enabled(&CoreGlobal::read(cx).storage) {
+            return;
+        }
+        let Some(project_id) = self.visible_project_of(tab_id) else {
+            return;
+        };
+        match sighting {
+            PullRequestSighting::Link { url, since } => {
+                self.confirm_shown_link(tab_id, project_id, url, since, cx);
+            }
+            PullRequestSighting::TurnEnded { since } => {
+                self.look_on_branch(tab_id, project_id, since, cx);
+            }
+        }
+    }
+
+    fn visible_project_of(&self, tab_id: u32) -> Option<u32> {
+        let project_id = self.tabs.iter().find(|t| t.id == tab_id)?.project_id?;
+        let hidden = self.projects.iter().any(|p| p.id == project_id && p.hidden);
+        (!hidden).then_some(project_id)
+    }
+
+    fn confirm_shown_link(
+        &mut self,
+        tab_id: u32,
+        project_id: u32,
+        url: String,
+        since: SystemTime,
+        cx: &mut Context<Self>,
+    ) {
+        // Taken before GitHub answers, so the first Terminal to show it is the one that opens it.
+        if !self.shown_pull_requests.insert(url.clone()) {
+            return;
+        }
+        let link = url.clone();
+        run_core(
+            cx,
+            move |core| core.new_pull_request(project_id, &link, since),
+            move |this, result, cx| match result {
+                Ok(Some(number)) => {
+                    this.open_new_pull_request(tab_id, project_id, number, since, cx);
+                }
+                // Not this Terminal's to open: another one may still show it.
+                Ok(None) => {
+                    this.shown_pull_requests.remove(&url);
+                }
+                Err(err) => {
+                    oxide_core::diag::best_effort(
+                        "checking a pull request link",
+                        Err::<(), _>(err),
+                    );
+                    this.shown_pull_requests.remove(&url);
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// For an agent that opened a pull request without showing its link: the one of the branch
+    /// its Terminal is on, unless another running agent is on that branch too.
+    fn look_on_branch(
+        &mut self,
+        tab_id: u32,
+        project_id: u32,
+        since: SystemTime,
+        cx: &mut Context<Self>,
+    ) {
+        let folder_of = |tab: &TerminalTab| tab.folder.as_ref().map(PathBuf::from);
+        let Some(folder) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(folder_of)
+        else {
+            return;
+        };
+        let other_agents: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != tab_id && t.project_id == Some(project_id))
+            .filter(|t| t.running.as_ref().is_some_and(|r| r.agent.is_some()))
+            .filter_map(folder_of)
+            .collect();
+        run_core(
+            cx,
+            move |core| {
+                let Some(branch) = core.folder_branch(&folder) else {
+                    return Ok(None);
+                };
+                let shared = other_agents
+                    .iter()
+                    .any(|other| core.folder_branch(other).as_ref() == Some(&branch));
+                if shared {
+                    return Ok(None);
+                }
+                core.new_pull_request_on_branch(&folder, since)
+            },
+            move |this, result, cx| match result {
+                Ok(Some(found)) => {
+                    if this.shown_pull_requests.insert(found.url) {
+                        this.open_new_pull_request(tab_id, project_id, found.number, since, cx);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => oxide_core::diag::best_effort(
+                    "looking for a new pull request",
+                    Err::<(), _>(err),
+                ),
+            },
+        )
+        .detach();
+    }
+
+    fn open_new_pull_request(
+        &mut self,
+        tab_id: u32,
+        project_id: u32,
+        number: u32,
+        since: SystemTime,
+        cx: &mut Context<Self>,
+    ) {
+        if self.visible_project_of(tab_id) != Some(project_id)
+            || !auto_open_pull_requests_enabled(&CoreGlobal::read(cx).storage)
+        {
+            return;
+        }
+        // Of several from one command or turn, the last one stays open, whatever order the
+        // checks come back in.
+        if self
+            .opened_by_terminal
+            .get(&tab_id)
+            .is_some_and(|&(when, last)| when == since && last > number)
+        {
+            return;
+        }
+        self.opened_by_terminal.insert(tab_id, (since, number));
+        self.docks.insert(
+            Some(tab_id),
+            Dock {
+                open: true,
+                tool: RightTool::PullRequests,
+            },
+        );
+        cx.emit(PullRequestOpened {
+            terminal_id: tab_id,
+            project_id,
+            number,
+        });
         cx.notify();
     }
 
@@ -435,6 +620,7 @@ impl WorkspaceModel {
         };
         let removed = self.tabs.remove(pos);
         self.docks.remove(&Some(tab_id));
+        self.opened_by_terminal.remove(&tab_id);
         if let Some(shell_id) = removed.shell_id {
             run_core(
                 cx,

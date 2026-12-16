@@ -6,11 +6,13 @@
     reason = "integration tests: a failed unwrap or panic is a test failure; fixtures start their own repositories and share state through plain mutexes"
 )]
 use oxide_core::{
-    Core, GithubAvailability, IssueCloseReason, IssueEdit, ProjectSummary, PullRequestInput, System,
+    Core, GithubAvailability, IssueCloseReason, IssueEdit, ProjectSummary, PullRequestInput,
+    System, pull_request_link,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 #[path = "../fixtures/gh/install.rs"]
@@ -454,7 +456,7 @@ fn a_hung_auth_check_does_not_hold_up_changing_where_gh_is_found() {
     let f = fixture();
     // The old check hangs far longer than the bound below, so a slow runner (Windows CI spawns
     // gh through a .cmd shim and Python) still tells "did not wait" from "waited".
-    let hang = std::time::Duration::from_secs(10);
+    let hang = Duration::from_secs(10);
     let bound = hang / 2;
     let mut state = ok_state();
     state["auth_delay"] = hang.as_secs().into();
@@ -462,7 +464,7 @@ fn a_hung_auth_check_does_not_hold_up_changing_where_gh_is_found() {
     std::thread::scope(|scope| {
         let slow = scope.spawn(|| f.core.issues_state(f.project.id).unwrap().availability);
         while auth_checks(&f) == 0 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
         f.set_gh(&ok_state());
 
@@ -1058,7 +1060,7 @@ fn gh_is_only_called_when_asked_so_there_is_no_polling() {
     f.core.list_pull_requests(f.project.id, false, "").unwrap();
     let after_one = f.gh_calls().len();
     assert!(after_one > 0);
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(f.gh_calls().len(), after_one);
 }
 
@@ -3184,4 +3186,101 @@ fn list_issues_degrades_cleanly_when_relationships_query_fails() {
     assert_eq!(list[0].sub_issues_total, 0);
     assert_eq!(list[0].sub_issues_completed, 0);
     assert_eq!(list[0].blocked_by_count, 0);
+}
+
+/// The state of a repository with one pull request per `(number, author, created_at, head)`.
+fn state_with(prs: &[(u32, &str, &str, &str)]) -> serde_json::Value {
+    let mut state = ok_state();
+    for (number, author, created_at, head) in prs {
+        state["prs"][format!("pr-{number}")] = serde_json::json!({
+            "number": number,
+            "title": "PR",
+            "url": format!("https://github.com/Octo/Repo/pull/{number}"),
+            "state": "OPEN",
+            "headRefName": head,
+            "author": {"login": author},
+            "createdAt": created_at,
+        });
+    }
+    state
+}
+
+/// 2026-03-01T12:00:00Z.
+fn turn_start() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_772_366_400)
+}
+
+#[test]
+fn a_link_is_a_new_pull_request_only_when_it_is_mine_new_and_of_the_project() {
+    let f = fixture();
+    install_gh(
+        &f,
+        &state_with(&[
+            (7, "me", "2026-03-01T12:00:30Z", "feature"),
+            (8, "someone", "2026-03-01T12:00:30Z", "theirs"),
+            (9, "me", "2026-03-01T11:59:00Z", "old"),
+        ]),
+    );
+    let new = |link: &str| {
+        f.core
+            .new_pull_request(f.project.id, link, turn_start())
+            .unwrap()
+    };
+
+    assert_eq!(new("https://github.com/octo/repo/pull/7"), Some(7));
+    assert_eq!(
+        new("https://github.com/octo/repo/pull/8"),
+        None,
+        "another author"
+    );
+    assert_eq!(
+        new("https://github.com/octo/repo/pull/9"),
+        None,
+        "opened before"
+    );
+    assert_eq!(
+        new("https://github.com/octo/other/pull/7"),
+        None,
+        "another repository"
+    );
+}
+
+#[test]
+fn a_pull_request_link_is_read_in_one_spelling() {
+    assert_eq!(
+        pull_request_link("https://github.com/Octo/Repo/pull/7/files#diff").as_deref(),
+        Some("https://github.com/octo/repo/pull/7")
+    );
+    for other in [
+        "http://github.com/octo/repo/pull/7",
+        "https://github.com.evil.test/octo/repo/pull/7",
+        "https://github.com/octo/repo/issues/7",
+        "https://github.com/octo/repo/pull/new/branch",
+        "https://github.com/octo/repo/compare/main...x",
+    ] {
+        assert_eq!(pull_request_link(other), None, "{other}");
+    }
+}
+
+#[test]
+fn without_a_link_the_branch_of_the_folder_names_the_new_pull_request() {
+    let f = fixture();
+    let branch = f.core.folder_branch(&f.work).expect("a branch");
+    install_gh(
+        &f,
+        &state_with(&[
+            (3, "me", "2026-02-01T00:00:00Z", &branch),
+            (7, "me", "2026-03-01T12:00:30Z", &branch),
+            (8, "me", "2026-03-01T12:00:40Z", "elsewhere"),
+        ]),
+    );
+
+    let found = f
+        .core
+        .new_pull_request_on_branch(&f.work, turn_start())
+        .unwrap()
+        .expect("the branch has a new pull request");
+
+    assert_eq!(found.number, 7);
+    assert_eq!(found.url, "https://github.com/octo/repo/pull/7");
 }

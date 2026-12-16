@@ -53,7 +53,7 @@ Oxide does not know about agents. A terminal is a plain shell that Oxide does no
 ### GitHub at hand
 
 - **Issues.** List, read and create GitHub Issues for the Project, through the [GitHub CLI](https://cli.github.com).
-- **Pull requests.** List, read, create, review and merge pull requests, or turn on auto-merge while checks run.
+- **Pull requests.** List, read, create, review and merge pull requests, or turn on auto-merge while checks run. A pull request you or your agent opens from a terminal shows up in that terminal's dock on its own.
 - **Files.** The lower part of the sidebar lists the folder the selected terminal is in and follows it as you `cd`; open a file of a Project in the Code workspace, the built-in editor that opens in a half beside the terminals: a native GPUI editor with tree-sitter syntax highlighting and language servers for Rust, TypeScript/JavaScript, Python and C/C++, installed on first use, only when you press Install.
 
 <!-- /site:features -->

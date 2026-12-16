@@ -83,6 +83,7 @@ Owner: `oxide-app` (`crates/oxide-app/src/storage.rs`, `UiStorage`). One JSON ob
 | --- | --- | --- | --- |
 | `oxide:appearance:v1` | `Appearance` (`crates/oxide-app/src/theme/mod.rs`): `themeName` (`Oxide Dark`, `Oxide Light` or the system theme name), `fonts` and `typography` per role (`ui`, `code`, `terminal`, optional `surfaces`). An invalid value falls back to the default | Live | `Appearance::save`, from Settings |
 | `oxide:code-editor:v1` | `CodeEditorSettings` (`crates/oxide-app/src/editor/settings.rs`): tab size, spaces, wrapping, line numbers, minimap and the other editor options; normalised on load | Live | `CodeEditorSettings::save`, from Settings |
+| `oxide:auto-open-pull-requests:v1` | bool; whether a new pull request opens in its Terminal's dock on its own (absent counts as `true`) | Live | `set_auto_open_pull_requests`, from Settings -> GitHub |
 | `oxide:merged-pr-linger-secs:v1` | u64; seconds a newly merged PR stays visible in the PR list before disappearing (`0`, `3`, `5`, `10`, `15` or `30`; default `5`) | Live | `set_merged_pr_linger_secs`, from Settings -> GitHub |
 | `oxide:shortcuts:v1` | `ShortcutOverrides`: map of shortcut action id to key string | Live | Settings, when the user changes a shortcut |
 | `oxide:restore-session:v1` | bool; absent or `true` means on | Live | `set_restore_session`; turning it off also removes `oxide:session:v2` and every `oxide:terminal-session:` key |

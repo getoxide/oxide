@@ -16,9 +16,11 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod image;
+mod origin;
 mod reactions;
 mod timeline;
 pub use image::{SignedImage, fetch_github_image};
+pub use origin::{NewPullRequest, new_pull_request, new_pull_request_on_branch, pull_request_link};
 pub use reactions::{ReactionContent, ReactionGroup, toggle_reaction};
 use timeline::{Subject, Timeline};
 pub use timeline::{
