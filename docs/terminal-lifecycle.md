@@ -3,8 +3,7 @@
 What a Terminal does from its start to its end, and what each event does in each state. Behaviour in prose:
 [docs/workbench.md](workbench.md) "Terminal" and the glossary ("Terminal", "Session restore"). The decisions drawn here are
 [ADR-0018](adr/0018-projects-and-plain-terminals.md) (Projects and plain Terminals) and
-[ADR-0023](adr/0023-terminals-follow-their-folder-into-projects.md) (a Terminal belongs to the Project its folder is in), amended by
-[ADR-0027](adr/0027-adding-a-project-regroups-a-running-terminal.md) (adding a Project regroups a running Terminal at once).
+[ADR-0032](adr/0032-workspace-layout-and-terminal-place.md) (workspace layout and folder-following Terminal place, consolidating ADR-0020, ADR-0023, ADR-0026, and ADR-0027).
 Markers are named, not defined: their format is the contract in the module docs of
 [`crates/oxide-platform/src/terminal.rs`](../crates/oxide-platform/src/terminal.rs). Core reads them in `ShellMarkers`
 (`crates/oxide-core/src/terminal.rs`) and the view in `BlockParser` (`crates/oxide-app/src/terminal/block_parser.rs`).
@@ -12,7 +11,7 @@ Markers are named, not defined: their format is the contract in the module docs 
 A Terminal has two halves with different lifetimes. The **view** (`TerminalSessionView`, `crates/oxide-app/src/terminal/session_view.rs`)
 is the Terminal's identity: its tab id, name, Command blocks and saved session. The **shell** is a Core
 `TerminalSession` (`crates/oxide-core/src/terminal.rs`) with its own id. A new shell replaces the old one under the same
-view, and a change of Project never restarts a shell (ADR-0023).
+view, and a change of Project never restarts a shell (ADR-0032).
 
 ## States
 
@@ -193,9 +192,9 @@ stateDiagram-v2
 | `cd` or any folder change inside a running block | Nothing until its end marker. | `follow` |
 | A Project is added (which also shows a hidden one again), or Projects are scanned again (E8) | Every open shell's place is worked out again, in every state that has a shell, including while a command runs. | `Core::refresh_places` |
 | Add as Project on a Terminal that is in no Project but in a repository | Registers the repository root and the Terminal joins it at once, in any state that has a shell. It fails for a Terminal in a Project or in no repository. | `Core::add_terminal_project` |
-| The folder of a known Project is missing | It groups no Terminal until the Projects are read again, even when the folder is back. | `known_projects` (ADR-0023 "Consequences") |
+| The folder of a known Project is missing | It groups no Terminal until the Projects are read again, even when the folder is back. | `known_projects` (ADR-0032) |
 
-A change of Project changes the sidebar grouping and the tools that follow the Terminal's Project (Code, Issues, Pull request) and nothing else; the Files view follows the shell's folder, not its Project (ADR-0026):
+A change of Project changes the sidebar grouping and the tools that follow the Terminal's Project (Code, Issues, Pull request) and nothing else; the Files view follows the shell's folder, not its Project (ADR-0032):
 the shell, its blocks and its id stay.
 
 ## Decided in #683
@@ -211,7 +210,7 @@ the shell, its blocks and its id stay.
 ## What keeps this current
 
 The lifecycle changes only by an ADR-level event: a new state or a new kind of marker, a change to when Core moves a Terminal's folder
-(ADR-0023 "Place"), or to who decides membership. The change that does it, with its ADR or amendment, must update the diagrams and the
+(ADR-0032), or to who decides membership. The change that does it, with its ADR or amendment, must update the diagrams and the
 tables here in the same pull request. Tests pin the decisions the tables depend on, and a change that breaks one is a change to this
 document:
 

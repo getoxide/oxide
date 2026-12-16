@@ -4,7 +4,7 @@
 >
 > Amended by [ADR-0024](0024-native-gpui-frontend.md): `oxide-app` no longer uses Tauri; `node tools/check.mjs windows` checks the full workspace including `oxide-app`.
 >
-> Amended by [ADR-0031](0031-full-cross-platform-feature-parity.md) (signature parity in `oxide-platform` is paired with full behavioural parity across macOS, Linux, and Windows, backed by platform-parameterized tests and no silent no-op stubs).
+> Superseded by [ADR-0031](0031-platform-layer-and-cross-platform-parity.md) (consolidated with ADR-0022 and full cross-platform behavioural parity into one pure-Rust platform ADR).
 
 All code that needs an API existing on one operating system only lives in the `oxide-platform` crate, with one implementation per OS behind the same functions. Everything else in the workspace is identical on every OS. A local check, also run in CI, enforces it.
 

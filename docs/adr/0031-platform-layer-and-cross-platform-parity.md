@@ -1,15 +1,14 @@
-# Full feature parity across macOS, Linux, and Windows
+# Platform layer and full cross-platform feature parity
 
 Status: Accepted. Date: 2026-12-16.
 
-> Amends [ADR-0019](0019-platform-layer.md) (signature parity in `oxide-platform` is paired with behavioural parity across macOS, Linux, and Windows).
-> Amends [ADR-0022](0022-platform-contract-and-implementations.md) (no silent no-op stubs for user-facing capabilities; OS-dependent logic is parameterized and tested for all three OSes).
+> Supersedes [ADR-0019](0019-platform-layer.md) (OS-specific code in `oxide-platform`) and [ADR-0022](0022-platform-contract-and-implementations.md) (three-level contract and private per-OS implementations), folding them with full behavioural feature parity across macOS, Linux, and Windows into one pure-Rust platform decision.
 
-Every user-facing feature in Oxide ships with **full behavioural parity across macOS, Linux, and Windows in the same pull request**. Differences between operating systems are limited to an explicit, narrow list of OS-native conventions (modifier keys, shell flavour, native window controls, file manager name, and installer/update channel). Silent no-ops, macOS-first deferrals, and tests that only exercise the author's host OS are disallowed. The operational contract, parity matrix, and hazard checklist live in [docs/platform-parity.md](../platform-parity.md).
+All OS-specific APIs and OS-dependent behaviour live in `crates/oxide-platform` behind a single root contract with private per-OS implementations, and every user-facing feature in Oxide ships with **full behavioural parity across macOS, Linux, and Windows in the same pull request**. Differences between operating systems are limited to an explicit, narrow list of OS-native conventions. Silent no-ops, macOS-first deferrals, and tests that only exercise the author's host OS are disallowed. The operational contract, parity matrix, and hazard checklist live in [docs/platform-parity.md](../platform-parity.md).
 
 ## Background and problem
 
-[ADR-0019](0019-platform-layer.md) and [ADR-0022](0022-platform-contract-and-implementations.md) solved compile-time cross-platform breakage: OS-only APIs live behind one contract in `crates/oxide-platform`, `tools/checks/platform-layer.mjs` enforces matching public signatures across `imp/macos/`, `imp/linux/`, and `imp/windows/`, `node tools/check.mjs windows` cross-checks Windows Clippy from macOS/Linux, and CI runs `rust (macos)`, `rust (windows)`, and `rust (linux)`.
+Most contributors — humans and coding agents alike — develop on macOS. Earlier, OS conditional compilation (`#[cfg(windows)]`, `unix`, `target_os`) and OS-only APIs were scattered across the workspace, causing frequent Windows-only compile failures in CI. Moving OS-specific code into `crates/oxide-platform` behind contract modules (`ADR-0019`, `ADR-0022`), enforcing signature parity (`tools/checks/platform-layer.mjs`), and cross-checking Windows Clippy (`node tools/check.mjs windows`) eliminated most compile-time breakage.
 
 Despite a green CI, features built and manually verified on macOS still routinely diverge, degrade silently, or fail when opened on Windows or Linux. Recent fixes show the same recurring pattern:
 
@@ -18,14 +17,25 @@ Despite a green CI, features built and manually verified on macOS still routinel
 - **Window chrome and lifecycle:** Windows titlebar buttons, close handling, and Settings placement (#684), in-titlebar menu bar on Windows and Linux (#726), deferred update restart on Windows where a running executable cannot replace itself (#868), and Linux `StartupWMClass` matching (#754).
 - **Silent platform stubs:** `oxide_platform::system::subscribe_dropped_files` handles macOS floating screenshot thumbnails, browser images, and file promises, while Windows and Linux return an empty channel that never delivers.
 
-Four structural gaps allow this drift:
+Four structural gaps remained even after `ADR-0019` and `ADR-0022`:
 
-1. **Signature parity is not behavioural parity.** `platform-layer.mjs` verifies that `imp/windows/` and `imp/linux/` declare the same function names and parameter types as `imp/macos/`, not that they deliver equivalent behaviour. Empty no-op bodies pass every automated check.
-2. **Behavioural branching through `cfg!()` escapes the platform layer.** The expression form (`if cfg!(windows)`, `if cfg!(target_os = "macos")`) was intended for simple *values*, yet more than 90 sites across `oxide-app` and `oxide-core` branch control flow (shortcut dispatch, PTY protocol flags, paste handling, path quoting, update relaunch, titlebar wiring).
-3. **Host-only test execution.** Functions that read `cfg!(...)` internally and tests that assert `if cfg!(windows) { ... } else { ... }` never execute Windows or Linux logic when a contributor runs `cargo nextest` on macOS. In `crates/oxide-platform/tests/`, `process_contract.rs` gates two tests behind `#[cfg(unix)]`, and `terminal`, `fs`, and `env` have no contract test suites.
+1. **Signature parity is not behavioural parity.** `platform-layer.mjs` checks that `imp/windows/` and `imp/linux/` declare the same function names and parameter types as `imp/macos/`, not that they deliver equivalent behaviour. Empty no-op bodies pass every automated check.
+2. **Behavioural branching through `cfg!()` escapes the platform layer.** The expression form (`if cfg!(windows)`, `if cfg!(target_os = "macos")`) was meant for simple *values*, yet more than 90 sites across `oxide-app` and `oxide-core` branch control flow (shortcut dispatch, PTY protocol flags, paste handling, path quoting, update relaunch, titlebar wiring).
+3. **Host-only test execution.** Functions reading `cfg!(...)` internally and tests asserting `if cfg!(windows) { ... } else { ... }` never execute Windows or Linux logic when a contributor runs `cargo nextest` on macOS. In `crates/oxide-platform/tests/`, `process_contract.rs` gates two tests behind `#[cfg(unix)]`, and `terminal`, `fs`, and `env` have no contract test suites.
 4. **No written parity contract or PR gate.** Contributors and coding agents had no written definition of what must be identical versus what may adapt to OS conventions, no checklist of Oxide's known cross-platform hazards, and no parity verification step in `AGENTS.md` or the pull request template.
 
 ## Decision
+
+### 1. Three-level platform layer (`crates/oxide-platform`)
+
+- **One crate for OS-only code.** `crates/oxide-platform` is the only crate that may use OS conditional-compilation attributes (`#[cfg(windows)]`, `unix`, `target_os`, `target_family`, including under `not`, `all`, `any`, and `cfg_attr`), direct OS-only APIs (`std::os::{unix,windows,..}`, `libc`, `windows-sys`, `objc2*`, `sysinfo`), or OS binding crates in its `Cargo.toml`. It depends on no other Oxide crate. The only permitted baseline entry outside it is `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in `crates/oxide-app/src/main.rs` (`tools/checks/platform-layer-baseline.json`, which only shrinks), plus test-support fixtures under `crates/*/tests/support/`.
+- **Level 1 — Contract modules at the crate root.** `src/fs.rs`, `src/process.rs`, `src/system.rs`, `src/terminal.rs`, and `src/env.rs` declare and document each OS-dependent capability once (stating what callers may rely on across all three OSes), own contract types (`ShellKind`, `ShellLaunch`, `ShellProcess`, `ProcessIdentity`, `DetectedBundle`), perform shared input validation before delegating (such as `terminal::block_script` checking the Command block token per [ADR-0016](0016-security-boundaries.md)), and call `crate::imp::<module>`.
+- **Level 2 — Shared OS-independent primitives.** `command`, `diag`, `sync`, `registry`, `child`, `bounded_lines`, `explorer`, and `fonts` sit beside the contract modules and are identical on every OS.
+- **Level 3 — Private per-OS implementations.** `src/imp/macos/`, `src/imp/linux/`, and `src/imp/windows/`, with `src/imp/posix/` shared by macOS and Linux via `pub use crate::posix::<module>::*;`. `src/lib.rs` selects `imp` once per OS; no `cfg` attribute appears inside any implementation file. Because `imp` is private, unused implementation functions fail under `dead_code = "deny"` and missing functions fail compilation on the current OS while `platform-layer.mjs` checks all three by text. Implementation modules allow `clippy::unnecessary_wraps` so signatures stay uniform.
+- **Behaviour, not only APIs.** A difference in *behaviour* (OS-specific steps, search paths, or process/shell mechanics) belongs in a platform contract function even when it needs no OS-only API. Simple *values* (a shell name, a flag, a suffix) may use the expression form `if cfg!(windows) { .. } else { .. }`, which every OS compiles and type-checks.
+- **Automated structural checks.** `tools/checks/platform-layer.mjs` (run in `node tools/check.mjs fast` and CI's `rust-fmt`) enforces the crate boundary, ratchet baseline, contract presence for every `src/imp/` module, signature parity across `macos`/`linux`/`windows`, and absence of OS binding crates elsewhere. `node tools/check.mjs windows` runs `cargo xwin clippy --locked --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings` (covering the full workspace including `oxide-app`) and stamps `crates/oxide-platform/src/imp/windows/`.
+
+### 2. Full behavioural parity across macOS, Linux, and Windows
 
 - **Full parity in the same pull request.** Every new user-facing capability or behaviour change must work equivalently on macOS, Linux, and Windows before the pull request merges. "Ship on macOS first, fix Windows later" is rejected: a feature is not done until all three operating systems support it.
 - **Explicit allowlist of OS-native adaptations.** Behaviour may differ across OSes *only* where matching the host OS's own conventions is expected by users, and every permitted adaptation is recorded in [docs/platform-parity.md](../platform-parity.md):
@@ -44,12 +54,13 @@ Four structural gaps allow this drift:
 
 ## Considered options
 
-- **Rely on CI compilation plus manual testing on Windows/Linux after merge.** Rejected: CI only proves what tests assert. Unparameterized `cfg!()` branches, no-op stubs, and macOS-only scroll/input assumptions pass green in CI and still break as soon as the app is opened on Windows.
+- **Keep signature parity (`ADR-0019`, `ADR-0022`) and rely on manual Windows/Linux testing after merge.** Rejected: CI only proves what tests assert. Unparameterized `cfg!()` branches, no-op stubs, and macOS-only scroll/input assumptions pass green in CI and still break as soon as the app is opened on Windows.
 - **Ban `cfg!()` outside `oxide-platform` altogether.** Rejected: `if cfg!(windows)` at thin outer boundaries for labels, modifier symbols, or passing a platform flag into a parameterized helper is clear and type-checked on every OS. The real failure mode is unparameterized behavioural branching that cannot be unit-tested from another OS.
 - **Add automated visual screenshot diffing on Windows and Linux VMs in CI.** Rejected for now: GPUI renders on software Vulkan/headless environments in CI where font rasterization and window decorations differ across runners, making pixel diffs slow and flaky. Parameterized unit tests, OS contract tests, headless `#[gpui_kit::test]` suites, and `startup-check.mjs` catch behavioural regressions deterministically, while visual/hardware-dependent chrome and trackpad changes are surfaced explicitly for smoke testing.
 
 ## Consequences
 
+- Adding an OS-dependent capability means declaring and documenting it once in `crates/oxide-platform/src/<module>.rs`, implementing real equivalent behaviour in `imp/macos/`, `imp/linux/`, and `imp/windows/` (or `imp/posix/`), running `node tools/check.mjs windows`, and writing cross-platform tests.
 - Features built on macOS require upfront design for Windows and Linux (ConPTY/PowerShell semantics, `Ctrl` shortcuts with Terminal priority, Windows paths, non-macOS titlebar/menu bar, and non-AppKit scroll/input events) rather than reactive bug-fix PRs afterward.
 - Existing parity gaps discovered during the audit (such as `subscribe_dropped_files` on Windows and Linux, the two `#[cfg(unix)]` tests in `process_contract.rs`, missing contract test files for `terminal`, `fs`, and `env`, and unparameterized `cfg!()` sites in `oxide-app`/`oxide-core`) are recorded explicitly in [docs/platform-parity.md](../platform-parity.md) so they can be closed systematically rather than drifting further.
 - Coding agents and human contributors share one concrete standard wired into [AGENTS.md](../../AGENTS.md), [docs/agents/engineering.md](../agents/engineering.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [.github/copilot-instructions.md](../../.github/copilot-instructions.md), and [.github/pull_request_template.md](../../.github/pull_request_template.md).
