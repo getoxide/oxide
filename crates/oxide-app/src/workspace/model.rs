@@ -1,7 +1,7 @@
 //! Single authoritative [`WorkspaceModel`] entity owning projects, terminal tabs,
 //! active selection, panel visibility, split layouts, and session persistence.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -87,6 +87,17 @@ impl Default for Dock {
     }
 }
 
+/// A link a Terminal showed, waiting for GitHub to say whether it is a new pull request.
+struct LinkCheck {
+    tab_id: u32,
+    project_id: u32,
+    url: String,
+    since: SystemTime,
+}
+
+/// The most links waiting at once; older ones are dropped.
+const MAX_QUEUED_LINK_CHECKS: usize = 16;
+
 /// The command a Terminal runs, as its sidebar row shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningProgram {
@@ -119,6 +130,9 @@ pub struct WorkspaceModel {
     docks: BTreeMap<Option<u32>, Dock>,
     /// Links already taken by a Terminal: a pull request opens by itself only once.
     shown_pull_requests: HashSet<String>,
+    /// Links still to be checked with GitHub, oldest first, one check at a time.
+    link_checks: VecDeque<LinkCheck>,
+    checking_link: bool,
     /// The pull request each Terminal's command or turn last opened.
     opened_by_terminal: BTreeMap<u32, (SystemTime, u32)>,
     pub show_settings: bool,
@@ -214,6 +228,8 @@ impl WorkspaceModel {
             show_sidebar: true,
             docks: BTreeMap::new(),
             shown_pull_requests: HashSet::new(),
+            link_checks: VecDeque::new(),
+            checking_link: false,
             opened_by_terminal: BTreeMap::new(),
             show_settings: false,
             sidebar_width,
@@ -351,7 +367,13 @@ impl WorkspaceModel {
         };
         match sighting {
             PullRequestSighting::Link { url, since } => {
-                self.confirm_shown_link(tab_id, project_id, url, since, cx);
+                let check = LinkCheck {
+                    tab_id,
+                    project_id,
+                    url,
+                    since,
+                };
+                self.confirm_shown_link(check, cx);
             }
             PullRequestSighting::TurnEnded { since } => {
                 self.look_on_branch(tab_id, project_id, since, cx);
@@ -365,37 +387,60 @@ impl WorkspaceModel {
         (!hidden).then_some(project_id)
     }
 
-    fn confirm_shown_link(
-        &mut self,
-        tab_id: u32,
-        project_id: u32,
-        url: String,
-        since: SystemTime,
-        cx: &mut Context<Self>,
-    ) {
-        // Taken before GitHub answers, so the first Terminal to show it is the one that opens it.
-        if !self.shown_pull_requests.insert(url.clone()) {
+    /// Terminal output is untrusted and may print any number of links, so they wait their turn
+    /// and only the latest are kept: a new pull request is printed last.
+    fn confirm_shown_link(&mut self, check: LinkCheck, cx: &mut Context<Self>) {
+        if self.link_checks.len() == MAX_QUEUED_LINK_CHECKS {
+            self.link_checks.pop_front();
+        }
+        self.link_checks.push_back(check);
+        self.check_next_link(cx);
+    }
+
+    fn check_next_link(&mut self, cx: &mut Context<Self>) {
+        if self.checking_link {
             return;
         }
+        let check = loop {
+            let Some(check) = self.link_checks.pop_front() else {
+                return;
+            };
+            // The first Terminal to show it is the one that opens it.
+            if !self.shown_pull_requests.contains(&check.url) {
+                break check;
+            }
+        };
+        let LinkCheck {
+            tab_id,
+            project_id,
+            url,
+            since,
+        } = check;
+        self.checking_link = true;
+        self.shown_pull_requests.insert(url.clone());
         let link = url.clone();
         run_core(
             cx,
             move |core| core.new_pull_request(project_id, &link, since),
-            move |this, result, cx| match result {
-                Ok(Some(number)) => {
-                    this.open_new_pull_request(tab_id, project_id, number, since, cx);
+            move |this, result, cx| {
+                this.checking_link = false;
+                match result {
+                    Ok(Some(number)) => {
+                        this.open_new_pull_request(tab_id, project_id, number, since, cx);
+                    }
+                    // Not this Terminal's to open: another one may still show it.
+                    Ok(None) => {
+                        this.shown_pull_requests.remove(&url);
+                    }
+                    Err(err) => {
+                        oxide_core::diag::best_effort(
+                            "checking a pull request link",
+                            Err::<(), _>(err),
+                        );
+                        this.shown_pull_requests.remove(&url);
+                    }
                 }
-                // Not this Terminal's to open: another one may still show it.
-                Ok(None) => {
-                    this.shown_pull_requests.remove(&url);
-                }
-                Err(err) => {
-                    oxide_core::diag::best_effort(
-                        "checking a pull request link",
-                        Err::<(), _>(err),
-                    );
-                    this.shown_pull_requests.remove(&url);
-                }
+                this.check_next_link(cx);
             },
         )
         .detach();

@@ -45,6 +45,7 @@ pub fn new_pull_request(gh: &Gh, cwd: &Path, link: &str, since: SystemTime) -> R
     let Some((_, number)) = link.rsplit_once('/') else {
         return Ok(None);
     };
+    gh.require_ready(cwd)?;
     let out = gh.run(cwd, &["pr", "view", number, "--json", ORIGIN_FIELDS])?;
     let found = new_of_viewer(gh, cwd, &parse(&out)?, since);
     // `gh` reads the number in the checkout's repository: the link must be that one.
@@ -61,6 +62,7 @@ pub fn new_pull_request_on_branch(
     let Some(branch) = git::current_branch(folder)? else {
         return Ok(None);
     };
+    gh.require_ready(folder)?;
     let out = gh.run(
         folder,
         &[

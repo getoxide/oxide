@@ -11,7 +11,7 @@ A pull request an agent CLI opens from inside its session went unnoticed until t
 ## Decision
 
 - **One dock per Terminal.** Whether it is open, its Surface and the issue or pull request it has open belong to the Terminal. Its width is shared. Nothing of it is restored after a restart.
-- **The link is the signal.** A link to a pull request in the output of a running command (plain, wrapped, or behind clickable text) is checked with `gh`: open, of the Project's repository, by the signed-in user, and no older than the command or agent turn. Then that Terminal's dock opens on it, without selecting the Terminal or taking focus.
+- **The link is the signal.** A link to a pull request in the output of a running command (plain, wrapped, or behind clickable text) is checked with `gh`: open, of the Project's repository, by the signed-in user, and no older than the command or agent turn (give or take 5 seconds of clock difference with GitHub). Then that Terminal's dock opens on it, without selecting the Terminal or taking focus.
 - **Once.** A pull request opens by itself one time, in the first Terminal to show it.
 - **Fallback.** When an agent that reports its status (OSC 7501) ends a turn, the pull request of the branch in its folder opens too, unless another running agent is on that branch.
 - **A setting** turns the automatic opening off; it is on by default.
@@ -22,6 +22,7 @@ A pull request an agent CLI opens from inside its session went unnoticed until t
 - Terminal output is untrusted (ADR-0016). Only a number parsed from a `https://github.com/<owner>/<repository>/pull/<number>` link reaches `gh`, and nothing opens unless GitHub confirms it.
 - A pull request the user opens in the browser during an agent's turn, and that the agent then cites, is taken for the agent's.
 - A Terminal in an SSH session shows nothing about this machine's Projects, so its output is ignored.
+- Links are checked one at a time and only the latest 16 wait, so output full of links cannot start a `gh` process for each.
 - Wrapping is read from the screen, so an interface that breaks a link in an unusual way can go unnoticed until the turn ends.
 
 ## Considered options

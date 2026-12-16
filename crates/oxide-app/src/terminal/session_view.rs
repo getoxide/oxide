@@ -2145,7 +2145,10 @@ impl TerminalSessionView {
             let kept = parser.screen().scrollback_len();
             // Every row that ever left the screen, so what left since the last scan is known.
             let scrolled = kept.saturating_add(parser.callbacks().dropped_rows);
-            let unread = scrolled.saturating_sub(self.link_scan_rows);
+            // A taller window takes rows back from the scrollback: read it again then.
+            let unread = scrolled
+                .checked_sub(self.link_scan_rows)
+                .unwrap_or(LINK_SCAN_ROWS);
             self.link_scan_rows = scrolled;
             let from = kept.saturating_sub(unread.min(LINK_SCAN_ROWS));
             links.extend(urls_from_row(

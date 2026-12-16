@@ -2409,6 +2409,7 @@ fn joined_url_logical_line_at(
     screen: &mut vt100::Screen,
     row: u32,
     col: u16,
+    reach: u32,
 ) -> Option<(String, usize)> {
     let (screen_rows, screen_cols) = screen.size();
     let cols = screen_cols.get();
@@ -2423,7 +2424,7 @@ fn joined_url_logical_line_at(
     let mut curr_seg =
         read_terminal_row_segment(screen, row, scrollback_len, seg_start, seg_end, cols)?;
     let mut first_row = row;
-    while first_row > 0 {
+    while first_row > 0 && row - first_row < reach {
         let Some(prev) = read_terminal_row_segment(
             screen,
             first_row - 1,
@@ -2449,7 +2450,7 @@ fn joined_url_logical_line_at(
     let mut prev_was_url_cont = false;
     let mut prev_edge_with_indent = false;
     let mut r = first_row;
-    while r < total_rows {
+    while r < total_rows && r <= row.saturating_add(reach) {
         let Some(seg) =
             read_terminal_row_segment(screen, r, scrollback_len, seg_start, seg_end, cols)
         else {
@@ -2538,7 +2539,12 @@ fn link_target_at_cell(
 
 /// Returns the `http://` or `https://` URL under `(row, col)`, joining soft-wrapped terminal rows.
 pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<String> {
-    let (joined, target) = joined_url_logical_line_at(screen, row, col)?;
+    url_within(screen, row, col, u32::MAX)
+}
+
+/// [`url_at_cell`], following a wrapped URL at most `reach` rows up and down.
+fn url_within(screen: &mut vt100::Screen, row: u32, col: u16, reach: u32) -> Option<String> {
+    let (joined, target) = joined_url_logical_line_at(screen, row, col, reach)?;
     let mut search_from = 0;
     while search_from < joined.len() {
         let rest = &joined[search_from..];
@@ -2560,6 +2566,9 @@ pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<Str
     None
 }
 
+/// How far a link scan follows a wrapped URL, which bounds its work on very long lines.
+const SCAN_URL_REACH: u32 = 32;
+
 /// Every `http` or `https` URL from the absolute row `from` down, scrollback included, in reading
 /// order. A URL that may run onto the next row is listed both as its row shows it and joined,
 /// since only whoever asks GitHub can tell which one is real.
@@ -2574,18 +2583,23 @@ pub fn urls_from_row(screen: &mut vt100::Screen, from: u32) -> Vec<String> {
         else {
             continue;
         };
-        for (at, _) in segment.text.match_indices("http") {
+        let mut matches = segment.text.match_indices("http").peekable();
+        while let Some((at, _)) = matches.next() {
+            // Only the last of a row can run onto the next one.
+            let is_last = matches.peek().is_none();
             let Some(col) = segment.col_offsets.iter().position(|offset| *offset == at) else {
                 continue;
             };
             let Ok(col) = u16::try_from(col) else {
                 continue;
             };
-            let as_shown = (!segment.edge_wrapped).then(|| {
+            let as_shown = (!segment.edge_wrapped || !is_last).then(|| {
                 let rest = &segment.text[at..];
                 trim_trailing_url_punctuation(&rest[..url_end_offset(rest)]).to_string()
             });
-            let joined = url_at_cell(screen, row, col);
+            let joined = is_last
+                .then(|| url_within(screen, row, col, SCAN_URL_REACH))
+                .flatten();
             for url in as_shown.into_iter().chain(joined) {
                 if oxide_core::validate_terminal_url(&url).is_ok() && !urls.contains(&url) {
                     urls.push(url);

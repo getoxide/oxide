@@ -431,6 +431,8 @@ pub struct PullRequestsSurface {
     inputs_for: Option<(u32, u32)>,
     unsent: HashMap<(u32, u32), UnsentText>,
     parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
+    /// Set when the dock changes pull request on its own, so typing does not land on the new one.
+    release_input_focus: bool,
     state: Option<IssuesState>,
     prs: Vec<PullRequest>,
     highlighted_pr: Option<u32>,
@@ -678,6 +680,7 @@ impl PullRequestsSurface {
             inputs_for: None,
             unsent: HashMap::new(),
             parked_create: HashMap::new(),
+            release_input_focus: false,
             state: None,
             prs: Vec::new(),
             highlighted_pr: None,
@@ -925,6 +928,7 @@ impl PullRequestsSurface {
     ) {
         if self.terminal_id == Some(terminal_id) && self.project_id == Some(project_id) {
             self.park_create(cx);
+            self.release_input_focus = true;
             self.open_detail(number, cx);
         } else {
             self.open_pr.insert((Some(terminal_id), project_id), number);
@@ -1379,6 +1383,13 @@ impl PullRequestsSurface {
         self.merge_menu_open = false;
         self.unknown_merge_polls = 0;
         self.fetch_detail(number, cx);
+    }
+
+    /// Reads an item again after a change to it, unless the dock has moved on since.
+    fn refetch_if_open(&mut self, project_id: u32, number: u32, cx: &mut Context<Self>) {
+        if self.project_id == Some(project_id) && self.mode == PrMode::Detail(number) {
+            self.fetch_detail(number, cx);
+        }
     }
 
     fn fetch_detail(&mut self, number: u32, cx: &mut Context<Self>) {
@@ -2042,9 +2053,12 @@ impl PullRequestsSurface {
                             .filter(|b| !b.is_empty())
                             .unwrap_or_else(|| draft.base.clone());
                         this.commits_beyond = draft.commits_beyond;
+                        // A form set aside before its draft loaded has nothing to restore.
                         let (title, body) = match &parked {
-                            Some(p) => (p.title.clone(), p.body.clone()),
-                            None => (draft.title.clone(), draft.body.clone()),
+                            Some(p) if !p.title.is_empty() || !p.body.is_empty() => {
+                                (p.title.clone(), p.body.clone())
+                            }
+                            _ => (draft.title.clone(), draft.body.clone()),
                         };
                         this.base_branches = if bases.is_empty() {
                             vec![draft.base.clone()]
@@ -2237,7 +2251,7 @@ impl PullRequestsSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -2271,7 +2285,7 @@ impl PullRequestsSurface {
                     cx.notify();
                 } else if auto {
                     this.auto_merge = true;
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 } else {
                     this.finish_pr_merge(number, cx);
                 }
@@ -2301,7 +2315,7 @@ impl PullRequestsSurface {
                     cx.notify();
                 } else {
                     this.auto_merge = false;
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -2356,7 +2370,7 @@ impl PullRequestsSurface {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
                         cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
                     }
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                     this.load_list(cx);
                 }
             },
@@ -2380,7 +2394,7 @@ impl PullRequestsSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -2399,7 +2413,7 @@ impl PullRequestsSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -2449,7 +2463,7 @@ impl PullRequestsSurface {
             move |this, result, cx| {
                 if let Err(err) = result {
                     this.error = Some(err.to_string());
-                    this.fetch_detail(number, cx);
+                    this.refetch_if_open(pid, number, cx);
                 }
             },
         )
@@ -2689,7 +2703,7 @@ impl PullRequestsSurface {
                                 this.error = Some(e.to_string());
                                 cx.notify();
                             } else {
-                                this.fetch_detail(number, cx);
+                                this.refetch_if_open(pid, number, cx);
                             }
                         },
                     )
@@ -2729,7 +2743,7 @@ impl PullRequestsSurface {
                                 this.error = Some(e.to_string());
                                 cx.notify();
                             } else {
-                                this.fetch_detail(number, cx);
+                                this.refetch_if_open(pid, number, cx);
                             }
                         },
                     )
@@ -2766,6 +2780,19 @@ impl PullRequestsSurface {
 impl Render for PullRequestsSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_unsent_text(window, cx);
+        if std::mem::take(&mut self.release_input_focus) {
+            let typing = [
+                self.comment_input.focus_handle(cx),
+                self.edit_comment_input.focus_handle(cx),
+                self.create_title_input.focus_handle(cx),
+                self.create_body_input.focus_handle(cx),
+            ]
+            .iter()
+            .any(|handle| handle.is_focused(window));
+            if typing {
+                self.focus_handle.focus(window, cx);
+            }
+        }
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
         let surfaces_font: SharedString = theme_state
