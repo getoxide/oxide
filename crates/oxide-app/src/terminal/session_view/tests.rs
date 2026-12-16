@@ -783,7 +783,7 @@ async fn history_persists_across_sessions_and_tabs_even_with_restore_disabled(
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
     let storage = UiStorage::open(temp.path());
-    crate::terminal::saved_session::set_restore_session(&storage, false);
+    crate::preferences::set_restore_session(&storage, false);
     cx.update(|cx| {
         crate::init_app(&core, storage.clone(), cx);
     });
@@ -813,7 +813,7 @@ async fn history_persists_across_sessions_and_tabs_even_with_restore_disabled(
         },
     );
     // Re-toggling restore_session off must preserve command history.
-    crate::terminal::saved_session::set_restore_session(&storage, false);
+    crate::preferences::set_restore_session(&storage, false);
 
     // An already-open second tab sees shared history via the modal without polluting its own Up/Down history.
     tab1.update(window1, |v, _| {

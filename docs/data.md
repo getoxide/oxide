@@ -78,12 +78,12 @@ Other rows an older version left (`favourite_models`, `last_scan`, ...) are not 
 
 ## ui-state.json
 
-Owner: `oxide-app` (`crates/oxide-app/src/storage.rs`, `UiStorage`). One JSON object, key to JSON value, in the home. Best-effort: a missing or corrupt file reads as empty, a value that does not parse reads as absent, and each write replaces the file atomically through a private temporary file. Interface preferences and the saved session live here; Terminal shell settings are in `oxide.db` (`app_state.terminal_settings`), not here. Keys are declared in `storage::keys`; a `<context>` key is the prefix plus an id.
+Owner: `oxide-app` (`crates/oxide-app/src/storage.rs`, `UiStorage`). One JSON object, key to JSON value, in the home. Best-effort: a missing or corrupt file reads as empty, a value that does not parse reads as absent, and each write replaces the file atomically through a private temporary file. Interface preferences and the saved session live here; Terminal shell settings are in `oxide.db` (`app_state.terminal_settings`), not here. Keys are declared in `storage::keys`; preferences are read and written through the typed functions of `crates/oxide-app/src/preferences/`; a `<context>` key is the prefix plus an id.
 
 | Key | Value | Status | Written when |
 | --- | --- | --- | --- |
-| `oxide:appearance:v1` | `Appearance` (`crates/oxide-app/src/theme/mod.rs`): `themeName` (`Oxide Dark`, `Oxide Light` or the system theme name), `fonts` and `typography` per role (`ui`, `code`, `terminal`, optional `surfaces`). An invalid value falls back to the default | Live | `Appearance::save`, from Settings |
-| `oxide:code-editor:v1` | `CodeEditorSettings` (`crates/oxide-app/src/editor/settings.rs`): tab size, spaces, wrapping, line numbers, minimap and the other editor options; normalised on load | Live | `CodeEditorSettings::save`, from Settings |
+| `oxide:appearance:v1` | `Appearance` (`crates/oxide-app/src/theme/mod.rs`): `themeName` (`Oxide Dark`, `Oxide Light` or the system theme name), `fonts` and `typography` per role (`ui`, `code`, `terminal`, optional `surfaces`). An invalid value falls back to the default | Live | `preferences::set_appearance`, from Settings |
+| `oxide:code-editor:v1` | `CodeEditorSettings` (`crates/oxide-app/src/preferences/code_editor.rs`): tab size, spaces, wrapping, line numbers, minimap and the other editor options; normalised on load | Live | `preferences::set_code_editor`, from Settings |
 | `oxide:auto-open-pull-requests:v1` | bool; whether a new pull request opens in its Terminal's dock on its own (absent counts as `true`) | Live | `set_auto_open_pull_requests`, from Settings -> GitHub |
 | `oxide:merged-pr-linger-secs:v1` | u64; seconds a newly merged PR stays visible in the PR list before disappearing (`0`, `3`, `5`, `10`, `15` or `30`; default `5`) | Live | `set_merged_pr_linger_secs`, from Settings -> GitHub |
 | `oxide:shortcuts:v1` | `ShortcutOverrides`: map of shortcut action id to key string | Live | Settings, when the user changes a shortcut |

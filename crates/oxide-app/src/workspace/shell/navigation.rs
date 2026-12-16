@@ -3,7 +3,7 @@
 use gpui_kit::{App, Context, Window};
 
 use super::WorkspaceShell;
-use crate::footer::footer_shown;
+use crate::preferences::footer_shown;
 use crate::shortcuts::{
     FocusCodeHalf, FocusNextRegion, FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView,
     OpenFiles, OpenIssues, OpenPullRequests, ToggleCentreHalf,

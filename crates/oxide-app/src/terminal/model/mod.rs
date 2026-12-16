@@ -39,12 +39,11 @@ pub use ssh::SshUploadStatusSnapshot;
 use ssh::{ActiveSshSession, ActiveSshUpload};
 pub(super) use write_queue::PtyWriteQueue;
 
+use crate::preferences;
 use crate::shared::paths::readable_path;
 use crate::storage::UiStorage;
 use crate::terminal::history::CommandHistory;
-use crate::terminal::saved_session::{
-    TerminalSession as PersistedTerminalSession, restore_session_enabled,
-};
+use crate::terminal::saved_session::TerminalSession as PersistedTerminalSession;
 use crate::terminal::status::{Reports, TerminalStatus};
 use crate::terminal::tab::RunningProgram;
 
@@ -160,7 +159,7 @@ impl TerminalModel {
         start_folder: Option<String>,
     ) -> Self {
         let tab_key = tab_id.to_string();
-        let restored = if restore_session_enabled(&storage) {
+        let restored = if preferences::restore_session(&storage) {
             storage
                 .read::<PersistedTerminalSession>(&crate::storage::keys::terminal_session(&tab_key))
         } else {

@@ -6,11 +6,12 @@ use super::block::{CommandBlock, compact_finished_block};
 use super::history::{MAX_COMMAND_HISTORY, record_shared_history_entry};
 use super::write_queue::PtyWriteQueue;
 use super::{Effect, TerminalModel, now_ms};
+use crate::preferences;
 use crate::storage::keys;
 use crate::terminal::history::CommandHistory;
 use crate::terminal::saved_session::{
     SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
-    TerminalSessionBlock, restore_session_enabled,
+    TerminalSessionBlock,
 };
 
 /// The most Command blocks a Terminal keeps.
@@ -151,7 +152,7 @@ impl TerminalModel {
     pub(in crate::terminal) fn persist_terminal_state(&self) {
         let storage = &self.storage;
         let key = self.tab_id.to_string();
-        if restore_session_enabled(storage) {
+        if preferences::restore_session(storage) {
             let blocks: Vec<TerminalSessionBlock> = self
                 .blocks
                 .iter()

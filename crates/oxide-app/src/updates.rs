@@ -10,10 +10,15 @@ use oxide_core::{Core, UpdateState, diag};
 
 use crate::bridge::CoreGlobal;
 
+/// How a restart to update asks the app to quit, given at start-up by whoever owns the windows.
+/// Returns false when nothing could be asked, so the restart is dropped.
+pub(crate) type RestartHook = fn(&mut App) -> bool;
+
 /// Global handle to the [`UpdateModel`] entity.
 #[derive(Clone)]
 pub struct UpdatesGlobal {
     pub model: Entity<UpdateModel>,
+    restart: RestartHook,
 }
 
 impl Global for UpdatesGlobal {}
@@ -42,7 +47,7 @@ impl UpdateModel {
 }
 
 /// Configures Core's updates, creates [`UpdatesGlobal`], and starts the 4-hour poll loop.
-pub fn init(core: &Arc<Core>, cx: &mut App) {
+pub(crate) fn init(core: &Arc<Core>, restart: RestartHook, cx: &mut App) {
     core.init_updates(env!("CARGO_PKG_VERSION"));
     let initial_state = core.update_state();
     let checks_enabled = initial_state.channel.checks();
@@ -79,7 +84,7 @@ pub fn init(core: &Arc<Core>, cx: &mut App) {
         }
     });
 
-    cx.set_global(UpdatesGlobal { model });
+    cx.set_global(UpdatesGlobal { model, restart });
 }
 
 /// Triggers an on-demand update check from Settings.
@@ -175,19 +180,11 @@ fn restart_with(core: &Arc<Core>, cx: &mut App) {
         return;
     }
     let core = Arc::clone(core);
-    // Defer past the caller's synchronous `Window` / `WorkspaceShell` borrow (e.g. titlebar or
-    // settings `on_click`), otherwise `shell.update` fails re-entrantly and silently cancels.
+    let restart = UpdatesGlobal::read(cx).restart;
+    // Defer past the caller's synchronous `Window` / shell borrow (e.g. titlebar or settings
+    // `on_click`), otherwise the hook's window update fails re-entrantly and silently cancels.
     cx.defer(move |cx| {
-        let shell = cx
-            .windows()
-            .into_iter()
-            .find_map(|window| window.downcast::<crate::workspace::shell::WorkspaceShell>());
-        let asked = shell.is_some_and(|shell| {
-            shell
-                .update(cx, |shell, window, cx| shell.request_quit(window, cx))
-                .is_ok()
-        });
-        if !asked {
+        if !restart(cx) {
             core.cancel_update_restart_request();
         }
     });

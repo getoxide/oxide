@@ -11,7 +11,6 @@ pub mod preview;
 mod preview_render;
 mod preview_state;
 pub mod scroll_filter;
-pub mod settings;
 pub mod visuals;
 pub mod workbench;
 

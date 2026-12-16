@@ -13,6 +13,7 @@ use super::session::{
 };
 use super::split_layout::{CodeTarget, Half, ProjectLayout, ProjectLayouts};
 use crate::bridge::{CoreGlobal, run_core};
+use crate::preferences::{self, MAX_FILES_FRACTION, MIN_FILES_FRACTION};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
 use crate::terminal::saved_session::read_terminal_cwd;
@@ -37,15 +38,6 @@ impl RightTool {
             Self::PullRequests => "Pull request",
         }
     }
-}
-
-/// Whether a new pull request opens in its Terminal's dock on its own; on until turned off.
-pub fn auto_open_pull_requests_enabled(storage: &UiStorage) -> bool {
-    storage.read::<bool>(keys::AUTO_OPEN_PULL_REQUESTS) != Some(false)
-}
-
-pub fn set_auto_open_pull_requests(storage: &UiStorage, enabled: bool) {
-    storage.write(keys::AUTO_OPEN_PULL_REQUESTS, &enabled);
 }
 
 /// A Terminal's dock was opened on a pull request it showed.
@@ -84,13 +76,8 @@ struct LinkCheck {
 /// The most links waiting at once; older ones are dropped.
 const MAX_QUEUED_LINK_CHECKS: usize = 16;
 
-/// The storage name of the Files view's share of the sidebar.
-const FILES_PANEL: &str = "sidebar-files";
 /// The sidebar opens split in half between the Terminals and the Files view.
 pub const DEFAULT_FILES_FRACTION: f32 = 0.5;
-/// Neither pane can be dragged smaller than this share of the sidebar.
-pub const MIN_FILES_FRACTION: f32 = 0.15;
-pub const MAX_FILES_FRACTION: f32 = 0.85;
 
 /// Authoritative workspace state for one Oxide window.
 pub struct WorkspaceModel {
@@ -183,15 +170,10 @@ impl WorkspaceModel {
                 )
             };
 
-        let sidebar_width = storage.read::<f32>(&keys::panel_size("sidebar"));
-        let tools_width = storage.read::<f32>(&keys::panel_size("tools"));
-        let files_fraction = storage
-            .read::<f32>(&keys::panel_size(FILES_PANEL))
-            .filter(|f| f.is_finite())
-            .map(|f| f.clamp(MIN_FILES_FRACTION, MAX_FILES_FRACTION));
-        let layouts = storage
-            .read::<ProjectLayouts>(keys::SPLIT_LAYOUTS)
-            .unwrap_or_default();
+        let sidebar_width = preferences::sidebar_width(&storage);
+        let tools_width = preferences::tools_width(&storage);
+        let files_fraction = preferences::files_fraction(&storage);
+        let layouts = preferences::split_layouts(&storage);
 
         let model = Self {
             projects: Vec::new(),
@@ -333,7 +315,7 @@ impl WorkspaceModel {
         sighting: PullRequestSighting,
         cx: &mut Context<Self>,
     ) {
-        if !auto_open_pull_requests_enabled(&CoreGlobal::read(cx).storage) {
+        if !preferences::auto_open_pull_requests(&CoreGlobal::read(cx).storage) {
             return;
         }
         let Some(project_id) = self.visible_project_of(tab_id) else {
@@ -484,7 +466,7 @@ impl WorkspaceModel {
         cx: &mut Context<Self>,
     ) {
         if self.visible_project_of(tab_id) != Some(project_id)
-            || !auto_open_pull_requests_enabled(&CoreGlobal::read(cx).storage)
+            || !preferences::auto_open_pull_requests(&CoreGlobal::read(cx).storage)
         {
             return;
         }
@@ -543,9 +525,7 @@ impl WorkspaceModel {
         if fraction.is_some() {
             self.schedule_layout_save(cx);
         } else {
-            CoreGlobal::read(cx)
-                .storage
-                .remove(&keys::panel_size(FILES_PANEL));
+            preferences::set_files_fraction(&CoreGlobal::read(cx).storage, None);
         }
         cx.notify();
     }
@@ -1063,19 +1043,10 @@ impl WorkspaceModel {
     /// Immediately persists sidebar/tools/split layout sizes to [`UiStorage`].
     pub fn flush_pending_layout(&self, cx: &App) {
         let storage = &CoreGlobal::read(cx).storage;
-        match self.sidebar_width {
-            Some(w) => storage.write(&keys::panel_size("sidebar"), &w),
-            None => storage.remove(&keys::panel_size("sidebar")),
-        }
-        match self.tools_width {
-            Some(w) => storage.write(&keys::panel_size("tools"), &w),
-            None => storage.remove(&keys::panel_size("tools")),
-        }
-        match self.files_fraction {
-            Some(f) => storage.write(&keys::panel_size(FILES_PANEL), &f),
-            None => storage.remove(&keys::panel_size(FILES_PANEL)),
-        }
-        storage.write(keys::SPLIT_LAYOUTS, &self.layouts);
+        preferences::set_sidebar_width(storage, self.sidebar_width);
+        preferences::set_tools_width(storage, self.tools_width);
+        preferences::set_files_fraction(storage, self.files_fraction);
+        preferences::set_split_layouts(storage, &self.layouts);
     }
 
     pub fn active_code_target(&self) -> Option<CodeTarget> {
@@ -1151,9 +1122,7 @@ impl WorkspaceModel {
             self.schedule_layout_save(cx);
         } else {
             self._layout_save_task = None;
-            CoreGlobal::read(cx)
-                .storage
-                .remove(&keys::panel_size("sidebar"));
+            preferences::set_sidebar_width(&CoreGlobal::read(cx).storage, None);
         }
         cx.notify();
     }
@@ -1168,9 +1137,7 @@ impl WorkspaceModel {
             self.schedule_layout_save(cx);
         } else {
             self._layout_save_task = None;
-            CoreGlobal::read(cx)
-                .storage
-                .remove(&keys::panel_size("tools"));
+            preferences::set_tools_width(&CoreGlobal::read(cx).storage, None);
         }
         cx.notify();
     }
@@ -1285,9 +1252,7 @@ impl WorkspaceModel {
     }
 
     fn persist_layouts(&self, cx: &App) {
-        CoreGlobal::read(cx)
-            .storage
-            .write(keys::SPLIT_LAYOUTS, &self.layouts);
+        preferences::set_split_layouts(&CoreGlobal::read(cx).storage, &self.layouts);
     }
 
     /// Quits Oxide, first asking with a native dialog when files have unsaved changes or programs

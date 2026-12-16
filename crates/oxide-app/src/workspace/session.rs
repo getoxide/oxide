@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::split_layout::Half;
+use crate::preferences;
 use crate::storage::{UiStorage, keys};
-use crate::terminal::saved_session::restore_session_enabled;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,7 +39,7 @@ pub struct SessionSnapshot {
 }
 
 pub fn read_session(storage: &UiStorage) -> Option<SessionSnapshot> {
-    if !restore_session_enabled(storage) {
+    if !preferences::restore_session(storage) {
         return None;
     }
     let mut snapshot = storage.read::<SessionSnapshot>(keys::SESSION)?;
@@ -66,7 +66,7 @@ pub fn read_session(storage: &UiStorage) -> Option<SessionSnapshot> {
 }
 
 pub fn write_session(storage: &UiStorage, snapshot: &SessionSnapshot) {
-    if !restore_session_enabled(storage) {
+    if !preferences::restore_session(storage) {
         return;
     }
     storage.write(keys::SESSION, snapshot);
@@ -75,7 +75,7 @@ pub fn write_session(storage: &UiStorage, snapshot: &SessionSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::saved_session::set_restore_session;
+    use crate::preferences::set_restore_session;
 
     #[test]
     fn disabling_session_restore_clears_saved_session() {

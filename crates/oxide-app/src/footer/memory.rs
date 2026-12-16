@@ -13,12 +13,11 @@ use gpui_kit::{
 use oxide_core::MemoryUsage;
 
 use super::reading::MachineReading;
-use super::{FooterShown, SelectTerminal, footer_shown, panel};
+use super::{SelectTerminal, Terminals, panel};
 use crate::assets::LucideIcon;
+use crate::preferences::{FooterShown, footer_shown};
 use crate::shared::step_list_index;
-use crate::terminal::sidebar_entries::terminal_display_title;
 use crate::theme::OxideTheme;
-use crate::workspace::model::WorkspaceModel;
 
 /// One line of the breakdown; `terminal` is the tab it selects, and Oxide's own has none.
 struct Row {
@@ -28,7 +27,7 @@ struct Row {
 }
 
 pub(super) struct MemoryItem {
-    model: Entity<WorkspaceModel>,
+    terminals: Terminals,
     select_terminal: SelectTerminal,
     focus_handle: FocusHandle,
     popover_focus: FocusHandle,
@@ -48,14 +47,14 @@ impl Focusable for MemoryItem {
 
 impl MemoryItem {
     pub(super) fn new(
-        model: Entity<WorkspaceModel>,
+        terminals: Terminals,
         select_terminal: SelectTerminal,
         machine: &Entity<MachineReading>,
         cx: &mut Context<Self>,
     ) -> Self {
         let _subscriptions = [
             // Terminal names change under an open breakdown.
-            cx.observe(&model, |_, _, cx| cx.notify()),
+            cx.observe(&terminals, |_, _, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|this, cx| this.sync_shown(cx)),
             cx.observe(machine, |this, machine, cx| {
                 this.usage = machine.read(cx).memory.clone();
@@ -63,7 +62,7 @@ impl MemoryItem {
             }),
         ];
         Self {
-            model,
+            terminals,
             select_terminal,
             focus_handle: cx.focus_handle().tab_stop(true),
             popover_focus: cx.focus_handle(),
@@ -89,17 +88,17 @@ impl MemoryItem {
         let Some(usage) = &self.usage else {
             return Vec::new();
         };
-        let tabs = &self.model.read(cx).tabs;
+        let known = self.terminals.read(cx);
         let terminals: Vec<Row> = usage
             .terminals
             .iter()
             .filter_map(|terminal| {
-                let tab = tabs
+                let shown = known
                     .iter()
-                    .find(|tab| tab.shell_id == Some(terminal.terminal_id))?;
+                    .find(|shown| shown.shell_id == Some(terminal.terminal_id))?;
                 Some(Row {
-                    terminal: Some(tab.id),
-                    title: terminal_display_title(tab).into(),
+                    terminal: Some(shown.tab_id),
+                    title: shown.title.clone(),
                     bytes: terminal.bytes,
                 })
             })

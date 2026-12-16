@@ -3,12 +3,11 @@
 use std::collections::HashSet;
 
 use super::TerminalModel;
+use crate::preferences;
 use crate::storage::{UiStorage, keys};
 use crate::terminal::history::{CommandHistory, history_matches};
 use crate::terminal::history_modal::deduplicate_history;
-use crate::terminal::saved_session::{
-    TerminalSession as PersistedTerminalSession, restore_session_enabled,
-};
+use crate::terminal::saved_session::TerminalSession as PersistedTerminalSession;
 
 pub(super) const MAX_COMMAND_HISTORY: usize = 300;
 const LEGACY_TERMINAL_HISTORY_PREFIX: &str = "oxide:terminal-history:";
@@ -115,7 +114,7 @@ pub(super) fn initial_history(
     tab_key: &str,
     restored: Option<&PersistedTerminalSession>,
 ) -> Vec<CommandHistory> {
-    if restore_session_enabled(storage) {
+    if preferences::restore_session(storage) {
         load_terminal_history(storage, tab_key, restored)
     } else {
         load_shared_history(storage)
