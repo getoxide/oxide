@@ -38,6 +38,10 @@ _Avoid_: Tab, pane, widget
 The thin bar along the bottom of the window, below the sidebar, the centre and the right dock. Its right side holds, from left to right, **Caffeinate**, the memory of Oxide and everything running in it (split by Terminal on click), **Local servers** and the **SSH hosts**. Its left side is empty. A Settings switch (*Show footer*, on by default) hides the whole bar. Its items are reached with the keyboard like the rest of Oxide.
 _Avoid_: Status bar (that is the Code workspace's own bar), bottom bar
 
+**Local servers**:
+The **Footer** item listing what listens on TCP ports on the machine. Under *In Oxide*: every program running in an Oxide Terminal (background jobs and programs with no port included), with its ports. These can be opened in the browser, have their URL copied, be jumped to, or be stopped as Ctrl+C would after a confirmation. Under *Other local servers*: the user's own processes started outside Oxide that listen on a port, which can be opened or copied and which Oxide never stops. Its badge counts listening ports.
+_Avoid_: Ports panel, services, Project Services (removed, ADR-0018)
+
 **Terminals view**:
 The top of the sidebar, above the **Files view**: the Terminals, initially in the order they were created. A Project shows up only through its Terminals: with one, as the first line of that Terminal's two-line row; with two or more, as a foldable group headed by its name, placed where its oldest Terminal is. Terminals within a Project group, Projects (whether single-Terminal, folded, or unfolded), and single open Terminals can be dragged to reorder, and **Session restore** preserves that order. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal's Project is marked with the accent. A group header offers New terminal here, Reveal, Copy path and Close all terminals.
 _Avoid_: Terminals tab, Projects view
