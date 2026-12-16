@@ -297,10 +297,6 @@ fn a_key_file_must_be_a_file_under_dot_ssh() {
         assert!(error.contains("Key file"), "{path:?}: {error}");
     }
 
-    let mut tilde = draft("tilde");
-    tilde.key_file = "~/.ssh/keys/id_test".into();
-    core.save_ssh_host(None, &tilde).unwrap();
-
     let mut host = draft("box");
     host.key_file = ssh.join("keys/id_test").to_str().unwrap().into();
     let saved = core.save_ssh_host(None, &host).unwrap();
@@ -344,4 +340,39 @@ fn an_added_host_gets_a_command_quoted_for_the_terminal_shell() {
     std::fs::remove_file(&key).unwrap();
     let error = core.oxide_ssh_command("box").unwrap_err().to_string();
     assert!(error.contains("Key file"), "{error}");
+}
+
+#[test]
+fn the_key_files_on_offer_are_those_a_host_can_be_saved_with() {
+    let (_home, user_home, core) = open("");
+    let ssh = user_home.path().join(".ssh");
+    std::fs::create_dir(ssh.join("keys")).unwrap();
+    for name in [
+        "id_ed25519",
+        "id_ed25519.pub",
+        "known_hosts",
+        "known_hosts.old",
+        "authorized_keys",
+        ".DS_Store",
+        "keys/work",
+    ] {
+        std::fs::write(ssh.join(name), "k").unwrap();
+    }
+    if support::unix_only("a symlink that escapes ~/.ssh") {
+        let outside = user_home.path().join("outside");
+        std::fs::write(&outside, "k").unwrap();
+        support::symlink(&outside, &ssh.join("escape"));
+    }
+
+    let files = core.ssh_key_files();
+    let names: Vec<&str> = files.iter().map(|key| key.name.as_str()).collect();
+    assert_eq!(names, ["id_ed25519", "keys/work"]);
+    for (index, key) in files.iter().enumerate() {
+        let mut host = draft(&format!("box{index}"));
+        host.key_file.clone_from(&key.path);
+        assert_eq!(
+            core.save_ssh_host(None, &host).unwrap().key_file.as_ref(),
+            Some(&key.path)
+        );
+    }
 }

@@ -1,7 +1,7 @@
 //! The SSH hosts of the Footer and the command that connects to one (ADR-0031).
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oxide_platform::terminal::ShellKind;
 use rusqlite::{Connection, OptionalExtension as _};
@@ -13,6 +13,17 @@ use crate::{Core, Error, LockExt as _, Result};
 const SAVED_HOSTS: &str = "ssh_hosts";
 const MAX_ALIAS: usize = 64;
 const MAX_ADDRESS: usize = 253;
+const MAX_KEY_DEPTH: usize = 3;
+const MAX_KEY_FILES: usize = 200;
+/// The files `ssh` keeps in `~/.ssh` that are not private keys, besides `*.pub`.
+const NOT_KEYS: [&str; 6] = [
+    "authorized_keys",
+    "config",
+    "environment",
+    "known_hosts",
+    "known_hosts.old",
+    "rc",
+];
 
 /// A host added in Oxide: Oxide's own private data (ADR-0031). It never holds a password, a
 /// passphrase or any other secret.
@@ -48,6 +59,15 @@ impl From<&SshHost> for SshHostDraft {
             key_file: host.key_file.clone().unwrap_or_default(),
         }
     }
+}
+
+/// A file of `~/.ssh` that can be a host's key file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshKeyFile {
+    /// Relative to `~/.ssh`.
+    pub name: String,
+    /// What [`SshHost::key_file`] stores.
+    pub path: String,
 }
 
 impl Core {
@@ -95,6 +115,17 @@ impl Core {
         store_hosts(&db, &hosts)
     }
 
+    /// The files of `~/.ssh` to pick a key file from, by name. Only their names are read. Reads
+    /// the disk, so call it off the UI thread.
+    pub fn ssh_key_files(&self) -> Vec<SshKeyFile> {
+        let mut files = Vec::new();
+        if let Ok(ssh_dir) = std::fs::canonicalize(self.user_home.join(".ssh")) {
+            collect_key_files(&ssh_dir, &ssh_dir, 1, &mut files);
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        files
+    }
+
     /// `draft` with every field checked. Whether the alias is free is the caller's to check.
     fn checked_host(&self, draft: &SshHostDraft) -> Result<SshHost> {
         if draft.alias.is_empty() {
@@ -136,16 +167,13 @@ impl Core {
     /// The canonical path of `typed`, which must be a regular file under `~/.ssh` once every
     /// link is followed.
     fn checked_key_file(&self, typed: &str) -> Result<String> {
-        let path = typed
-            .strip_prefix("~/")
-            .map_or_else(|| PathBuf::from(typed), |rest| self.user_home.join(rest));
+        let path = Path::new(typed);
         let ssh_dir = std::fs::canonicalize(self.user_home.join(".ssh")).ok();
         path.is_absolute()
-            .then(|| std::fs::canonicalize(&path).ok())
+            .then(|| std::fs::canonicalize(path).ok())
             .flatten()
             .filter(|key| ssh_dir.is_some_and(|dir| key.starts_with(dir)) && key.is_file())
-            // Windows' `ssh` does not read the `\\?\` form canonicalising gives there.
-            .and_then(|key| dunce::simplified(&key).to_str().map(str::to_owned))
+            .and_then(|key| stored_path(&key))
             .ok_or_else(|| invalid("Key file must be a file in ~/.ssh."))
     }
 
@@ -227,6 +255,52 @@ fn command_line(host: &SshHost, shell: ShellKind) -> Result<String> {
     words.push("--".to_owned());
     words.push(quote_argument(&host.address, shell)?);
     Ok(words.join(" "))
+}
+
+/// `canonical` as it is stored and typed: Windows' `ssh` does not read the `\\?\` form
+/// canonicalising gives there.
+fn stored_path(canonical: &Path) -> Option<String> {
+    dunce::simplified(canonical).to_str().map(str::to_owned)
+}
+
+/// Adds the files below `directory` that may be keys. Linked folders are not followed, and a
+/// linked file counts only when it stays under `ssh_dir`.
+fn collect_key_files(ssh_dir: &Path, directory: &Path, depth: usize, files: &mut Vec<SshKeyFile>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if files.len() >= MAX_KEY_FILES {
+            return;
+        }
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if depth < MAX_KEY_DEPTH {
+                collect_key_files(ssh_dir, &path, depth + 1, files);
+            }
+            continue;
+        }
+        if file_name.ends_with(".pub") || NOT_KEYS.contains(&file_name.as_ref()) {
+            continue;
+        }
+        let Some(canonical) = std::fs::canonicalize(&path)
+            .ok()
+            .filter(|key| key.starts_with(ssh_dir) && key.is_file())
+        else {
+            continue;
+        };
+        if let (Some(stored), Ok(name)) = (stored_path(&canonical), path.strip_prefix(ssh_dir)) {
+            files.push(SshKeyFile {
+                name: name.to_string_lossy().replace('\\', "/"),
+                path: stored,
+            });
+        }
+    }
 }
 
 fn saved_hosts(db: &Connection) -> Result<Vec<SshHost>> {
