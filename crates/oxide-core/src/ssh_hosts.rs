@@ -1,4 +1,4 @@
-//! The SSH hosts of the Footer and the command that connects to one (ADR-0031).
+//! The SSH hosts of the Footer and the command that connects to one (ADR-0034).
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -25,7 +25,7 @@ const NOT_KEYS: [&str; 6] = [
     "rc",
 ];
 
-/// A host added in Oxide: Oxide's own private data (ADR-0031). It never holds a password, a
+/// A host added in Oxide: Oxide's own private data (ADR-0034). It never holds a password, a
 /// passphrase or any other secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -1,5 +1,7 @@
 # Ship macOS builds ad-hoc signed, without Apple notarization
 
+> Amended by [ADR-0025](0025-native-packaging-without-bundler.md) (macOS bundles are assembled and ad-hoc signed by `tools/packaging/macos.mjs`, not `tauri build`).
+
 Oxide does not join the Apple Developer Program. Its macOS releases stay ad-hoc signed: no Developer ID certificate, no notarization, and no `APPLE_*` secrets in the `release` environment.
 
 ## Background and problem

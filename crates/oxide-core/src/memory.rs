@@ -1,4 +1,4 @@
-//! How much memory Oxide and everything running in it uses, split by Terminal (ADR-0031).
+//! How much memory Oxide and everything running in it uses, split by Terminal (ADR-0034).
 
 use oxide_platform::ProcessRow;
 use std::collections::{HashMap, HashSet};

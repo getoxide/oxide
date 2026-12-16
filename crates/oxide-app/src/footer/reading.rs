@@ -1,5 +1,5 @@
 //! The Footer's one reading of the machine: the process table and the listening ports, read at
-//! most every three seconds (ADR-0031) and shared by Memory and Local servers.
+//! most every three seconds (ADR-0034) and shared by Memory and Local servers.
 
 use std::sync::Arc;
 use std::time::Duration;

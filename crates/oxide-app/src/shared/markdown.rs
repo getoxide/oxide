@@ -396,8 +396,26 @@ fn replace_img_tags_with_markdown(src: &str, allow_local_images: bool) -> String
     out
 }
 
+/// Normalizes line endings to `\n` and strips stray control characters that can
+/// corrupt Markdown parsing or text shaping.
+fn normalize_markdown_source(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else if !c.is_control() || c == '\n' || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn clean_markdown_source(src: &str, allow_local_images: bool) -> String {
-    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_markdown_source(src);
     let no_comments = strip_html_comments(&normalized);
     let no_dependabot = strip_dependabot_trailer(&no_comments);
     let with_times = replace_relative_times(&no_dependabot);
@@ -824,7 +842,7 @@ fn parse_centered_html_link_bar(chunk: &str) -> Option<(Vec<CenteredNavLink>, St
 }
 
 fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
-    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_markdown_source(src);
     let no_comments = strip_html_comments(&normalized);
     let no_dependabot = strip_dependabot_trailer(&no_comments);
     let with_times = replace_relative_times(&no_dependabot);
@@ -3099,5 +3117,19 @@ First paragraph with [ref][r1].
                 });
             }
         }
+    }
+
+    #[test]
+    fn normalizes_line_endings_and_strips_stray_control_chars() {
+        let raw = "Line 1\r\nLine 2\rLine 3\n\tindented\x07bell\x08bs\x0bvt\x0cff\x1besc\x7fdel";
+        let blocks = split_markdown_blocks(raw);
+        assert_eq!(blocks.len(), 1);
+        let MarkdownBlock::Text { markdown, .. } = &blocks[0] else {
+            panic!("expected text block");
+        };
+        assert_eq!(
+            markdown.as_ref(),
+            "Line 1\nLine 2\nLine 3\n\tindentedbellbsvtffescdel"
+        );
     }
 }

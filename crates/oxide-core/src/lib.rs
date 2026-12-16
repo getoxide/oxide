@@ -799,7 +799,7 @@ impl Core {
     }
 
     /// The resident memory of Oxide and everything under it, split by running Terminal
-    /// (ADR-0031). Reads the process table (`ps` on macOS), so call it off the UI thread.
+    /// (ADR-0034). Reads the process table (`ps` on macOS), so call it off the UI thread.
     pub fn memory_usage(&self) -> Result<MemoryUsage> {
         let shells = self.running_shells();
         let table = self.process_table()?;
@@ -807,7 +807,7 @@ impl Core {
     }
 
     /// What the Footer shows, from one reading of the process table and of the listening ports
-    /// (ADR-0031): the memory, and the local servers unless the ports could not be read. Reads
+    /// (ADR-0034): the memory, and the local servers unless the ports could not be read. Reads
     /// `ps` and `lsof` on macOS, so call it off the UI thread.
     pub fn footer_reading(&self) -> Result<(MemoryUsage, Option<LocalServers>)> {
         let shells = self.running_shells();
@@ -826,7 +826,7 @@ impl Core {
     }
 
     /// Every program running in a Terminal with the ports it listens on, and the listening programs
-    /// started outside Oxide (ADR-0031). Reads the process table and the listening ports (`ps` and
+    /// started outside Oxide (ADR-0034). Reads the process table and the listening ports (`ps` and
     /// `lsof` on macOS), so call it off the UI thread.
     pub fn local_servers(&self) -> Result<LocalServers> {
         let shells = self.running_shells();
@@ -843,7 +843,7 @@ impl Core {
         ))
     }
 
-    /// Stops the program `pid` running in the Terminal `terminal_id` as Ctrl+C would (ADR-0031);
+    /// Stops the program `pid` running in the Terminal `terminal_id` as Ctrl+C would (ADR-0034);
     /// the Terminal's shell stays. The process table is read again here, and nothing is signalled
     /// unless the pid belongs to that Terminal and is not its shell. Call it off the UI thread.
     pub fn stop_program(&self, terminal_id: u32, pid: u32) -> Result<()> {

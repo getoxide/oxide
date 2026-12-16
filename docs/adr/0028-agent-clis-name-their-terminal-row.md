@@ -1,8 +1,9 @@
 # A running agent CLI names its Terminal row
 
-Status: Accepted. Date: 2026-12-07.
+Status: Superseded by [ADR-0033](0033-terminal-sidebar-labels-and-status.md). Date: 2026-12-07.
 
 > Amends [ADR-0018](0018-projects-and-plain-terminals.md) (the sidebar row of a Terminal running an agent CLI shows the agent's name or session name, not the command).
+> Superseded by [ADR-0033](0033-terminal-sidebar-labels-and-status.md) (consolidated with ADR-0029 and ADR-0030 into one Terminal sidebar labels and status ADR).
 
 ADR-0018 keeps a Terminal a plain shell, and the sidebar row of a running command shows the program's name. For an agent CLI that name says little: several rows read `claude`, or the user's alias (`cc`, `cx`), while the agent already knows what each session is about and says so in the window title, as any terminal shows it.
 

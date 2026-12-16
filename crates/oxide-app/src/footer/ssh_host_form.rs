@@ -1,4 +1,4 @@
-//! The form that adds or edits an SSH host of Oxide (ADR-0031). It has no field for a password
+//! The form that adds or edits an SSH host of Oxide (ADR-0034). It has no field for a password
 //! or a passphrase: `ssh` asks for them in the Terminal. Core checks every field.
 
 use std::cell::Cell;

@@ -94,7 +94,7 @@ pub fn idle_sleep_preventable() -> bool {
     imp::idle_sleep_preventable()
 }
 
-/// Takes an idle system sleep assertion (ADR-0031), never a display one.
+/// Takes an idle system sleep assertion (ADR-0034), never a display one.
 ///
 /// - macOS: an IOKit power assertion named after Oxide, which `pmset -g assertions` lists.
 /// - Windows: `SetThreadExecutionState` with `ES_SYSTEM_REQUIRED`, held by a thread of its own.

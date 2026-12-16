@@ -1,4 +1,4 @@
-//! The SSH hosts of `~/.ssh/config` and the command that connects to one (ADR-0031).
+//! The SSH hosts of `~/.ssh/config` and the command that connects to one (ADR-0034).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

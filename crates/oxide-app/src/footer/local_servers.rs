@@ -1,5 +1,5 @@
 //! The Footer's Local servers item: the ports listening on the machine, what runs in each
-//! Terminal and what was started outside Oxide (ADR-0031).
+//! Terminal and what was started outside Oxide (ADR-0034).
 
 use std::rc::Rc;
 

@@ -1,4 +1,4 @@
-//! The Footer's Oxygen item: keeps the computer from sleeping on idle (ADR-0031). Its mark is
+//! The Footer's Oxygen item: keeps the computer from sleeping on idle (ADR-0034). Its mark is
 //! Oxide's own: two oxygen atoms, the larger ring open where the second binds, filled while the
 //! computer is kept awake.
 

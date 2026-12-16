@@ -1,4 +1,4 @@
-//! The Footer (ADR-0031): the thin bar along the bottom of the window. Its left side is empty and
+//! The Footer (ADR-0034): the thin bar along the bottom of the window. Its left side is empty and
 //! its right side holds its items, one module each. An item is a view with a focus handle on its
 //! trigger; a new one is added to the list in [`FooterView::new`], at its place from the left.
 

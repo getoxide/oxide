@@ -41,7 +41,7 @@ pub struct ListeningPort {
     pub port: u16,
 }
 
-/// The TCP ports the current user's processes listen on (ADR-0031), in pid then port order, each
+/// The TCP ports the current user's processes listen on (ADR-0034), in pid then port order, each
 /// once per process however many sockets (IPv4 and IPv6) it has on it: `lsof` on macOS, procfs on
 /// Linux and `GetExtendedTcpTable` on Windows. It can take hundreds of milliseconds, so call it off
 /// the UI thread.
@@ -52,7 +52,7 @@ pub fn listening_ports() -> io::Result<Vec<ListeningPort>> {
     Ok(ports)
 }
 
-/// The processes of the current user, this one included (ADR-0031): `ps` on macOS, which is left
+/// The processes of the current user, this one included (ADR-0034): `ps` on macOS, which is left
 /// out of its own answer, procfs on Linux and ToolHelp with the process memory API on Windows. A
 /// process that ends while the table is read may be missing. It can take tens of milliseconds, so
 /// call it off the UI thread.
@@ -79,7 +79,7 @@ pub fn interrupt_group(pgid: i32) -> io::Result<()> {
 }
 
 /// What Ctrl+C does to the program `pid`, in process group `group`, of the shell `shell_pid`
-/// (ADR-0031): SIGINT to its group on Unix, which also reaches a background job, or to it alone
+/// (ADR-0034): SIGINT to its group on Unix, which also reaches a background job, or to it alone
 /// when it shares the shell's group, so the shell is never signalled. Windows has no such signal
 /// for a console program, so the program's process tree ends. A program that has already ended is
 /// not an error.

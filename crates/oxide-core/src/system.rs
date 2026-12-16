@@ -20,7 +20,7 @@ pub trait System: Send + Sync + 'static {
     fn can_prevent_idle_sleep(&self) -> bool {
         false
     }
-    /// Keeps the computer from sleeping on idle until what it returns is dropped (ADR-0031). It
+    /// Keeps the computer from sleeping on idle until what it returns is dropped (ADR-0034). It
     /// can wait on the OS, so call it off the UI thread.
     fn prevent_idle_sleep(&self) -> io::Result<SleepAssertion> {
         Err(io::ErrorKind::Unsupported.into())

@@ -1,4 +1,4 @@
-//! Connecting to an SSH host (ADR-0031): a new Terminal whose first Command block runs `ssh`.
+//! Connecting to an SSH host (ADR-0034): a new Terminal whose first Command block runs `ssh`.
 
 use gpui_kit::{Context, Window};
 

@@ -1,5 +1,5 @@
 //! Stop on a Local servers entry: Core interrupts a program of one of its own Terminals as Ctrl+C
-//! would, and refuses every other pid (ADR-0031).
+//! would, and refuses every other pid (ADR-0034).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

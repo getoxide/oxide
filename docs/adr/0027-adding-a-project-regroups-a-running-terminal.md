@@ -1,8 +1,9 @@
 # Adding a Project regroups a running Terminal at once
 
-Status: Accepted. Date: 2026-12-04.
+Status: Superseded by [ADR-0032](0032-workspace-layout-and-terminal-place.md). Date: 2026-12-04.
 
 > Amends [ADR-0023](0023-terminals-follow-their-folder-into-projects.md) (membership can change while a command runs, when a Project is added).
+> Superseded by [ADR-0032](0032-workspace-layout-and-terminal-place.md) (consolidated with ADR-0020, ADR-0023, and ADR-0026 into one workspace layout and Terminal place ADR).
 
 ADR-0023 says that "membership never changes while a command runs". That holds for the Terminal's folder: Core moves it only at a prompt, or at the end of the block that is running, so a `cd` inside a command moves nothing. It does not hold for membership. ADR-0023 also says that when a Project is added, Core works out every Terminal's place again, and it does so in every state that has a shell, including while a command runs. A Terminal whose folder is inside the new Project joins it at once.
 
