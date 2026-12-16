@@ -1048,24 +1048,30 @@ impl WorkspaceShell {
                     })
                     .when(is_hovered, |el| {
                         el.child(
-                            Button::new(("sidebar-close-terminal", tab_id))
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(transparent_black())
-                                        .foreground(palette.text_muted)
-                                        .hover(palette.element_active)
-                                        .hover_foreground(palette.text_bright)
-                                        .active(palette.element_active),
-                                )
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip("Close terminal")
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    model_close.update(cx, |m, cx| {
-                                        m.request_close_terminal(tab_id, window, cx)
-                                    });
-                                }),
+                            // Stop left mouse-down from reaching the row's `on_drag`, which would
+                            // otherwise turn tiny pointer jitter into a drag and drop the click.
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    Button::new(("sidebar-close-terminal", tab_id))
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .color(transparent_black())
+                                                .foreground(palette.text_muted)
+                                                .hover(palette.element_active)
+                                                .hover_foreground(palette.text_bright)
+                                                .active(palette.element_active),
+                                        )
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .tooltip("Close terminal")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            model_close.update(cx, |m, cx| {
+                                                m.request_close_terminal(tab_id, window, cx)
+                                            });
+                                        }),
+                                ),
                         )
                     }),
             )

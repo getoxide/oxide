@@ -72,6 +72,7 @@ pub struct NewTerminalPicker {
     github_search_debounce: Option<Task<()>>,
     focus_handle: FocusHandle,
     dialog_id: Rc<Cell<Option<DialogId>>>,
+    activated: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -201,6 +202,7 @@ impl NewTerminalPicker {
             github_search_debounce: None,
             focus_handle: cx.focus_handle(),
             dialog_id: Rc::new(Cell::new(None)),
+            activated: false,
             _subscriptions,
         }
     }
@@ -241,6 +243,31 @@ impl NewTerminalPicker {
         self.scroll_handle.scroll_to_item(child_ix);
     }
 
+    fn activate_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.activated {
+            return;
+        }
+        self.activated = true;
+        let cb = Rc::clone(&self.callbacks.on_open_home);
+        self.close_self(window, cx);
+        cb(window, cx);
+    }
+
+    fn activate_project(
+        &mut self,
+        project: ProjectSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.activated {
+            return;
+        }
+        self.activated = true;
+        let cb = Rc::clone(&self.callbacks.on_open_project);
+        self.close_self(window, cx);
+        cb(project, window, cx);
+    }
+
     fn activate_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.current_rows(cx);
         let actions = match_actions(&self.search_input.read(cx).value());
@@ -251,17 +278,8 @@ impl NewTerminalPicker {
         let ix = self.highlight_ix.min(total - 1);
         if ix < rows.len() {
             match &rows[ix] {
-                PickerRow::Home => {
-                    let cb = Rc::clone(&self.callbacks.on_open_home);
-                    self.close_self(window, cx);
-                    cb(window, cx);
-                }
-                PickerRow::Project(project) => {
-                    let project = project.clone();
-                    let cb = Rc::clone(&self.callbacks.on_open_project);
-                    self.close_self(window, cx);
-                    cb(project, window, cx);
-                }
+                PickerRow::Home => self.activate_home(window, cx),
+                PickerRow::Project(project) => self.activate_project(project.clone(), window, cx),
             }
         } else {
             let action = actions[ix - rows.len()];
@@ -655,11 +673,29 @@ impl NewTerminalPicker {
 
     fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if self.step == PickerStep::CloneGithub {
+            if self
+                .github_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                return;
+            }
             self.clone_highlighted_github_repo(window, cx);
             return;
         }
         if self.step != PickerStep::Browse {
             cx.propagate();
+            return;
+        }
+        if self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            // `InputEvent::PressEnter` already activates the highlighted entry when the filter
+            // input is focused; handling `Confirm` as well would open two terminals.
             return;
         }
         if let Some(ix) = self
@@ -800,9 +836,7 @@ impl Render for NewTerminalPicker {
                                         })
                                         .active(|s| s.bg(cx.theme().list_active))
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let cb = Rc::clone(&this.callbacks.on_open_home);
-                                            this.close_self(window, cx);
-                                            cb(window, cx);
+                                            this.activate_home(window, cx);
                                         }))
                                         .child(
                                             h_flex()
@@ -846,9 +880,11 @@ impl Render for NewTerminalPicker {
                                             })
                                             .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                let cb = Rc::clone(&this.callbacks.on_open_project);
-                                                this.close_self(window, cx);
-                                                cb(project_click.clone(), window, cx);
+                                                this.activate_project(
+                                                    project_click.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 h_flex()

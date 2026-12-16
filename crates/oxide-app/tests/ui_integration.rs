@@ -19793,3 +19793,129 @@ fn people_picker_popover_keyboard_arrow_and_enter_activation(cx: &mut TestAppCon
     })
     .expect("labels popover closed");
 }
+
+#[gpui_kit::test]
+fn new_terminal_picker_enter_opens_single_terminal(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project_dir = temp.path().join("alpha");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let project = core
+        .add_project(project_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.run_until_parked();
+
+    // Start from 1 initial tab, open NewTerminalPicker (search input focused),
+    // highlight the project with `down`, and press `enter`.
+    let initial_tabs = cx
+        .update_window(handle, |_, window, cx| {
+            let count = shell.read(cx).model().read(cx).tabs.len();
+            window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+            count
+        })
+        .expect("dispatch NewTerminalPicker");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_some());
+        assert_eq!(window.find("picker-search").focused(), Some(true));
+    })
+    .expect("picker rendered");
+
+    cx.simulate_keystrokes(handle, "a l p h a enter");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_none());
+        let model = shell.read(cx).model().read(cx);
+        assert_eq!(
+            model.tabs.len(),
+            initial_tabs + 1,
+            "pressing Enter in NewTerminalPicker must open exactly one terminal"
+        );
+        assert_eq!(
+            model.tabs.last().and_then(|t| t.project_id),
+            Some(project.id),
+            "opened terminal must belong to the selected project"
+        );
+    })
+    .expect("single terminal opened");
+}
+
+#[gpui_kit::test]
+fn sidebar_close_button_clicks_even_with_pointer_jitter(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.run_until_parked();
+
+    let tab_id = cx
+        .update_window(handle, |_, window, cx| {
+            let tab_id = shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .selected_tab_id
+                .expect("initial tab");
+            window.render_frame(cx);
+            window.hover(("sidebar-terminal", tab_id), cx);
+            window.render_frame(cx);
+            let close_center = window
+                .find(("sidebar-close-terminal", tab_id))
+                .bounds()
+                .center();
+            let jittered = point(close_center.x + px(3.0), close_center.y + px(2.0));
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: close_center,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: jittered,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: jittered,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            tab_id
+        })
+        .expect("hover row and click close button with jitter");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = shell.read(cx).model().read(cx);
+        assert!(
+            !model.tabs.iter().any(|t| t.id == tab_id),
+            "clicking close button with slight pointer jitter must close the terminal instead of starting a row drag"
+        );
+    })
+    .expect("terminal closed");
+}
