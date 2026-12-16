@@ -153,8 +153,11 @@ pub struct CommandBlock {
     pub at_ms: i64,
     pub completed_at_ms: i64,
     pub selection: Option<((u32, u16), (u32, u16))>,
-    /// The parser's screen as last drawn; cleared when output changes it.
+    /// The parser's screen as last drawn; populated for finished blocks and left `None` while running
+    /// so rendering reads the live parser without cloning its scrollback buffer every frame.
     pub screen_cache: Option<Rc<RefCell<vt100::Screen>>>,
+    /// Whether `has_visible_output`, `start_row`, and `content_rows` need to be recomputed from `parser`.
+    pub metrics_dirty: bool,
     /// First logical row with content (0 when scrollback exists or the grid is empty).
     pub start_row: u32,
     /// Content rows of `screen_cache`, counted when it was taken.
@@ -201,6 +204,7 @@ impl CommandBlock {
             completed_at_ms: 0,
             selection: None,
             screen_cache: None,
+            metrics_dirty: true,
             start_row: 0,
             content_rows: 1,
             wrapped_cols: cols,
@@ -250,6 +254,7 @@ impl CommandBlock {
             completed_at_ms: block.completed_at,
             selection: None,
             screen_cache: Some(Rc::new(RefCell::new(screen))),
+            metrics_dirty: false,
             start_row,
             content_rows,
             wrapped_cols: cols,
@@ -313,6 +318,7 @@ fn compact_finished_block(block: &mut CommandBlock, rows: u16, cols: u16) {
         result
     };
     block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+    block.metrics_dirty = false;
     block.wrapped_cols = cols;
     block.has_visible_output = has_visible;
     block.start_row = start_row;
@@ -2313,6 +2319,7 @@ impl TerminalSessionView {
                             next_sync = sync_out;
                             block.has_visible_output = has_visible;
                             block.screen_cache = None;
+                            block.metrics_dirty = true;
                             block.line_cache.borrow_mut().clear();
                             if split.main.len() >= OUTPUT_LIMIT {
                                 let start = split
@@ -2408,6 +2415,7 @@ impl TerminalSessionView {
                                         };
                                     block.output = split.main;
                                     block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                                    block.metrics_dirty = false;
                                     block.has_visible_output = has_visible;
                                     block.start_row = start_row;
                                     block.content_rows = content_rows;
@@ -2419,6 +2427,7 @@ impl TerminalSessionView {
                                     block.screen_cache = Some(Rc::new(RefCell::new(
                                         vt100::Parser::new(nz(1), nz(1), 0).screen().clone(),
                                     )));
+                                    block.metrics_dirty = false;
                                 }
                             } else {
                                 compact_finished_block(block, self.pty_rows, self.pty_cols);
@@ -2730,6 +2739,7 @@ impl TerminalSessionView {
                 block.wrapped_cols = cols;
                 if resized {
                     block.screen_cache = None;
+                    block.metrics_dirty = true;
                     block.line_cache.borrow_mut().clear();
                     block.selection = None;
                 }
@@ -2781,6 +2791,7 @@ impl TerminalSessionView {
                     for (tok, (screen, has_visible, start_row, content_rows)) in rebuilt {
                         if let Some(block) = this.blocks.iter_mut().find(|b| b.token == tok) {
                             block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                            block.metrics_dirty = false;
                             block.has_visible_output = has_visible;
                             block.start_row = start_row;
                             block.content_rows = content_rows;
@@ -5045,7 +5056,19 @@ impl Render for TerminalSessionView {
             } else {
                 let blocks_closed_flag = self.closed;
                 for block in &mut self.blocks {
-                    if block.screen_cache.is_none() {
+                    if !block.ended && block.screen_cache.is_none() {
+                        if block.metrics_dirty {
+                            let is_running = block.started && !blocks_closed_flag;
+                            let guard = oxide_core::LockExt::lock_recover(&*block.parser);
+                            let screen = guard.screen();
+                            block.has_visible_output = has_visible_content(screen);
+                            let start_row = first_content_row(screen, is_running);
+                            let end_row = total_content_rows(screen, is_running);
+                            block.start_row = start_row;
+                            block.content_rows = end_row.saturating_sub(start_row).max(1);
+                            block.metrics_dirty = false;
+                        }
+                    } else if block.screen_cache.is_none() {
                         let is_running = block.started && !block.ended && !blocks_closed_flag;
                         let screen = {
                             let guard = oxide_core::LockExt::lock_recover(&*block.parser);
@@ -5057,6 +5080,7 @@ impl Render for TerminalSessionView {
                         block.start_row = start_row;
                         block.content_rows = end_row.saturating_sub(start_row).max(1);
                         block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                        block.metrics_dirty = false;
                     }
                 }
                 // The PTY is as big as the block list's text area (inside the output's margins), so
@@ -5169,10 +5193,12 @@ impl Render for TerminalSessionView {
                                     block.has_visible_output,
                                 );
                                 let failed = finished && block.exit_code != Some(0) && !quiet_exit;
-                                let screen = block.screen_cache.clone().unwrap_or_else(|| {
-                                    let guard = oxide_core::LockExt::lock_recover(&*block.parser);
-                                    Rc::new(RefCell::new(guard.screen().clone()))
-                                });
+                                let grid_screen: super::grid_element::TerminalScreenSource =
+                                    if let Some(screen) = block.screen_cache.clone() {
+                                        screen.into()
+                                    } else {
+                                        Arc::clone(&block.parser).into()
+                                    };
                                 let rail_color = if failed {
                                     palette.error
                                 } else if is_running {
@@ -5403,7 +5429,7 @@ impl Render for TerminalSessionView {
                                                             != vt100::MouseProtocolMode::None;
                                                     let mut grid = TerminalGridElement::new(
                                                         ("block-grid", ix),
-                                                        screen,
+                                                        grid_screen,
                                                     )
                                                     .start_row(block.start_row)
                                                     .content_rows(block.content_rows)
@@ -10422,5 +10448,54 @@ mod tests {
             oxide_core::LockExt::lock_recover(&*writes).is_empty(),
             "landmark navigation shortcuts must not write bytes to the PTY"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn running_inline_block_renders_without_cloning_scrollback(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update(window, |v, cx| {
+            start_block(v, "seq 1 5000", cx);
+            let mut batch = String::new();
+            for i in 1..=2500 {
+                batch.push_str(&format!("line-{i:04}\r\n"));
+            }
+            v.process_pty_bytes(batch.as_bytes(), cx);
+            assert!(v.active_token.is_some());
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            let block = &v.blocks[0];
+            assert!(
+                block.screen_cache.is_none(),
+                "running inline blocks must read directly from the live parser without cloning scrollback"
+            );
+            assert!(!block.metrics_dirty, "render should clear metrics_dirty");
+            assert!(block.has_visible_output);
+            assert!(
+                block.content_rows > 2000,
+                "expected scrollback rows to be counted, got {}",
+                block.content_rows
+            );
+        });
+
+        view.update(window, |v, cx| {
+            let token = v.active_token.clone().expect("active token");
+            let end_marker = format!("\x1b]633;Oxide;{token};end;0;/tmp\x07");
+            v.process_pty_bytes(end_marker.as_bytes(), cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            let block = &v.blocks[0];
+            assert!(block.ended);
+            assert!(
+                block.screen_cache.is_some(),
+                "finished block should populate compacted screen_cache"
+            );
+        });
     }
 }
