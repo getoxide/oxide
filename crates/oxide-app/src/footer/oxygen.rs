@@ -17,14 +17,12 @@ use gpui_kit::{
 };
 use oxide_core::{SleepAssertion, diag};
 
-use super::panel;
+use super::{FooterTerminal, Terminals, panel};
 use crate::assets::LucideIcon;
 use crate::bridge::CoreGlobal;
 use crate::preferences::{self, OxygenMode};
 use crate::shared::step_list_index;
-use crate::terminal::status::TerminalStatus;
 use crate::theme::OxideTheme;
-use crate::workspace::model::WorkspaceModel;
 
 /// Oxygen's mark, idle and lit.
 const MARK: &str = "status-icons/oxygen.svg";
@@ -51,17 +49,17 @@ fn slug(mode: OxygenMode) -> &'static str {
     }
 }
 
-/// Whether `mode` needs the sleep assertion, given the Terminals' statuses.
-fn holds_assertion(
-    mode: OxygenMode,
-    statuses: impl IntoIterator<Item = Option<TerminalStatus>>,
-) -> bool {
+/// Whether any of the Terminals is working.
+fn any_working(terminals: &[FooterTerminal]) -> bool {
+    terminals.iter().any(|terminal| terminal.working)
+}
+
+/// Whether `mode` needs the sleep assertion, a Terminal working or not.
+fn holds_assertion(mode: OxygenMode, working: bool) -> bool {
     match mode {
         OxygenMode::Off => false,
         OxygenMode::Always => true,
-        OxygenMode::WhileWorking => statuses
-            .into_iter()
-            .any(|status| status == Some(TerminalStatus::Working)),
+        OxygenMode::WhileWorking => working,
     }
 }
 
@@ -78,7 +76,7 @@ fn mark(lit: bool, cx: &App) -> Icon {
 }
 
 pub(super) struct OxygenItem {
-    model: Entity<WorkspaceModel>,
+    terminals: Terminals,
     focus_handle: FocusHandle,
     popover_focus: FocusHandle,
     open: bool,
@@ -107,14 +105,14 @@ impl Focusable for OxygenItem {
 }
 
 impl OxygenItem {
-    pub(super) fn new(model: Entity<WorkspaceModel>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(terminals: Terminals, cx: &mut Context<Self>) -> Self {
         let core = CoreGlobal::read(cx);
         let mode = preferences::oxygen_mode(&core.storage);
         let unsupported = !core.core.can_prevent_idle_sleep();
-        // The Terminal statuses live in the model, so nothing is polled.
-        let _subscription = cx.observe(&model, |this, _, cx| this.sync(cx));
+        // The shell passes the Terminals as they change, so nothing is polled.
+        let _subscription = cx.observe(&terminals, |this, _, cx| this.sync(cx));
         let mut item = Self {
-            model,
+            terminals,
             focus_handle: cx.focus_handle().tab_stop(true),
             popover_focus: cx.focus_handle(),
             open: false,
@@ -142,8 +140,7 @@ impl OxygenItem {
 
     /// Takes or releases the assertion, as the mode and the Terminals now ask.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let statuses = self.model.read(cx).tabs.iter().map(|tab| tab.status);
-        if !holds_assertion(self.mode, statuses) {
+        if !holds_assertion(self.mode, any_working(self.terminals.read(cx))) {
             self.taking = None;
             self.refused = false;
             self.lit_since = None;
@@ -206,13 +203,7 @@ impl OxygenItem {
             OxygenMode::Off => "Your computer can sleep".to_string(),
             OxygenMode::Always => "Starting…".to_string(),
             OxygenMode::WhileWorking => {
-                let working = self
-                    .model
-                    .read(cx)
-                    .tabs
-                    .iter()
-                    .any(|tab| tab.status == Some(TerminalStatus::Working));
-                if working {
+                if any_working(self.terminals.read(cx)) {
                     "Starting…".to_string()
                 } else {
                     "Waiting for a Terminal to start working".to_string()
@@ -427,29 +418,18 @@ impl Render for OxygenItem {
 mod tests {
     use super::OxygenMode::{Always, Off, WhileWorking};
     use super::holds_assertion;
-    use crate::terminal::status::TerminalStatus::{Done, Failed, NeedsInput, Working};
 
     #[test]
     fn off_never_keeps_the_computer_awake_and_always_does() {
-        assert!(!holds_assertion(Off, [Some(Working)]));
-        assert!(!holds_assertion(Off, []));
-        assert!(holds_assertion(Always, []));
-        assert!(holds_assertion(Always, [None, Some(Done)]));
+        assert!(!holds_assertion(Off, true));
+        assert!(!holds_assertion(Off, false));
+        assert!(holds_assertion(Always, false));
+        assert!(holds_assertion(Always, true));
     }
 
     #[test]
     fn while_working_needs_a_terminal_that_is_working() {
-        assert!(!holds_assertion(WhileWorking, []));
-        assert!(!holds_assertion(
-            WhileWorking,
-            [None, Some(Done), Some(Failed), Some(NeedsInput)]
-        ));
-        assert!(holds_assertion(WhileWorking, [Some(Done), Some(Working)]));
-    }
-
-    #[test]
-    fn while_working_lets_go_when_the_working_terminal_is_done() {
-        assert!(holds_assertion(WhileWorking, [None, Some(Working)]));
-        assert!(!holds_assertion(WhileWorking, [None, Some(Done)]));
+        assert!(!holds_assertion(WhileWorking, false));
+        assert!(holds_assertion(WhileWorking, true));
     }
 }

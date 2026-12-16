@@ -35,7 +35,7 @@ use super::split_layout::{
 use crate::assets::LucideIcon;
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
-use crate::footer::FooterView;
+use crate::footer::{FooterTerminal, FooterView};
 use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
 use crate::preferences::{FooterShown, footer_shown};
@@ -61,6 +61,7 @@ use crate::terminal::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarL
 use crate::terminal::sidebar_entries::{
     SidebarFocusItem, sidebar_entries, sidebar_order, terminal_display_title,
 };
+use crate::terminal::status::TerminalStatus;
 use crate::terminal::tab::TerminalTab;
 use crate::theme::{OxidePalette, OxideTheme};
 use crate::updates::{self, UpdatesGlobal};
@@ -106,6 +107,20 @@ struct LastSyncedChildren {
     tools_visible: bool,
     active_tool: Option<RightTool>,
     is_max_code: bool,
+}
+
+/// What the Footer shows of each Terminal.
+fn footer_terminals(model: &WorkspaceModel) -> Vec<FooterTerminal> {
+    model
+        .tabs
+        .iter()
+        .map(|tab| FooterTerminal {
+            tab_id: tab.id,
+            shell_id: tab.shell_id,
+            title: terminal_display_title(tab).into(),
+            working: tab.status == Some(TerminalStatus::Working),
+        })
+        .collect()
 }
 
 /// The restart hook the shell gives to the update glue: quits through the usual quit flow (which
@@ -265,7 +280,7 @@ impl WorkspaceShell {
         let footer = {
             let shell = cx.entity().downgrade();
             let connect_shell = shell.clone();
-            let model = model.clone();
+            let terminals = footer_terminals(model.read(cx));
             cx.new(|cx| {
                 let connect_ssh_host = move |alias, window: &mut Window, cx: &mut App| {
                     let _updated = connect_shell.update(cx, |shell, cx| {
@@ -277,7 +292,7 @@ impl WorkspaceShell {
                         shell.show_terminal(tab_id, window, cx);
                     });
                 };
-                FooterView::new(model, select_terminal, connect_ssh_host, cx)
+                FooterView::new(terminals, select_terminal, connect_ssh_host, cx)
             })
         };
 
@@ -288,6 +303,12 @@ impl WorkspaceShell {
                     pv.on_external_pr_mutation(Some(event.project_id), cx);
                     pv.show_pull_request(event.terminal_id, event.project_id, event.number, cx);
                 });
+            }),
+            // The Footer does not read the model, so what it shows of the Terminals is passed on.
+            cx.observe(&model, |this, model, cx| {
+                let terminals = footer_terminals(model.read(cx));
+                this.footer
+                    .update(cx, |footer, cx| footer.set_terminals(terminals, cx));
             }),
             cx.observe_in(&model, window, |this, _, window, cx| {
                 this.sync_children(window, cx);

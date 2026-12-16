@@ -278,6 +278,23 @@ fn the_memory_breakdown_lists_oxide_then_terminals_and_a_click_selects_one(
 }
 
 #[gpui_kit::test]
+fn an_open_memory_breakdown_follows_a_terminals_new_name(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.two_terminals(cx);
+    harness.update(cx, |window, cx| window.click("footer-memory", cx));
+
+    harness.update(cx, |_, cx| {
+        let model = harness.shell.read(cx).model().clone();
+        model.update(cx, |model, cx| model.rename_terminal(2, "Build", cx));
+    });
+
+    harness.update(cx, |window, _| {
+        let row = window.find(("footer-memory-terminal", 2u32));
+        assert_eq!(row.label(), Some("Build, 800 MB"));
+    });
+}
+
+#[gpui_kit::test]
 fn the_memory_item_is_reached_and_used_with_the_keyboard(cx: &mut TestAppContext) {
     let harness = harness(cx);
     harness.two_terminals(cx);

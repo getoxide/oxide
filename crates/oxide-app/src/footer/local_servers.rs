@@ -18,14 +18,12 @@ use gpui_kit::{
 use oxide_core::{LocalProgram, LocalServers, local_server_url};
 
 use super::reading::MachineReading;
-use super::{SelectTerminal, panel};
+use super::{SelectTerminal, Terminals, panel};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core_in};
 use crate::preferences::{self, FooterShown, footer_shown};
 use crate::shared::step_list_index;
-use crate::terminal::sidebar_entries::terminal_display_title;
 use crate::theme::OxideTheme;
-use crate::workspace::model::WorkspaceModel;
 
 /// Something to do with an entry, in the order its buttons are shown.
 #[derive(Clone, Copy)]
@@ -119,7 +117,7 @@ fn port_count<'a>(programs: impl IntoIterator<Item = &'a LocalProgram>) -> usize
 }
 
 pub(super) struct LocalServersItem {
-    model: Entity<WorkspaceModel>,
+    terminal_list: Terminals,
     select_terminal: SelectTerminal,
     focus_handle: FocusHandle,
     popover_focus: FocusHandle,
@@ -147,14 +145,14 @@ impl Focusable for LocalServersItem {
 
 impl LocalServersItem {
     pub(super) fn new(
-        model: Entity<WorkspaceModel>,
+        terminal_list: Terminals,
         select_terminal: SelectTerminal,
         machine: Entity<MachineReading>,
         cx: &mut Context<Self>,
     ) -> Self {
         let _subscriptions = [
             // Terminal names change under an open list.
-            cx.observe(&model, |_, _, cx| cx.notify()),
+            cx.observe(&terminal_list, |_, _, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|this, cx| this.sync_shown(cx)),
             cx.observe(&machine, |this, machine, cx| {
                 this.servers = machine.read(cx).servers.clone();
@@ -162,7 +160,7 @@ impl LocalServersItem {
             }),
         ];
         Self {
-            model,
+            terminal_list,
             select_terminal,
             focus_handle: cx.focus_handle().tab_stop(true),
             popover_focus: cx.focus_handle(),
@@ -229,23 +227,23 @@ impl LocalServersItem {
     }
 
     /// The Terminals that run something, in Core's order, as tab id, Core id and title, with
-    /// what runs in each. A Terminal of Core without a tab is left out.
+    /// what runs in each. A Terminal of Core the shell did not pass is left out.
     fn terminals<'a>(
         &'a self,
         cx: &'a App,
     ) -> impl Iterator<Item = (u32, u32, SharedString, &'a [LocalProgram])> + 'a {
-        let tabs = &self.model.read(cx).tabs;
+        let known = self.terminal_list.read(cx);
         self.servers
             .iter()
             .flat_map(|servers| &servers.terminals)
             .filter_map(move |terminal| {
-                let tab = tabs
+                let shown = known
                     .iter()
-                    .find(|tab| tab.shell_id == Some(terminal.terminal_id))?;
+                    .find(|shown| shown.shell_id == Some(terminal.terminal_id))?;
                 Some((
-                    tab.id,
+                    shown.tab_id,
                     terminal.terminal_id,
-                    terminal_display_title(tab).into(),
+                    shown.title.clone(),
                     terminal.programs.as_slice(),
                 ))
             })
@@ -334,12 +332,11 @@ impl LocalServersItem {
             return;
         };
         let Some(terminal) = self
-            .model
+            .terminal_list
             .read(cx)
-            .tabs
             .iter()
-            .find(|tab| tab.shell_id == Some(terminal_id))
-            .map(terminal_display_title)
+            .find(|shown| shown.shell_id == Some(terminal_id))
+            .map(|shown| shown.title.clone())
         else {
             return;
         };

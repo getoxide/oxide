@@ -1,6 +1,9 @@
 //! The Footer (ADR-0034): the thin bar along the bottom of the window. Its left side is empty and
 //! its right side holds its items, one module each. An item is a view with a focus handle on its
 //! trigger; a new one is added to the list in [`FooterView::new`], at its place from the left.
+//!
+//! The Footer knows nothing of the workspace: the shell passes it what it shows of the Terminals
+//! ([`FooterTerminal`]) and what to do when an item asks for one.
 
 mod local_servers;
 mod memory;
@@ -15,13 +18,12 @@ use std::rc::Rc;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     TestSupportExt as _, Window, div, px,
 };
 
 use crate::preferences::{OxygenMode, footer_shown};
 use crate::theme::OxideTheme;
-use crate::workspace::model::WorkspaceModel;
 use local_servers::LocalServersItem;
 use memory::MemoryItem;
 use oxygen::OxygenItem;
@@ -34,6 +36,20 @@ const HEIGHT: f32 = 24.0;
 
 /// What an item calls to show a Terminal.
 type SelectTerminal = Rc<dyn Fn(u32, &mut Window, &mut App)>;
+
+/// What the Footer shows of one Terminal, as the shell passes it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FooterTerminal {
+    pub tab_id: u32,
+    /// Core's id of its shell, once it has one, which the machine reading names it by.
+    pub shell_id: Option<u32>,
+    pub title: SharedString,
+    /// Whether it is working, which Oxygen's *While working* follows.
+    pub working: bool,
+}
+
+/// The Terminals the items show, replaced by the shell when they change.
+type Terminals = Entity<Vec<FooterTerminal>>;
 
 struct FooterItem {
     view: AnyView,
@@ -54,6 +70,7 @@ pub(crate) struct FooterView {
     focus_handle: FocusHandle,
     /// From left to right.
     items: Vec<FooterItem>,
+    terminals: Terminals,
     /// Also in `items`; the command palette sets its mode.
     oxygen: Entity<OxygenItem>,
     /// Also in `items`; the command palette opens their lists.
@@ -63,19 +80,21 @@ pub(crate) struct FooterView {
 
 impl FooterView {
     pub(crate) fn new(
-        model: Entity<WorkspaceModel>,
+        terminals: Vec<FooterTerminal>,
         select_terminal: impl Fn(u32, &mut Window, &mut App) + 'static,
         connect_ssh_host: impl Fn(SshHostRef, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
-        let oxygen = cx.new(|cx| OxygenItem::new(model.clone(), cx));
+        let terminals = cx.new(|_| terminals);
+        let oxygen = cx.new(|cx| OxygenItem::new(terminals.clone(), cx));
         let select_terminal: SelectTerminal = Rc::new(select_terminal);
         // One reading of the machine for both items.
         let machine = cx.new(MachineReading::new);
         let memory =
-            cx.new(|cx| MemoryItem::new(model.clone(), select_terminal.clone(), &machine, cx));
-        let local_servers =
-            cx.new(|cx| LocalServersItem::new(model, select_terminal, machine.clone(), cx));
+            cx.new(|cx| MemoryItem::new(terminals.clone(), select_terminal.clone(), &machine, cx));
+        let local_servers = cx.new(|cx| {
+            LocalServersItem::new(terminals.clone(), select_terminal, machine.clone(), cx)
+        });
         let connect_ssh_host: ConnectHost = Rc::new(connect_ssh_host);
         let ssh_hosts = cx.new(|cx| SshHostsItem::new(connect_ssh_host, cx));
         Self {
@@ -86,10 +105,21 @@ impl FooterView {
                 FooterItem::new(local_servers.clone(), cx),
                 FooterItem::new(ssh_hosts.clone(), cx),
             ],
+            terminals,
             oxygen,
             local_servers,
             ssh_hosts,
         }
+    }
+
+    /// Takes the Terminals as they are now.
+    pub(crate) fn set_terminals(&self, terminals: Vec<FooterTerminal>, cx: &mut App) {
+        self.terminals.update(cx, |current, cx| {
+            if *current != terminals {
+                *current = terminals;
+                cx.notify();
+            }
+        });
     }
 
     /// Sets the Oxygen mode, the Footer shown or not.
