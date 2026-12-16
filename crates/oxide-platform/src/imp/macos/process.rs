@@ -2,11 +2,11 @@
 
 pub use crate::posix::process::*;
 
-use crate::{ListeningPort, ProcessRow};
 use crate::bounded_lines::BoundedLines;
 use crate::diag;
 use crate::posix::signal::session_of;
 use crate::posix::terminal::{PS_LINE_CAP, PS_MAX_LINES, program_name};
+use crate::{ListeningPort, ProcessRow};
 use std::io::{self, BufReader};
 use std::process::Stdio;
 

@@ -67,7 +67,11 @@ pub fn listening_ports() -> io::Result<Vec<ListeningPort>> {
     let inodes: HashSet<u64> = sockets.iter().map(|&(inode, _)| inode).collect();
     let mut ports = Vec::new();
     for entry in fs::read_dir("/proc")?.filter_map(Result::ok) {
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
             continue;
         };
         // Another user's folder of open files cannot be listed.
@@ -107,7 +111,10 @@ fn parse_listener(line: &str, user: u32) -> Option<(u64, u16)> {
 
 /// The inode of a `socket:[1234]` link target.
 fn socket_inode(link: &str) -> Option<u64> {
-    link.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
+    link.strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
 }
 
 /// `pid (comm) state ppid pgrp session ... rss ...`; `comm` may hold spaces and parentheses, so

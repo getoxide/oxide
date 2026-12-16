@@ -7,8 +7,8 @@
     reason = "the contract tests start their own fixture processes and fail on any setup error"
 )]
 
-use oxide_platform::diag;
 use oxide_platform::ListeningPort;
+use oxide_platform::diag;
 use oxide_platform::process::{
     attach_to_job, group_alive, listening_ports, process_alive, process_table, spawn_in_own_group,
     terminate_group,
