@@ -278,7 +278,7 @@ pub fn run() {
                 CoreGlobal::read(cx).storage.flush_sync();
                 core_on_quit.quit();
                 let restart = core_on_quit.take_update_restart_request();
-                updates::run_staged_install(&core_on_quit, cx);
+                core_on_quit.run_staged_update_install();
                 // Windows relaunches through its installer; elsewhere Oxide reopens itself once
                 // this process is gone, so the Dock shows a single icon.
                 if restart && !cfg!(windows) {

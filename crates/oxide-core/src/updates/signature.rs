@@ -87,7 +87,7 @@ fn matches_platform_artifact(platform_key: &str, expected_version: &str, file_na
     }
 }
 
-fn verify_with_key(
+pub(super) fn verify_with_key(
     payload: &[u8],
     signature_text: &str,
     pubkey_b64: &str,

@@ -1,10 +1,10 @@
-//! In-app updates (ADR-0021): which feed an install reads, how it was installed, and the update
-//! state Core keeps for the window. The App shell checks and installs native updates (the only
-//! code that downloads or verifies a package) and reports what it found; for pre-release builds,
-//! Core resolves the newest published release's feed URL from GitHub's releases API.
+//! In-app updates (ADR-0021): which feed an install reads, how it was installed, the update
+//! state Core keeps for the window, and checking, downloading, verifying and installing a package.
+//! For pre-release builds, Core resolves the newest published release's feed URL from GitHub's
+//! releases API. The App shell only decides when a check or an install runs.
 
+mod package;
 mod signature;
-pub use signature::verify_update_signature;
 
 use crate::{Core, redact};
 use oxide_platform::sync::LockExt as _;
@@ -338,6 +338,10 @@ pub(crate) struct UpdateTracker {
     restart_requested: AtomicBool,
     /// A confirmed update restart is under way: the exit that follows must relaunch Oxide.
     exit_restarts: AtomicBool,
+    /// The feed address this install reads.
+    feed: Mutex<String>,
+    /// The verified Windows installer, kept until Oxide quits.
+    staged: Mutex<Option<Vec<u8>>>,
 }
 
 impl UpdateTracker {
@@ -356,6 +360,8 @@ impl UpdateTracker {
             }),
             restart_requested: AtomicBool::new(false),
             exit_restarts: AtomicBool::new(false),
+            feed: Mutex::new(STABLE_FEED.to_string()),
+            staged: Mutex::new(None),
         }
     }
 
@@ -369,6 +375,22 @@ impl UpdateTracker {
         state.available = None;
         state.operation = UpdateOperation::Idle;
         state.error = None;
+    }
+
+    fn set_feed(&self, feed: &str) {
+        *self.feed.lock_recover() = feed.to_string();
+    }
+
+    fn feed(&self) -> String {
+        self.feed.lock_recover().clone()
+    }
+
+    fn stage(&self, payload: Vec<u8>) {
+        *self.staged.lock_recover() = Some(payload);
+    }
+
+    fn take_staged(&self) -> Option<Vec<u8>> {
+        self.staged.lock_recover().take()
     }
 
     pub(crate) fn set_install_location(&self, location: InstallLocation) {
@@ -534,12 +556,12 @@ impl UpdateTracker {
 
 impl Core {
     /// Tells Core where the install sits; outside the Applications folders (macOS) no install may start.
-    pub fn set_update_install_location(&self, location: InstallLocation) {
+    fn set_update_install_location(&self, location: InstallLocation) {
         self.updates.set_install_location(location);
     }
 
     /// Tells Core how this install updates (ADR-0021) and which version is running.
-    pub fn configure_updates(&self, channel: InstallChannel, current_version: &str) {
+    fn configure_updates(&self, channel: InstallChannel, current_version: &str) {
         self.updates.configure(channel, current_version);
     }
 
@@ -550,7 +572,7 @@ impl Core {
 
     /// Records a check that reached the feed; `found` is the version it offers, if any.
     /// Returns the new state when it changed, for the shell to push to the window.
-    pub fn record_update_check(&self, found: Option<&str>, now_unix: i64) -> Option<UpdateState> {
+    fn record_update_check(&self, found: Option<&str>, now_unix: i64) -> Option<UpdateState> {
         self.updates.record_check(found, now_unix)
     }
 
@@ -560,7 +582,7 @@ impl Core {
     }
 
     /// A check failed (no network, bad answer): recorded with its time, never shown in the window.
-    pub fn record_update_check_failure(&self, now_unix: i64) -> UpdateState {
+    fn record_update_check_failure(&self, now_unix: i64) -> UpdateState {
         self.updates.record_check_failure(now_unix)
     }
 
@@ -570,34 +592,30 @@ impl Core {
     }
 
     /// Download progress, for the shell to push; `None` when no download is running.
-    pub fn record_update_progress(
-        &self,
-        downloaded: u64,
-        total: Option<u64>,
-    ) -> Option<UpdateState> {
+    fn record_update_progress(&self, downloaded: u64, total: Option<u64>) -> Option<UpdateState> {
         self.updates.record_progress(downloaded, total)
     }
 
     /// The download passed its signature check; the package is being installed or staged.
-    pub fn begin_update_installing(&self) -> Option<UpdateState> {
+    fn begin_update_installing(&self) -> Option<UpdateState> {
         self.updates.begin_installing()
     }
 
     /// The update is installed (`staged`: kept for the quit, Windows) and waits for a restart.
-    pub fn finish_update_install(&self, staged: bool) -> UpdateState {
+    fn finish_update_install(&self, staged: bool) -> UpdateState {
         self.updates.finish_install(staged)
     }
 
     /// A download, verification or install failed: the installed Oxide keeps running and the
     /// update is offered again.
-    pub fn fail_update_install(&self, reason: &str) -> UpdateState {
+    fn fail_update_install(&self, reason: &str) -> UpdateState {
         // The plugin's errors can quote a URL; nothing leaves Core with its credentials (ADR-0016).
         self.updates
             .fail_install(&redact::redact_url_credentials(reason))
     }
 
     /// Whether quitting must now run the staged installer (Windows, after the update's automatic restart or "Restart to apply").
-    pub fn staged_update_due_at_quit(&self) -> bool {
+    fn staged_update_due_at_quit(&self) -> bool {
         self.updates.staged_install_due_at_quit()
     }
 
@@ -612,7 +630,7 @@ impl Core {
     }
 
     /// Whether the exit now under way is a confirmed update restart, so the Windows installer relaunches Oxide.
-    pub fn update_exit_restarts(&self) -> bool {
+    fn update_exit_restarts(&self) -> bool {
         self.updates.exit_restarts()
     }
 

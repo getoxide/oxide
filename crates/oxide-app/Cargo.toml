@@ -61,9 +61,7 @@ oxide-code = { path = "../oxide-code" }
 oxide-core = { path = "../oxide-core" }
 oxide-platform = { path = "../oxide-platform" }
 percent-encoding = "2"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 roxmltree = "0.21"
-semver = "1.0.28"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tar = "0.4"
