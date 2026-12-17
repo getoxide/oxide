@@ -268,15 +268,21 @@ mod job {
     pub(super) fn user_processes() -> io::Result<Vec<ProcessRow>> {
         let user = user_of(std::process::id())
             .ok_or_else(|| io::Error::other("the current user is unknown"))?;
-        let found: Vec<(u32, u32, String, u64, u64)> = process_table()?
+        let active_jobs: Vec<(u32, usize)> = jobs()
+            .lock_recover()
+            .iter()
+            .filter_map(|(&shell_pid, &job)| (shell_pid > 0).then_some((shell_pid as u32, job)))
+            .collect();
+        let found: Vec<(u32, u32, Option<u32>, String, u64, u64)> = process_table()?
             .into_iter()
             .filter_map(|(pid, parent, name)| {
                 let owner = user_of(pid)?;
                 // SAFETY: both buffers hold a `TOKEN_USER` the system filled, whose SID points
                 // into the same buffer, which lives for this call.
                 let same = unsafe { EqualSid(owner.sid(), user.sid()) } != 0;
-                let (memory, created) = same.then(|| memory_and_start(pid))??;
-                Some((pid, parent, without_exe(name), memory, created))
+                let (memory, created, session) =
+                    same.then(|| memory_and_start(pid, &active_jobs))??;
+                Some((pid, parent, session, without_exe(name), memory, created))
             })
             .collect();
         let started: HashMap<u32, u64> = found
@@ -285,14 +291,14 @@ mod job {
             .collect();
         Ok(found
             .into_iter()
-            .map(|(pid, parent, name, memory, created)| ProcessRow {
+            .map(|(pid, parent, session, name, memory, created)| ProcessRow {
                 pid,
                 parent: if started.get(&parent).is_some_and(|&start| start > created) {
                     0
                 } else {
                     parent
                 },
-                session: None,
+                session,
                 group: None,
                 name,
                 memory,
@@ -442,8 +448,9 @@ mod job {
         read.then_some(User(buffer))
     }
 
-    /// The working set of `pid` in bytes and when it started.
-    fn memory_and_start(pid: u32) -> Option<(u64, u64)> {
+    /// The working set of `pid` in bytes, when it started, and the terminal shell pid whose job
+    /// contains it (if any).
+    fn memory_and_start(pid: u32, active_jobs: &[(u32, usize)]) -> Option<(u64, u64, Option<u32>)> {
         // SAFETY: `OpenProcess` takes plain values; a null result is handled.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
@@ -465,7 +472,12 @@ mod job {
                 .then(|| {
                     let created = (u64::from(created.dwHighDateTime) << 32)
                         | u64::from(created.dwLowDateTime);
-                    (counters.WorkingSetSize as u64, created)
+                    let session = active_jobs.iter().find_map(|&(shell_pid, job)| {
+                        let mut in_job = 0;
+                        (IsProcessInJob(job as HANDLE, process, &mut in_job) != 0 && in_job != 0)
+                            .then_some(shell_pid)
+                    });
+                    (counters.WorkingSetSize as u64, created, session)
                 })
         };
         // SAFETY: `process` is a valid handle that is closed exactly once.
@@ -486,7 +498,7 @@ mod job {
 
     /// When `pid` started, or `None` when it cannot be asked (gone, or another user's).
     fn start_of(pid: u32) -> Option<u64> {
-        memory_and_start(pid).map(|(_, started)| started)
+        memory_and_start(pid, &[]).map(|(_, started, _)| started)
     }
 
     /// The processes under `root_pid` in `table`. A process counts as a child only if it started

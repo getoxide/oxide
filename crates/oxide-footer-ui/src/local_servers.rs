@@ -714,6 +714,12 @@ impl Render for LocalServersItem {
         let item = cx.entity();
         let toggled = item.clone();
         let density = *self.density.read(cx);
+        let scale_x = density.scale_x();
+        let palette = OxideTheme::read(cx).palette;
+        let font = gpui_kit::Font {
+            family: cx.theme().font_family.clone(),
+            ..Default::default()
+        };
 
         Popover::new("footer-local-servers-popover")
             .anchor(Anchor::BottomLeft)
@@ -729,11 +735,16 @@ impl Render for LocalServersItem {
                     .ghost()
                     .xsmall()
                     .when(density.compact_padding(), |button| button.px_1())
-                    .when_some(density.text_size(), |button, size| {
-                        button.text_size(px(size))
-                    })
                     .icon(icon)
-                    .when(count > 0, |button| button.label(count.to_string()))
+                    .when(count > 0, |button| {
+                        button.child(crate::condensed_text::CondensedText::new(
+                            count.to_string(),
+                            font,
+                            px(12.0),
+                            palette.text_muted.into(),
+                            scale_x,
+                        ))
+                    })
                     .tooltip("Local servers")
                     .accessibility_label(description)
                     .track_focus(&self.focus_handle),

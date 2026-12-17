@@ -710,12 +710,13 @@ impl Render for SshHostsItem {
         let list = self.list.clone();
         let item = cx.entity();
         let density = *self.density.read(cx);
-        let show_label = density != crate::FooterDensity::IconOnly;
-        let (icon_size, text_size) = match density {
-            crate::FooterDensity::Full => (15.0, 12.5),
-            crate::FooterDensity::Compact => (14.0, 12.0),
-            crate::FooterDensity::Shrunk => (12.0, 10.5),
-            crate::FooterDensity::Tight | crate::FooterDensity::IconOnly => (11.5, 10.0),
+        let show_label = density.show_ssh_label();
+        let scale_x = density.scale_x();
+        let icon_size = if density.width >= 310.0 { 15.0 } else { 14.0 };
+        let font = gpui_kit::Font {
+            family: cx.theme().font_family.clone(),
+            weight: FontWeight::SEMIBOLD,
+            ..Default::default()
         };
 
         Popover::new("footer-ssh-hosts-popover")
@@ -740,13 +741,13 @@ impl Render for SshHostsItem {
                             .text_color(palette.text),
                     )
                     .when(show_label, |button| {
-                        button.child(
-                            div()
-                                .text_size(px(text_size))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.text)
-                                .child("SSH"),
-                        )
+                        button.child(crate::condensed_text::CondensedText::new(
+                            "SSH",
+                            font,
+                            px(12.5),
+                            palette.text.into(),
+                            scale_x,
+                        ))
                     })
                     .tooltip("SSH hosts")
                     .accessibility_label(SharedString::from(format!("SSH hosts, {count}")))

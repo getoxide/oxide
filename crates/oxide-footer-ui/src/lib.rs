@@ -19,6 +19,7 @@
 //!
 //! [`FooterView`], [`FooterTerminal`] and [`SshHostRef`].
 
+mod condensed_text;
 mod local_servers;
 mod memory;
 mod oxygen;
@@ -79,46 +80,61 @@ impl FooterItem {
     }
 }
 
-/// Responsive density for the Footer inside the left sidebar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FooterDensity {
-    /// Wide sidebar (>= 310px): full labels, including Oxygen's state suffix.
-    Full,
-    /// Default sidebar (240px .. 310px): "Oxygen" without "· state", Memory, Local servers, "SSH".
-    Compact,
-    /// Narrower sidebar (205px .. 240px): all labels remain visible, shrunk with tighter padding.
-    Shrunk,
-    /// Narrow sidebar (180px .. 205px): smaller text; Oxygen is icon-only while the other labels stay.
-    Tight,
-    /// Very narrow sidebar (< 180px): Oxygen and SSH are icon-only; Memory and Local servers use compact text.
-    IconOnly,
+/// Responsive layout for the Footer inside the left sidebar: compresses text horizontally
+/// before hiding secondary labels at very narrow widths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FooterDensity {
+    pub(crate) width: f32,
 }
 
 impl FooterDensity {
     pub(crate) fn from_width(width: f32) -> Self {
-        if width >= 310.0 {
-            Self::Full
-        } else if width >= 240.0 {
-            Self::Compact
-        } else if width >= 205.0 {
-            Self::Shrunk
-        } else if width >= 180.0 {
-            Self::Tight
-        } else {
-            Self::IconOnly
+        // Quantize to 2px steps for smooth horizontal compression without jitter.
+        Self {
+            width: (width / 2.0).round() * 2.0,
         }
     }
 
-    pub(crate) fn text_size(self) -> Option<f32> {
-        match self {
-            Self::Full | Self::Compact => None,
-            Self::Shrunk => Some(10.5),
-            Self::Tight | Self::IconOnly => Some(10.0),
-        }
+    pub(crate) fn show_oxygen_state(self) -> bool {
+        self.width >= 310.0
+    }
+
+    pub(crate) fn show_oxygen_name(self) -> bool {
+        self.width >= 195.0
+    }
+
+    pub(crate) fn show_ssh_label(self) -> bool {
+        self.width >= 175.0
     }
 
     pub(crate) fn compact_padding(self) -> bool {
-        matches!(self, Self::Shrunk | Self::Tight | Self::IconOnly)
+        self.width < 240.0
+    }
+
+    pub(crate) fn scale_x(self) -> f32 {
+        if self.width >= 240.0 {
+            1.0
+        } else if self.width >= 195.0 {
+            let t = ((self.width - 195.0) / (240.0 - 195.0)).clamp(0.0, 1.0);
+            0.80 + 0.20 * t
+        } else if self.width >= 175.0 {
+            let t = ((self.width - 175.0) / (195.0 - 175.0)).clamp(0.0, 1.0);
+            0.78 + 0.10 * t
+        } else {
+            0.84
+        }
+    }
+
+    pub(crate) fn bar_padding_and_gap(self) -> (f32, f32) {
+        if self.width >= 310.0 {
+            (8.0, 4.0)
+        } else if self.width >= 240.0 {
+            (6.0, 2.0)
+        } else if self.width >= 195.0 {
+            (3.0, 1.0)
+        } else {
+            (4.0, 2.0)
+        }
     }
 }
 
@@ -145,7 +161,7 @@ impl FooterView {
         cx: &mut Context<Self>,
     ) -> Self {
         let terminals = cx.new(|_| terminals);
-        let density = cx.new(|_| FooterDensity::Compact);
+        let density = cx.new(|_| FooterDensity::from_width(240.0));
         let oxygen = cx.new(|cx| OxygenItem::new(terminals.clone(), density.clone(), cx));
         let select_terminal: SelectTerminal = Rc::new(select_terminal);
         // One reading of the machine for both items.
@@ -255,12 +271,7 @@ impl Render for FooterView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = OxideTheme::read(cx).palette;
         let density = *self.density.read(cx);
-        let (h_pad, gap) = match density {
-            FooterDensity::Full => (8.0, 4.0),
-            FooterDensity::Compact => (6.0, 2.0),
-            FooterDensity::Shrunk => (3.0, 1.0),
-            FooterDensity::Tight | FooterDensity::IconOnly => (4.0, 2.0),
-        };
+        let (h_pad, gap) = density.bar_padding_and_gap();
         div()
             .id("workspace-footer")
             .test_support()

@@ -170,6 +170,12 @@ impl Render for MemoryItem {
         let item = cx.entity();
         let toggled = item.clone();
         let density = *self.density.read(cx);
+        let scale_x = density.scale_x();
+        let palette = OxideTheme::read(cx).palette;
+        let font = gpui_kit::Font {
+            family: cx.theme().font_family.clone(),
+            ..Default::default()
+        };
 
         Popover::new("footer-memory-popover")
             .anchor(Anchor::BottomLeft)
@@ -185,12 +191,16 @@ impl Render for MemoryItem {
                     .ghost()
                     .xsmall()
                     .when(density.compact_padding(), |button| button.px_1())
-                    .when_some(density.text_size(), |button, size| {
-                        button.text_size(px(size))
-                    })
                     .icon(LucideIcon::Gauge)
-                    .label(total)
+                    .child(crate::condensed_text::CondensedText::new(
+                        total.clone(),
+                        font,
+                        px(12.0),
+                        palette.text_muted.into(),
+                        scale_x,
+                    ))
                     .tooltip("Memory used by Oxide and everything running in it")
+                    .accessibility_label(SharedString::from(total))
                     .track_focus(&self.focus_handle),
             )
             .content(move |_, _, cx| Self::breakdown(&item, cx))
@@ -236,18 +246,25 @@ impl MemoryItem {
                 cx,
             ))
             .child(
-                h_flex().mx_2().mb_2().h(px(8.0)).gap(px(2.0)).children(
-                    rows.iter()
-                        .enumerate()
-                        .filter(|(_, row)| row.bytes > 0)
-                        .map(|(index, row)| {
-                            div()
-                                .h_full()
-                                .rounded(px(2.0))
-                                .w(relative(share(row.bytes)))
-                                .bg(panel::shade(index, cx))
-                        }),
-                ),
+                h_flex()
+                    .mx_2()
+                    .mb_2()
+                    .h(px(8.0))
+                    .gap(px(2.0))
+                    .overflow_hidden()
+                    .children(
+                        rows.iter()
+                            .enumerate()
+                            .filter(|(_, row)| row.bytes > 0)
+                            .map(|(index, row)| {
+                                div()
+                                    .h_full()
+                                    .min_w(px(2.0))
+                                    .rounded(px(2.0))
+                                    .w(relative(share(row.bytes)))
+                                    .bg(panel::shade(index, cx))
+                            }),
+                    ),
             )
             .child(panel::divider(cx))
             .child(
