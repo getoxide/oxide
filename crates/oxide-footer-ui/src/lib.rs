@@ -79,9 +79,52 @@ impl FooterItem {
     }
 }
 
+/// Responsive layout for the Footer inside the left sidebar: hides secondary labels as the
+/// sidebar narrows so items fit without clipping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FooterDensity {
+    pub(crate) width: f32,
+}
+
+impl FooterDensity {
+    pub(crate) fn from_width(width: f32) -> Self {
+        Self {
+            width: (width / 2.0).round() * 2.0,
+        }
+    }
+
+    pub(crate) fn show_oxygen_state(self) -> bool {
+        self.width >= 310.0
+    }
+
+    pub(crate) fn show_oxygen_name(self) -> bool {
+        self.width >= 230.0
+    }
+
+    pub(crate) fn show_ssh_label(self) -> bool {
+        self.width >= 185.0
+    }
+
+    pub(crate) fn compact_padding(self) -> bool {
+        self.width < 230.0
+    }
+
+    pub(crate) fn bar_padding_and_gap(self) -> (f32, f32) {
+        if self.width >= 310.0 {
+            (8.0, 4.0)
+        } else if self.width >= 230.0 {
+            (6.0, 2.0)
+        } else {
+            (4.0, 2.0)
+        }
+    }
+}
+
 pub struct FooterView {
     /// Tracked by the bar, so focus anywhere in it (a popover included) is in the Footer.
     focus_handle: FocusHandle,
+    /// Current width of the sidebar hosting the Footer, driving [`FooterDensity`].
+    density: Entity<FooterDensity>,
     /// From left to right.
     items: Vec<FooterItem>,
     terminals: Terminals,
@@ -100,19 +143,34 @@ impl FooterView {
         cx: &mut Context<Self>,
     ) -> Self {
         let terminals = cx.new(|_| terminals);
-        let oxygen = cx.new(|cx| OxygenItem::new(terminals.clone(), cx));
+        let density = cx.new(|_| FooterDensity::from_width(240.0));
+        let oxygen = cx.new(|cx| OxygenItem::new(terminals.clone(), density.clone(), cx));
         let select_terminal: SelectTerminal = Rc::new(select_terminal);
         // One reading of the machine for both items.
         let machine = cx.new(MachineReading::new);
-        let memory =
-            cx.new(|cx| MemoryItem::new(terminals.clone(), select_terminal.clone(), &machine, cx));
+        let memory = cx.new(|cx| {
+            MemoryItem::new(
+                terminals.clone(),
+                select_terminal.clone(),
+                &machine,
+                density.clone(),
+                cx,
+            )
+        });
         let local_servers = cx.new(|cx| {
-            LocalServersItem::new(terminals.clone(), select_terminal, machine.clone(), cx)
+            LocalServersItem::new(
+                terminals.clone(),
+                select_terminal,
+                machine.clone(),
+                density.clone(),
+                cx,
+            )
         });
         let connect_ssh_host: ConnectHost = Rc::new(connect_ssh_host);
-        let ssh_hosts = cx.new(|cx| SshHostsItem::new(connect_ssh_host, cx));
+        let ssh_hosts = cx.new(|cx| SshHostsItem::new(connect_ssh_host, density.clone(), cx));
         Self {
             focus_handle: cx.focus_handle(),
+            density,
             items: vec![
                 FooterItem::new(oxygen.clone(), cx),
                 FooterItem::new(memory, cx),
@@ -123,6 +181,23 @@ impl FooterView {
             oxygen,
             local_servers,
             ssh_hosts,
+        }
+    }
+
+    /// Updates the Footer's density for the current sidebar width.
+    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let next = FooterDensity::from_width(width);
+        let changed = self.density.update(cx, |current, cx| {
+            if *current != next {
+                *current = next;
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            cx.notify();
         }
     }
 
@@ -177,6 +252,8 @@ impl FooterView {
 impl Render for FooterView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = OxideTheme::read(cx).palette;
+        let density = *self.density.read(cx);
+        let (h_pad, gap) = density.bar_padding_and_gap();
         div()
             .id("workspace-footer")
             .test_support()
@@ -185,10 +262,11 @@ impl Render for FooterView {
             .flex_none()
             .w_full()
             .h(px(HEIGHT))
-            .px_2()
-            .gap_1()
+            .overflow_hidden()
+            .px(px(h_pad))
+            .gap(px(gap))
             .items_center()
-            .justify_end()
+            .justify_between()
             .border_t_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().tab_bar)
