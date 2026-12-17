@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::{
@@ -402,6 +403,7 @@ pub fn render_timeline_item(
             };
 
             entry_row(
+                SharedString::from(format!("{id_prefix}-card-{idx}")),
                 &comment.author,
                 pid,
                 palette.border,
@@ -513,6 +515,7 @@ pub fn render_timeline_item(
             };
 
             entry_row(
+                SharedString::from(format!("{id_prefix}-rev-card-{idx}")),
                 &review.author,
                 pid,
                 border_color,
@@ -1083,6 +1086,7 @@ fn mono_chip(text: &str, cx: &App) -> AnyElement {
 }
 
 fn entry_row(
+    card_id: SharedString,
     author: &str,
     project_id: Option<u32>,
     border_color: Hsla,
@@ -1117,7 +1121,8 @@ fn entry_row(
                 .bg(palette.surface)
                 .overflow_hidden()
                 .child(header)
-                .when_some(body, |card, body| card.child(body)),
+                .when_some(body, |card, body| card.child(body))
+                .contain_text_selection(card_id),
         )
         .into_any_element()
 }
