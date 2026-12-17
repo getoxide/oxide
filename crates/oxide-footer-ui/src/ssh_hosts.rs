@@ -711,13 +711,7 @@ impl Render for SshHostsItem {
         let item = cx.entity();
         let density = *self.density.read(cx);
         let show_label = density.show_ssh_label();
-        let scale_x = density.scale_x();
         let icon_size = if density.width >= 310.0 { 15.0 } else { 14.0 };
-        let font = gpui_kit::Font {
-            family: cx.theme().font_family.clone(),
-            weight: FontWeight::SEMIBOLD,
-            ..Default::default()
-        };
 
         Popover::new("footer-ssh-hosts-popover")
             .anchor(Anchor::BottomLeft)
@@ -741,13 +735,13 @@ impl Render for SshHostsItem {
                             .text_color(palette.text),
                     )
                     .when(show_label, |button| {
-                        button.child(crate::condensed_text::CondensedText::new(
-                            "SSH",
-                            font,
-                            px(12.5),
-                            palette.text.into(),
-                            scale_x,
-                        ))
+                        button.child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text)
+                                .child("SSH"),
+                        )
                     })
                     .tooltip("SSH hosts")
                     .accessibility_label(SharedString::from(format!("SSH hosts, {count}")))

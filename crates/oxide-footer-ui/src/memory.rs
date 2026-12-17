@@ -170,12 +170,6 @@ impl Render for MemoryItem {
         let item = cx.entity();
         let toggled = item.clone();
         let density = *self.density.read(cx);
-        let scale_x = density.scale_x();
-        let palette = OxideTheme::read(cx).palette;
-        let font = gpui_kit::Font {
-            family: cx.theme().font_family.clone(),
-            ..Default::default()
-        };
 
         Popover::new("footer-memory-popover")
             .anchor(Anchor::BottomLeft)
@@ -192,15 +186,8 @@ impl Render for MemoryItem {
                     .xsmall()
                     .when(density.compact_padding(), |button| button.px_1())
                     .icon(LucideIcon::Gauge)
-                    .child(crate::condensed_text::CondensedText::new(
-                        total.clone(),
-                        font,
-                        px(12.0),
-                        palette.text_muted.into(),
-                        scale_x,
-                    ))
+                    .label(total)
                     .tooltip("Memory used by Oxide and everything running in it")
-                    .accessibility_label(SharedString::from(total))
                     .track_focus(&self.focus_handle),
             )
             .content(move |_, _, cx| Self::breakdown(&item, cx))

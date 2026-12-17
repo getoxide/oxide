@@ -19,7 +19,6 @@
 //!
 //! [`FooterView`], [`FooterTerminal`] and [`SshHostRef`].
 
-mod condensed_text;
 mod local_servers;
 mod memory;
 mod oxygen;
@@ -80,8 +79,8 @@ impl FooterItem {
     }
 }
 
-/// Responsive layout for the Footer inside the left sidebar: compresses text horizontally
-/// before hiding secondary labels at very narrow widths.
+/// Responsive layout for the Footer inside the left sidebar: hides secondary labels as the
+/// sidebar narrows so items fit without clipping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FooterDensity {
     pub(crate) width: f32,
@@ -89,7 +88,6 @@ pub(crate) struct FooterDensity {
 
 impl FooterDensity {
     pub(crate) fn from_width(width: f32) -> Self {
-        // Quantize to 2px steps for smooth horizontal compression without jitter.
         Self {
             width: (width / 2.0).round() * 2.0,
         }
@@ -100,38 +98,22 @@ impl FooterDensity {
     }
 
     pub(crate) fn show_oxygen_name(self) -> bool {
-        self.width >= 195.0
+        self.width >= 230.0
     }
 
     pub(crate) fn show_ssh_label(self) -> bool {
-        self.width >= 175.0
+        self.width >= 185.0
     }
 
     pub(crate) fn compact_padding(self) -> bool {
-        self.width < 240.0
-    }
-
-    pub(crate) fn scale_x(self) -> f32 {
-        if self.width >= 240.0 {
-            1.0
-        } else if self.width >= 195.0 {
-            let t = ((self.width - 195.0) / (240.0 - 195.0)).clamp(0.0, 1.0);
-            0.80 + 0.20 * t
-        } else if self.width >= 175.0 {
-            let t = ((self.width - 175.0) / (195.0 - 175.0)).clamp(0.0, 1.0);
-            0.78 + 0.10 * t
-        } else {
-            0.84
-        }
+        self.width < 230.0
     }
 
     pub(crate) fn bar_padding_and_gap(self) -> (f32, f32) {
         if self.width >= 310.0 {
             (8.0, 4.0)
-        } else if self.width >= 240.0 {
+        } else if self.width >= 230.0 {
             (6.0, 2.0)
-        } else if self.width >= 195.0 {
-            (3.0, 1.0)
         } else {
             (4.0, 2.0)
         }

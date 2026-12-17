@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, Animation, AnimationExt as _, App, AsyncApp, Context, Entity, FocusHandle, Focusable,
@@ -393,11 +393,6 @@ impl Render for OxygenItem {
         let show_name = density.show_oxygen_name();
         let show_state =
             density.show_oxygen_state() && (self.mode != OxygenMode::Off || self.unavailable());
-        let scale_x = density.scale_x();
-        let font = gpui_kit::Font {
-            family: cx.theme().font_family.clone(),
-            ..Default::default()
-        };
 
         Popover::new("footer-oxygen-popover")
             .anchor(Anchor::BottomLeft)
@@ -414,15 +409,7 @@ impl Render for OxygenItem {
                     .xsmall()
                     .when(density.compact_padding(), |button| button.px_1())
                     .child(mark)
-                    .when(show_name, |button| {
-                        button.child(crate::condensed_text::CondensedText::new(
-                            "Oxygen",
-                            font.clone(),
-                            px(12.0),
-                            palette.text_muted.into(),
-                            scale_x,
-                        ))
-                    })
+                    .when(show_name, |button| button.child("Oxygen"))
                     .when(show_state, |button| {
                         button.child(
                             div()
