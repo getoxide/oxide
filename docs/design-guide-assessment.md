@@ -236,7 +236,7 @@ collects it from ADR-0016, ADR-0021, docs/workbench.md and docs/devops.md.
 | Store | Owner | What it holds |
 | --- | --- | --- |
 | `oxide.db` (SQLite, `crates/oxide-core/src/db.rs`) | `oxide-core` | `projects` (id, name, path, created_at, hidden, opened_at, acted_upon, last_used_at) and `app_state` key–value rows (`selection`, `terminal_settings`) |
-| `ui-state.json` (`crates/oxide-app/src/storage.rs`) | `oxide-app` | Versioned keys: appearance, Code editor options, split layouts, Session restore switch and session (`oxide:session:v2`), shortcuts, per-Terminal history and session, Code tabs, dismissed language offers |
+| `ui-state.json` (`crates/oxide-ui/src/storage.rs`) | `oxide-ui` | Versioned keys: appearance, Code editor options, split layouts, Session restore switch and session (`oxide:session:v2`), shortcuts, per-Terminal history and session, Code tabs, dismissed language offers |
 | `processes.json` (`oxide_platform::registry`) | `oxide-core` via `oxide-platform` | The process groups of running shells and language servers, so stale ones can be stopped |
 | `language-servers.json` | the user, read by `oxide-core` | Servers named by hand (docs/workbench.md) |
 | `tools/` in the application home | `oxide-core` | Installed language support |
@@ -503,7 +503,7 @@ For a coding agent, this table answers where it would be guessing:
 | Terminal place | Core → app, own channel | **Partly**: ADR-0023 states the rule, not the message | `crates/oxide-core/src/place.rs` (`TerminalPlace`) |
 | `gh` JSON | `gh` → Core | **Defined by the code** and a fake `gh` in tests | `crates/oxide-core/src/github.rs`; `crates/oxide-core/fixtures/gh/gh.py` |
 | `git` | `git` → Core | **Partly**: ADR-0016 sets the security rules for invoking it, not the output read | ADR-0016 "Git filters, hooks and the home"; `git.rs`, `git_command.rs` |
-| Update feeds | release pipeline → app | **Partly**: addresses, redirect and signing key in docs/devops.md; manifest fields not written | docs/devops.md "The update feeds"; ADR-0021; `crates/oxide-core/src/updates.rs`, `crates/oxide-app/src/updates.rs` |
+| Update feeds | release pipeline → app | **Partly**: addresses, redirect and signing key in docs/devops.md; manifest fields not written | docs/devops.md "The update feeds"; ADR-0021; `crates/oxide-core/src/updates.rs`, `crates/oxide-ui/src/updates.rs` |
 | Language-server downloads | GitHub releases, nodejs.org, npm → Core | **Partly**: sources and checksum rule written | docs/workbench.md "First-use language support"; `language_pins.rs`, `language_install.rs` |
 | Language servers | Core ↔ server, LSP over stdio | **Standard** (LSP); Oxide's choices (which servers, how they start) in docs/workbench.md | `language_server.rs` |
 | README content sync | README.md → the website's content sync (getoxide/website) | **Partly**: a comment asks not to remove or rename the `site:` markers (`site:definition`, `site:features`, `site:install`, `site:quick-start`, `site:faq`); what the website does with each lives in the website's repository | README.md, the comment under the title |

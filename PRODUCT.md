@@ -35,7 +35,7 @@ in Zed. Downloads happen only after Install is pressed.
 
 ## Stack
 
-The established stack is Rust Core (`oxide-core`), the OS platform layer (`oxide-platform`), and a native GPUI + `gpui-kit` desktop app (`oxide-app`).
+The established stack is Rust Core (`oxide-core`), the OS platform layer (`oxide-platform`), and a native GPUI + `gpui-kit` desktop app (`oxide-app`, on the `oxide-ui` foundation).
 The editor uses `gpui-kit`'s native `Editor` with tree-sitter syntax highlighting; terminal rendering uses a custom GPU-accelerated `vt100` GPUI element (`TerminalGridElement`).
 Local language servers provide language intelligence without an extension system.
 
@@ -44,7 +44,7 @@ Local language servers provide language intelligence without an extension system
 Oxide's identity is the Braces mark, always in Titanium, on warm Titanium neutral
 surfaces. GitHub blue is for actions, focus and links and never appears in the
 logo. The interface uses bundled Inter; the editor and terminal use bundled JetBrains Mono
-with ligatures off. Keep a clean geometric/Octicons-inspired icon vocabulary (rendered via `gpui-kit` icons). `assets/palette/` and `crates/oxide-app/src/theme/` are the
+with ligatures off. Keep a clean geometric/Octicons-inspired icon vocabulary (rendered via `gpui-kit` icons). `assets/palette/` and `crates/oxide-ui/src/theme/` are the
 source of truth for the colours.
 Keep working controls compact and the primary content prominent. Use restrained
 motion, honor reduced motion, and preserve keyboard access and visible focus.

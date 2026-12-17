@@ -23,7 +23,7 @@ The home is made private to the user when Core opens it (`oxide_platform::fs::pr
 | Path in the home | Store | Owner crate | Section |
 | --- | --- | --- | --- |
 | `oxide.db` (+ `-wal`, `-shm`, `oxide.db.bak-<version>`) | SQLite database | `oxide-core` | [oxide.db](#oxidedb) |
-| `ui-state.json` | JSON key-value file | `oxide-app` | [ui-state.json](#ui-statejson) |
+| `ui-state.json` | JSON key-value file | `oxide-ui` | [ui-state.json](#ui-statejson) |
 | `processes.json` | JSON list | `oxide-platform`, opened by `oxide-core` | [processes.json](#processesjson) |
 | `language-servers.json` | JSON object | `oxide-core` | [language-servers.json](#language-serversjson) |
 | `tools/` | Downloaded programs | `oxide-core` | [tools/](#tools) |
@@ -78,12 +78,12 @@ Other rows an older version left (`favourite_models`, `last_scan`, ...) are not 
 
 ## ui-state.json
 
-Owner: `oxide-app` (`crates/oxide-app/src/storage.rs`, `UiStorage`). One JSON object, key to JSON value, in the home. Best-effort: a missing or corrupt file reads as empty, a value that does not parse reads as absent, and each write replaces the file atomically through a private temporary file. Interface preferences and the saved session live here; Terminal shell settings are in `oxide.db` (`app_state.terminal_settings`), not here. Keys are declared in `storage::keys`; preferences are read and written through the typed functions of `crates/oxide-app/src/preferences/`; a `<context>` key is the prefix plus an id.
+Owner: `oxide-ui` (`crates/oxide-ui/src/storage.rs`, `UiStorage`). One JSON object, key to JSON value, in the home. Best-effort: a missing or corrupt file reads as empty, a value that does not parse reads as absent, and each write replaces the file atomically through a private temporary file. Interface preferences and the saved session live here; Terminal shell settings are in `oxide.db` (`app_state.terminal_settings`), not here. Keys are declared in `storage::keys`; preferences are read and written through the typed functions of `crates/oxide-ui/src/preferences/`; a `<context>` key is the prefix plus an id.
 
 | Key | Value | Status | Written when |
 | --- | --- | --- | --- |
-| `oxide:appearance:v1` | `Appearance` (`crates/oxide-app/src/theme/mod.rs`): `themeName` (`Oxide Dark`, `Oxide Light` or the system theme name), `fonts` and `typography` per role (`ui`, `code`, `terminal`, optional `surfaces`). An invalid value falls back to the default | Live | `preferences::set_appearance`, from Settings |
-| `oxide:code-editor:v1` | `CodeEditorSettings` (`crates/oxide-app/src/preferences/code_editor.rs`): tab size, spaces, wrapping, line numbers, minimap and the other editor options; normalised on load | Live | `preferences::set_code_editor`, from Settings |
+| `oxide:appearance:v1` | `Appearance` (`crates/oxide-ui/src/theme/mod.rs`): `themeName` (`Oxide Dark`, `Oxide Light` or the system theme name), `fonts` and `typography` per role (`ui`, `code`, `terminal`, optional `surfaces`). An invalid value falls back to the default | Live | `preferences::set_appearance`, from Settings |
+| `oxide:code-editor:v1` | `CodeEditorSettings` (`crates/oxide-ui/src/preferences/code_editor.rs`): tab size, spaces, wrapping, line numbers, minimap and the other editor options; normalised on load | Live | `preferences::set_code_editor`, from Settings |
 | `oxide:auto-open-pull-requests:v1` | bool; whether a new pull request opens in its Terminal's dock on its own (absent counts as `true`) | Live | `set_auto_open_pull_requests`, from Settings -> GitHub |
 | `oxide:merged-pr-linger-secs:v1` | u64; seconds a newly merged PR stays visible in the PR list before disappearing (`0`, `3`, `5`, `10`, `15` or `30`; default `5`) | Live | `set_merged_pr_linger_secs`, from Settings -> GitHub |
 | `oxide:shortcuts:v1` | `ShortcutOverrides`: map of shortcut action id to key string | Live | Settings, when the user changes a shortcut |
@@ -142,6 +142,6 @@ Owner: `oxide-core` (`crates/oxide-core/src/language_install.rs`, `language_serv
 Two Rust tests fail until this file names what they find:
 
 - `crates/oxide-core/tests/data_dictionary.rs`: every entry of `MIGRATIONS` needs a row in "Migrations" (the text `user_version` N), every column of every table in `oxide.db` needs a `table.column` row, and `terminal_settings` and `selection` need an `app_state.<key>` row.
-- `every_ui_state_key_is_listed_in_the_data_dictionary` in `crates/oxide-app/src/storage.rs`: every constant and key builder in `storage::keys` needs a row.
+- `every_ui_state_key_is_listed_in_the_data_dictionary` in `crates/oxide-ui/src/storage.rs`: every constant and key builder in `storage::keys` needs a row.
 
 No test covers a new `app_state` key outside those two, the files other than `oxide.db` and `ui-state.json`, or the status and "written when" cells. The pull request that adds a migration, an `app_state` key, a `ui-state.json` key, a field of `processes.json` or `language-servers.json`, or a path under `tools/` updates this file; so does the one that stops reading or writing one (mark it leftover, do not delete the row while the data can still be on a user's disk).

@@ -10,7 +10,7 @@ Read by `/verify`, `/judge`, `/build`, `/ship`, `/ui` and `/release`.
   - `.github/workflows/**`, `tools/ci/**`, `deny.toml`: CI gate, supply chain and release pipeline (read `docs/devops.md` first)
   - `crates/oxide-core/src/updates.rs`, `crates/oxide-core/src/updates/**`, `crates/oxide-app/linux/**`: in-app update check, download and signature verification, and Linux maintainer scripts (ADR-0016, ADR-0021)
   - `crates/oxide-platform/**`: the only place with OS-specific code, `unsafe` and signals to processes, and home of the process, locking and diagnostics primitives every child process goes through; the Windows implementation can't be compiled by a Mac compiler, so run `node tools/check.mjs windows` (ADR-0016, ADR-0031)
-  - `crates/oxide-app/src/{shortcuts,platform_ui,terminal}/**`: OS-sensitive UI boundaries (shortcuts & Terminal priority, non-macOS titlebar/menu bar, ConPTY input, gestures); verify full macOS/Linux/Windows parity against `docs/platform-parity.md` (ADR-0031)
+  - `crates/oxide-ui/src/shortcuts/**`, `crates/oxide-app/src/{platform_ui,terminal}/**`: OS-sensitive UI boundaries (shortcuts & Terminal priority, non-macOS titlebar/menu bar, ConPTY input, gestures); verify full macOS/Linux/Windows parity against `docs/platform-parity.md` (ADR-0031)
   - `crates/oxide-core/**`: Projects, the shells Core owns, files, Git and GitHub, and the database migrations (ADR-0016, ADR-0018)
   - `Cargo.lock`: dependency changes
 

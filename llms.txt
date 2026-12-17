@@ -10,7 +10,7 @@ Key facts:
 
 - Repository: https://github.com/getoxide/oxide
 - License: MIT. Status: pre-release (version 1.x). Downloads: https://github.com/getoxide/oxide/releases
-- Stack: Rust core (`crates/oxide-core`), platform layer and process primitives (`crates/oxide-platform`), native GPUI + `gpui-kit` desktop app (`crates/oxide-app`), custom GPU-accelerated `vt100` terminal element, `gpui-kit` Code editor with tree-sitter and LSP, SQLite storage.
+- Stack: Rust core (`crates/oxide-core`), platform layer and process primitives (`crates/oxide-platform`), native GPUI + `gpui-kit` desktop app (`crates/oxide-app`, on the UI foundation `crates/oxide-ui`), custom GPU-accelerated `vt100` terminal element, `gpui-kit` Code editor with tree-sitter and LSP, SQLite storage.
 - Requirements: `git`; optionally the GitHub CLI `gh`.
 
 ## Docs
