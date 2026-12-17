@@ -240,8 +240,8 @@ impl IssuesSurface {
         } else {
             self.mode = IssuesMode::List;
             if let Some(num) = popped {
-                self.highlighted_issue_number = Some(num);
-                self.sync_highlighted_issue();
+                self.list.highlighted_number = Some(num);
+                self.list.sync_highlight();
             }
             self.clear_detail();
             self.detail_loading = false;

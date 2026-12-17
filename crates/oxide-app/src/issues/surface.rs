@@ -26,12 +26,12 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use oxide_core::{
-    FormAnswers, GithubAvailability, IssueCloseReason, IssueDetail, IssueStatus, IssueSummary,
-    IssueTemplateSet, IssuesState, LinkedIssue, ParsedIssueTemplate, PullRequestCandidates,
-    PullRequestLabel,
+    FormAnswers, GithubAvailability, IssueCloseReason, IssueDetail, IssueStatus, IssueTemplateSet,
+    LinkedIssue, ParsedIssueTemplate, PullRequestCandidates, PullRequestLabel,
 };
 
 use self::look::IssuePhase;
+use super::model::list::IssueList;
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::shared::github_cache::GithubProjectCache;
@@ -201,21 +201,12 @@ pub struct IssuesSurface {
     parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
     /// Per Terminal, Project and issue.
     unsaved_edits: HashMap<(Option<u32>, u32, u32), UnsavedEdits>,
-    state: Option<IssuesState>,
-    issues: Vec<IssueSummary>,
+    list: IssueList,
     issues_list_state: ListState,
-    issues_list_generation: u64,
     issues_list_synced_generation: u64,
-    highlighted_issue_ix: Option<usize>,
-    highlighted_issue_number: Option<u32>,
     pending_create_focus: bool,
     pending_surface_focus: bool,
-    closed_filter: bool,
-    mine_filter: bool,
     search_input: Entity<InputState>,
-    loading: bool,
-    awaiting_prefetch: bool,
-    list_request_id: u64,
     _list_fetch_task: Option<Task<()>>,
     error: Option<String>,
 
@@ -359,8 +350,7 @@ impl IssuesSurface {
                 if this.mode == IssuesMode::List
                     && !this.focus_handle.is_focused(window)
                     && !this.list_focus_handle.is_focused(window)
-                    && (this.highlighted_issue_ix.take().is_some()
-                        || this.highlighted_issue_number.take().is_some())
+                    && this.list.clear_highlight()
                 {
                     cx.notify();
                 }
@@ -394,21 +384,12 @@ impl IssuesSurface {
             parked_create: HashMap::new(),
             unsaved_edits: HashMap::new(),
             terminal_id: None,
-            state: None,
-            issues: Vec::new(),
+            list: IssueList::default(),
             issues_list_state: ListState::new(0, ListAlignment::Top, px(84.0)),
-            issues_list_generation: 0,
             issues_list_synced_generation: 0,
-            highlighted_issue_ix: None,
-            highlighted_issue_number: None,
             pending_create_focus: false,
             pending_surface_focus: false,
-            closed_filter: false,
-            mine_filter: false,
             search_input,
-            loading: false,
-            awaiting_prefetch: false,
-            list_request_id: 0,
             _list_fetch_task: None,
             error: None,
             detail: None,
@@ -494,7 +475,7 @@ impl IssuesSurface {
     }
 
     pub fn highlighted_issue_number(&self) -> Option<u32> {
-        self.highlighted_issue_number
+        self.list.highlighted_number
     }
 
     pub fn active_detail_number(&self) -> Option<u32> {
@@ -513,7 +494,7 @@ impl IssuesSurface {
     }
 
     pub fn is_closed_filter(&self) -> bool {
-        self.closed_filter
+        self.list.closed_filter
     }
 
     pub fn is_comment_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
@@ -696,17 +677,13 @@ impl IssuesSurface {
         self.project_id = project_id;
         self.mode = IssuesMode::List;
         self.issue_stack.clear();
-        self.state = None;
-        self.issues.clear();
-        self.issues_list_generation = self.issues_list_generation.wrapping_add(1);
+        self.list.reset();
         self.clear_detail();
         self.detail_loading = false;
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
         self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
         self._detail_fetch_task = None;
-        self.list_request_id = self.list_request_id.wrapping_add(1);
         self._list_fetch_task = None;
-        self.awaiting_prefetch = false;
         self.candidates = None;
         self.templates = None;
         self.chosen_template = None;
@@ -718,24 +695,24 @@ impl IssuesSurface {
                 && let Some(&number) = stack.last()
             {
                 self.issue_stack = stack;
-                self.loading = false;
-                self.awaiting_prefetch = false;
+                self.list.loading = false;
+                self.list.awaiting_prefetch = false;
                 self.fetch_detail(number, cx);
             } else if has_data {
-                self.loading = false;
+                self.list.loading = false;
                 cx.notify();
                 if !is_fresh && !prefetching {
                     self.silent_poll(cx);
                 }
             } else if prefetching {
-                self.loading = true;
-                self.awaiting_prefetch = true;
+                self.list.loading = true;
+                self.list.awaiting_prefetch = true;
                 cx.notify();
             } else {
                 self.refresh(cx);
             }
         } else {
-            self.loading = false;
+            self.list.loading = false;
             cx.notify();
         }
     }
@@ -746,8 +723,8 @@ impl IssuesSurface {
         };
         match self.mode {
             IssuesMode::List => {
-                let closed = self.closed_filter;
-                let mine = self.mine_filter;
+                let closed = self.list.closed_filter;
+                let mine = self.list.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
                 let key = (closed, mine, search.clone());
                 run_core(
@@ -761,7 +738,7 @@ impl IssuesSurface {
                                 });
                             }
                             if this.project_id == Some(pid) && this.mode == IssuesMode::List {
-                                this.issues = list;
+                                this.list.issues = list;
                                 cx.notify();
                             }
                         }
@@ -873,7 +850,7 @@ impl Render for IssuesSurface {
                 .into_any_element();
         }
 
-        if let Some(st) = &self.state
+        if let Some(st) = &self.list.state
             && st.availability != GithubAvailability::Ready
         {
             let guidance = st.guidance.clone().unwrap_or_else(|| {
@@ -904,10 +881,10 @@ impl Render for IssuesSurface {
                     Button::new("issues-retry-auth")
                         .outline()
                         .small()
-                        .disabled(self.loading)
+                        .disabled(self.list.loading)
                         .material_loading(
                             "issues-retry-auth-spinner",
-                            self.loading,
+                            self.list.loading,
                             None,
                             "Refresh",
                             Size::Small,

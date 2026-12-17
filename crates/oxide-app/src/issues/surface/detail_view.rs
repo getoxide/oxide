@@ -663,7 +663,11 @@ impl IssuesSurface {
         // Strictly gate detail rendering so a previous issue's detail can never render here.
         let detail = self.detail.as_ref().filter(|d| d.number == number).cloned();
         let summary = if detail.is_none() {
-            self.issues.iter().find(|i| i.number == number).cloned()
+            self.list
+                .issues
+                .iter()
+                .find(|i| i.number == number)
+                .cloned()
         } else {
             None
         };

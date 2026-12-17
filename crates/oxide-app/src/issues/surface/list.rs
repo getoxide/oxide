@@ -10,62 +10,31 @@ use crate::bridge::run_core;
 use crate::shared::github_cache::GithubProjectCache;
 
 impl IssuesSurface {
-    pub(super) fn sync_highlighted_issue(&mut self) {
-        if self.issues.is_empty() {
-            self.highlighted_issue_ix = None;
-            self.highlighted_issue_number = None;
-            return;
-        }
-        if let Some(num) = self.highlighted_issue_number
-            && let Some(pos) = self.issues.iter().position(|i| i.number == num)
-        {
-            self.highlighted_issue_ix = Some(pos);
-            return;
-        }
-        if let Some(ix) = self.highlighted_issue_ix {
-            let clamped = ix.min(self.issues.len() - 1);
-            self.highlighted_issue_ix = Some(clamped);
-            self.highlighted_issue_number = Some(self.issues[clamped].number);
-        }
-    }
-
-    pub(super) fn highlight_issue_at(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.issues.is_empty() {
-            self.highlighted_issue_ix = None;
-            self.highlighted_issue_number = None;
-            return;
-        }
-        let clamped = ix.min(self.issues.len() - 1);
-        self.highlighted_issue_ix = Some(clamped);
-        self.highlighted_issue_number = Some(self.issues[clamped].number);
-        if clamped == 0 {
+    /// Scrolls the highlighted row into view.
+    fn reveal_issue(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix == 0 {
             self.issues_list_state.scroll_to(gpui_kit::ListOffset {
                 item_ix: 0,
                 offset_in_item: px(0.0),
             });
-        } else if clamped + 1 == self.issues.len() {
+        } else if ix + 1 == self.list.issues.len() {
             self.issues_list_state.scroll_to_end();
         } else {
-            self.issues_list_state.scroll_to_reveal_item(clamped);
+            self.issues_list_state.scroll_to_reveal_item(ix);
         }
         cx.notify();
     }
 
-    pub(super) fn move_issue_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.issues.is_empty() {
-            return;
+    pub(super) fn highlight_issue_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(ix) = self.list.highlight_at(ix) {
+            self.reveal_issue(ix, cx);
         }
-        let next = match self.highlighted_issue_ix {
-            Some(cur) => {
-                let Some(next) = crate::shared::step_list_index(cur, self.issues.len(), delta)
-                else {
-                    return;
-                };
-                next
-            }
-            None => 0,
-        };
-        self.highlight_issue_at(next, cx);
+    }
+
+    pub(super) fn move_issue_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(ix) = self.list.move_highlight(delta) {
+            self.reveal_issue(ix, cx);
+        }
     }
 
     pub(super) fn handle_list_key_down(
@@ -116,8 +85,8 @@ impl IssuesSurface {
                     cx.stop_propagation();
                 }
                 "end" => {
-                    if !self.issues.is_empty() {
-                        self.highlight_issue_at(self.issues.len() - 1, cx);
+                    if !self.list.issues.is_empty() {
+                        self.highlight_issue_at(self.list.issues.len() - 1, cx);
                     }
                     cx.stop_propagation();
                 }
@@ -130,16 +99,13 @@ impl IssuesSurface {
                     cx.stop_propagation();
                 }
                 "enter" => {
-                    if let Some(num) = self.highlighted_issue_number {
+                    if let Some(num) = self.list.highlighted_number {
                         self.issue_stack.clear();
                         self.open_detail(num, cx);
                         cx.stop_propagation();
                     }
                 }
-                "escape"
-                    if self.highlighted_issue_ix.take().is_some()
-                        || self.highlighted_issue_number.take().is_some() =>
-                {
+                "escape" if self.list.clear_highlight() => {
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -149,11 +115,7 @@ impl IssuesSurface {
     }
 
     pub(super) fn list_cache_key(&self, cx: &gpui_kit::App) -> (bool, bool, String) {
-        (
-            self.closed_filter,
-            self.mine_filter,
-            self.search_input.read(cx).value().trim().to_string(),
-        )
+        self.list.cache_key(&self.search_input.read(cx).value())
     }
 
     /// Hydrates state, list, candidates, and templates from [`GithubProjectCache`].
@@ -173,14 +135,12 @@ impl IssuesSurface {
         let mut has_data = false;
         let mut fresh = false;
         if let Some((st, st_at)) = cache.get_state(pid) {
-            self.state = Some(st.clone());
+            self.list.state = Some(st.clone());
             if st.availability != GithubAvailability::Ready {
                 has_data = true;
                 fresh = GithubProjectCache::is_fresh(*st_at);
             } else if let Some((list, list_at)) = cache.get_issues_list(pid, &key) {
-                self.issues = list.clone();
-                self.sync_highlighted_issue();
-                self.issues_list_generation = self.issues_list_generation.wrapping_add(1);
+                self.list.show(list.clone());
                 has_data = true;
                 fresh =
                     GithubProjectCache::is_fresh(*st_at) && GithubProjectCache::is_fresh(*list_at);
@@ -193,11 +153,11 @@ impl IssuesSurface {
             self.templates = Some(tpls.clone());
         }
         if has_data && !prefetching {
-            self.loading = false;
-            self.awaiting_prefetch = false;
-        } else if self.awaiting_prefetch && !prefetching {
-            self.awaiting_prefetch = false;
-            self.loading = false;
+            self.list.loading = false;
+            self.list.awaiting_prefetch = false;
+        } else if self.list.awaiting_prefetch && !prefetching {
+            self.list.awaiting_prefetch = false;
+            self.list.loading = false;
         }
         (has_data, fresh, prefetching)
     }
@@ -206,18 +166,17 @@ impl IssuesSurface {
         let Some(pid) = self.project_id else {
             return;
         };
-        self.loading = true;
-        self.awaiting_prefetch = false;
+        self.list.loading = true;
+        self.list.awaiting_prefetch = false;
         self.error = None;
-        self.list_request_id = self.list_request_id.wrapping_add(1);
-        let req_id = self.list_request_id;
+        let req_id = self.list.next_request();
         cx.notify();
 
         self._list_fetch_task = Some(run_core(
             cx,
             move |core| core.issues_state(pid),
             move |this, result, cx| {
-                if req_id != this.list_request_id || this.project_id != Some(pid) {
+                if !this.list.is_current(req_id) || this.project_id != Some(pid) {
                     return;
                 }
                 match result {
@@ -226,15 +185,15 @@ impl IssuesSurface {
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
                             cache.update(cx, |c, _| c.put_state(pid, st.clone()));
                         }
-                        this.state = Some(st);
+                        this.list.state = Some(st);
                         if ready {
                             this.load_list(cx);
                         } else {
-                            this.loading = false;
+                            this.list.loading = false;
                         }
                     }
                     Err(err) => {
-                        this.loading = false;
+                        this.list.loading = false;
                         this.error = Some(err.to_string());
                     }
                 }
@@ -247,30 +206,27 @@ impl IssuesSurface {
         let Some(pid) = self.project_id else {
             return;
         };
-        let closed = self.closed_filter;
-        let mine = self.mine_filter;
+        let closed = self.list.closed_filter;
+        let mine = self.list.mine_filter;
         let search = self.search_input.read(cx).value().trim().to_string();
         let key = (closed, mine, search.clone());
-        self.list_request_id = self.list_request_id.wrapping_add(1);
-        let req_id = self.list_request_id;
+        let req_id = self.list.next_request();
         self._list_fetch_task = None;
 
         if let Some(cache) = GithubProjectCache::try_entity(cx)
             && let Some((cached, at)) = cache.read(cx).get_issues_list(pid, &key).cloned()
         {
-            self.issues = cached;
-            self.sync_highlighted_issue();
-            self.issues_list_generation = self.issues_list_generation.wrapping_add(1);
-            self.loading = false;
-            self.awaiting_prefetch = false;
+            self.list.show(cached);
+            self.list.loading = false;
+            self.list.awaiting_prefetch = false;
             self.error = None;
             cx.notify();
             if GithubProjectCache::is_fresh(at) {
                 return;
             }
         } else {
-            self.loading = true;
-            self.awaiting_prefetch = false;
+            self.list.loading = true;
+            self.list.awaiting_prefetch = false;
             self.error = None;
             cx.notify();
         }
@@ -284,15 +240,13 @@ impl IssuesSurface {
                 {
                     cache.update(cx, |c, _| c.put_issues_list(pid, key, list.clone()));
                 }
-                if req_id != this.list_request_id || this.project_id != Some(pid) {
+                if !this.list.is_current(req_id) || this.project_id != Some(pid) {
                     return;
                 }
-                this.loading = false;
+                this.list.loading = false;
                 match result {
                     Ok(list) => {
-                        this.issues = list;
-                        this.sync_highlighted_issue();
-                        this.issues_list_generation = this.issues_list_generation.wrapping_add(1);
+                        this.list.show(list);
                     }
                     Err(err) => this.error = Some(err.to_string()),
                 }

@@ -4,7 +4,7 @@ use crate::shared::github_link_drag::DraggedGithubLink;
 use crate::shared::github_link_drag::test_support::drag_onto_probe;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
-use oxide_core::Core;
+use oxide_core::{Core, IssueSummary, IssuesState};
 
 fn sample_summary(number: u32, title: &str) -> IssueSummary {
     IssueSummary {
@@ -393,7 +393,7 @@ fn the_duplicate_prompt_keeps_typed_keys_and_rejects_a_bad_number(
             name: "Duplicate".into(),
         }];
         surface.update(cx, |s, cx| {
-            s.state = Some(IssuesState {
+            s.list.state = Some(IssuesState {
                 availability: GithubAvailability::Ready,
                 guidance: None,
             });

@@ -36,10 +36,9 @@ impl IssuesSurface {
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
         let surface_entity = cx.entity();
-        let closed_filter = self.closed_filter;
-        let mine_filter = self.mine_filter;
-        let filtered =
-            !self.search_input.read(cx).value().trim().is_empty() || closed_filter || mine_filter;
+        let closed_filter = self.list.closed_filter;
+        let mine_filter = self.list.mine_filter;
+        let filtered = self.list.is_filtered(&self.search_input.read(cx).value());
 
         v_flex()
                     .id("issues-surface")
@@ -85,7 +84,7 @@ impl IssuesSurface {
                                          _: &gpui_kit::component::input::MoveDown,
                                          window,
                                          cx| {
-                                            if !this.issues.is_empty() {
+                                            if !this.list.issues.is_empty() {
                                                 this.highlight_issue_at(0, cx);
                                                 this.focus_handle.focus(window, cx);
                                                 cx.stop_propagation();
@@ -96,7 +95,7 @@ impl IssuesSurface {
                                         render_search_field(&self.search_input, window, cx),
                                     ),
                             )
-                            .when(self.loading && !self.issues.is_empty(), |row| {
+                            .when(self.list.loading && !self.list.issues.is_empty(), |row| {
                                 row.child(
                                     div()
                                         .id("issues-list-refresh-spinner")
@@ -153,7 +152,7 @@ impl IssuesSurface {
                                                             "enter" | "space"
                                                         ) {
                                                             se.update(cx, |this, cx| {
-                                                                this.closed_filter = false;
+                                                                this.list.closed_filter = false;
                                                                 this.load_list(cx);
                                                             });
                                                             cx.stop_propagation();
@@ -161,7 +160,7 @@ impl IssuesSurface {
                                                     })
                                                     .on_click(move |_, _, cx| {
                                                         se1.update(cx, |this, cx| {
-                                                            this.closed_filter = false;
+                                                            this.list.closed_filter = false;
                                                             this.load_list(cx);
                                                         });
                                                     })
@@ -180,7 +179,7 @@ impl IssuesSurface {
                                                             "enter" | "space"
                                                         ) {
                                                             se.update(cx, |this, cx| {
-                                                                this.closed_filter = true;
+                                                                this.list.closed_filter = true;
                                                                 this.load_list(cx);
                                                             });
                                                             cx.stop_propagation();
@@ -188,7 +187,7 @@ impl IssuesSurface {
                                                     })
                                                     .on_click(move |_, _, cx| {
                                                         se2.update(cx, |this, cx| {
-                                                            this.closed_filter = true;
+                                                            this.list.closed_filter = true;
                                                             this.load_list(cx);
                                                         });
                                                     })
@@ -207,8 +206,8 @@ impl IssuesSurface {
                                                             "enter" | "space"
                                                         ) {
                                                             se.update(cx, |this, cx| {
-                                                                this.mine_filter =
-                                                                    !this.mine_filter;
+                                                                this.list.mine_filter =
+                                                                    !this.list.mine_filter;
                                                                 this.load_list(cx);
                                                             });
                                                             cx.stop_propagation();
@@ -216,7 +215,7 @@ impl IssuesSurface {
                                                     })
                                                     .on_click(move |_, _, cx| {
                                                         se3.update(cx, |this, cx| {
-                                                            this.mine_filter = !this.mine_filter;
+                                                            this.list.mine_filter = !this.list.mine_filter;
                                                             this.load_list(cx);
                                                         });
                                                     })
@@ -258,8 +257,8 @@ impl IssuesSurface {
                         )
                     })
                     .child({
-                        let show_skeleton = self.loading && self.issues.is_empty();
-                        let show_empty = !self.loading && self.issues.is_empty();
+                        let show_skeleton = self.list.loading && self.list.issues.is_empty();
+                        let show_empty = !self.list.loading && self.list.issues.is_empty();
                         if show_skeleton || show_empty {
                             v_flex()
                                 .id("issues-list-scroll")
@@ -324,11 +323,11 @@ impl IssuesSurface {
                                 })
                                 .into_any_element()
                         } else {
-                            let total_rows = self.issues.len();
-                            if self.issues_list_synced_generation != self.issues_list_generation
+                            let total_rows = self.list.issues.len();
+                            if self.issues_list_synced_generation != self.list.generation
                                 || self.issues_list_state.item_count() != total_rows
                             {
-                                self.issues_list_synced_generation = self.issues_list_generation;
+                                self.issues_list_synced_generation = self.list.generation;
                                 self.issues_list_state
                                     .reset_with_uniform_height(total_rows, px(120.0));
                             }
@@ -373,7 +372,7 @@ impl IssuesSurface {
         _window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(issue) = self.issues.get(ix) else {
+        let Some(issue) = self.list.issues.get(ix) else {
             return div().id(("issue-list-missing", ix)).into_any_element();
         };
         let palette = OxideTheme::read(cx).palette;
@@ -383,7 +382,7 @@ impl IssuesSurface {
         let number = issue.number;
         let is_highlighted = crate::shared::is_keyboard_focus_visible(cx)
             && list_active
-            && self.highlighted_issue_number == Some(number);
+            && self.list.highlighted_number == Some(number);
         let phase = issue_phase(&issue.state, &issue.state_reason);
         let is_first = ix == 0;
         let is_last = ix + 1 >= total_rows;
@@ -565,8 +564,8 @@ impl IssuesSurface {
                     })
                     .active(|el| el.bg(palette.element_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.highlighted_issue_ix = Some(ix);
-                        this.highlighted_issue_number = Some(number);
+                        this.list.highlighted_ix = Some(ix);
+                        this.list.highlighted_number = Some(number);
                         this.issue_stack.clear();
                         this.open_detail(number, cx);
                     }))
