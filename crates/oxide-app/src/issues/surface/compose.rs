@@ -111,7 +111,6 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.model.compose.choose(tpl.clone());
         self.form_inputs.clear();
         self.form_textareas.clear();
         self.form_subscriptions.clear();
@@ -197,6 +196,7 @@ impl IssuesSurface {
             self.create_body_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
+        self.model.compose.choose(tpl);
         self.pending_create_focus = false;
         self.create_title_input
             .update(cx, |s, cx| s.focus(window, cx));
