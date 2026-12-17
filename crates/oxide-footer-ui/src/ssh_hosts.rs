@@ -474,6 +474,7 @@ impl Render for HostList {
 
 pub(super) struct SshHostsItem {
     list: Entity<HostList>,
+    density: Entity<crate::FooterDensity>,
     focus_handle: FocusHandle,
     connect: ConnectHost,
     open: bool,
@@ -481,7 +482,7 @@ pub(super) struct SshHostsItem {
     dialog: Option<DialogId>,
     /// Reads while the Footer is shown; dropping it stops the reads.
     reading: Option<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Focusable for SshHostsItem {
@@ -491,7 +492,11 @@ impl Focusable for SshHostsItem {
 }
 
 impl SshHostsItem {
-    pub(super) fn new(connect: ConnectHost, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        connect: ConnectHost,
+        density: Entity<crate::FooterDensity>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let list = {
             let item = cx.entity().downgrade();
             cx.new(|cx| HostList {
@@ -509,10 +514,12 @@ impl SshHostsItem {
         let _subscriptions = [
             // The count follows the list.
             cx.observe(&list, |_, _, cx| cx.notify()),
+            cx.observe(&density, |_, _, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|this, cx| this.sync_reading(cx)),
         ];
         let mut item = Self {
             list,
+            density,
             focus_handle: cx.focus_handle().tab_stop(true),
             connect,
             open: false,
@@ -702,9 +709,17 @@ impl Render for SshHostsItem {
         let list_focus = self.list.read(cx).focus_handle.clone();
         let list = self.list.clone();
         let item = cx.entity();
+        let density = *self.density.read(cx);
+        let show_label = density != crate::FooterDensity::IconOnly;
+        let (icon_size, text_size) = match density {
+            crate::FooterDensity::Full => (15.0, 12.5),
+            crate::FooterDensity::Compact => (14.0, 12.0),
+            crate::FooterDensity::Shrunk => (12.0, 10.5),
+            crate::FooterDensity::Tight | crate::FooterDensity::IconOnly => (11.5, 10.0),
+        };
 
         Popover::new("footer-ssh-hosts-popover")
-            .anchor(Anchor::BottomRight)
+            .anchor(Anchor::BottomLeft)
             .track_focus(&list_focus)
             .open(self.open)
             .on_open_change(move |open, _, cx| {
@@ -718,18 +733,21 @@ impl Render for SshHostsItem {
                 Button::new("footer-ssh-hosts")
                     .ghost()
                     .xsmall()
+                    .when(density.compact_padding(), |button| button.px_1())
                     .child(
                         Icon::new(LucideIcon::Server)
-                            .size(px(15.0))
+                            .size(px(icon_size))
                             .text_color(palette.text),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text)
-                            .child("SSH"),
-                    )
+                    .when(show_label, |button| {
+                        button.child(
+                            div()
+                                .text_size(px(text_size))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text)
+                                .child("SSH"),
+                        )
+                    })
                     .tooltip("SSH hosts")
                     .accessibility_label(SharedString::from(format!("SSH hosts, {count}")))
                     .track_focus(&self.focus_handle),

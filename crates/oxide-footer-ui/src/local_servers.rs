@@ -119,6 +119,7 @@ fn port_count<'a>(programs: impl IntoIterator<Item = &'a LocalProgram>) -> usize
 pub(super) struct LocalServersItem {
     terminal_list: Terminals,
     select_terminal: SelectTerminal,
+    density: Entity<crate::FooterDensity>,
     focus_handle: FocusHandle,
     popover_focus: FocusHandle,
     scroll: ScrollHandle,
@@ -134,7 +135,7 @@ pub(super) struct LocalServersItem {
     show_others: bool,
     /// The dialog that holds the list while the Footer is hidden.
     dialog: Option<DialogId>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl Focusable for LocalServersItem {
@@ -148,11 +149,13 @@ impl LocalServersItem {
         terminal_list: Terminals,
         select_terminal: SelectTerminal,
         machine: Entity<MachineReading>,
+        density: Entity<crate::FooterDensity>,
         cx: &mut Context<Self>,
     ) -> Self {
         let _subscriptions = [
             // Terminal names change under an open list.
             cx.observe(&terminal_list, |_, _, cx| cx.notify()),
+            cx.observe(&density, |_, _, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|this, cx| this.sync_shown(cx)),
             cx.observe(&machine, |this, machine, cx| {
                 this.servers = machine.read(cx).servers.clone();
@@ -162,6 +165,7 @@ impl LocalServersItem {
         Self {
             terminal_list,
             select_terminal,
+            density,
             focus_handle: cx.focus_handle().tab_stop(true),
             popover_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -709,9 +713,10 @@ impl Render for LocalServersItem {
             .when(count == 0, |icon| icon.text_color(muted.opacity(0.5)));
         let item = cx.entity();
         let toggled = item.clone();
+        let density = *self.density.read(cx);
 
         Popover::new("footer-local-servers-popover")
-            .anchor(Anchor::BottomRight)
+            .anchor(Anchor::BottomLeft)
             .track_focus(&self.popover_focus)
             .open(self.open)
             .on_open_change(move |open, _, cx| {
@@ -723,6 +728,10 @@ impl Render for LocalServersItem {
                 Button::new("footer-local-servers")
                     .ghost()
                     .xsmall()
+                    .when(density.compact_padding(), |button| button.px_1())
+                    .when_some(density.text_size(), |button, size| {
+                        button.text_size(px(size))
+                    })
                     .icon(icon)
                     .when(count > 0, |button| button.label(count.to_string()))
                     .tooltip("Local servers")

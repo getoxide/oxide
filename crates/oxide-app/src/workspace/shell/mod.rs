@@ -1806,6 +1806,11 @@ impl Render for WorkspaceShell {
         let model_drag_tools = self.model.clone();
         let model_drag_split = self.model.clone();
 
+        if layout.sidebar_visible && footer_shown(cx) {
+            self.footer
+                .update(cx, |footer, cx| footer.set_width(layout.sidebar.value, cx));
+        }
+
         v_flex()
             .id("oxide-workspace-root")
             .key_context(WORKSPACE_CONTEXT)
@@ -1991,7 +1996,6 @@ impl Render for WorkspaceShell {
                         row.child(self.render_right_dock(layout.tools.value, window, cx))
                     }),
             )
-            .when(footer_shown(cx), |root| root.child(self.footer.clone()))
     }
 }
 

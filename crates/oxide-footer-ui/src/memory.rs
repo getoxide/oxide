@@ -29,6 +29,7 @@ struct Row {
 pub(super) struct MemoryItem {
     terminals: Terminals,
     select_terminal: SelectTerminal,
+    density: Entity<crate::FooterDensity>,
     focus_handle: FocusHandle,
     popover_focus: FocusHandle,
     scroll: ScrollHandle,
@@ -36,7 +37,7 @@ pub(super) struct MemoryItem {
     highlighted: usize,
     /// The last reading of the Footer's shared [`MachineReading`].
     usage: Option<MemoryUsage>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl Focusable for MemoryItem {
@@ -50,11 +51,13 @@ impl MemoryItem {
         terminals: Terminals,
         select_terminal: SelectTerminal,
         machine: &Entity<MachineReading>,
+        density: Entity<crate::FooterDensity>,
         cx: &mut Context<Self>,
     ) -> Self {
         let _subscriptions = [
             // Terminal names change under an open breakdown.
             cx.observe(&terminals, |_, _, cx| cx.notify()),
+            cx.observe(&density, |_, _, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|this, cx| this.sync_shown(cx)),
             cx.observe(machine, |this, machine, cx| {
                 this.usage = machine.read(cx).memory.clone();
@@ -64,6 +67,7 @@ impl MemoryItem {
         Self {
             terminals,
             select_terminal,
+            density,
             focus_handle: cx.focus_handle().tab_stop(true),
             popover_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -165,9 +169,10 @@ impl Render for MemoryItem {
             .map_or_else(|| "–".to_string(), |usage| format_memory(usage.total()));
         let item = cx.entity();
         let toggled = item.clone();
+        let density = *self.density.read(cx);
 
         Popover::new("footer-memory-popover")
-            .anchor(Anchor::BottomRight)
+            .anchor(Anchor::BottomLeft)
             .track_focus(&self.popover_focus)
             .open(self.open)
             .on_open_change(move |open, _, cx| {
@@ -179,6 +184,10 @@ impl Render for MemoryItem {
                 Button::new("footer-memory")
                     .ghost()
                     .xsmall()
+                    .when(density.compact_padding(), |button| button.px_1())
+                    .when_some(density.text_size(), |button, size| {
+                        button.text_size(px(size))
+                    })
                     .icon(LucideIcon::Gauge)
                     .label(total)
                     .tooltip("Memory used by Oxide and everything running in it")
