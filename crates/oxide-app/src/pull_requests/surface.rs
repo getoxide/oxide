@@ -89,9 +89,9 @@ const AUTO_REFRESH_SECS: u64 = 15;
 
 const CHECKS_FAST_POLL_SECS: u64 = 6;
 
-/// Right-dock GitHub Pull Requests surface.
 type OpenIssueCallback = Arc<dyn Fn(u32, &mut App) + Send + Sync>;
 
+/// Right-dock GitHub Pull Requests surface.
 pub struct PullRequestsSurface {
     model: PullRequestsModel,
     focus_handle: FocusHandle,
