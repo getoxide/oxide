@@ -229,6 +229,12 @@ The Rust tests run with [cargo-nextest](https://nexte.st) (`cargo install --lock
 ```mermaid
 flowchart LR
   App["oxide-app<br/>native GPUI + gpui-kit app"] --> Core["oxide-core<br/>Projects, terminals,<br/>Git, GitHub, LSP, updates"]
+  App --> SettingsUI["oxide-settings-ui<br/>Settings page"]
+  App --> FooterUI["oxide-footer-ui<br/>Footer and its items"]
+  SettingsUI --> UI
+  SettingsUI --> Core
+  FooterUI --> UI
+  FooterUI --> Core
   App --> Platform["oxide-platform<br/>OS-specific code, process,<br/>lock and diagnostics primitives"]
   Core --> Platform
   Core --> Tools["git · gh · language servers"]
@@ -256,7 +262,9 @@ flowchart LR
 - **`oxide-github-ui`** owns the GitHub Surfaces: the Issues and Pull request Surfaces (each split into a model and a view), the per-Project GitHub cache and the widgets only they use, such as the Activity Timeline, the people card, reactions and the issue link drag. It depends on `oxide-ui` and Core, never on another capability or on the shell ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-terminal-ui`** is the Terminal's UI: the session model and view, the GPU-accelerated `vt100` grid and Command block drawing, completion and history menus, sidebar entries and drag, status marks, agent icons, the branch chip, SSH and the New Terminal picker. It depends only on `oxide-ui`, Core and UI-free crates ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-code-ui`** owns the Code workspace: the Files view, the multi-tab Code workbench (a model and a view), the adapter that connects the editor component to the language server client, and the previews (Markdown, images, SVG, Mermaid, delimited files). It depends on `oxide-ui`, `oxide-code` and Core, never on another capability or on the shell ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
-- **`oxide-app`** is the native GPUI + `gpui-kit` app: a custom GPU-accelerated `vt100` terminal grid, the `gpui-kit` editor with tree-sitter, and the GitHub Surfaces, all in Rust, with blocking work kept off the UI thread.
+- **`oxide-settings-ui`** owns the Settings page: its sections and the controls that read and write each preference. It depends on `oxide-ui` and Core, never on another capability or on the shell ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
+- **`oxide-footer-ui`** owns the Footer, the thin bar along the bottom of the window, and its items: Oxygen, Memory, Local servers and SSH hosts. It depends on `oxide-ui` and Core, never on another capability or on the shell ([ADR-0034](docs/adr/0034-the-footer-reads-the-machine.md), [ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
+- **`oxide-app`** is the shell of the native GPUI + `gpui-kit` app, all in Rust, with blocking work kept off the UI thread: start-up, windows, the workspace that composes the Terminals, the Code workspace, the Surfaces, Settings and the Footer, the command palette and the platform window chrome. It holds no capability's state, rules or views.
 
 A terminal is a plain shell that Oxide doesn't interpret ([ADR-0018](docs/adr/0018-projects-and-plain-terminals.md)). The running parts and the contract of each flow are in [docs/architecture.md](docs/architecture.md), the domain language (Project, Terminal, Surface…) in [GLOSSARY.md](GLOSSARY.md), and every architecture decision in [docs/adr/](docs/adr/).
 

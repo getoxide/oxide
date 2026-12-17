@@ -2140,7 +2140,7 @@ fn titlebar_ssh_upload_button_toggles_popover_and_shows_file(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn menu_update_check_opens_visible_update_status(cx: &mut TestAppContext) {
-    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_settings_ui::view::SettingsSectionId;
     use oxide_ui::shortcuts::CheckForUpdates;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -9394,7 +9394,7 @@ fn settings_open_and_escape_restores_terminal_focus(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn settings_section_rail_keyboard_navigation(cx: &mut TestAppContext) {
-    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_settings_ui::view::SettingsSectionId;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -9545,7 +9545,7 @@ fn settings_section_rail_keyboard_navigation(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
-    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_settings_ui::view::SettingsSectionId;
     use oxide_ui::theme::{Appearance, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -9715,7 +9715,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
-    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_settings_ui::view::SettingsSectionId;
     use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -10158,7 +10158,7 @@ fn command_palette_fuzzy_search_lists_all_categories_with_live_shortcut_override
 
 #[gpui_kit::test]
 fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut TestAppContext) {
-    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_settings_ui::view::SettingsSectionId;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let repo_dir = temp.path().join("repo");

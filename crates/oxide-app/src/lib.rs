@@ -1,9 +1,22 @@
-//! Oxide native GPUI application shell. The theme, assets, Core bridge, UI storage, shortcuts and
-//! generic widgets it composes come from `oxide-ui`.
+//! The Oxide desktop app's shell (ADR-0036).
+//!
+//! # Owns
+//!
+//! Start-up, the main window and its placement, the workspace that composes the Terminals, the Code
+//! workspace, the Surfaces, Settings and the Footer ([`workspace`]), the command palette and the
+//! platform window chrome ([`platform_ui`]).
+//!
+//! # Does not own
+//!
+//! Any capability's state, rules or views: those are in the capability crates (`oxide-terminal-ui`,
+//! `oxide-code-ui`, `oxide-github-ui`, `oxide-settings-ui`, `oxide-footer-ui`). The theme, assets,
+//! Core bridge, UI storage, shortcuts and generic widgets are `oxide-ui`'s.
+//!
+//! # Entry points
+//!
+//! [`run`] launches the app; [`init_app`] sets up the foundation and the capabilities.
 
-pub(crate) mod footer;
 pub mod platform_ui;
-pub mod settings;
 pub mod shared;
 mod system;
 pub mod workspace;

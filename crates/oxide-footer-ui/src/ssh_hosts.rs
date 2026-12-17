@@ -34,7 +34,7 @@ const SSH_CONFIG: &str = "SSH config";
 const OXIDE: &str = "Oxide";
 
 /// A host to connect to, by the list it is in.
-pub(crate) enum SshHostRef {
+pub enum SshHostRef {
     Config(String),
     Oxide(String),
 }

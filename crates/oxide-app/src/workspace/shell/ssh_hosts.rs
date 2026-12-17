@@ -3,7 +3,7 @@
 use gpui_kit::{Context, Window};
 
 use super::WorkspaceShell;
-use crate::footer::SshHostRef;
+use oxide_footer_ui::SshHostRef;
 use oxide_ui::bridge::run_core_in;
 
 impl WorkspaceShell {

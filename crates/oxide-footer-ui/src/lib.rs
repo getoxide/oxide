@@ -1,9 +1,23 @@
-//! The Footer (ADR-0034): the thin bar along the bottom of the window. Its left side is empty and
+//! The Footer of the Oxide desktop app (ADR-0034 and ADR-0036): the thin bar along the bottom of the window. Its left side is empty and
 //! its right side holds its items, one module each. An item is a view with a focus handle on its
 //! trigger; a new one is added to the list in [`FooterView::new`], at its place from the left.
 //!
 //! The Footer knows nothing of the workspace: the shell passes it what it shows of the Terminals
 //! ([`FooterTerminal`]) and what to do when an item asks for one.
+//!
+//! # Owns
+//!
+//! The bar, its items (Oxygen, Memory, Local servers, SSH hosts) and the machine reading they share.
+//!
+//! # Does not own
+//!
+//! The Terminals, the window and the command palette: the shell drives it through [`FooterView`].
+//! It depends on `gpui-kit`, `oxide-ui` and Core only, never on another capability or on
+//! `oxide-app`.
+//!
+//! # Entry points
+//!
+//! [`FooterView`], [`FooterTerminal`] and [`SshHostRef`].
 
 mod local_servers;
 mod memory;
@@ -28,7 +42,7 @@ use oxide_ui::preferences::{OxygenMode, footer_shown};
 use oxide_ui::theme::OxideTheme;
 use oxygen::OxygenItem;
 use reading::MachineReading;
-pub(crate) use ssh_hosts::SshHostRef;
+pub use ssh_hosts::SshHostRef;
 use ssh_hosts::{ConnectHost, SshHostsItem};
 
 /// Thinner than the Terminal's prompt bar and the Code workspace's status bar.
@@ -39,7 +53,7 @@ type SelectTerminal = Rc<dyn Fn(u32, &mut Window, &mut App)>;
 
 /// What the Footer shows of one Terminal, as the shell passes it.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct FooterTerminal {
+pub struct FooterTerminal {
     pub tab_id: u32,
     /// Core's id of its shell, once it has one, which the machine reading names it by.
     pub shell_id: Option<u32>,
@@ -65,7 +79,7 @@ impl FooterItem {
     }
 }
 
-pub(crate) struct FooterView {
+pub struct FooterView {
     /// Tracked by the bar, so focus anywhere in it (a popover included) is in the Footer.
     focus_handle: FocusHandle,
     /// From left to right.
@@ -79,7 +93,7 @@ pub(crate) struct FooterView {
 }
 
 impl FooterView {
-    pub(crate) fn new(
+    pub fn new(
         terminals: Vec<FooterTerminal>,
         select_terminal: impl Fn(u32, &mut Window, &mut App) + 'static,
         connect_ssh_host: impl Fn(SshHostRef, &mut Window, &mut App) + 'static,
@@ -113,7 +127,7 @@ impl FooterView {
     }
 
     /// Takes the Terminals as they are now.
-    pub(crate) fn set_terminals(&self, terminals: Vec<FooterTerminal>, cx: &mut App) {
+    pub fn set_terminals(&self, terminals: Vec<FooterTerminal>, cx: &mut App) {
         self.terminals.update(cx, |current, cx| {
             if *current != terminals {
                 *current = terminals;
@@ -123,23 +137,23 @@ impl FooterView {
     }
 
     /// Sets the Oxygen mode, the Footer shown or not.
-    pub(crate) fn set_oxygen(&self, mode: OxygenMode, cx: &mut App) {
+    pub fn set_oxygen(&self, mode: OxygenMode, cx: &mut App) {
         self.oxygen.update(cx, |item, cx| item.set_mode(mode, cx));
     }
 
     /// Opens the Local servers list, the Footer shown or not.
-    pub(crate) fn show_local_servers(&self, window: &mut Window, cx: &mut App) {
+    pub fn show_local_servers(&self, window: &mut Window, cx: &mut App) {
         self.local_servers
             .update(cx, |item, cx| item.show(window, cx));
     }
 
     /// Opens the list of SSH hosts, the Footer shown or not.
-    pub(crate) fn open_ssh_hosts(&self, window: &mut Window, cx: &mut App) {
+    pub fn open_ssh_hosts(&self, window: &mut Window, cx: &mut App) {
         self.ssh_hosts.update(cx, |item, cx| item.open(window, cx));
     }
 
     /// Opens the form that adds an SSH host, the Footer shown or not.
-    pub(crate) fn add_ssh_host(&self, window: &mut Window, cx: &mut App) {
+    pub fn add_ssh_host(&self, window: &mut Window, cx: &mut App) {
         self.ssh_hosts.update(cx, |item, cx| {
             if footer_shown(cx) {
                 item.focus_handle(cx).focus(window, cx);
@@ -148,12 +162,12 @@ impl FooterView {
         });
     }
 
-    pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.contains_focused(window, cx)
     }
 
     /// Focuses the first item, where the region focus cycle enters the Footer.
-    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
         if let Some(item) = self.items.first() {
             item.focus_handle.focus(window, cx);
         }

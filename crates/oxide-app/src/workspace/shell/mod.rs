@@ -34,12 +34,12 @@ use super::panel_layout::{LayoutPriority, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
 };
-use crate::footer::{FooterTerminal, FooterView};
 use crate::platform_ui::{TitlebarProps, render_titlebar};
-use crate::settings::view::{SettingsSectionId, SettingsView};
 use navigation::FocusLandmark;
+use oxide_footer_ui::{FooterTerminal, FooterView};
 use oxide_github_ui::issues::surface::IssuesSurface;
 use oxide_github_ui::pull_requests::surface::PullRequestsSurface;
+use oxide_settings_ui::view::{SettingsSectionId, SettingsView};
 use oxide_terminal_ui::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use oxide_terminal_ui::picker_search::empty_state_projects;
 use oxide_terminal_ui::session_view::{

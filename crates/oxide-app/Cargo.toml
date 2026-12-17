@@ -10,7 +10,7 @@ name = "oxide_app_lib"
 
 [features]
 default = ["x11"]
-x11 = ["gpui-kit/x11", "oxide-github-ui/x11", "oxide-terminal-ui/x11", "oxide-ui/x11", "oxide-code-ui/x11"]
+x11 = ["gpui-kit/x11", "oxide-github-ui/x11", "oxide-terminal-ui/x11", "oxide-ui/x11", "oxide-code-ui/x11", "oxide-settings-ui/x11", "oxide-footer-ui/x11"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -19,8 +19,10 @@ lsp-types = { workspace = true }
 oxide-code = { path = "../oxide-code" }
 oxide-code-ui = { path = "../oxide-code-ui", default-features = false }
 oxide-core = { path = "../oxide-core" }
+oxide-footer-ui = { path = "../oxide-footer-ui", default-features = false }
 oxide-github-ui = { path = "../oxide-github-ui", default-features = false }
 oxide-platform = { path = "../oxide-platform" }
+oxide-settings-ui = { path = "../oxide-settings-ui", default-features = false }
 oxide-terminal-ui = { path = "../oxide-terminal-ui", default-features = false }
 oxide-ui = { path = "../oxide-ui", default-features = false }
 serde = { workspace = true }
