@@ -182,15 +182,16 @@ impl PullRequestsSurface {
     ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.project_id;
+        let pid = self.model.project_id;
         // Strictly gate detail rendering so a previous PR's detail can never render here.
         let detail = self
+            .model
             .detail
             .as_ref()
             .filter(|d| d.pull_request.number == number)
             .cloned();
         let summary = if detail.is_none() {
-            self.prs.iter().find(|p| p.number == number).cloned()
+            self.model.prs.iter().find(|p| p.number == number).cloned()
         } else {
             None
         };
@@ -422,10 +423,11 @@ impl PullRequestsSurface {
         let Some(&slot) = self.detail_slots.get(ix) else {
             return div().id(("pr-slot-missing", ix)).into_any_element();
         };
-        let (Some(d), Some(cache)) = (self.detail.as_ref(), self.detail_cache.as_ref()) else {
+        let (Some(d), Some(cache)) = (self.model.detail.as_ref(), self.detail_cache.as_ref())
+        else {
             return div().id(("pr-slot-empty", ix)).into_any_element();
         };
-        let pid = self.project_id;
+        let pid = self.model.project_id;
         let pr = &d.pull_request;
 
         match slot {
@@ -638,10 +640,10 @@ impl PullRequestsSurface {
         number: u32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(d) = self.detail.as_ref() else {
+        let Some(d) = self.model.detail.as_ref() else {
             return div().into_any_element();
         };
-        let pid = self.project_id;
+        let pid = self.model.project_id;
         let md_ctx = MarkdownContext {
             project_id: pid,
             signed_images: &d.signed_images,

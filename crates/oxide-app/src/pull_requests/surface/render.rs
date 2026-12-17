@@ -117,7 +117,7 @@ impl Render for PullRequestsSurface {
             .font_family(FontRole::Surfaces)
             .to_string()
             .into();
-        let pid = self.project_id;
+        let pid = self.model.project_id;
 
         if pid.is_none() {
             return v_flex()
@@ -182,10 +182,10 @@ impl Render for PullRequestsSurface {
                     Button::new("prs-retry-auth")
                         .outline()
                         .small()
-                        .disabled(self.loading)
+                        .disabled(self.model.loading)
                         .material_loading(
                             "prs-retry-auth-spinner",
-                            self.loading,
+                            self.model.loading,
                             None,
                             "Refresh",
                             Size::Small,

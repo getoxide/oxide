@@ -46,7 +46,7 @@ impl PullRequestsSurface {
         if self.mode != PrMode::Create {
             return;
         }
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let parked = ParkedCreate {
@@ -86,14 +86,14 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         self.mode = PrMode::Create;
         self.detail_loading = false;
         self.detail_refreshing = false;
         self.detail_refresh_pulse_gen = 0;
-        self.list_refresh_pulse_gen = 0;
+        self.model.list_refresh_pulse_gen = 0;
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
         self._detail_fetch_task = None;
         self.error = None;
@@ -126,7 +126,7 @@ impl PullRequestsSurface {
                 Ok::<_, oxide_core::Error>((draft, bases))
             },
             move |this, result, cx| {
-                if this.project_id != Some(pid) || this.mode != PrMode::Create {
+                if this.model.project_id != Some(pid) || this.mode != PrMode::Create {
                     return;
                 }
                 match result {
@@ -201,7 +201,7 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         self.create_head = head.clone();
@@ -229,7 +229,7 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn select_base_branch(&mut self, base: String, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         self.create_base = base.clone();
@@ -249,12 +249,16 @@ impl PullRequestsSurface {
 
     pub(super) fn insert_created_pr(&mut self, pid: u32, pr: &PullRequest, cx: &mut Context<Self>) {
         let search_empty = self.search_input.read(cx).value().trim().is_empty();
-        if self.project_id == Some(pid)
+        if self.model.project_id == Some(pid)
             && search_empty
-            && !self.prs.iter().any(|existing| existing.number == pr.number)
+            && !self
+                .model
+                .prs
+                .iter()
+                .any(|existing| existing.number == pr.number)
         {
-            self.prs.insert(0, pr.clone());
-            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+            self.model.prs.insert(0, pr.clone());
+            self.model.pr_list_generation = self.model.pr_list_generation.wrapping_add(1);
         }
         if let Some(cache) = GithubProjectCache::try_entity(cx) {
             cache.update(cx, |c, _| {
@@ -278,7 +282,7 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn submit_create(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let title = self.create_title_input.read(cx).value().trim().to_string();
@@ -308,8 +312,9 @@ impl PullRequestsSurface {
                     Ok(pr) => {
                         // A form set aside while it was being sent is done with.
                         this.parked_create.remove(&(terminal_id, pid));
-                        let here = this.terminal_id == terminal_id && this.project_id == Some(pid);
-                        if this.project_id == Some(pid) {
+                        let here =
+                            this.terminal_id == terminal_id && this.model.project_id == Some(pid);
+                        if this.model.project_id == Some(pid) {
                             this.insert_created_pr(pid, &pr, cx);
                         } else if let Some(cache) = GithubProjectCache::try_entity(cx) {
                             cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
@@ -331,7 +336,7 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn edit_pr(&mut self, number: u32, edit: PullRequestEdit, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         run_core(

@@ -184,7 +184,7 @@ fn switching_from_loaded_pr_to_uncached_clears_stale_detail_and_renders_summary_
 
         let state = surface.read(cx);
         assert_eq!(state.mode, PrMode::Detail(11));
-        assert!(state.detail.is_none());
+        assert!(state.model.detail.is_none());
         assert!(state.detail_loading);
         assert_eq!(state.detail_scroll_generation, prev_scroll_gen + 1);
         assert!(window.try_find("pr-detail-loaded").is_none());
@@ -240,7 +240,7 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
 
         let state = surface.read(cx);
         assert_eq!(state.mode, PrMode::Detail(11));
-        assert!(state.detail.is_none());
+        assert!(state.model.detail.is_none());
         assert!(state.detail_loading);
         assert!(window.try_find("pr-detail-loaded").is_none());
 
@@ -251,7 +251,7 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
 
         let state = surface.read(cx);
         assert_eq!(
-            state.detail.as_ref().map(|d| d.pull_request.number),
+            state.model.detail.as_ref().map(|d| d.pull_request.number),
             Some(11)
         );
         assert!(!state.detail_loading);
@@ -301,7 +301,7 @@ fn switching_to_cached_pr_renders_immediately_without_skeleton(cx: &mut gpui_kit
         let state = surface.read(cx);
         assert_eq!(state.mode, PrMode::Detail(12));
         assert_eq!(
-            state.detail.as_ref().map(|d| d.pull_request.number),
+            state.model.detail.as_ref().map(|d| d.pull_request.number),
             Some(12)
         );
         assert!(!state.detail_loading);
@@ -386,8 +386,8 @@ fn merged_pr_lingers_as_purple_card_with_progress_bar_then_disappears(
 
         let state = surface.read(cx);
         assert_eq!(state.mode, PrMode::List);
-        assert!(state.outcome.is_none());
-        assert_eq!(state.visible_pr_count(), 1);
+        assert!(state.model.outcome.is_none());
+        assert_eq!(state.model.visible_pr_count(), 1);
         assert!(window.try_find("pr-list-outcome").is_none());
         assert!(window.try_find("pr-row-10").is_some());
         assert!(window.try_find("pr-row-merged-badge-10").is_some());
@@ -395,11 +395,11 @@ fn merged_pr_lingers_as_purple_card_with_progress_bar_then_disappears(
 
         // Stale GitHub list responses should not duplicate or resurrect the merged PR.
         surface.update(cx, |s, cx| {
-            s.prs.push(sample_pr(10, "PR Ten"));
+            s.model.prs.push(sample_pr(10, "PR Ten"));
             cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).visible_pr_count(), 1);
+        assert_eq!(surface.read(cx).model.visible_pr_count(), 1);
     })
     .unwrap();
 
@@ -413,7 +413,7 @@ fn merged_pr_lingers_as_purple_card_with_progress_bar_then_disappears(
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let state = surface.read(cx);
-        assert_eq!(state.visible_pr_count(), 0);
+        assert_eq!(state.model.visible_pr_count(), 0);
         assert!(window.try_find("pr-row-10").is_none());
         assert!(window.try_find("pr-row-merged-badge-10").is_none());
     })
@@ -561,8 +561,8 @@ fn list_skeleton_shares_the_cards_inset(cx: &mut gpui_kit::TestAppContext) {
         let card_left = window.find("pr-row-1").bounds().left();
 
         surface.update(cx, |s, cx| {
-            s.prs.clear();
-            s.loading = true;
+            s.model.prs.clear();
+            s.model.loading = true;
             cx.notify();
         });
         window.render_frame(cx);
@@ -638,7 +638,7 @@ fn clicking_list_branch_pill_does_not_copy_and_opens_detail(cx: &mut gpui_kit::T
         surface.read_with(cx, |s, _| {
             assert_eq!(s.copied_branch, None);
             assert_eq!(s.mode, PrMode::Detail(1));
-            assert!(s.detail.is_some());
+            assert!(s.model.detail.is_some());
         });
     })
     .unwrap();
@@ -837,22 +837,24 @@ fn updating_pr_list_pulses_only_when_entries_change(cx: &mut gpui_kit::TestAppCo
             s.set_project(Some(1), cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).list_refresh_pulse_gen, 0);
+        assert_eq!(surface.read(cx).model.list_refresh_pulse_gen, 0);
 
         let key = (Some(1), false, String::new());
         surface.update(cx, |s, cx| {
-            s.replace_list(vec![p1.clone()], key.clone(), cx);
+            let now = cx.background_executor().now();
+            s.model.replace_list(vec![p1.clone()], key.clone(), now);
             cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).list_refresh_pulse_gen, 0);
+        assert_eq!(surface.read(cx).model.list_refresh_pulse_gen, 0);
 
         surface.update(cx, |s, cx| {
-            s.replace_list(vec![p1_updated], key, cx);
+            let now = cx.background_executor().now();
+            s.model.replace_list(vec![p1_updated], key, now);
             cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).list_refresh_pulse_gen, 1);
+        assert_eq!(surface.read(cx).model.list_refresh_pulse_gen, 1);
     })
     .unwrap();
 }
@@ -1186,6 +1188,7 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
         assert_eq!(
             surface
                 .read(cx)
+                .model
                 .detail
                 .as_ref()
                 .map(|d| d.pull_request.number),

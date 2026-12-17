@@ -2,4 +2,5 @@
 
 mod card_status;
 pub mod logic;
+mod model;
 pub mod surface;

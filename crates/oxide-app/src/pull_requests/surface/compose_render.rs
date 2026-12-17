@@ -10,7 +10,7 @@ impl PullRequestsSurface {
         let protected = draft.as_ref().is_some_and(|d| d.protected);
         let bases = self.base_branches.clone();
         let md_ctx = MarkdownContext {
-            project_id: self.project_id,
+            project_id: self.model.project_id,
             signed_images: &[],
             text_views: None,
         };

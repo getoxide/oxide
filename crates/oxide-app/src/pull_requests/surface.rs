@@ -34,10 +34,9 @@ use oxide_core::{
 
 use super::card_status;
 use super::logic::{
-    MergeBox, MergeRowKind, RowState, Tone, Verdict, any_pull_request_left, conflicts_recomputing,
-    count_deciding_checks, dedupe_checks, default_merge_method, format_create_pr_error,
-    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_method_help,
-    merge_method_label, restore_conflicts,
+    MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, dedupe_checks,
+    default_merge_method, format_create_pr_error, merge_action_label, merge_box_as,
+    merge_method_help, merge_method_label,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
@@ -79,10 +78,11 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+use super::model::{ConflictsTick, PrListEntry, PullRequestsModel};
+
 use compose::ParkedCreate;
 use detail::{PrDetailCache, PrDetailSlot, PrDetailTab, UnsentText};
-use list::PrListEntry;
-use merge::{MergeActionInFlight, RecentlyMergedPr};
+use merge::MergeActionInFlight;
 pub(super) use render::tone_color;
 use render::{apply_refresh_opacity, render_state_badge};
 
@@ -105,9 +105,9 @@ enum PrMode {
 type OpenIssueCallback = Arc<dyn Fn(u32, &mut App) + Send + Sync>;
 
 pub struct PullRequestsSurface {
+    model: PullRequestsModel,
     /// The Terminal whose dock the surface shows.
     terminal_id: Option<u32>,
-    project_id: Option<u32>,
     focus_handle: FocusHandle,
     detail_tabs_focus: FocusHandle,
     active: bool,
@@ -121,24 +121,13 @@ pub struct PullRequestsSurface {
     /// Set when the dock changes pull request on its own, so typing does not land on the new one.
     release_input_focus: bool,
     state: Option<IssuesState>,
-    prs: Vec<PullRequest>,
-    highlighted_pr: Option<u32>,
     pr_list_state: ListState,
-    pr_list_generation: u64,
     pr_list_synced_generation: u64,
-    mine_filter: bool,
     search_input: Entity<InputState>,
-    loading: bool,
-    list_refresh_pulse_gen: u64,
-    awaiting_prefetch: bool,
-    list_request_id: u64,
     _list_fetch_task: Option<Task<()>>,
     error: Option<String>,
-    outcome: Option<(&'static str, u32)>,
     _outcome_task: Option<Task<()>>,
-    recently_merged: Vec<RecentlyMergedPr>,
 
-    detail: Option<Arc<PullRequestDetail>>,
     detail_cache: Option<PrDetailCache>,
     detail_slots: Vec<PrDetailSlot>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
@@ -196,16 +185,6 @@ pub struct PullRequestsSurface {
 
     on_open_issue: Option<OpenIssueCallback>,
     unknown_merge_polls: u32,
-    /// Since when the list waits for GitHub to recompute conflicts; `None` when it does not.
-    conflicts_recompute_since: Option<std::time::Instant>,
-    /// What the conflicts of each card were before they were marked as being recomputed.
-    conflicts_before: HashMap<u32, MergeState>,
-    /// Pull requests whose conflicts GitHub never answered: they keep their last known state.
-    conflicts_gave_up: HashSet<u32>,
-    /// The project, filter and search the shown list belongs to.
-    list_key: Option<(Option<u32>, bool, String)>,
-    /// A background refresh of the list is on its way.
-    list_poll_in_flight: bool,
     _poll_task: Option<Task<()>>,
     _fast_poll_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -291,7 +270,7 @@ impl PullRequestsSurface {
         }
         if let Some(gh_cache) = GithubProjectCache::try_entity(cx) {
             subs.push(cx.observe(&gh_cache, |this, cache, cx| {
-                let Some(pid) = this.project_id else {
+                let Some(pid) = this.model.project_id else {
                     return;
                 };
                 if cache.read(cx).last_updated_project() == Some(pid) {
@@ -303,7 +282,7 @@ impl PullRequestsSurface {
 
         let focus_handle = cx.focus_handle();
         subs.push(cx.on_blur(&focus_handle, window, |this, _, cx| {
-            if this.mode == PrMode::List && this.highlighted_pr.take().is_some() {
+            if this.mode == PrMode::List && this.model.highlighted_pr.take().is_some() {
                 cx.notify();
             }
         }));
@@ -314,7 +293,7 @@ impl PullRequestsSurface {
                     .timer(Duration::from_secs(AUTO_REFRESH_SECS))
                     .await;
                 let _updated = weak.update(cx, |this, cx| {
-                    if this.active && this.project_id.is_some() {
+                    if this.active && this.model.project_id.is_some() {
                         this.silent_poll(cx);
                     }
                 });
@@ -327,14 +306,14 @@ impl PullRequestsSurface {
                     .timer(Duration::from_secs(CHECKS_FAST_POLL_SECS))
                     .await;
                 let _updated = weak.update(cx, |this, cx| {
-                    if !this.active || this.project_id.is_none() {
+                    if !this.active || this.model.project_id.is_none() {
                         return;
                     }
                     if this.mode == PrMode::List {
                         this.fast_poll_conflicts(cx);
                         return;
                     }
-                    if let (PrMode::Detail(_), Some(d)) = (this.mode, &this.detail)
+                    if let (PrMode::Detail(_), Some(d)) = (this.mode, &this.model.detail)
                         && matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft)
                     {
                         let pending_checks =
@@ -353,8 +332,8 @@ impl PullRequestsSurface {
         });
 
         Self {
+            model: PullRequestsModel::default(),
             terminal_id: None,
-            project_id: None,
             focus_handle,
             detail_tabs_focus: cx.focus_handle().tab_stop(true),
             active: false,
@@ -365,23 +344,12 @@ impl PullRequestsSurface {
             parked_create: HashMap::new(),
             release_input_focus: false,
             state: None,
-            prs: Vec::new(),
-            highlighted_pr: None,
             pr_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
-            pr_list_generation: 0,
             pr_list_synced_generation: 0,
-            mine_filter: false,
             search_input,
-            loading: false,
-            list_refresh_pulse_gen: 0,
-            awaiting_prefetch: false,
-            list_request_id: 0,
             _list_fetch_task: None,
             error: None,
-            outcome: None,
             _outcome_task: None,
-            recently_merged: Vec::new(),
-            detail: None,
             detail_cache: None,
             detail_slots: Vec::new(),
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
@@ -436,11 +404,6 @@ impl PullRequestsSurface {
             create_body_preview: false,
             on_open_issue: None,
             unknown_merge_polls: 0,
-            conflicts_recompute_since: None,
-            conflicts_before: HashMap::new(),
-            conflicts_gave_up: HashSet::new(),
-            list_key: None,
-            list_poll_in_flight: false,
             _poll_task: Some(poll_task),
             _fast_poll_task: Some(fast_poll_task),
             _subscriptions: subs,
@@ -468,7 +431,7 @@ impl PullRequestsSurface {
             return;
         }
         self.active = active;
-        if active && let Some(pid) = self.project_id {
+        if active && let Some(pid) = self.model.project_id {
             let needs_poll = match self.mode {
                 PrMode::List => GithubProjectCache::try_entity(cx)
                     .is_none_or(|c| !c.read(cx).is_prefetching(pid)),
@@ -483,7 +446,7 @@ impl PullRequestsSurface {
 
     /// Triggers a background refresh if this surface is currently active and bound to a project.
     pub fn poll_if_active(&mut self, cx: &mut Context<Self>) {
-        if self.active && self.project_id.is_some() {
+        if self.active && self.model.project_id.is_some() {
             self.silent_poll(cx);
         }
     }
@@ -491,13 +454,13 @@ impl PullRequestsSurface {
     /// Invalidates cached PR lists after an external `gh pr` mutation (e.g. from a terminal)
     /// and refreshes immediately if this surface is active on the matching project.
     pub fn on_external_pr_mutation(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
-        let target_pid = project_id.or(self.project_id);
+        let target_pid = project_id.or(self.model.project_id);
         if let Some(pid) = target_pid
             && let Some(cache) = GithubProjectCache::try_entity(cx)
         {
             cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
         }
-        if self.active && (project_id.is_none() || project_id == self.project_id) {
+        if self.active && (project_id.is_none() || project_id == self.model.project_id) {
             self.silent_poll(cx);
         }
     }
@@ -523,7 +486,7 @@ impl PullRequestsSurface {
     }
 
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
-        if let Some(pid) = self.project_id {
+        if let Some(pid) = self.model.project_id {
             self.open_pr.remove(&(self.terminal_id, pid));
         }
         if !matches!(self.mode, PrMode::List) {
@@ -557,7 +520,7 @@ impl PullRequestsSurface {
         number: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_id == Some(terminal_id) && self.project_id == Some(project_id) {
+        if self.terminal_id == Some(terminal_id) && self.model.project_id == Some(project_id) {
             self.park_create(cx);
             self.release_input_focus = true;
             self.open_detail(number, cx);
@@ -577,10 +540,10 @@ impl PullRequestsSurface {
         project_id: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_id == terminal_id && self.project_id == project_id {
+        if self.terminal_id == terminal_id && self.model.project_id == project_id {
             return;
         }
-        if let Some(prev_pid) = self.project_id {
+        if let Some(prev_pid) = self.model.project_id {
             let key = (self.terminal_id, prev_pid);
             match self.mode {
                 PrMode::Detail(number) => {
@@ -596,7 +559,7 @@ impl PullRequestsSurface {
             }
         }
         self.terminal_id = terminal_id;
-        if self.project_id == project_id {
+        if self.model.project_id == project_id {
             // Same repository: the list stays, only what is open changes.
             let number = project_id.and_then(|pid| self.open_pr.get(&(terminal_id, pid)).copied());
             match number {
@@ -605,50 +568,50 @@ impl PullRequestsSurface {
             }
             return;
         }
-        self.project_id = project_id;
+        self.model.project_id = project_id;
         self.mode = PrMode::List;
         self.state = None;
-        self.prs.clear();
-        self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+        self.model.prs.clear();
+        self.model.pr_list_generation = self.model.pr_list_generation.wrapping_add(1);
         self.clear_detail();
         self.detail_loading = false;
         self.detail_refreshing = false;
         self.detail_refresh_pulse_gen = 0;
-        self.list_refresh_pulse_gen = 0;
+        self.model.list_refresh_pulse_gen = 0;
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
         self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
         self._detail_fetch_task = None;
-        self.list_request_id = self.list_request_id.wrapping_add(1);
+        self.model.list_request_id = self.model.list_request_id.wrapping_add(1);
         self._list_fetch_task = None;
-        self.awaiting_prefetch = false;
+        self.model.awaiting_prefetch = false;
         self.candidates = None;
         self.draft = None;
-        self.outcome = None;
+        self.model.outcome = None;
         self._outcome_task = None;
-        self.recently_merged.clear();
+        self.model.recently_merged.clear();
         self.merge_in_flight = None;
         self.error = None;
         if let Some(pid) = project_id {
             let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
             if let Some(number) = self.open_pr.get(&(terminal_id, pid)).copied() {
-                self.loading = false;
-                self.awaiting_prefetch = false;
+                self.model.loading = false;
+                self.model.awaiting_prefetch = false;
                 self.fetch_detail(number, cx);
             } else if has_data {
-                self.loading = false;
+                self.model.loading = false;
                 cx.notify();
                 if !is_fresh && !prefetching {
                     self.silent_poll(cx);
                 }
             } else if prefetching {
-                self.loading = true;
-                self.awaiting_prefetch = true;
+                self.model.loading = true;
+                self.model.awaiting_prefetch = true;
                 cx.notify();
             } else {
                 self.refresh(cx);
             }
         } else {
-            self.loading = false;
+            self.model.loading = false;
             cx.notify();
         }
     }
@@ -670,16 +633,16 @@ impl PullRequestsSurface {
     }
 
     fn silent_poll(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         match self.mode {
             PrMode::List => {
-                if self.list_poll_in_flight {
+                if self.model.list_poll_in_flight {
                     return;
                 }
-                self.list_poll_in_flight = true;
-                let mine = self.mine_filter;
+                self.model.list_poll_in_flight = true;
+                let mine = self.model.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
                 let key = (mine, search.clone());
                 let list_key = (Some(pid), mine, search.clone());
@@ -687,16 +650,17 @@ impl PullRequestsSurface {
                     cx,
                     move |core| core.list_pull_requests(pid, mine, &search),
                     move |this, result, cx| {
-                        this.list_poll_in_flight = false;
+                        this.model.list_poll_in_flight = false;
                         if let Ok(mut list) = result {
-                            list.retain(|pr| !this.is_recently_merged(pr.number));
+                            list.retain(|pr| !this.model.is_recently_merged(pr.number));
                             if let Some(cache) = GithubProjectCache::try_entity(cx) {
                                 cache.update(cx, |c, _| {
                                     c.put_prs_list(pid, key, list.clone());
                                 });
                             }
-                            if this.project_id == Some(pid) && this.mode == PrMode::List {
-                                this.replace_list(list, list_key, cx);
+                            if this.model.project_id == Some(pid) && this.mode == PrMode::List {
+                                let now = cx.background_executor().now();
+                                this.model.replace_list(list, list_key, now);
                                 cx.notify();
                             }
                         }
@@ -715,7 +679,9 @@ impl PullRequestsSurface {
                                     c.put_pr_detail(pid, number, detail.clone());
                                 });
                             }
-                            if this.project_id == Some(pid) && this.mode == PrMode::Detail(number) {
+                            if this.model.project_id == Some(pid)
+                                && this.mode == PrMode::Detail(number)
+                            {
                                 this.set_detail(detail);
                                 this.detail_loading = false;
                                 cx.notify();
@@ -730,21 +696,21 @@ impl PullRequestsSurface {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
-        self.loading = true;
-        self.awaiting_prefetch = false;
+        self.model.loading = true;
+        self.model.awaiting_prefetch = false;
         self.error = None;
-        self.list_request_id = self.list_request_id.wrapping_add(1);
-        let req_id = self.list_request_id;
+        self.model.list_request_id = self.model.list_request_id.wrapping_add(1);
+        let req_id = self.model.list_request_id;
         cx.notify();
 
         self._list_fetch_task = Some(run_core(
             cx,
             move |core| core.issues_state(pid),
             move |this, result, cx| {
-                if req_id != this.list_request_id || this.project_id != Some(pid) {
+                if req_id != this.model.list_request_id || this.model.project_id != Some(pid) {
                     return;
                 }
                 match result {
@@ -757,11 +723,11 @@ impl PullRequestsSurface {
                         if ready {
                             this.load_list(cx);
                         } else {
-                            this.loading = false;
+                            this.model.loading = false;
                         }
                     }
                     Err(err) => {
-                        this.loading = false;
+                        this.model.loading = false;
                         this.error = Some(err.to_string());
                     }
                 }

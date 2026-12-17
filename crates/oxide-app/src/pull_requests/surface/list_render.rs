@@ -62,7 +62,8 @@ impl PullRequestsSurface {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
-        let filtered = !self.search_input.read(cx).value().trim().is_empty() || self.mine_filter;
+        let filtered =
+            !self.search_input.read(cx).value().trim().is_empty() || self.model.mine_filter;
         v_flex()
             .id("prs-surface")
             .test_support()
@@ -106,7 +107,7 @@ impl PullRequestsSurface {
                                         cx.stop_propagation();
                                         cx.notify();
                                     } else if ev.keystroke.key == "down" && plain {
-                                        this.ensure_highlighted_pr();
+                                        this.model.ensure_highlighted_pr();
                                         this.scroll_highlighted_into_view();
                                         this.focus_handle.focus(window, cx);
                                         cx.stop_propagation();
@@ -121,7 +122,7 @@ impl PullRequestsSurface {
                                 cx,
                             )),
                     )
-                    .when(self.loading && self.visible_pr_count() > 0, |row| {
+                    .when(self.model.loading && self.model.visible_pr_count() > 0, |row| {
                         row.child(
                             div()
                                 .id("prs-list-refresh-spinner")
@@ -134,11 +135,11 @@ impl PullRequestsSurface {
                         Button::new("prs-filter-mine")
                             .outline()
                             .small().h_8().px_3()
-                            .selected(self.mine_filter)
+                            .selected(self.model.mine_filter)
                             .label("Mine")
                             .tooltip("Only pull requests you opened")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.mine_filter = !this.mine_filter;
+                                this.model.mine_filter = !this.model.mine_filter;
                                 this.load_list(cx);
                             })),
                     )
@@ -166,11 +167,11 @@ impl PullRequestsSurface {
                 )
             })
             .child({
-                let outcome = self.outcome;
-                let visible_count = self.visible_pr_count();
+                let outcome = self.model.outcome;
+                let visible_count = self.model.visible_pr_count();
                 let has_visible_prs = visible_count > 0;
-                let show_skeleton = self.loading && !has_visible_prs;
-                let show_empty = !self.loading && !has_visible_prs;
+                let show_skeleton = self.model.loading && !has_visible_prs;
+                let show_empty = !self.model.loading && !has_visible_prs;
                 if show_skeleton || show_empty {
                     v_flex()
                         .id("prs-list-scroll")
@@ -236,10 +237,10 @@ impl PullRequestsSurface {
                         .into_any_element()
                 } else {
                     let total_rows = usize::from(outcome.is_some()) + visible_count;
-                    if self.pr_list_synced_generation != self.pr_list_generation
+                    if self.pr_list_synced_generation != self.model.pr_list_generation
                         || self.pr_list_state.item_count() != total_rows
                     {
-                        self.pr_list_synced_generation = self.pr_list_generation;
+                        self.pr_list_synced_generation = self.model.pr_list_generation;
                         self.pr_list_state
                             .reset_with_uniform_height(total_rows, px(120.0));
                     }
@@ -270,9 +271,9 @@ impl PullRequestsSurface {
                         .child(Scrollbar::vertical(&list_state));
                     apply_refresh_opacity(
                         list_el,
-                        self.loading,
-                        ("prs-list-refresh-pulse", self.list_refresh_pulse_gen),
-                        self.list_refresh_pulse_gen,
+                        self.model.loading,
+                        ("prs-list-refresh-pulse", self.model.list_refresh_pulse_gen),
+                        self.model.list_refresh_pulse_gen,
                     )
                 }
             })
@@ -290,13 +291,13 @@ impl PullRequestsSurface {
         let palette = OxideTheme::read(cx).palette;
         let radius = cx.theme().radius;
         let mono_font = cx.theme().mono_font_family.clone();
-        let pid = self.project_id;
-        let has_outcome = self.outcome.is_some();
+        let pid = self.model.project_id;
+        let has_outcome = self.model.outcome.is_some();
         let is_first = ix == 0;
         let is_last = ix + 1 >= total_rows;
 
         if has_outcome && ix == 0 {
-            let Some((kind, num)) = self.outcome else {
+            let Some((kind, num)) = self.model.outcome else {
                 return div().id("pr-list-outcome-empty").into_any_element();
             };
             return div()
@@ -317,7 +318,7 @@ impl PullRequestsSurface {
         }
 
         let pr_ix = ix - usize::from(has_outcome);
-        let entries = self.visible_pr_entries();
+        let entries = self.model.visible_pr_entries();
         let Some(entry) = entries.get(pr_ix) else {
             return div().id(("pr-list-missing", ix)).into_any_element();
         };
@@ -337,7 +338,7 @@ impl PullRequestsSurface {
         let status = card_status::status_box(pr).filter(|_| !is_merged);
         let is_highlighted = crate::shared::is_keyboard_focus_visible(cx)
             && surface_focused
-            && self.highlighted_pr == Some(number);
+            && self.model.highlighted_pr == Some(number);
         let card_border = if is_highlighted {
             palette.focus_ring
         } else if is_merged {

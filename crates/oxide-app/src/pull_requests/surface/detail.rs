@@ -135,7 +135,7 @@ impl PullRequestsSurface {
     /// Gives the comment inputs the text typed on the open pull request, setting aside what was
     /// typed on the one they held before.
     pub(super) fn sync_unsent_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(pid), PrMode::Detail(number)) = (self.project_id, self.mode) else {
+        let (Some(pid), PrMode::Detail(number)) = (self.model.project_id, self.mode) else {
             return;
         };
         let key = (pid, number);
@@ -164,7 +164,7 @@ impl PullRequestsSurface {
     }
 
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
-        self.highlighted_pr = Some(number);
+        self.model.highlighted_pr = Some(number);
         self.detail_tab = PrDetailTab::Overview;
         self.collapsed_comments.clear();
         self.checks_open = false;
@@ -179,18 +179,18 @@ impl PullRequestsSurface {
 
     /// Reads an item again after a change to it, unless the dock has moved on since.
     pub(super) fn refetch_if_open(&mut self, project_id: u32, number: u32, cx: &mut Context<Self>) {
-        if self.project_id == Some(project_id) && self.mode == PrMode::Detail(number) {
+        if self.model.project_id == Some(project_id) && self.mode == PrMode::Detail(number) {
             self.fetch_detail(number, cx);
         }
     }
 
     pub(super) fn fetch_detail(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let switching_pr = self.mode != PrMode::Detail(number);
         self.mode = PrMode::Detail(number);
-        self.list_refresh_pulse_gen = 0;
+        self.model.list_refresh_pulse_gen = 0;
         if switching_pr {
             self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
             self.detail_refresh_pulse_gen = 0;
@@ -229,6 +229,7 @@ impl PullRequestsSurface {
             self.detail_refreshing = true;
             self.set_detail(detail);
         } else if self
+            .model
             .detail
             .as_ref()
             .is_some_and(|d| d.pull_request.number == number)
@@ -274,7 +275,7 @@ impl PullRequestsSurface {
             });
         }
         if req_id != self.detail_request_id
-            || self.project_id != Some(pid)
+            || self.model.project_id != Some(pid)
             || self.mode != PrMode::Detail(number)
         {
             return;
@@ -296,6 +297,7 @@ impl PullRequestsSurface {
             }
             Err(err) => {
                 if self
+                    .model
                     .detail
                     .as_ref()
                     .is_none_or(|d| d.pull_request.number != number)
@@ -471,7 +473,7 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let body = self.comment_input.read(cx).value().trim().to_string();
@@ -507,13 +509,13 @@ impl PullRequestsSurface {
         add: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let PrMode::Detail(number) = self.mode else {
             return;
         };
-        if let Some(detail_arc) = self.detail.as_mut() {
+        if let Some(detail_arc) = self.model.detail.as_mut() {
             let d = Arc::make_mut(detail_arc);
             if d.node_id == subject_id {
                 d.reactions = toggle_reaction_groups(&d.reactions, content, add);
@@ -551,7 +553,7 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn set_detail(&mut self, detail: PullRequestDetail) {
-        let same_pr_changed = self.detail.as_ref().is_some_and(|prev| {
+        let same_pr_changed = self.model.detail.as_ref().is_some_and(|prev| {
             prev.pull_request.number == detail.pull_request.number && **prev != detail
         });
         if same_pr_changed && !self.detail_refreshing {
@@ -559,12 +561,12 @@ impl PullRequestsSurface {
         }
         let arc = Arc::new(detail);
         self.detail_cache = Some(PrDetailCache::from_detail(&arc));
-        self.detail = Some(arc);
+        self.model.detail = Some(arc);
         self.sync_detail_slots();
     }
 
     pub(super) fn clear_detail(&mut self) {
-        self.detail = None;
+        self.model.detail = None;
         self.detail_cache = None;
         self.detail_slots.clear();
         self.detail_list_state.reset(0);
@@ -572,7 +574,7 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn refresh_detail_cache(&mut self) {
-        if let Some(d) = &self.detail {
+        if let Some(d) = &self.model.detail {
             self.detail_cache = Some(PrDetailCache::from_detail(d));
             self.sync_detail_slots();
         }
@@ -641,7 +643,7 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn remeasure_editing_comment_slot(&mut self, comment_id: &str) {
-        let Some(d) = &self.detail else {
+        let Some(d) = &self.model.detail else {
             return;
         };
         let Some(tl_ix) = d.timeline.iter().position(|item| match item {
@@ -694,7 +696,7 @@ impl PullRequestsSurface {
             return;
         }
         self.detail_tab = tab;
-        if let (Some(d), Some(cache)) = (&self.detail, &self.detail_cache) {
+        if let (Some(d), Some(cache)) = (&self.model.detail, &self.detail_cache) {
             self.detail_slots = self.build_detail_slots(d, cache);
             self.detail_list_state
                 .reset_with_uniform_height(self.detail_slots.len(), px(48.0));
@@ -703,7 +705,7 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn sync_detail_slots(&mut self) {
-        let (Some(d), Some(cache)) = (&self.detail, &self.detail_cache) else {
+        let (Some(d), Some(cache)) = (&self.model.detail, &self.detail_cache) else {
             return;
         };
         let new_slots = self.build_detail_slots(d, cache);
@@ -767,7 +769,7 @@ impl PullRequestsSurface {
             }),
             on_save_edit_comment: Arc::new(move |id, body, cx| {
                 let _updated = weak_save.update(cx, |this, cx| {
-                    let Some(pid) = this.project_id else {
+                    let Some(pid) = this.model.project_id else {
                         return;
                     };
                     let PrMode::Detail(number) = this.mode else {
@@ -809,7 +811,7 @@ impl PullRequestsSurface {
             }),
             on_delete_comment: Arc::new(move |id, cx| {
                 let _updated = weak_del.update(cx, |this, cx| {
-                    let Some(pid) = this.project_id else {
+                    let Some(pid) = this.model.project_id else {
                         return;
                     };
                     let PrMode::Detail(number) = this.mode else {
