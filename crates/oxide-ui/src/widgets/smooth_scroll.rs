@@ -317,7 +317,7 @@ impl Element for SmoothWheelElement {
             }
 
             match event.delta {
-                ScrollDelta::Pixels(_) => {
+                ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => {
                     state.borrow_mut().core.cancel();
                 }
                 ScrollDelta::Lines(lines) => {

@@ -912,6 +912,7 @@ export function missingPresent(env, names) {
 
 // Packages that break when moved alone.
 const MANUAL_GROUPS = new Set(["gpui-kit"]);
+const MANUAL_CRATE_PATTERN = /^gpui($|[-_])/;
 
 function parseVersion(version) {
   const match = String(version ?? "").match(/^v?(\d+)\.(\d+)\.\d+/);
@@ -921,6 +922,7 @@ function parseVersion(version) {
 // Why an update needs a human, or undefined when it is low-risk.
 function riskOf({ dependencyName: name, updateType, prevVersion, newVersion, dependencyGroup }) {
   if (MANUAL_GROUPS.has(dependencyGroup)) return `${name} is in the ${dependencyGroup} group`;
+  if (MANUAL_CRATE_PATTERN.test(String(name ?? ""))) return `${name} is a GPUI crate`;
   const previous = parseVersion(prevVersion);
   if (!previous || !parseVersion(newVersion)) return `${name} has unreadable versions (${prevVersion ?? "?"} → ${newVersion ?? "?"})`;
   switch (updateType) {

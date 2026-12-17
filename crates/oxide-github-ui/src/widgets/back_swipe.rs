@@ -562,4 +562,104 @@ mod tests {
             .progress;
         assert!(p2 > 0.0 && p2 < p1, "expected gradual retreat: {p2} < {p1}");
     }
+
+    #[gpui_kit::test]
+    async fn back_swipe_element_repaints_active_swipe_in_retained_mode_and_ignores_vertical_scroll(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Context, Render, point, test::TestWindowExt as _};
+        use std::cell::Cell;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        struct Harness {
+            state: Rc<RefCell<BackSwipeGesture>>,
+            renders: Rc<Cell<usize>>,
+            triggered: Rc<Cell<bool>>,
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let palette = oxide_ui::theme::OxideTheme::read(cx).palette;
+                let triggered = Rc::clone(&self.triggered);
+                wrap_with_back_swipe(
+                    true,
+                    &self.state,
+                    &palette,
+                    window,
+                    cx,
+                    move |_, _| triggered.set(true),
+                    div().size_full().into_any_element(),
+                )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let triggered = Rc::new(Cell::new(false));
+        let (_, window) = cx.add_window_view(|_, _| Harness {
+            state: Rc::new(RefCell::new(BackSwipeGesture::default())),
+            renders: Rc::clone(&renders),
+            triggered: Rc::clone(&triggered),
+        });
+        window.run_until_parked();
+        assert_eq!(renders.get(), 1);
+        let retained = window.update(|window, _| window.view_retention());
+
+        // Vertical scroll is ignored and must not trigger a repaint.
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-24.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Started,
+            source: Default::default(),
+        });
+        window.run_until_parked();
+        if retained {
+            assert_eq!(renders.get(), 1);
+        }
+        window.update(|window, _| {
+            assert!(window.try_find("back-swipe-indicator").is_none());
+        });
+
+        // Start a fresh rightward swipe past deadzone: must repaint and show indicator.
+        let before_swipe = renders.get();
+        window.executor().advance_clock(Duration::from_millis(200));
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(40.), px(0.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Started,
+            source: Default::default(),
+        });
+        window.run_until_parked();
+        assert!(
+            renders.get() > before_swipe,
+            "active back swipe must repaint"
+        );
+        window.update(|window, _| {
+            assert!(window.try_find("back-swipe-indicator").is_some());
+        });
+
+        // Swipe past trigger distance and release -> fires on_back.
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(70.), px(0.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Ended,
+            source: Default::default(),
+        });
+        window.run_until_parked();
+        assert!(triggered.get());
+    }
 }

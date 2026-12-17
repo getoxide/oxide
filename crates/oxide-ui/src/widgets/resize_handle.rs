@@ -487,4 +487,76 @@ mod tests {
             px(50.)
         );
     }
+
+    #[gpui_kit::test]
+    async fn resize_handle_repaints_on_hover_and_stays_retained_when_idle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+
+        struct Harness {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Harness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .relative()
+                    .w(px(240.))
+                    .h(px(200.))
+                    .child(resize_handle::<(), Harness>(
+                        "test-handle",
+                        Axis::Horizontal,
+                    ))
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (_, window) = cx.add_window_view(|_, _| Harness {
+            renders: Rc::clone(&renders),
+        });
+        window.run_until_parked();
+        assert_eq!(renders.get(), 1);
+        let retained = window.update(|window, _| window.view_retention());
+
+        // Moving the mouse outside the handle while Idle must not trigger window.refresh().
+        window.simulate_mouse_move(point(px(180.), px(100.)), None, Default::default());
+        window.run_until_parked();
+        if retained {
+            assert_eq!(renders.get(), 1);
+        }
+
+        // Hovering the handle transitions Idle -> Hovered and repaints.
+        let before_hover = renders.get();
+        window.simulate_mouse_move(point(px(2.), px(100.)), None, Default::default());
+        window.run_until_parked();
+        assert!(
+            renders.get() > before_hover,
+            "hovering resize handle must repaint"
+        );
+
+        // Moving off the handle transitions Hovered -> Idle, then further idle moves stay retained.
+        window.simulate_mouse_move(point(px(180.), px(100.)), None, Default::default());
+        window.run_until_parked();
+        let after_exit = renders.get();
+
+        window.simulate_mouse_move(point(px(190.), px(110.)), None, Default::default());
+        window.run_until_parked();
+        if retained {
+            assert_eq!(
+                renders.get(),
+                after_exit,
+                "idle mouse moves outside handle must not trigger redundant repaints"
+            );
+        }
+    }
 }
