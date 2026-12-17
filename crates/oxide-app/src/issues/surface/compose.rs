@@ -4,51 +4,43 @@ use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{AppContext as _, Context, Window};
-use oxide_core::{
-    FormAnswer, FormElement, IssueTemplateSet, ParsedIssueTemplate, initial_answers,
-    missing_required, parse_issue_templates, render_form_body,
-};
+use oxide_core::{FormAnswer, FormElement, ParsedIssueTemplate, parse_issue_templates};
 
-use super::{IssuesMode, IssuesSurface, ParkedCreate};
+use super::{IssuesSurface, ParkedCreate};
 use crate::bridge::run_core;
+use crate::issues::model::IssuesMode;
 use crate::shared::github_cache::GithubProjectCache;
 
 impl IssuesSurface {
     /// Sets a half-filled new issue form aside, to be there when it is opened again.
     pub(super) fn park_create(&mut self, cx: &gpui_kit::App) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let parked = ParkedCreate {
             title: self.create_title_input.read(cx).value().to_string(),
             body: self.create_body_input.read(cx).value().to_string(),
-            templates: self.templates.clone(),
-            chosen_template: self.chosen_template.clone(),
-            labels: std::mem::take(&mut self.create_labels),
-            assignees: std::mem::take(&mut self.create_assignees),
-            answers: std::mem::take(&mut self.form_answers),
+            compose: self.model.compose.set_aside(),
             inputs: std::mem::take(&mut self.form_inputs),
             textareas: std::mem::take(&mut self.form_textareas),
             subscriptions: std::mem::take(&mut self.form_subscriptions),
         };
-        self.parked_create.insert((self.terminal_id, pid), parked);
+        self.parked_create
+            .insert((self.model.terminal_id, pid), parked);
     }
 
     pub(super) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
-        let parked = self.parked_create.remove(&(self.terminal_id, pid));
-        self.mode = IssuesMode::Create;
-        self.open.loading = false;
-        self.open.next_request();
+        let parked = self.parked_create.remove(&(self.model.terminal_id, pid));
+        self.model.mode = IssuesMode::Create;
+        self.model.open.loading = false;
+        self.model.open.next_request();
         self._detail_fetch_task = None;
-        self.error = None;
-        self.chosen_template = None;
-        self.create_labels.clear();
-        self.create_assignees.clear();
+        self.model.error = None;
+        self.model.compose.restart();
         self.create_body_preview = false;
-        self.form_answers.clear();
         self.form_inputs.clear();
         self.form_textareas.clear();
         self.form_subscriptions.clear();
@@ -64,16 +56,12 @@ impl IssuesSurface {
                 .update(cx, |s, cx| s.set_value(parked.title, window, cx));
             self.create_body_input
                 .update(cx, |s, cx| s.set_value(parked.body, window, cx));
-            self.templates = parked.templates;
-            self.chosen_template = parked.chosen_template;
-            self.create_labels = parked.labels;
-            self.create_assignees = parked.assignees;
-            self.form_answers = parked.answers;
+            self.model.compose = parked.compose;
             self.form_inputs = parked.inputs;
             self.form_textareas = parked.textareas;
             self.form_subscriptions = parked.subscriptions;
             // Templates still loading when the form was set aside are fetched again.
-            if self.templates.is_some() {
+            if self.model.compose.templates.is_some() {
                 return;
             }
         }
@@ -86,17 +74,12 @@ impl IssuesSurface {
                 Ok::<_, oxide_core::Error>((files, candidates))
             },
             move |this, result, cx| {
-                if this.project_id != Some(pid) || this.mode != IssuesMode::Create {
+                if this.model.project_id != Some(pid) || this.model.mode != IssuesMode::Create {
                     return;
                 }
                 match result {
                     Ok((files, candidates)) => {
                         let set = parse_issue_templates(&files);
-                        let has_choices =
-                            !set.templates.is_empty() || !set.contact_links.is_empty();
-                        if !has_choices {
-                            this.chosen_template = Some(None);
-                        }
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
                             cache.update(cx, |c, _| {
                                 c.put_issue_templates(pid, set.clone());
@@ -105,19 +88,14 @@ impl IssuesSurface {
                                 }
                             });
                         }
-                        this.templates = Some(set);
+                        this.model.compose.templates_loaded(set);
                         if let Some(cands) = candidates {
-                            this.candidates = Some(Arc::new(cands));
+                            this.model.candidates = Some(Arc::new(cands));
                         }
                         this.pending_create_focus = true;
                     }
                     Err(_) => {
-                        this.templates = Some(IssueTemplateSet {
-                            blank_issues_enabled: true,
-                            contact_links: Vec::new(),
-                            templates: Vec::new(),
-                        });
-                        this.chosen_template = Some(None);
+                        this.model.compose.templates_failed();
                         this.pending_create_focus = true;
                     }
                 }
@@ -133,7 +111,7 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.form_answers.clear();
+        self.model.compose.choose(tpl.clone());
         self.form_inputs.clear();
         self.form_textareas.clear();
         self.form_subscriptions.clear();
@@ -146,10 +124,7 @@ impl IssuesSurface {
                 .update(cx, |s, cx| s.set_value(title, window, cx));
             self.create_body_input
                 .update(cx, |s, cx| s.set_value(body, window, cx));
-            self.create_labels = t.labels.clone();
-            self.create_assignees = t.assignees.clone();
             if let Some(form) = &t.form {
-                self.form_answers = initial_answers(form);
                 for el in form {
                     match el {
                         FormElement::Input {
@@ -171,7 +146,10 @@ impl IssuesSurface {
                             let sub = cx.subscribe(&input, move |this, st, ev: &InputEvent, cx| {
                                 if matches!(ev, InputEvent::Change) {
                                     let v = st.read(cx).value().to_string();
-                                    this.form_answers.insert(fid.clone(), FormAnswer::Text(v));
+                                    this.model
+                                        .compose
+                                        .answers
+                                        .insert(fid.clone(), FormAnswer::Text(v));
                                     cx.notify();
                                 }
                             });
@@ -199,7 +177,10 @@ impl IssuesSurface {
                             let sub = cx.subscribe(&ta, move |this, st, ev: &InputEvent, cx| {
                                 if matches!(ev, InputEvent::Change) {
                                     let v = st.read(cx).value().to_string();
-                                    this.form_answers.insert(fid.clone(), FormAnswer::Text(v));
+                                    this.model
+                                        .compose
+                                        .answers
+                                        .insert(fid.clone(), FormAnswer::Text(v));
                                     cx.notify();
                                 }
                             });
@@ -215,10 +196,7 @@ impl IssuesSurface {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.create_body_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.create_labels.clear();
-            self.create_assignees.clear();
         }
-        self.chosen_template = Some(tpl);
         self.pending_create_focus = false;
         self.create_title_input
             .update(cx, |s, cx| s.focus(window, cx));
@@ -226,49 +204,39 @@ impl IssuesSurface {
     }
 
     pub(super) fn submit_create(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
-        let title = self.create_title_input.read(cx).value().trim().to_string();
-        if title.is_empty() {
-            self.error = Some("Enter an issue title.".to_string());
-            cx.notify();
-            return;
-        }
-        let body = if let Some(Some(tpl)) = &self.chosen_template
-            && let Some(form) = &tpl.form
-        {
-            let missing = missing_required(form, &self.form_answers);
-            if !missing.is_empty() {
-                self.error = Some(format!("Fill in required fields: {}", missing.join(", ")));
+        let issue = match self.model.compose.new_issue(
+            &self.create_title_input.read(cx).value(),
+            &self.create_body_input.read(cx).value(),
+            self.model.candidates.as_deref(),
+        ) {
+            Ok(issue) => issue,
+            Err(message) => {
+                self.model.error = Some(message);
                 cx.notify();
                 return;
             }
-            render_form_body(form, &self.form_answers)
-        } else {
-            self.create_body_input.read(cx).value().trim().to_string()
         };
-
-        let labels: Vec<String> = if let Some(cand) = &self.candidates {
-            self.create_labels
-                .iter()
-                .filter(|name| cand.labels.iter().any(|l| &l.name == *name))
-                .cloned()
-                .collect()
-        } else {
-            self.create_labels.clone()
-        };
-        let assignees = self.create_assignees.clone();
-        self.submitting = true;
-        self.error = None;
+        self.model.submitting = true;
+        self.model.error = None;
         cx.notify();
-        let terminal_id = self.terminal_id;
+        let terminal_id = self.model.terminal_id;
 
         run_core(
             cx,
-            move |core| core.create_issue(pid, &title, &body, &assignees, &labels),
+            move |core| {
+                core.create_issue(
+                    pid,
+                    &issue.title,
+                    &issue.body,
+                    &issue.assignees,
+                    &issue.labels,
+                )
+            },
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 match result {
                     Ok(summary) => {
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -276,18 +244,14 @@ impl IssuesSurface {
                         }
                         // A form set aside while it was being sent is done with.
                         this.parked_create.remove(&(terminal_id, pid));
-                        if this.terminal_id != terminal_id || this.project_id != Some(pid) {
-                            this.open_issues
-                                .insert((terminal_id, pid), vec![summary.number]);
-                        } else if this.mode == IssuesMode::Create {
-                            this.issue_stack.clear();
+                        if this.model.created(terminal_id, pid, summary.number) {
                             this.open_detail(summary.number, cx);
                             this.pending_surface_focus = true;
                             this.load_list(cx);
                         }
                     }
                     Err(err) => {
-                        this.error = Some(err.to_string());
+                        this.model.error = Some(err.to_string());
                         cx.notify();
                     }
                 }

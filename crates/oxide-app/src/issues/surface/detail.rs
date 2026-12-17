@@ -6,8 +6,10 @@ use std::time::Duration;
 use gpui_kit::{ClipboardItem, Context, KeyDownEvent, Window, px};
 use oxide_core::{IssueDetail, LinkedIssue, PullRequestCandidates};
 
-use super::{IssuesMode, IssuesSurface, UnsavedEdits, UnsentText};
+use super::IssuesSurface;
 use crate::bridge::run_core;
+use crate::issues::model::Back;
+
 use crate::issues::model::detail::SlotChange;
 use crate::issues::model::detail::{IssueDetailSlot, IssueDetailTab};
 use crate::shared::github_cache::GithubProjectCache;
@@ -24,22 +26,22 @@ impl IssuesSurface {
         let key = ev.keystroke.key.as_str();
 
         if key == "escape" && !m.control && !m.platform && !m.alt && !m.shift {
-            if self.open.editing_title {
-                self.open.editing_title = false;
+            if self.model.open.editing_title {
+                self.model.open.editing_title = false;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
-            if self.open.editing_body {
-                self.open.editing_body = false;
+            if self.model.open.editing_body {
+                self.model.open.editing_body = false;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
-            if self.open.editing_comment.is_some() {
-                self.open.editing_comment = None;
+            if self.model.open.editing_comment.is_some() {
+                self.model.open.editing_comment = None;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
                 cx.stop_propagation();
@@ -73,6 +75,7 @@ impl IssuesSurface {
                     self.comment_preview = false;
                     self.set_detail_tab(IssueDetailTab::Conversation, cx);
                     if let Some(ix) = self
+                        .model
                         .open
                         .slots
                         .iter()
@@ -135,94 +138,56 @@ impl IssuesSurface {
     }
 
     pub(super) fn leave_to_list(&mut self, cx: &mut Context<Self>) {
-        if self.mode == IssuesMode::List {
-            return;
+        if self.model.leave_to_list() {
+            self.drop_detail_view();
+            self.load_list(cx);
+            cx.notify();
         }
-        self.mode = IssuesMode::List;
-        self.close_detail();
-        self.open.editing_title = false;
-        self.open.editing_body = false;
-        self.error = None;
-        self.load_list(cx);
-        cx.notify();
     }
 
     pub(super) fn park_edits(&mut self, cx: &gpui_kit::App) {
-        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
-            return;
-        };
-        if !self.open.editing_title && !self.open.editing_body {
-            return;
-        }
-        let edits = UnsavedEdits {
-            title: self
-                .open
-                .editing_title
-                .then(|| self.edit_title_input.read(cx).value().to_string()),
-            body: self
-                .open
-                .editing_body
-                .then(|| self.edit_body_input.read(cx).value().to_string()),
-        };
-        self.unsaved_edits
-            .insert((self.terminal_id, pid, number), edits);
+        self.model.park_edits(
+            self.edit_title_input.read(cx).value().to_string(),
+            self.edit_body_input.read(cx).value().to_string(),
+        );
     }
 
     pub(super) fn restore_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
-            return;
-        };
-        let Some(edits) = self.unsaved_edits.remove(&(self.terminal_id, pid, number)) else {
+        let Some(edits) = self.model.restore_edits() else {
             return;
         };
         if let Some(title) = edits.title {
             self.edit_title_input
                 .update(cx, |s, cx| s.set_value(title, window, cx));
-            self.open.editing_title = true;
         }
         if let Some(body) = edits.body {
             self.edit_body_input
                 .update(cx, |s, cx| s.set_value(body, window, cx));
-            self.open.editing_body = true;
         }
     }
 
     /// Gives the comment inputs the text typed on the open issue, setting aside what was typed on
     /// the one they held before.
     pub(super) fn sync_unsent_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
+        let Some(text) = self.model.swap_unsent(|| {
+            (
+                self.comment_input.read(cx).value().to_string(),
+                self.edit_comment_input.read(cx).value().to_string(),
+            )
+        }) else {
             return;
         };
-        let key = (pid, number);
-        if self.inputs_for == Some(key) {
-            return;
-        }
-        if let Some(previous) = self.inputs_for.replace(key) {
-            let text = UnsentText {
-                comment: self.comment_input.read(cx).value().to_string(),
-                editing: self
-                    .open
-                    .editing_comment
-                    .take()
-                    .map(|id| (id, self.edit_comment_input.read(cx).value().to_string())),
-            };
-            self.unsent.insert(previous, text);
-        }
-        let text = self.unsent.remove(&key).unwrap_or_default();
         self.comment_preview = false;
         self.comment_input
             .update(cx, |s, cx| s.set_value(text.comment, window, cx));
-        if let Some((id, body)) = text.editing {
+        if let Some((_, body)) = text.editing {
             self.edit_comment_input
                 .update(cx, |s, cx| s.set_value(body, window, cx));
-            self.open.editing_comment = Some(id);
         }
     }
 
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
-        if self.issue_stack.last().copied() != Some(number) {
-            self.issue_stack.push(number);
-        }
+        self.model.open(number);
         self.fetch_detail(number, cx);
     }
 
@@ -231,74 +196,57 @@ impl IssuesSurface {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let popped = self.issue_stack.pop();
-        self.open.editing_title = false;
-        self.open.editing_body = false;
-        self.open.editing_comment = None;
-        if let Some(&prev) = self.issue_stack.last() {
-            self.fetch_detail(prev, cx);
-        } else {
-            self.mode = IssuesMode::List;
-            if let Some(num) = popped {
-                self.list.highlighted_number = Some(num);
-                self.list.sync_highlight();
+        match self.model.back() {
+            Back::Issue(previous) => self.fetch_detail(previous, cx),
+            Back::List => {
+                self.drop_detail_view();
+                self.load_list(cx);
+                if let Some(window) = window {
+                    self.focus_handle.focus(window, cx);
+                }
+                cx.notify();
             }
-            self.close_detail();
-            self.load_list(cx);
-            if let Some(window) = window {
-                self.focus_handle.focus(window, cx);
-            }
-            cx.notify();
         }
     }
 
     /// Reads an item again after a change to it, unless the dock has moved on since.
     pub(super) fn refetch_if_open(&mut self, project_id: u32, number: u32, cx: &mut Context<Self>) {
-        if self.project_id == Some(project_id) && self.mode == IssuesMode::Detail(number) {
+        if self.model.shows(project_id, number) {
             self.fetch_detail(number, cx);
         }
     }
 
     pub(super) fn fetch_detail(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
-        let switching_issue = self.mode != IssuesMode::Detail(number);
-        self.mode = IssuesMode::Detail(number);
-        if switching_issue {
-            self.open.show_another();
+        let request = self.model.begin_detail(number);
+        if request.switched {
             self.markdown_views.borrow_mut().clear();
             self.copied_link = false;
             self._copy_reset_task = None;
             self.status_menu_open = false;
             self.duplicate_prompt_open = false;
         }
-        self.open.editing_title = false;
-        self.open.editing_body = false;
-        // On a switch the edit in progress stays for `sync_unsent_text` to set aside.
-        if !switching_issue {
-            self.open.editing_comment = None;
-        }
-        self.error = None;
-
-        let req_id = self.open.next_request();
+        let req_id = request.id;
 
         let cached_detail = GithubProjectCache::try_entity(cx)
             .and_then(|c| c.read(cx).get_issue_detail(pid, number).cloned());
         if let Some((detail, _)) = cached_detail {
             self.set_detail(detail);
-            self.open.loading = false;
+            self.model.open.loading = false;
         } else if self
+            .model
             .open
             .detail
             .as_ref()
             .is_some_and(|d| d.number == number)
         {
             // Already showing this exact issue; silently refresh without blanking.
-            self.open.loading = false;
+            self.model.open.loading = false;
         } else {
             self.clear_detail();
-            self.open.loading = true;
+            self.model.open.loading = true;
         }
         cx.notify();
 
@@ -333,23 +281,26 @@ impl IssuesSurface {
                 }
             });
         }
-        if !self.open.is_current(req_id)
-            || self.project_id != Some(pid)
-            || self.mode != IssuesMode::Detail(number)
-        {
+        if !self.model.open.is_current(req_id) || !self.model.shows(pid, number) {
             return;
         }
-        self.open.loading = false;
+        self.model.open.loading = false;
         match result {
             Ok((detail, candidates)) => {
                 self.set_detail(detail);
                 if let Some(cands) = candidates {
-                    self.candidates = Some(Arc::new(cands));
+                    self.model.candidates = Some(Arc::new(cands));
                 }
             }
             Err(err) => {
-                if self.open.detail.as_ref().is_none_or(|d| d.number != number) {
-                    self.error = Some(err.to_string());
+                if self
+                    .model
+                    .open
+                    .detail
+                    .as_ref()
+                    .is_none_or(|d| d.number != number)
+                {
+                    self.model.error = Some(err.to_string());
                 }
             }
         }
@@ -386,18 +337,20 @@ impl IssuesSurface {
     }
 
     pub(super) fn set_detail(&mut self, detail: IssueDetail) {
-        let change = self.open.show(detail, self.detail_list_state.item_count());
+        let change = self
+            .model
+            .open
+            .show(detail, self.detail_list_state.item_count());
         self.apply_slot_change(change);
     }
 
     pub(super) fn clear_detail(&mut self) {
-        self.open.clear();
+        self.model.open.clear();
         self.detail_list_state.reset(0);
     }
 
-    /// Leaves the open issue, dropping what is still being read for it.
-    pub(super) fn close_detail(&mut self) {
-        self.open.close();
+    /// Empties the view of the issue the model has closed.
+    pub(super) fn drop_detail_view(&mut self) {
         self.detail_list_state.reset(0);
         self._detail_fetch_task = None;
     }
@@ -413,28 +366,31 @@ impl IssuesSurface {
     }
 
     pub(super) fn sync_detail_slots(&mut self) {
-        let change = self.open.sync_slots(self.detail_list_state.item_count());
+        let change = self
+            .model
+            .open
+            .sync_slots(self.detail_list_state.item_count());
         self.apply_slot_change(change);
     }
 
     pub(super) fn remeasure_slot(&mut self, slot: IssueDetailSlot) {
-        if let Some(ix) = self.open.row(slot) {
+        if let Some(ix) = self.model.open.row(slot) {
             self.detail_list_state.remeasure_items(ix..ix + 1);
         }
     }
 
     pub(super) fn remeasure_editing_comment_slot(&mut self, comment_id: &str) {
-        if let Some(ix) = self.open.comment_row(comment_id) {
+        if let Some(ix) = self.model.open.comment_row(comment_id) {
             self.detail_list_state.remeasure_items(ix..ix + 1);
         }
     }
 
     /// Opens a tab of the detail at its top.
     pub(super) fn set_detail_tab(&mut self, tab: IssueDetailTab, cx: &mut Context<Self>) {
-        if self.open.tab == tab {
+        if self.model.open.tab == tab {
             return;
         }
-        if let Some(rows) = self.open.set_tab(tab) {
+        if let Some(rows) = self.model.open.set_tab(tab) {
             self.apply_slot_change(SlotChange::Reset(rows));
         }
         cx.notify();

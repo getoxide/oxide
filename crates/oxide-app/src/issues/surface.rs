@@ -26,15 +26,15 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use oxide_core::{
-    FormAnswers, GithubAvailability, IssueCloseReason, IssueStatus, IssueTemplateSet, LinkedIssue,
-    ParsedIssueTemplate, PullRequestCandidates, PullRequestLabel,
+    GithubAvailability, IssueCloseReason, IssueStatus, LinkedIssue, PullRequestLabel,
 };
 
 use self::look::IssuePhase;
-use super::model::detail::OpenIssue;
-use super::model::list::IssueList;
+
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
+use crate::issues::model::compose::Compose;
+use crate::issues::model::{ContextSwitch, IssuesMode, IssuesModel};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::loading::ButtonLoadingExt as _;
@@ -43,13 +43,6 @@ use crate::theme::{FontRole, OxideTheme};
 
 const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IssuesMode {
-    List,
-    Detail(u32),
-    Create,
-}
 
 struct IssueHeaderProps<'a> {
     pid: Option<u32>,
@@ -71,67 +64,34 @@ struct IssueHeaderProps<'a> {
 /// Right-dock GitHub Issues surface.
 type OpenPrCallback = Arc<dyn Fn(u32, &mut gpui_kit::App) + Send + Sync>;
 
-/// The text typed on one issue and not sent yet.
-#[derive(Default)]
-struct UnsentText {
-    comment: String,
-    /// The comment being edited and its new text.
-    editing: Option<(String, String)>,
-}
-
-/// An issue's title and body edits that were not saved.
-struct UnsavedEdits {
-    title: Option<String>,
-    body: Option<String>,
-}
-
 /// A new issue form the user was moved away from before sending it.
 struct ParkedCreate {
     title: String,
     body: String,
-    templates: Option<IssueTemplateSet>,
-    chosen_template: Option<Option<ParsedIssueTemplate>>,
-    labels: Vec<String>,
-    assignees: Vec<String>,
-    answers: FormAnswers,
+    compose: Compose,
     inputs: HashMap<String, Entity<InputState>>,
     textareas: HashMap<String, Entity<TextareaState>>,
     subscriptions: Vec<Subscription>,
 }
 
 pub struct IssuesSurface {
-    /// The Terminal whose dock the surface shows.
-    terminal_id: Option<u32>,
-    project_id: Option<u32>,
+    model: IssuesModel,
     focus_handle: FocusHandle,
     list_focus_handle: FocusHandle,
     detail_tabs_focus: FocusHandle,
     active: bool,
-    mode: IssuesMode,
-    issue_stack: Vec<u32>,
-    /// The issues each Terminal has open, per Project, the shown one last.
-    open_issues: HashMap<(Option<u32>, u32), Vec<u32>>,
-    /// The issue the comment inputs hold text for, and the text set aside for others.
-    inputs_for: Option<(u32, u32)>,
-    unsent: HashMap<(u32, u32), UnsentText>,
     parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
-    /// Per Terminal, Project and issue.
-    unsaved_edits: HashMap<(Option<u32>, u32, u32), UnsavedEdits>,
-    list: IssueList,
     issues_list_state: ListState,
     issues_list_synced_generation: u64,
     pending_create_focus: bool,
     pending_surface_focus: bool,
     search_input: Entity<InputState>,
     _list_fetch_task: Option<Task<()>>,
-    error: Option<String>,
 
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
     back_swipe: Rc<RefCell<crate::shared::back_swipe::BackSwipeGesture>>,
-    open: OpenIssue,
     detail_list_state: ListState,
     _detail_fetch_task: Option<Task<()>>,
-    candidates: Option<Arc<PullRequestCandidates>>,
     status_menu_open: bool,
     /// The status menu is asking which issue this one duplicates.
     duplicate_prompt_open: bool,
@@ -157,16 +117,10 @@ pub struct IssuesSurface {
     assignee_filter_input: Entity<InputState>,
     close_reason: IssueCloseReason,
     search_debounce: Option<Task<()>>,
-    submitting: bool,
 
-    templates: Option<IssueTemplateSet>,
-    chosen_template: Option<Option<ParsedIssueTemplate>>,
     create_title_input: Entity<InputState>,
     create_body_input: Entity<TextareaState>,
     create_body_preview: bool,
-    create_labels: Vec<String>,
-    create_assignees: Vec<String>,
-    form_answers: FormAnswers,
     form_inputs: HashMap<String, Entity<InputState>>,
     form_textareas: HashMap<String, Entity<TextareaState>>,
     form_subscriptions: Vec<Subscription>,
@@ -235,7 +189,7 @@ impl IssuesSurface {
         }
         if let Some(gh_cache) = GithubProjectCache::try_entity(cx) {
             subs.push(cx.observe(&gh_cache, |this, cache, cx| {
-                let Some(pid) = this.project_id else {
+                let Some(pid) = this.model.project_id else {
                     return;
                 };
                 if cache.read(cx).last_updated_project() == Some(pid) {
@@ -249,10 +203,10 @@ impl IssuesSurface {
         let list_focus_handle = cx.focus_handle().tab_stop(true);
         for fh in [&focus_handle, &list_focus_handle] {
             subs.push(cx.on_blur(fh, window, |this, window, cx| {
-                if this.mode == IssuesMode::List
+                if this.model.mode == IssuesMode::List
                     && !this.focus_handle.is_focused(window)
                     && !this.list_focus_handle.is_focused(window)
-                    && this.list.clear_highlight()
+                    && this.model.list.clear_highlight()
                 {
                     cx.notify();
                 }
@@ -265,7 +219,7 @@ impl IssuesSurface {
                     .timer(Duration::from_secs(AUTO_REFRESH_SECS))
                     .await;
                 let _updated = weak.update(cx, |this, cx| {
-                    if this.active && this.project_id.is_some() {
+                    if this.active && this.model.project_id.is_some() {
                         this.silent_poll(cx);
                     }
                 });
@@ -273,35 +227,24 @@ impl IssuesSurface {
         });
 
         Self {
-            project_id: None,
+            model: IssuesModel::default(),
             focus_handle,
             list_focus_handle,
             detail_tabs_focus: cx.focus_handle().tab_stop(true),
             active: false,
-            mode: IssuesMode::List,
-            issue_stack: Vec::new(),
-            open_issues: HashMap::new(),
-            inputs_for: None,
-            unsent: HashMap::new(),
             parked_create: HashMap::new(),
-            unsaved_edits: HashMap::new(),
-            terminal_id: None,
-            list: IssueList::default(),
             issues_list_state: ListState::new(0, ListAlignment::Top, px(84.0)),
             issues_list_synced_generation: 0,
             pending_create_focus: false,
             pending_surface_focus: false,
             search_input,
             _list_fetch_task: None,
-            error: None,
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             back_swipe: Rc::new(RefCell::new(
                 crate::shared::back_swipe::BackSwipeGesture::default(),
             )),
-            open: OpenIssue::default(),
             detail_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
             _detail_fetch_task: None,
-            candidates: None,
             status_menu_open: false,
             duplicate_prompt_open: false,
             duplicate_invalid: false,
@@ -321,15 +264,9 @@ impl IssuesSurface {
             assignee_filter_input,
             close_reason: IssueCloseReason::Completed,
             search_debounce: None,
-            submitting: false,
-            templates: None,
-            chosen_template: None,
             create_title_input,
             create_body_input,
             create_body_preview: false,
-            create_labels: Vec::new(),
-            create_assignees: Vec::new(),
-            form_answers: FormAnswers::new(),
             form_inputs: HashMap::new(),
             form_textareas: HashMap::new(),
             form_subscriptions: Vec::new(),
@@ -363,18 +300,18 @@ impl IssuesSurface {
     }
 
     pub fn highlighted_issue_number(&self) -> Option<u32> {
-        self.list.highlighted_number
+        self.model.list.highlighted_number
     }
 
     pub fn active_detail_number(&self) -> Option<u32> {
-        match self.mode {
+        match self.model.mode {
             IssuesMode::Detail(n) => Some(n),
             _ => None,
         }
     }
 
     pub fn is_create_mode(&self) -> bool {
-        self.mode == IssuesMode::Create
+        self.model.mode == IssuesMode::Create
     }
 
     pub fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -382,7 +319,7 @@ impl IssuesSurface {
     }
 
     pub fn is_closed_filter(&self) -> bool {
-        self.list.closed_filter
+        self.model.list.closed_filter
     }
 
     pub fn is_comment_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
@@ -464,8 +401,8 @@ impl IssuesSurface {
             return;
         }
         self.active = active;
-        if active && let Some(pid) = self.project_id {
-            let needs_poll = match self.mode {
+        if active && let Some(pid) = self.model.project_id {
+            let needs_poll = match self.model.mode {
                 IssuesMode::List => {
                     let key = self.list_cache_key(cx);
                     GithubProjectCache::try_entity(cx).is_none_or(|c| {
@@ -493,23 +430,15 @@ impl IssuesSurface {
     }
 
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
-        if let Some(pid) = self.project_id {
-            self.open_issues.remove(&(self.terminal_id, pid));
-        }
-        if self.mode != IssuesMode::List {
-            self.mode = IssuesMode::List;
-            self.issue_stack.clear();
-            self.close_detail();
-            self.open.editing_title = false;
-            self.open.editing_body = false;
-            self.open.editing_comment = None;
+        if self.model.reset_to_list() {
+            self.drop_detail_view();
             self.load_list(cx);
             cx.notify();
         }
     }
 
     pub fn set_project(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
-        self.set_context(self.terminal_id, project_id, cx);
+        self.set_context(self.model.terminal_id, project_id, cx);
     }
 
     /// Shows what `terminal_id`'s dock had open in `project_id`.
@@ -519,90 +448,60 @@ impl IssuesSurface {
         project_id: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_id == terminal_id && self.project_id == project_id {
-            return;
-        }
-        if let Some(prev_pid) = self.project_id {
-            let key = (self.terminal_id, prev_pid);
-            match self.mode {
-                IssuesMode::Detail(number) => {
-                    self.park_edits(cx);
-                    let mut stack = std::mem::take(&mut self.issue_stack);
-                    if stack.last().copied() != Some(number) {
-                        stack.push(number);
-                    }
-                    self.open_issues.insert(key, stack);
-                }
-                IssuesMode::List => {
-                    self.open_issues.remove(&key);
-                }
-                IssuesMode::Create => {
-                    self.open_issues.remove(&key);
-                    self.park_create(cx);
-                }
+        let changes = self.model.terminal_id != terminal_id || self.model.project_id != project_id;
+        if changes && self.model.project_id.is_some() {
+            match self.model.mode {
+                IssuesMode::Detail(_) => self.park_edits(cx),
+                IssuesMode::Create => self.park_create(cx),
+                IssuesMode::List => {}
             }
         }
-        self.terminal_id = terminal_id;
-        if self.project_id == project_id {
-            // Same repository: the list stays, only what is open changes.
-            let stack = project_id
-                .and_then(|pid| self.open_issues.get(&(terminal_id, pid)).cloned())
-                .unwrap_or_default();
-            self.issue_stack = stack;
-            match self.issue_stack.last().copied() {
-                Some(number) => self.fetch_detail(number, cx),
-                None => self.leave_to_list(cx),
+        let reopen = match self.model.switch_context(terminal_id, project_id) {
+            ContextSwitch::Unchanged => return,
+            ContextSwitch::SameProject { reopen } => {
+                match reopen {
+                    Some(number) => self.fetch_detail(number, cx),
+                    None => self.leave_to_list(cx),
+                }
+                return;
             }
-            return;
-        }
-        self.project_id = project_id;
-        self.mode = IssuesMode::List;
-        self.issue_stack.clear();
-        self.list.reset();
-        self.close_detail();
-        self.open.scroll_generation = self.open.scroll_generation.wrapping_add(1);
+            ContextSwitch::OtherProject { reopen } => reopen,
+        };
+        self.drop_detail_view();
         self._list_fetch_task = None;
-        self.candidates = None;
-        self.templates = None;
-        self.chosen_template = None;
-        self.error = None;
         if let Some(pid) = project_id {
             let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
-            let reopened_stack = self.open_issues.get(&(terminal_id, pid)).cloned();
-            if let Some(stack) = reopened_stack
-                && let Some(&number) = stack.last()
-            {
-                self.issue_stack = stack;
-                self.list.loading = false;
-                self.list.awaiting_prefetch = false;
+            if let Some(number) = reopen {
+                self.model.list.loading = false;
+                self.model.list.awaiting_prefetch = false;
                 self.fetch_detail(number, cx);
             } else if has_data {
-                self.list.loading = false;
+                self.model.list.loading = false;
                 cx.notify();
                 if !is_fresh && !prefetching {
                     self.silent_poll(cx);
                 }
             } else if prefetching {
-                self.list.loading = true;
-                self.list.awaiting_prefetch = true;
+                self.model.list.loading = true;
+                self.model.list.awaiting_prefetch = true;
                 cx.notify();
             } else {
                 self.refresh(cx);
             }
         } else {
-            self.list.loading = false;
+            self.model.list.loading = false;
             cx.notify();
         }
     }
 
     pub(super) fn silent_poll(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
-        match self.mode {
+        match self.model.mode {
             IssuesMode::List => {
-                let closed = self.list.closed_filter;
-                let mine = self.list.mine_filter;
+                let closed = self.model.list.closed_filter;
+                let mine = self.model.list.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
                 let key = (closed, mine, search.clone());
                 run_core(
@@ -615,8 +514,10 @@ impl IssuesSurface {
                                     c.put_issues_list(pid, key, list.clone());
                                 });
                             }
-                            if this.project_id == Some(pid) && this.mode == IssuesMode::List {
-                                this.list.issues = list;
+                            if this.model.project_id == Some(pid)
+                                && this.model.mode == IssuesMode::List
+                            {
+                                this.model.list.issues = list;
                                 cx.notify();
                             }
                         }
@@ -635,11 +536,11 @@ impl IssuesSurface {
                                     c.put_issue_detail(pid, number, detail.clone());
                                 });
                             }
-                            if this.project_id == Some(pid)
-                                && this.mode == IssuesMode::Detail(number)
+                            if this.model.project_id == Some(pid)
+                                && this.model.mode == IssuesMode::Detail(number)
                             {
                                 this.set_detail(detail);
-                                this.open.loading = false;
+                                this.model.open.loading = false;
                                 cx.notify();
                             }
                         }
@@ -656,22 +557,17 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.mode {
+        match self.model.mode {
             IssuesMode::List => {}
             IssuesMode::Detail(_) => self.navigate_back_from_detail(Some(window), cx),
             IssuesMode::Create => {
-                if self.submitting {
+                if self.model.submitting {
                     return;
                 }
-                let has_templates = self
-                    .templates
-                    .as_ref()
-                    .is_some_and(|t| !t.templates.is_empty());
-                if has_templates && self.chosen_template.is_some() {
-                    self.chosen_template = None;
+                if self.model.compose.back_to_chooser() {
                     self.pending_create_focus = true;
                 } else {
-                    self.mode = IssuesMode::List;
+                    self.model.mode = IssuesMode::List;
                     self.focus_handle.focus(window, cx);
                 }
                 cx.notify();
@@ -694,7 +590,7 @@ impl Render for IssuesSurface {
             .font_family(FontRole::Surfaces)
             .to_string()
             .into();
-        let pid = self.project_id;
+        let pid = self.model.project_id;
 
         if pid.is_none() {
             return v_flex()
@@ -728,7 +624,7 @@ impl Render for IssuesSurface {
                 .into_any_element();
         }
 
-        if let Some(st) = &self.list.state
+        if let Some(st) = &self.model.list.state
             && st.availability != GithubAvailability::Ready
         {
             let guidance = st.guidance.clone().unwrap_or_else(|| {
@@ -759,10 +655,10 @@ impl Render for IssuesSurface {
                     Button::new("issues-retry-auth")
                         .outline()
                         .small()
-                        .disabled(self.list.loading)
+                        .disabled(self.model.list.loading)
                         .material_loading(
                             "issues-retry-auth-spinner",
-                            self.list.loading,
+                            self.model.list.loading,
                             None,
                             "Refresh",
                             Size::Small,
@@ -772,9 +668,9 @@ impl Render for IssuesSurface {
                 .into_any_element();
         }
 
-        let can_go_back = !matches!(self.mode, IssuesMode::List) && !self.submitting;
+        let can_go_back = !matches!(self.model.mode, IssuesMode::List) && !self.model.submitting;
         let entity = cx.entity();
-        let content = match self.mode {
+        let content = match self.model.mode {
             IssuesMode::List => self.render_list(surfaces_font, window, cx),
 
             IssuesMode::Create => self.render_create(window, cx),

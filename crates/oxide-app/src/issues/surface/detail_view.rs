@@ -96,7 +96,7 @@ impl IssuesSurface {
         let mono_font = cx.theme().mono_font_family.clone();
         let radius_lg = cx.theme().radius_lg;
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.project_id;
+        let pid = self.model.project_id;
 
         Collapsible::new()
             .open(open && !items.is_empty())
@@ -292,7 +292,7 @@ impl IssuesSurface {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
 
-        let title_row = if self.open.editing_title {
+        let title_row = if self.model.open.editing_title {
             h_flex()
                 .w_full()
                 .gap_1p5()
@@ -307,12 +307,16 @@ impl IssuesSurface {
                     Button::new("issue-title-save")
                         .primary()
                         .xsmall()
-                        .disabled(self.submitting)
+                        .disabled(self.model.submitting)
                         .material_loading(
                             "issue-title-save-spinner",
-                            self.submitting,
+                            self.model.submitting,
                             None,
-                            if self.submitting { "Saving…" } else { "Save" },
+                            if self.model.submitting {
+                                "Saving…"
+                            } else {
+                                "Save"
+                            },
                             Size::XSmall,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -325,7 +329,7 @@ impl IssuesSurface {
                         .xsmall()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.open.editing_title = false;
+                            this.model.open.editing_title = false;
                             cx.notify();
                         })),
                 )
@@ -353,12 +357,12 @@ impl IssuesSurface {
                             .xsmall()
                             .icon(LucideIcon::Pencil)
                             .tooltip("Edit title")
-                            .disabled(self.submitting)
+                            .disabled(self.model.submitting)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let title = title_owned.clone();
                                 this.edit_title_input
                                     .update(cx, |s, cx| s.set_value(title, window, cx));
-                                this.open.editing_title = true;
+                                this.model.open.editing_title = true;
                                 cx.notify();
                             })),
                     )
@@ -452,7 +456,7 @@ impl IssuesSurface {
             .child(
                 h_flex()
                     // Per issue, so one never inherits another's sideways scroll.
-                    .id(("issue-detail-labels", self.open.scroll_generation))
+                    .id(("issue-detail-labels", self.model.open.scroll_generation))
                     .w_full()
                     .min_w_0()
                     .h(px(CARD_ROW_HEIGHT))
@@ -511,7 +515,7 @@ impl IssuesSurface {
                     .xsmall()
                     .p_0()
                     .h(px(CARD_ROW_HEIGHT))
-                    .disabled(self.submitting)
+                    .disabled(self.model.submitting)
                     .child(badge),
             )
             .content(move |_, _, cx| {
@@ -641,7 +645,12 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let count = self.open.cache.as_ref().map_or(0, |c| c.conversation_count);
+        let count = self
+            .model
+            .open
+            .cache
+            .as_ref()
+            .map_or(0, |c| c.conversation_count);
         let surface = cx.entity();
         let compact_surface = cx.entity();
         render_detail_tabs(
@@ -661,7 +670,7 @@ impl IssuesSurface {
                 surface_focus: self.focus_handle.clone(),
                 selected: IssueDetailTab::ALL
                     .iter()
-                    .position(|&tab| tab == self.open.tab)
+                    .position(|&tab| tab == self.model.open.tab)
                     .unwrap_or_default(),
                 compact: self.detail_tabs_compact,
                 on_select: Rc::new(move |ix, cx| {
@@ -691,16 +700,18 @@ impl IssuesSurface {
     ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.project_id;
+        let pid = self.model.project_id;
         // Strictly gate detail rendering so a previous issue's detail can never render here.
         let detail = self
+            .model
             .open
             .detail
             .as_ref()
             .filter(|d| d.number == number)
             .cloned();
         let summary = if detail.is_none() {
-            self.list
+            self.model
+                .list
                 .issues
                 .iter()
                 .find(|i| i.number == number)
@@ -713,8 +724,11 @@ impl IssuesSurface {
             .map(|d| d.url.clone())
             .or_else(|| summary.as_ref().map(|s| s.url.clone()))
             .filter(|u| !u.is_empty());
-        let back_label = if self.issue_stack.len() > 1 {
-            format!("#{}", self.issue_stack[self.issue_stack.len() - 2])
+        let back_label = if self.model.issue_stack.len() > 1 {
+            format!(
+                "#{}",
+                self.model.issue_stack[self.model.issue_stack.len() - 2]
+            )
         } else {
             "Issues".to_string()
         };
@@ -836,12 +850,12 @@ impl IssuesSurface {
         };
         let has_header = header.is_some();
         if let Some(d) = &detail
-            && self.open.cache.is_none()
+            && self.model.open.cache.is_none()
         {
-            self.open.cache = Some(IssueDetailCache::from_detail(d));
+            self.model.open.cache = Some(IssueDetailCache::from_detail(d));
         }
         // Also while loading under a known header, so the content does not shift when it arrives.
-        let tabs = (detail.is_some() || (self.open.loading && has_header))
+        let tabs = (detail.is_some() || (self.model.open.loading && has_header))
             .then(|| self.render_issue_detail_tabs(window, cx));
 
         let body_and_footer = if let Some(d) = detail {
@@ -856,7 +870,7 @@ impl IssuesSurface {
             let surface = cx.entity();
 
             let scroll_area = div()
-                .id(("issue-detail-scroll", self.open.scroll_generation))
+                .id(("issue-detail-scroll", self.model.open.scroll_generation))
                 .relative()
                 .flex_1()
                 .min_h_0()
@@ -900,15 +914,15 @@ impl IssuesSurface {
                     .child(render_split_button(
                         SplitButtonProps {
                             id_prefix: "issue-close-split".into(),
-                            label: if self.submitting {
+                            label: if self.model.submitting {
                                 "Closing…".into()
                             } else {
                                 main_label
                             },
                             icon: None,
-                            disabled: self.submitting,
-                            loading: self.submitting,
-                            menu_disabled: self.submitting,
+                            disabled: self.model.submitting,
+                            loading: self.model.submitting,
+                            menu_disabled: self.model.submitting,
                             risky: false,
                             tooltip: None,
                             menu_open: None,
@@ -1011,12 +1025,12 @@ impl IssuesSurface {
                             .outline()
                             .small()
                             .w_full()
-                            .disabled(self.submitting)
+                            .disabled(self.model.submitting)
                             .material_loading(
                                 "issue-reopen-btn-spinner",
-                                self.submitting,
+                                self.model.submitting,
                                 None,
-                                if self.submitting {
+                                if self.model.submitting {
                                     "Reopening…"
                                 } else {
                                     "Reopen issue"
@@ -1057,14 +1071,14 @@ impl IssuesSurface {
                 .child(scroll_area)
                 .child(footer)
                 .into_any_element()
-        } else if self.open.loading {
+        } else if self.model.open.loading {
             v_flex()
                 .flex_1()
                 .min_h_0()
                 .p_3()
                 .gap_3()
                 .overflow_y_scrollbar()
-                .id(("issue-detail-scroll", self.open.scroll_generation))
+                .id(("issue-detail-scroll", self.model.open.scroll_generation))
                 .child(render_issue_detail_skeleton("issue", !has_header, cx))
                 .into_any_element()
         } else {
@@ -1078,18 +1092,18 @@ impl IssuesSurface {
             .on_key_down(cx.listener(Self::handle_detail_key_down))
             .capture_action(cx.listener(
                 |this, _: &gpui_kit::component::input::Escape, window, cx| {
-                    if this.open.editing_title {
-                        this.open.editing_title = false;
+                    if this.model.open.editing_title {
+                        this.model.open.editing_title = false;
                         this.focus_handle.focus(window, cx);
                         cx.notify();
                         cx.stop_propagation();
-                    } else if this.open.editing_body {
-                        this.open.editing_body = false;
+                    } else if this.model.open.editing_body {
+                        this.model.open.editing_body = false;
                         this.focus_handle.focus(window, cx);
                         cx.notify();
                         cx.stop_propagation();
-                    } else if this.open.editing_comment.is_some() {
-                        this.open.editing_comment = None;
+                    } else if this.model.open.editing_comment.is_some() {
+                        this.model.open.editing_comment = None;
                         this.focus_handle.focus(window, cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -1102,7 +1116,7 @@ impl IssuesSurface {
             .size_full()
             .bg(palette.background)
             .child(nav)
-            .when_some(self.error.clone(), |col, err| {
+            .when_some(self.model.error.clone(), |col, err| {
                 col.child(
                     div()
                         .px_3()
@@ -1125,13 +1139,16 @@ impl IssuesSurface {
         callbacks: &TimelineCallbacks,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(&slot) = self.open.slots.get(ix) else {
+        let Some(&slot) = self.model.open.slots.get(ix) else {
             return div().id(("issue-slot-missing", ix)).into_any_element();
         };
-        let (Some(d), Some(cache)) = (self.open.detail.as_ref(), self.open.cache.as_ref()) else {
+        let (Some(d), Some(cache)) = (
+            self.model.open.detail.as_ref(),
+            self.model.open.cache.as_ref(),
+        ) else {
             return div().id(("issue-slot-empty", ix)).into_any_element();
         };
-        let pid = self.project_id;
+        let pid = self.model.project_id;
 
         match slot {
             IssueDetailSlot::DescriptionEditor => {
@@ -1156,7 +1173,7 @@ impl IssuesSurface {
                                     id_prefix: "issue-body-edit-md",
                                     textarea: &self.edit_body_input,
                                     preview_active: self.edit_body_preview,
-                                    disabled: self.submitting,
+                                    disabled: self.model.submitting,
                                     md: md_ctx,
                                     on_toggle_preview: Arc::new(move |preview, _, cx| {
                                         entity_body_preview.update(cx, |this, cx| {
@@ -1183,7 +1200,7 @@ impl IssuesSurface {
                                             .xsmall()
                                             .label("Cancel")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open.editing_body = false;
+                                                this.model.open.editing_body = false;
                                                 this.sync_detail_slots();
                                                 cx.notify();
                                             })),
@@ -1192,12 +1209,16 @@ impl IssuesSurface {
                                         Button::new("issue-body-save")
                                             .primary()
                                             .xsmall()
-                                            .disabled(self.submitting)
+                                            .disabled(self.model.submitting)
                                             .material_loading(
                                                 "issue-body-save-spinner",
-                                                self.submitting,
+                                                self.model.submitting,
                                                 None,
-                                                if self.submitting { "Saving…" } else { "Save" },
+                                                if self.model.submitting {
+                                                    "Saving…"
+                                                } else {
+                                                    "Save"
+                                                },
                                                 Size::XSmall,
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1290,12 +1311,12 @@ impl IssuesSurface {
                             .xsmall()
                             .icon(LucideIcon::Pencil)
                             .label("Edit description")
-                            .disabled(self.submitting)
+                            .disabled(self.model.submitting)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let body = body.clone();
                                 this.edit_body_input
                                     .update(cx, |s, cx| s.set_value(body, window, cx));
-                                this.open.editing_body = true;
+                                this.model.open.editing_body = true;
                                 this.edit_body_preview = false;
                                 this.sync_detail_slots();
                                 cx.notify();
@@ -1316,11 +1337,11 @@ impl IssuesSurface {
                         LucideIcon::ListChecks,
                         format!("{}/{}", d.sub_issues_completed, d.sub_issues_total),
                         &d.sub_issues,
-                        self.open.sub_issues_open,
+                        self.model.open.sub_issues_open,
                         (d.sub_issues_total > 0)
                             .then_some((d.sub_issues_completed, d.sub_issues_total)),
                         |this, cx| {
-                            this.open.sub_issues_open = !this.open.sub_issues_open;
+                            this.model.open.sub_issues_open = !this.model.open.sub_issues_open;
                             this.remeasure_slot(IssueDetailSlot::SubIssues);
                             cx.notify();
                         },
@@ -1340,10 +1361,10 @@ impl IssuesSurface {
                     LucideIcon::OctagonMinus,
                     d.blocked_by.len().to_string(),
                     &d.blocked_by,
-                    self.open.blocked_by_open,
+                    self.model.open.blocked_by_open,
                     None,
                     |this, cx| {
-                        this.open.blocked_by_open = !this.open.blocked_by_open;
+                        this.model.open.blocked_by_open = !this.model.open.blocked_by_open;
                         this.remeasure_slot(IssueDetailSlot::BlockedBy);
                         cx.notify();
                     },
@@ -1362,10 +1383,10 @@ impl IssuesSurface {
                     LucideIcon::CircleAlert,
                     d.blocking.len().to_string(),
                     &d.blocking,
-                    self.open.blocking_open,
+                    self.model.open.blocking_open,
                     None,
                     |this, cx| {
-                        this.open.blocking_open = !this.open.blocking_open;
+                        this.model.open.blocking_open = !this.model.open.blocking_open;
                         this.remeasure_slot(IssueDetailSlot::Blocking);
                         cx.notify();
                     },
@@ -1386,14 +1407,14 @@ impl IssuesSurface {
                             id_prefix: "issue-detail",
                             project_id: pid,
                             editable: true,
-                            busy: self.submitting,
+                            busy: self.model.submitting,
                             viewer: &d.viewer,
                             author: &d.author,
                             assignees: &d.assignees,
                             labels: &d.labels,
                             reviewers: None,
                             show_convert_to_draft: false,
-                            candidates: self.candidates.as_ref(),
+                            candidates: self.model.candidates.as_ref(),
                             reviewer_filter: None,
                             assignee_filter: &self.assignee_filter_input,
                             label_filter: &self.label_filter_input,
@@ -1421,7 +1442,7 @@ impl IssuesSurface {
                 };
                 let has_truncated_row = d.timeline_truncated && !d.url.is_empty();
                 let timeline_rows = d.timeline.len() + usize::from(has_truncated_row);
-                let editing_ref = self.open.editing_comment.as_ref().map(|id| {
+                let editing_ref = self.model.open.editing_comment.as_ref().map(|id| {
                     (
                         id.as_str(),
                         &self.edit_comment_input,
@@ -1436,8 +1457,8 @@ impl IssuesSurface {
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
                     editing_comment: editing_ref,
-                    collapsed_comments: &self.open.collapsed_comments,
-                    submitting: self.submitting,
+                    collapsed_comments: &self.model.open.collapsed_comments,
+                    submitting: self.model.submitting,
                     callbacks,
                 };
                 div()
@@ -1479,10 +1500,10 @@ impl IssuesSurface {
         number: u32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(d) = self.open.detail.as_ref() else {
+        let Some(d) = self.model.open.detail.as_ref() else {
             return div().into_any_element();
         };
-        let pid = self.project_id;
+        let pid = self.model.project_id;
         let md_ctx = MarkdownContext {
             project_id: pid,
             signed_images: &d.signed_images,
@@ -1519,7 +1540,7 @@ impl IssuesSurface {
                             id_prefix: "issue-comment-md",
                             textarea: &self.comment_input,
                             preview_active: self.comment_preview,
-                            disabled: self.submitting,
+                            disabled: self.model.submitting,
                             md: md_ctx,
                             on_toggle_preview: Arc::new(move |preview, _, cx| {
                                 entity_comment_preview.update(cx, |this, cx| {
@@ -1539,12 +1560,12 @@ impl IssuesSurface {
                         Button::new("issue-comment-submit")
                             .outline()
                             .small()
-                            .disabled(self.submitting || !has_comment_draft)
+                            .disabled(self.model.submitting || !has_comment_draft)
                             .material_loading(
                                 "issue-comment-submit-spinner",
-                                self.submitting,
+                                self.model.submitting,
                                 None,
-                                if self.submitting {
+                                if self.model.submitting {
                                     "Commenting…"
                                 } else {
                                     "Comment"

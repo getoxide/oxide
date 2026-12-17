@@ -5,8 +5,9 @@ use std::sync::Arc;
 use gpui_kit::{Context, Window};
 use oxide_core::{IssueCloseReason, IssueEdit, ReactionContent};
 
-use super::{IssuesMode, IssuesSurface};
+use super::IssuesSurface;
 use crate::bridge::run_core;
+use crate::issues::model::IssuesMode;
 use crate::issues::model::detail::IssueDetailSlot;
 use crate::shared::github_cache::GithubProjectCache;
 
@@ -19,15 +20,15 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let body = self.comment_input.read(cx).value().trim().to_string();
         if body.is_empty() {
             return;
         }
-        self.submitting = true;
-        self.error = None;
+        self.model.submitting = true;
+        self.model.error = None;
         self.comment_preview = false;
         self.comment_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -37,9 +38,9 @@ impl IssuesSurface {
             cx,
             move |core| core.comment_issue(pid, number, &body),
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     this.refetch_if_open(pid, number, cx);
@@ -57,7 +58,7 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let comment = self.comment_input.read(cx).value().trim().to_string();
@@ -65,8 +66,8 @@ impl IssuesSurface {
             self.comment_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
-        self.submitting = true;
-        self.error = None;
+        self.model.submitting = true;
+        self.model.error = None;
         cx.notify();
 
         run_core(
@@ -79,9 +80,9 @@ impl IssuesSurface {
                 }
             },
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -102,21 +103,21 @@ impl IssuesSurface {
         duplicate_of: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         self.status_menu_open = false;
         self.duplicate_prompt_open = false;
-        self.submitting = true;
-        self.error = None;
+        self.model.submitting = true;
+        self.model.error = None;
         cx.notify();
         run_core(
             cx,
             move |core| core.set_issue_status(pid, number, &status_id, duplicate_of),
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -131,15 +132,21 @@ impl IssuesSurface {
     }
 
     pub(super) fn save_title_edit(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let next = self.edit_title_input.read(cx).value().trim().to_string();
         if next.is_empty() {
             return;
         }
-        if self.open.detail.as_ref().is_some_and(|d| d.title == next) {
-            self.open.editing_title = false;
+        if self
+            .model
+            .open
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.title == next)
+        {
+            self.model.open.editing_title = false;
             cx.notify();
             return;
         }
@@ -147,16 +154,16 @@ impl IssuesSurface {
             title: Some(next),
             ..Default::default()
         };
-        self.submitting = true;
+        self.model.submitting = true;
         cx.notify();
         run_core(
             cx,
             move |core| core.edit_issue(pid, number, &edit),
             move |this, result, cx| {
-                this.submitting = false;
-                this.open.editing_title = false;
+                this.model.submitting = false;
+                this.model.open.editing_title = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -171,7 +178,7 @@ impl IssuesSurface {
     }
 
     pub(super) fn save_body_edit(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let next = self.edit_body_input.read(cx).value().to_string();
@@ -179,16 +186,16 @@ impl IssuesSurface {
             body: Some(next),
             ..Default::default()
         };
-        self.submitting = true;
+        self.model.submitting = true;
         cx.notify();
         run_core(
             cx,
             move |core| core.edit_issue(pid, number, &edit),
             move |this, result, cx| {
-                this.submitting = false;
-                this.open.editing_body = false;
+                this.model.submitting = false;
+                this.model.open.editing_body = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     this.refetch_if_open(pid, number, cx);
@@ -205,7 +212,7 @@ impl IssuesSurface {
         add: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let mut edit = IssueEdit::default();
@@ -219,7 +226,7 @@ impl IssuesSurface {
             move |core| core.edit_issue(pid, number, &edit),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     this.refetch_if_open(pid, number, cx);
@@ -236,7 +243,7 @@ impl IssuesSurface {
         add: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
         let mut edit = IssueEdit::default();
@@ -250,7 +257,7 @@ impl IssuesSurface {
             move |core| core.edit_issue(pid, number, &edit),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     this.refetch_if_open(pid, number, cx);
@@ -267,13 +274,13 @@ impl IssuesSurface {
         add: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.project_id else {
+        let Some(pid) = self.model.project_id else {
             return;
         };
-        let IssuesMode::Detail(number) = self.mode else {
+        let IssuesMode::Detail(number) = self.model.mode else {
             return;
         };
-        if self.open.toggle_reaction(&subject_id, content, add) {
+        if self.model.open.toggle_reaction(&subject_id, content, add) {
             self.sync_detail_slots();
             cx.notify();
         }
@@ -282,7 +289,7 @@ impl IssuesSurface {
             move |core| core.toggle_reaction(pid, &subject_id, content, add),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     this.refetch_if_open(pid, number, cx);
                 }
             },
@@ -306,28 +313,28 @@ impl IssuesSurface {
                     this.edit_comment_preview = false;
                     this.edit_comment_input
                         .update(cx, |s, cx| s.set_value(body, window, cx));
-                    this.open.collapsed_comments.remove(&id);
+                    this.model.open.collapsed_comments.remove(&id);
                     this.remeasure_editing_comment_slot(&id);
-                    this.open.editing_comment = Some(id);
+                    this.model.open.editing_comment = Some(id);
                     cx.notify();
                 });
             }),
             on_save_edit_comment: Arc::new(move |id, body, cx| {
                 let _updated = weak_save.update(cx, |this, cx| {
-                    let Some(pid) = this.project_id else {
+                    let Some(pid) = this.model.project_id else {
                         return;
                     };
-                    let IssuesMode::Detail(number) = this.mode else {
+                    let IssuesMode::Detail(number) = this.model.mode else {
                         return;
                     };
                     this.remeasure_editing_comment_slot(&id);
-                    this.open.editing_comment = None;
+                    this.model.open.editing_comment = None;
                     run_core(
                         cx,
                         move |core| core.edit_comment(pid, &id, &body),
                         move |this, res, cx| {
                             if let Err(e) = res {
-                                this.error = Some(e.to_string());
+                                this.model.error = Some(e.to_string());
                                 cx.notify();
                             } else {
                                 this.refetch_if_open(pid, number, cx);
@@ -339,7 +346,7 @@ impl IssuesSurface {
             }),
             on_cancel_edit_comment: Arc::new(move |cx| {
                 let _updated = weak_cancel.update(cx, |this, cx| {
-                    if let Some(id) = this.open.editing_comment.take() {
+                    if let Some(id) = this.model.open.editing_comment.take() {
                         this.remeasure_editing_comment_slot(&id);
                     }
                     cx.notify();
@@ -348,7 +355,7 @@ impl IssuesSurface {
             on_toggle_edit_preview: Arc::new(move |preview, _, cx| {
                 let _updated = weak_preview.update(cx, |this, cx| {
                     this.edit_comment_preview = preview;
-                    if let Some(id) = this.open.editing_comment.clone() {
+                    if let Some(id) = this.model.open.editing_comment.clone() {
                         this.remeasure_editing_comment_slot(&id);
                     }
                     cx.notify();
@@ -356,10 +363,10 @@ impl IssuesSurface {
             }),
             on_delete_comment: Arc::new(move |id, cx| {
                 let _updated = weak_del.update(cx, |this, cx| {
-                    let Some(pid) = this.project_id else {
+                    let Some(pid) = this.model.project_id else {
                         return;
                     };
-                    let IssuesMode::Detail(number) = this.mode else {
+                    let IssuesMode::Detail(number) = this.model.mode else {
                         return;
                     };
                     run_core(
@@ -367,7 +374,7 @@ impl IssuesSurface {
                         move |core| core.delete_comment(pid, &id),
                         move |this, res, cx| {
                             if let Err(e) = res {
-                                this.error = Some(e.to_string());
+                                this.model.error = Some(e.to_string());
                                 cx.notify();
                             } else {
                                 this.refetch_if_open(pid, number, cx);
@@ -379,7 +386,7 @@ impl IssuesSurface {
             }),
             on_toggle_comment_collapse: Arc::new(move |key, idx, cx| {
                 let _updated = weak_collapse.update(cx, |this, cx| {
-                    this.open.toggle_collapsed(&key);
+                    this.model.open.toggle_collapsed(&key);
                     this.remeasure_slot(IssueDetailSlot::Timeline(idx));
                     cx.notify();
                 });

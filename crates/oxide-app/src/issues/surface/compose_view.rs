@@ -18,9 +18,10 @@ use gpui_kit::{
 };
 use oxide_core::{FormAnswer, FormElement, PullRequestLabel};
 
+use super::IssuesSurface;
 use super::look::{IssuePhase, render_issue_state_icon};
-use super::{IssuesMode, IssuesSurface};
 use crate::assets::LucideIcon;
+use crate::issues::model::IssuesMode;
 use crate::shared::links::open_external_link;
 use crate::shared::loading::{ButtonLoadingExt as _, render_templates_skeleton};
 use crate::shared::markdown::{MarkdownContext, render_markdown};
@@ -36,16 +37,16 @@ impl IssuesSurface {
     ) -> AnyElement {
         let radius = cx.theme().radius;
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.project_id;
+        let pid = self.model.project_id;
         let md_ctx = MarkdownContext {
             project_id: pid,
             signed_images: &[],
             text_views: None,
         };
 
-        let Some(chosen_opt) = &self.chosen_template else {
+        let Some(chosen_opt) = &self.model.compose.chosen_template else {
             // Template chooser step
-            let templates = self.templates.clone();
+            let templates = self.model.compose.templates.clone();
             let first_tpl_focus = window
                 .use_keyed_state("issue-tpl-focus-0", cx, |_, cx| {
                     cx.focus_handle().tab_stop(true)
@@ -79,7 +80,7 @@ impl IssuesSurface {
                         && !m.alt
                         && !m.shift
                     {
-                        this.mode = IssuesMode::List;
+                        this.model.mode = IssuesMode::List;
                         this.focus_handle.focus(window, cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -105,14 +106,14 @@ impl IssuesSurface {
                                 .cursor_pointer()
                                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                                     if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                        this.mode = IssuesMode::List;
+                                        this.model.mode = IssuesMode::List;
                                         this.focus_handle.focus(window, cx);
                                         cx.notify();
                                         cx.stop_propagation();
                                     }
                                 }))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.mode = IssuesMode::List;
+                                    this.model.mode = IssuesMode::List;
                                     this.focus_handle.focus(window, cx);
                                     cx.notify();
                                 })),
@@ -346,6 +347,8 @@ impl IssuesSurface {
                 .update(cx, |s, cx| s.focus(window, cx));
         }
         let has_templates = self
+            .model
+            .compose
             .templates
             .as_ref()
             .is_some_and(|t| !t.templates.is_empty() || !t.contact_links.is_empty());
@@ -360,10 +363,13 @@ impl IssuesSurface {
         let entity_assignee = cx.entity();
         let entity_label = cx.entity();
         let selected_labels_for_card: Vec<PullRequestLabel> = self
-            .create_labels
+            .model
+            .compose
+            .labels
             .iter()
             .map(|name| {
-                self.candidates
+                self.model
+                    .candidates
                     .as_ref()
                     .and_then(|c| c.labels.iter().find(|l| &l.name == name).cloned())
                     .unwrap_or_else(|| PullRequestLabel {
@@ -388,7 +394,7 @@ impl IssuesSurface {
                     && !m.alt
                     && !m.shift
                 {
-                    this.mode = IssuesMode::List;
+                    this.model.mode = IssuesMode::List;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                     cx.stop_propagation();
@@ -396,7 +402,7 @@ impl IssuesSurface {
             }))
             .capture_action(cx.listener(
                 |this, _: &gpui_kit::component::input::Escape, window, cx| {
-                    this.mode = IssuesMode::List;
+                    this.model.mode = IssuesMode::List;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                     cx.stop_propagation();
@@ -419,15 +425,15 @@ impl IssuesSurface {
                             .xsmall()
                             .icon(IconName::ArrowLeft)
                             .label(if has_templates { "Templates" } else { "Issues" })
-                            .disabled(self.submitting)
-                            .when(!self.submitting, |b| b.cursor_pointer())
+                            .disabled(self.model.submitting)
+                            .when(!self.model.submitting, |b| b.cursor_pointer())
                             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
                                     if has_templates {
-                                        this.chosen_template = None;
+                                        this.model.compose.chosen_template = None;
                                         this.pending_create_focus = true;
                                     } else {
-                                        this.mode = IssuesMode::List;
+                                        this.model.mode = IssuesMode::List;
                                         this.focus_handle.focus(window, cx);
                                     }
                                     cx.notify();
@@ -436,10 +442,10 @@ impl IssuesSurface {
                             }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if has_templates {
-                                    this.chosen_template = None;
+                                    this.model.compose.chosen_template = None;
                                     this.pending_create_focus = true;
                                 } else {
-                                    this.mode = IssuesMode::List;
+                                    this.model.mode = IssuesMode::List;
                                     this.focus_handle.focus(window, cx);
                                 }
                                 cx.notify();
@@ -496,7 +502,7 @@ impl IssuesSurface {
                                     id_prefix: "issue-create-md",
                                     textarea: &self.create_body_input,
                                     preview_active: self.create_body_preview,
-                                    disabled: self.submitting,
+                                    disabled: self.model.submitting,
                                     md: md_ctx,
                                     on_toggle_preview: Arc::new(move |preview, _, cx| {
                                         entity_preview.update(cx, |this, cx| {
@@ -519,14 +525,14 @@ impl IssuesSurface {
                             id_prefix: "issue-create",
                             project_id: pid,
                             editable: true,
-                            busy: self.submitting,
+                            busy: self.model.submitting,
                             viewer: "",
                             author: "",
-                            assignees: &self.create_assignees,
+                            assignees: &self.model.compose.assignees,
                             labels: &selected_labels_for_card,
                             reviewers: None,
                             show_convert_to_draft: false,
-                            candidates: self.candidates.as_ref(),
+                            candidates: self.model.candidates.as_ref(),
                             reviewer_filter: None,
                             assignee_filter: &self.assignee_filter_input,
                             label_filter: &self.label_filter_input,
@@ -534,11 +540,11 @@ impl IssuesSurface {
                             on_toggle_assignee: Rc::new(move |user, add, cx| {
                                 entity_assignee.update(cx, |this, cx| {
                                     if add {
-                                        if !this.create_assignees.contains(&user) {
-                                            this.create_assignees.push(user);
+                                        if !this.model.compose.assignees.contains(&user) {
+                                            this.model.compose.assignees.push(user);
                                         }
                                     } else {
-                                        this.create_assignees.retain(|u| u != &user);
+                                        this.model.compose.assignees.retain(|u| u != &user);
                                     }
                                     cx.notify();
                                 });
@@ -546,11 +552,11 @@ impl IssuesSurface {
                             on_toggle_label: Rc::new(move |lbl, add, cx| {
                                 entity_label.update(cx, |this, cx| {
                                     if add {
-                                        if !this.create_labels.contains(&lbl) {
-                                            this.create_labels.push(lbl);
+                                        if !this.model.compose.labels.contains(&lbl) {
+                                            this.model.compose.labels.push(lbl);
                                         }
                                     } else {
-                                        this.create_labels.retain(|l| l != &lbl);
+                                        this.model.compose.labels.retain(|l| l != &lbl);
                                     }
                                     cx.notify();
                                 });
@@ -559,7 +565,7 @@ impl IssuesSurface {
                         },
                         cx,
                     ))
-                    .when_some(self.error.clone(), |col, err| {
+                    .when_some(self.model.error.clone(), |col, err| {
                         col.child(div().text_xs().text_color(palette.error).child(err))
                     })
                     .child(
@@ -570,7 +576,7 @@ impl IssuesSurface {
                                 Button::new("issue-create-cancel")
                                     .outline()
                                     .small()
-                                    .disabled(self.submitting)
+                                    .disabled(self.model.submitting)
                                     .label("Cancel")
                                     .on_key_down(cx.listener(
                                         |this, ev: &KeyDownEvent, window, cx| {
@@ -578,7 +584,7 @@ impl IssuesSurface {
                                                 ev.keystroke.key.as_str(),
                                                 "enter" | "space"
                                             ) {
-                                                this.mode = IssuesMode::List;
+                                                this.model.mode = IssuesMode::List;
                                                 this.focus_handle.focus(window, cx);
                                                 cx.notify();
                                                 cx.stop_propagation();
@@ -586,7 +592,7 @@ impl IssuesSurface {
                                         },
                                     ))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.mode = IssuesMode::List;
+                                        this.model.mode = IssuesMode::List;
                                         this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     })),
@@ -595,12 +601,12 @@ impl IssuesSurface {
                                 Button::new("issue-create-submit")
                                     .primary()
                                     .small()
-                                    .disabled(self.submitting)
+                                    .disabled(self.model.submitting)
                                     .material_loading(
                                         "issue-create-submit-spinner",
-                                        self.submitting,
+                                        self.model.submitting,
                                         None,
-                                        if self.submitting {
+                                        if self.model.submitting {
                                             "Creating…"
                                         } else {
                                             "Create issue"
@@ -713,7 +719,7 @@ impl IssuesSurface {
                         required,
                         ..
                     } => {
-                        let answer = self.form_answers.get(id).cloned();
+                        let answer = self.model.compose.answers.get(id).cloned();
                         let fid = id.clone();
                         v_flex()
                             .gap_1()
@@ -754,7 +760,9 @@ impl IssuesSurface {
                                     .on_click(cx.listener(move |this, next: &bool, _, cx| {
                                         if is_multi {
                                             let entry = this
-                                                .form_answers
+                                                .model
+                                                .compose
+                                                .answers
                                                 .entry(fid_opt.clone())
                                                 .or_insert_with(|| FormAnswer::Multi(Vec::new()));
                                             if let FormAnswer::Multi(list) = entry {
@@ -767,7 +775,7 @@ impl IssuesSurface {
                                                 }
                                             }
                                         } else {
-                                            this.form_answers.insert(
+                                            this.model.compose.answers.insert(
                                                 fid_opt.clone(),
                                                 FormAnswer::Text(if *next {
                                                     opt_val.clone()
@@ -788,7 +796,7 @@ impl IssuesSurface {
                         description,
                         options,
                     } => {
-                        let checks = match self.form_answers.get(id) {
+                        let checks = match self.model.compose.answers.get(id) {
                             Some(FormAnswer::Checks(c)) => c.clone(),
                             _ => vec![false; options.len()],
                         };
@@ -827,7 +835,9 @@ impl IssuesSurface {
                                     .label(lbl)
                                     .on_click(cx.listener(move |this, next: &bool, _, cx| {
                                         let entry = this
-                                            .form_answers
+                                            .model
+                                            .compose
+                                            .answers
                                             .entry(fid_opt.clone())
                                             .or_insert_with(|| {
                                                 FormAnswer::Checks(vec![false; len])
