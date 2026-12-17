@@ -9,7 +9,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::base::text::TextView;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
+use gpui_kit::component::button::{
+    Button, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _,
+};
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{
     DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
