@@ -1268,16 +1268,14 @@ fn code_workbench_animated_rasters_schedule_and_paint_the_next_frame(cx: &mut Te
                     !window.has_image_frame_atlas_entry(rendered.id, 1),
                     "{path} must not begin on its second frame"
                 );
-                assert!(
-                    window.simulate_next_frame(cx) > 0,
-                    "{path} must schedule animation-frame callbacks"
-                );
                 rendered
             })
             .unwrap();
 
-        // GPUI's animated-image scheduler uses wall-clock `Instant`, not the test executor clock.
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        // GPUI Fast's animated-image scheduler uses the executor's clock and notifies
+        // the view via a timer once the frame delay elapses.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(60));
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
