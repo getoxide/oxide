@@ -16,11 +16,11 @@ use oxide_core::diag;
 use gpui_kit::SharedString;
 
 use super::TerminalSessionView;
-use crate::terminal::grid_element::{
+use crate::grid_element::{
     TerminalGridElement, TerminalScreenSource, first_content_row, has_visible_content,
     terminal_cell_line_height, total_content_rows,
 };
-use crate::terminal::model::ended_agent_banner;
+use crate::model::ended_agent_banner;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::CoreGlobal;
 use oxide_ui::theme::{OxideTheme, mix_hsla};

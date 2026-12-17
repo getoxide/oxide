@@ -13,16 +13,16 @@ use super::history::update_shared_history_exit_code;
 use super::query::{TerminalColors, feed_parser_with_callbacks};
 use super::ssh::ActiveSshSession;
 use super::{Effect, PullRequestSighting, TerminalModel, is_gh_pr_mutation, now_ms};
-use crate::terminal::agent_icons::{
+use crate::agent_icons::{
     CliAgent, detect_cli_agent, detect_cli_agent_in_output, detect_cli_agent_process, session_name,
 };
-use crate::terminal::grid_element::{has_visible_content, urls_from_row};
-use crate::terminal::ssh::{
+use crate::grid_element::{has_visible_content, urls_from_row};
+use crate::ssh::{
     SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_interactive_ssh_programs,
     sanitize_ssh_label, sanitize_ssh_title,
 };
-use crate::terminal::status::{Reports, TerminalStatus};
-use crate::terminal::tab::RunningProgram;
+use crate::status::{Reports, TerminalStatus};
+use crate::tab::RunningProgram;
 use oxide_ui::paths::readable_path;
 
 /// How much earlier output agent detection looks back over, for a title split across reads.
@@ -32,11 +32,7 @@ const LINK_SCAN_ROWS: usize = 500;
 
 impl TerminalModel {
     /// Reads what the shell printed and tells what it changed.
-    pub(in crate::terminal) fn process_output(
-        &mut self,
-        bytes: &[u8],
-        colors: TerminalColors,
-    ) -> bool {
+    pub(crate) fn process_output(&mut self, bytes: &[u8], colors: TerminalColors) -> bool {
         let before = self.running_program();
         let was_full_screen = self.fullscreen_parser.screen().alternate_screen();
         let force_notify = self.feed(bytes, colors);
@@ -48,7 +44,7 @@ impl TerminalModel {
     }
 
     /// Reads what the running command showed since the last scan for links to pull requests.
-    pub(in crate::terminal) fn scan_links(&mut self) {
+    pub(crate) fn scan_links(&mut self) {
         self.emit(Effect::LinksScanned);
         let mut links =
             std::mem::take(&mut self.fullscreen_parser.callbacks_mut().pull_request_links);
@@ -109,7 +105,7 @@ impl TerminalModel {
     /// agent may name it in another agent's title.
     ///
     /// `true` when the processes showed that the command is an SSH session.
-    pub(in crate::terminal) fn learn_foreground_programs(
+    pub(crate) fn learn_foreground_programs(
         &mut self,
         token: &str,
         programs: &[String],
@@ -177,7 +173,7 @@ impl TerminalModel {
     }
 
     /// What the sidebar row shows while a command runs.
-    pub(in crate::terminal) fn running_program(&self) -> Option<RunningProgram> {
+    pub(crate) fn running_program(&self) -> Option<RunningProgram> {
         let block = self
             .active_token
             .as_deref()
@@ -505,7 +501,7 @@ impl TerminalModel {
 
     /// Emits the Terminal's status when it changed. A program that reports is believed; an agent
     /// CLI that reports nothing is not "working" just because it is open.
-    pub(in crate::terminal) fn publish_status(&mut self) {
+    pub(crate) fn publish_status(&mut self) {
         let status = if !self.running {
             self.outcome
         } else if self.reports.heard() {
@@ -524,7 +520,7 @@ impl TerminalModel {
         }
     }
 
-    pub(in crate::terminal) fn set_running(&mut self, running: bool, command: String) {
+    pub(crate) fn set_running(&mut self, running: bool, command: String) {
         self.running = running;
         self.running_command = command;
         if !running {
@@ -570,7 +566,7 @@ impl TerminalModel {
     }
 
     /// The command has run long enough for the sidebar row and the status to say so.
-    pub(in crate::terminal) fn show_running_command(&mut self) -> bool {
+    pub(crate) fn show_running_command(&mut self) -> bool {
         if !self.running {
             return false;
         }

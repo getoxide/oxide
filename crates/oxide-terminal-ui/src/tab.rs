@@ -1,7 +1,7 @@
 //! A Terminal's tab, as the sidebar lists it, and the program running in it.
 
-use crate::terminal::agent_icons::CliAgent;
-use crate::terminal::status::TerminalStatus;
+use crate::agent_icons::CliAgent;
+use crate::status::TerminalStatus;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalTab {

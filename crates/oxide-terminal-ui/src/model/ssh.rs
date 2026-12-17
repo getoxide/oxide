@@ -8,16 +8,16 @@ use super::{Effect, TerminalModel};
 
 #[derive(Debug, Clone)]
 pub struct ActiveSshSession {
-    pub(in crate::terminal) target: String,
-    pub(in crate::terminal) title: Option<String>,
-    pub(in crate::terminal) started_at: Instant,
-    pub(in crate::terminal) user_interacted: bool,
-    pub(in crate::terminal) used_alt_screen: bool,
+    pub(crate) target: String,
+    pub(crate) title: Option<String>,
+    pub(crate) started_at: Instant,
+    pub(crate) user_interacted: bool,
+    pub(crate) used_alt_screen: bool,
 }
 
 pub struct ActiveSshUpload {
-    pub(in crate::terminal) cancel: SshUploadCancel,
-    pub(in crate::terminal) progress: Option<SshUploadProgress>,
+    pub(crate) cancel: SshUploadCancel,
+    pub(crate) progress: Option<SshUploadProgress>,
     file_count: usize,
     first_file_name: String,
 }
@@ -34,14 +34,14 @@ pub struct SshUploadStatusSnapshot {
 }
 
 impl TerminalModel {
-    pub(in crate::terminal) fn mark_ssh_user_interacted(&mut self) {
+    pub(crate) fn mark_ssh_user_interacted(&mut self) {
         if let Some(ssh) = &mut self.ssh_session {
             ssh.user_interacted = true;
         }
     }
 
     /// Starts tracking an upload of `file_count` files. Returns the token that cancels it.
-    pub(in crate::terminal) fn begin_ssh_upload(
+    pub(crate) fn begin_ssh_upload(
         &mut self,
         file_count: usize,
         first_file_name: String,
@@ -59,10 +59,7 @@ impl TerminalModel {
     }
 
     /// `false` when there is no upload any more.
-    pub(in crate::terminal) fn set_ssh_upload_progress(
-        &mut self,
-        progress: SshUploadProgress,
-    ) -> bool {
+    pub(crate) fn set_ssh_upload_progress(&mut self, progress: SshUploadProgress) -> bool {
         let Some(upload) = &mut self.ssh_upload else {
             return false;
         };
@@ -71,7 +68,7 @@ impl TerminalModel {
         true
     }
 
-    pub(in crate::terminal) fn finish_ssh_upload(&mut self) {
+    pub(crate) fn finish_ssh_upload(&mut self) {
         self.ssh_upload = None;
         self.emit(Effect::SshUploadChanged);
     }
@@ -85,17 +82,17 @@ impl TerminalModel {
     }
 
     /// Cancels the upload and forgets the last one's error, when the session they belong to ends.
-    pub(in crate::terminal) fn cancel_active_ssh_upload(&mut self) {
+    pub(crate) fn cancel_active_ssh_upload(&mut self) {
         self.take_ssh_upload();
         self.ssh_upload_error = None;
     }
 
     /// The user cancelled the upload.
-    pub(in crate::terminal) fn cancel_ssh_upload(&mut self) {
+    pub(crate) fn cancel_ssh_upload(&mut self) {
         self.take_ssh_upload();
     }
 
-    pub(in crate::terminal) fn ssh_upload_snapshot(&self) -> Option<SshUploadStatusSnapshot> {
+    pub(crate) fn ssh_upload_snapshot(&self) -> Option<SshUploadStatusSnapshot> {
         let upload = self.ssh_upload.as_ref()?;
         let (file_name, file_index, file_count, bytes_sent, total_bytes) = match &upload.progress {
             Some(p) => (

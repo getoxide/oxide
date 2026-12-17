@@ -10,7 +10,7 @@ use gpui_kit::{
 use oxide_core::diag;
 
 use super::TerminalSessionView;
-use crate::terminal::grid_element::TerminalGridElement;
+use crate::grid_element::TerminalGridElement;
 use oxide_ui::bridge::CoreGlobal;
 use oxide_ui::widgets::menu::context_menu_item;
 

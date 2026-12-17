@@ -5,12 +5,10 @@ pub mod editor;
 pub(crate) mod footer;
 pub mod issues;
 pub mod platform_ui;
-pub mod projects;
 pub mod pull_requests;
 pub mod settings;
 pub mod shared;
 mod system;
-pub mod terminal;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};

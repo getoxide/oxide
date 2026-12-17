@@ -5284,7 +5284,6 @@ name = "oxide-app"
 version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
- "dunce",
  "embed-resource",
  "gpui-kit",
  "image",
@@ -5293,6 +5292,7 @@ dependencies = [
  "oxide-code",
  "oxide-core",
  "oxide-platform",
+ "oxide-terminal-ui",
  "oxide-ui",
  "percent-encoding",
  "roxmltree 0.21.2",
@@ -5302,7 +5302,6 @@ dependencies = [
  "tempfile",
  "tree-sitter",
  "url",
- "vt100",
 ]
 
 [[package]]
@@ -5361,6 +5360,21 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "oxide-terminal-ui"
+version = "1.0.6"
+dependencies = [
+ "base64 0.23.1",
+ "dunce",
+ "gpui-kit",
+ "oxide-core",
+ "oxide-platform",
+ "oxide-ui",
+ "serde",
+ "tempfile",
+ "vt100",
 ]
 
 [[package]]

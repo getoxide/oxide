@@ -15,10 +15,10 @@ use gpui_kit::{
     px, size,
 };
 use oxide_app_lib::init_app;
-use oxide_app_lib::terminal::tab::TerminalTab;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_core::{Core, SshHost, SshHostDraft};
+use oxide_terminal_ui::tab::TerminalTab;
 use oxide_ui::storage::UiStorage;
 
 const CONFIG: &str = "Host oxide-test\n  HostName localhost\nHost prod *.lan\n";

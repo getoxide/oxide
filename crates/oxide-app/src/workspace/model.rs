@@ -13,14 +13,14 @@ use super::session::{
 };
 use super::split_layout::{CodeTarget, Half, ProjectLayout, ProjectLayouts};
 use crate::shared::github_cache::GithubProjectCache;
-use crate::terminal::saved_session::read_terminal_cwd;
-use crate::terminal::session_view::PullRequestSighting;
-use crate::terminal::sidebar_entries::{
+use oxide_terminal_ui::saved_session::read_terminal_cwd;
+use oxide_terminal_ui::session_view::PullRequestSighting;
+use oxide_terminal_ui::sidebar_entries::{
     SidebarTopKey, reorder_project_terminal, reorder_top_level_entry, sidebar_entries,
     sidebar_order,
 };
-use crate::terminal::status::TerminalStatus;
-use crate::terminal::tab::{RunningProgram, TerminalTab};
+use oxide_terminal_ui::status::TerminalStatus;
+use oxide_terminal_ui::tab::{RunningProgram, TerminalTab};
 use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{self, MAX_FILES_FRACTION, MIN_FILES_FRACTION};
 use oxide_ui::storage::{UiStorage, keys};
@@ -1479,9 +1479,9 @@ mod tests {
     async fn select_terminal_at_index_and_attention_jump_respect_sidebar_order_and_unfold(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use crate::terminal::status::TerminalStatus;
         use gpui_kit::AppContext as _;
         use oxide_core::ProjectSummary;
+        use oxide_terminal_ui::status::TerminalStatus;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));

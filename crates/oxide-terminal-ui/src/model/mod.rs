@@ -39,10 +39,10 @@ pub use ssh::SshUploadStatusSnapshot;
 use ssh::{ActiveSshSession, ActiveSshUpload};
 pub(super) use write_queue::PtyWriteQueue;
 
-use crate::terminal::history::CommandHistory;
-use crate::terminal::saved_session::TerminalSession as PersistedTerminalSession;
-use crate::terminal::status::{Reports, TerminalStatus};
-use crate::terminal::tab::RunningProgram;
+use crate::history::CommandHistory;
+use crate::saved_session::TerminalSession as PersistedTerminalSession;
+use crate::status::{Reports, TerminalStatus};
+use crate::tab::RunningProgram;
 use oxide_ui::paths::readable_path;
 use oxide_ui::preferences;
 use oxide_ui::storage::UiStorage;

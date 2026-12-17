@@ -16,9 +16,9 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 use oxide_app_lib::init_app;
-use oxide_app_lib::terminal::status::TerminalStatus;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_core::{Core, SleepAssertion};
+use oxide_terminal_ui::status::TerminalStatus;
 use oxide_ui::storage::UiStorage;
 
 /// A power service that counts the assertions held right now.

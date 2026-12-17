@@ -8,10 +8,10 @@ Markers are named, not defined: their format is the contract in the module docs 
 [`crates/oxide-platform/src/terminal.rs`](../crates/oxide-platform/src/terminal.rs). Core reads them in `ShellMarkers`
 (`crates/oxide-core/src/terminal.rs`) and the view reads them with Core's `BlockParser` (`crates/oxide-core/src/terminal/blocks.rs`).
 
-A Terminal has two halves with different lifetimes. The **view** (`TerminalSessionView`, `crates/oxide-app/src/terminal/session_view.rs`)
+A Terminal has two halves with different lifetimes. The **view** (`TerminalSessionView`, `crates/oxide-terminal-ui/src/session_view.rs`)
 is the Terminal's identity: its tab id, name, Command blocks and saved session. Its state and rules are in the plain
-`TerminalModel` the view owns (`crates/oxide-app/src/terminal/model/`), tested without a window; input, focus, scrolling
-and drawing are in the view (`crates/oxide-app/src/terminal/session_view/`). The **shell** is a Core
+`TerminalModel` the view owns (`crates/oxide-terminal-ui/src/model/`), tested without a window; input, focus, scrolling
+and drawing are in the view (`crates/oxide-terminal-ui/src/session_view/`). The **shell** is a Core
 `TerminalSession` (`crates/oxide-core/src/terminal.rs`) with its own id. A new shell replaces the old one under the same
 view, and a change of Project never restarts a shell (ADR-0032).
 
@@ -223,5 +223,5 @@ document:
 - `the_output_ends_by_closing_every_view_channel_not_by_a_marker` (`terminal.rs`) and
   `ignores_the_markers_the_app_has_no_use_for_and_a_printed_closed_one` (`crates/oxide-core/src/terminal/blocks.rs`),
   `a_view_dropped_for_falling_behind_is_not_the_end_of_the_output` (`terminal.rs`) and
-  `only_an_ended_output_shows_the_shell_exited` (`crates/oxide-app/src/terminal/session_view/tests.rs`): E7.
-- `a_new_shell_goes_back_to_the_folder_the_old_shell_was_in` (`crates/oxide-app/src/terminal/session_view/tests.rs`): E9 in Shell exited.
+  `only_an_ended_output_shows_the_shell_exited` (`crates/oxide-terminal-ui/src/session_view/tests.rs`): E7.
+- `a_new_shell_goes_back_to_the_folder_the_old_shell_was_in` (`crates/oxide-terminal-ui/src/session_view/tests.rs`): E9 in Shell exited.

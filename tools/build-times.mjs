@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 /** The files changed to time a rebuild, one per column. Update the path when a file moves. */
 export const SCENARIOS = [
   { column: "Surface drawing", file: "crates/oxide-app/src/pull_requests/surface/list_view.rs" },
-  { column: "Terminal drawing", file: "crates/oxide-app/src/terminal/grid_element.rs" },
+  { column: "Terminal drawing", file: "crates/oxide-terminal-ui/src/grid_element.rs" },
   { column: "Core", file: "crates/oxide-core/src/lib.rs" },
 ];
 const RUNS = 3;

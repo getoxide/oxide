@@ -17,7 +17,7 @@ use gpui_kit::{
 use oxide_core::BranchChoice;
 
 use super::TerminalSessionView;
-use crate::terminal::branch_chip::{
+use crate::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
 use oxide_ui::assets::LucideIcon;

@@ -17,15 +17,15 @@ use super::input::set_command_line;
 use super::links::LINK_SCAN_DELAY;
 use super::scroll::REWRAP_DEBOUNCE;
 use super::*;
-use crate::shared::github_link_drag::GithubLinkDragExt as _;
-use crate::terminal::grid_element::{TerminalGridScroll, TerminalMouseKind, selected_text};
-use crate::terminal::history::CommandHistory;
-use crate::terminal::model::{
+use crate::grid_element::{TerminalGridScroll, TerminalMouseKind, selected_text};
+use crate::history::CommandHistory;
+use crate::model::{
     CommandBlock, FINISHED_BLOCK_SCROLLBACK, KITTY_DISAMBIGUATE, OSC52_MAX_DECODED_BYTES,
     compact_finished_block, decode_osc52_clipboard, encode_pty_paste, load_shared_history,
     record_shared_history_entry,
 };
-use crate::terminal::ssh::{SshClassification, classify_ssh_command};
+use crate::ssh::{SshClassification, classify_ssh_command};
+use gpui_kit::StatefulInteractiveElement as _;
 use oxide_ui::drag::DraggedGithubLink;
 use oxide_ui::storage::UiStorage;
 
@@ -2088,7 +2088,7 @@ async fn ssh_fullscreen_cmd_click_opens_osc8_and_wrapped_http_links_and_rejects_
     window.run_until_parked();
     let line_h = px(view.read_with(window, |v, cx| v.current_terminal_line_height(cx)));
     let cell_w = px(8.0);
-    let mods = crate::terminal::grid_element::link_modifiers();
+    let mods = crate::grid_element::link_modifiers();
 
     let click_cell = |window: &mut gpui_kit::VisualTestContext, row: u32, col: u16| {
         let pt = point(
@@ -2561,10 +2561,10 @@ impl Render for LinkRowBesideTerminal {
             .child(
                 div()
                     .id("link-row")
+                    .on_drag(self.link.clone(), |_, _, _, cx| cx.new(|_| gpui_kit::Empty))
                     .test_support()
                     .size(px(100.))
-                    .flex_none()
-                    .draggable_github_link(self.link.clone()),
+                    .flex_none(),
             )
             .child(
                 div()
@@ -3153,7 +3153,7 @@ async fn double_and_triple_click_select_word_and_line_in_fullscreen_and_block_gr
     window.run_until_parked();
 
     let block_sel = view.update(window, |v, _| {
-        use crate::terminal::grid_element::{logical_line_selection_at, word_selection_at};
+        use crate::grid_element::{logical_line_selection_at, word_selection_at};
         let block = v.model.blocks.last_mut().expect("block");
         let mut screen = block
             .screen_cache

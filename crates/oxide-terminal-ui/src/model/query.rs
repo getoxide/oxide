@@ -3,8 +3,8 @@
 
 use oxide_core::pull_request_link;
 
-use crate::terminal::grid_element::Osc8Tracker;
-use crate::terminal::status::{self, Report};
+use crate::grid_element::Osc8Tracker;
+use crate::status::{self, Report};
 
 /// How much of a window title is kept: a program may print one of any length (ADR-0016).
 const WINDOW_TITLE_LIMIT: usize = 1024;
@@ -18,11 +18,11 @@ pub struct TerminalColors {
     pub bg: (u8, u8, u8),
 }
 
-pub(in crate::terminal) const OSC52_MAX_DECODED_BYTES: usize = 1024 * 1024;
+pub(crate) const OSC52_MAX_DECODED_BYTES: usize = 1024 * 1024;
 const OSC52_MAX_BASE64_BYTES: usize = (OSC52_MAX_DECODED_BYTES / 3 + 1) * 4;
 
 /// Decodes a write-only OSC 52 base64 payload, enforcing UTF-8 and a 1 MiB decoded size cap.
-pub(in crate::terminal) fn decode_osc52_clipboard(data: &[u8]) -> Option<String> {
+pub(crate) fn decode_osc52_clipboard(data: &[u8]) -> Option<String> {
     use base64::Engine as _;
     use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 
@@ -137,7 +137,7 @@ pub struct TerminalQueryHandler {
     pub(super) reports: Vec<Report>,
     /// Decoded write-only OSC 52 clipboard payload not yet applied by the view.
     pub(super) pending_clipboard: Option<String>,
-    pub(in crate::terminal) osc8: Osc8Tracker,
+    pub(crate) osc8: Osc8Tracker,
     /// Links to pull requests that clickable text hides, not yet taken by the view.
     pub(super) pull_request_links: Vec<String>,
     /// Rows of the main screen a full scrollback has dropped, so they are still counted.

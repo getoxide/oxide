@@ -37,21 +37,21 @@ use crate::editor::workbench::CodeWorkbenchView;
 use crate::footer::{FooterTerminal, FooterView};
 use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
-use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
-use crate::projects::picker_search::empty_state_projects;
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
-use crate::terminal::session_view::{
+use navigation::FocusLandmark;
+use oxide_terminal_ui::picker_dialog::{NewTerminalPicker, PickerCallbacks};
+use oxide_terminal_ui::picker_search::empty_state_projects;
+use oxide_terminal_ui::session_view::{
     GhPrCommandFinished, PullRequestSighting, SshUploadChanged, SshUploadStatusSnapshot,
     TerminalSessionView, TerminalStatusChanged,
 };
-use crate::terminal::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
-use crate::terminal::sidebar_entries::{
+use oxide_terminal_ui::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
+use oxide_terminal_ui::sidebar_entries::{
     SidebarFocusItem, sidebar_entries, sidebar_order, terminal_display_title,
 };
-use crate::terminal::status::TerminalStatus;
-use crate::terminal::tab::TerminalTab;
-use navigation::FocusLandmark;
+use oxide_terminal_ui::status::TerminalStatus;
+use oxide_terminal_ui::tab::TerminalTab;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::links::open_external_link;
 use oxide_ui::paths::readable_path;

@@ -21,19 +21,19 @@ use gpui_kit::{
 
 use super::navigation::FocusLandmark;
 use super::{DragSidebar, WorkspaceShell};
-use crate::terminal::sidebar_drag::{
+use oxide_terminal_ui::sidebar_drag::{
     PART_GAP_PX, SidebarDragGhost, SidebarDragItem, SidebarDragPayload, SidebarDragState,
     SidebarDropFlash, fallback_spans, render_drop_flash, render_drop_indicator, spans_from_bounds,
     wrap_parting_slot,
 };
-use crate::terminal::sidebar_entries::{
+use oxide_terminal_ui::sidebar_entries::{
     SidebarEntry, SidebarFocusItem, SidebarTopKey, compute_drop_slot, drop_indicator_center_y,
     sidebar_entries, sidebar_group_first_child, sidebar_parent_group, terminal_display_title,
     visible_sidebar_items,
 };
-use crate::terminal::status::TerminalStatus;
-use crate::terminal::status_mark::{status_color, status_mark};
-use crate::terminal::tab::TerminalTab;
+use oxide_terminal_ui::status::TerminalStatus;
+use oxide_terminal_ui::status_mark::{status_color, status_mark};
+use oxide_terminal_ui::tab::TerminalTab;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::paths::readable_path;
 use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};

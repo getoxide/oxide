@@ -1,5 +1,5 @@
 //! Persistence of the workspace for session restore (`oxide:session:v2` schema). What each
-//! Terminal saves is in [`crate::terminal::saved_session`].
+//! Terminal saves is in [`oxide_terminal_ui::saved_session`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
