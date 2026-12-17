@@ -35,17 +35,17 @@ use super::logic::{
     MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, format_create_pr_error,
     merge_action_label, merge_method_help, merge_method_label,
 };
-use crate::shared::avatar::render_avatar;
-use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
-use crate::shared::github_cache::GithubProjectCache;
-use crate::shared::github_link_drag::GithubLinkDragExt as _;
-use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
-use crate::shared::people::{PeopleCardProps, render_people_card};
-use crate::shared::reactions::render_reaction_bar;
-use crate::shared::search_field::render_search_field_with_id;
-use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
-use crate::shared::state_badge::{self, CARD_ROW_HEIGHT};
-use crate::shared::timeline::{
+use crate::github_cache::GithubProjectCache;
+use crate::widgets::avatar::render_avatar;
+use crate::widgets::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
+use crate::widgets::github_link_drag::GithubLinkDragExt as _;
+use crate::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
+use crate::widgets::people::{PeopleCardProps, render_people_card};
+use crate::widgets::reactions::render_reaction_bar;
+use crate::widgets::search_field::render_search_field_with_id;
+use crate::widgets::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
+use crate::widgets::state_badge::{self, CARD_ROW_HEIGHT};
+use crate::widgets::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
 use oxide_ui::assets::LucideIcon;
@@ -108,7 +108,7 @@ pub struct PullRequestsSurface {
 
     detail_slots: Vec<PrDetailSlot>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
-    back_swipe: Rc<RefCell<crate::shared::back_swipe::BackSwipeGesture>>,
+    back_swipe: Rc<RefCell<crate::widgets::back_swipe::BackSwipeGesture>>,
     detail_list_state: ListState,
     detail_list_generation: u64,
     _detail_fetch_task: Option<Task<()>>,
@@ -290,7 +290,7 @@ impl PullRequestsSurface {
             detail_slots: Vec::new(),
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             back_swipe: Rc::new(RefCell::new(
-                crate::shared::back_swipe::BackSwipeGesture::default(),
+                crate::widgets::back_swipe::BackSwipeGesture::default(),
             )),
             detail_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
             detail_list_generation: 0,

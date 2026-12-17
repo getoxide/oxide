@@ -5292,6 +5292,7 @@ dependencies = [
  "mermaid-rs-renderer",
  "oxide-code",
  "oxide-core",
+ "oxide-github-ui",
  "oxide-platform",
  "oxide-ui",
  "percent-encoding",
@@ -5343,6 +5344,16 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "zip",
+]
+
+[[package]]
+name = "oxide-github-ui"
+version = "1.0.6"
+dependencies = [
+ "gpui-kit",
+ "oxide-core",
+ "oxide-ui",
+ "tempfile",
 ]
 
 [[package]]

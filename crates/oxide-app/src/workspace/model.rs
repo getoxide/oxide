@@ -12,7 +12,6 @@ use super::session::{
     PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, write_session,
 };
 use super::split_layout::{CodeTarget, Half, ProjectLayout, ProjectLayouts};
-use crate::shared::github_cache::GithubProjectCache;
 use crate::terminal::saved_session::read_terminal_cwd;
 use crate::terminal::session_view::PullRequestSighting;
 use crate::terminal::sidebar_entries::{
@@ -21,6 +20,7 @@ use crate::terminal::sidebar_entries::{
 };
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::tab::{RunningProgram, TerminalTab};
+use oxide_github_ui::github_cache::GithubProjectCache;
 use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{self, MAX_FILES_FRACTION, MIN_FILES_FRACTION};
 use oxide_ui::storage::{UiStorage, keys};

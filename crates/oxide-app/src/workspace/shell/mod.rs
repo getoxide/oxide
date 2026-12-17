@@ -35,11 +35,9 @@ use super::split_layout::{
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
 use crate::footer::{FooterTerminal, FooterView};
-use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::projects::picker_search::empty_state_projects;
-use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
 use crate::terminal::session_view::{
     GhPrCommandFinished, PullRequestSighting, SshUploadChanged, SshUploadStatusSnapshot,
@@ -52,6 +50,8 @@ use crate::terminal::sidebar_entries::{
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::tab::TerminalTab;
 use navigation::FocusLandmark;
+use oxide_github_ui::issues::surface::IssuesSurface;
+use oxide_github_ui::pull_requests::surface::PullRequestsSurface;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::links::open_external_link;
 use oxide_ui::paths::readable_path;

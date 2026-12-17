@@ -234,6 +234,9 @@ flowchart LR
   Core --> Tools["git · gh · language servers"]
   App --> Code["oxide-code<br/>editing rules and LSP client<br/>of the Code workspace"]
   App --> UI["oxide-ui<br/>theme, bridge, shortcuts,<br/>generic widgets"]
+  App --> GitHubUI["oxide-github-ui<br/>Issues and Pull request<br/>Surfaces"]
+  GitHubUI --> UI
+  GitHubUI --> Core
   UI --> Core
   UI --> Platform
   Code --> Core
@@ -243,6 +246,7 @@ flowchart LR
 - **`oxide-core`** owns Projects, SQLite storage, terminals and their shells, files, Git, GitHub, language servers and in-app updates, behind path canonicalisation, hardened process builders and input validation ([ADR-0016](docs/adr/0016-security-boundaries.md)). It has no UI dependency.
 - **`oxide-code`** owns the Code workspace's rules that do not draw: comments and line commands, indentation and auto-closed pairs, snippets, symbol navigation, a language server's workspace edits and the language server protocol client, which does no I/O. It has no UI dependency ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-ui`** is the UI foundation every capability builds on: theme, assets and fonts, the bridge to Core, UI storage and typed preferences, keyboard shortcuts, link opening, the update glue and generic widgets such as Markdown and images ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
+- **`oxide-github-ui`** owns the GitHub Surfaces: the Issues and Pull request Surfaces (each split into a model and a view), the per-Project GitHub cache and the widgets only they use, such as the Activity Timeline, the people card, reactions and the issue link drag. It depends on `oxide-ui` and Core, never on another capability or on the shell ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-app`** is the native GPUI + `gpui-kit` app: a custom GPU-accelerated `vt100` terminal grid, the `gpui-kit` editor with tree-sitter, and the GitHub Surfaces, all in Rust, with blocking work kept off the UI thread.
 
 A terminal is a plain shell that Oxide doesn't interpret ([ADR-0018](docs/adr/0018-projects-and-plain-terminals.md)). The running parts and the contract of each flow are in [docs/architecture.md](docs/architecture.md), the domain language (Project, Terminal, Surface…) in [GLOSSARY.md](GLOSSARY.md), and every architecture decision in [docs/adr/](docs/adr/).

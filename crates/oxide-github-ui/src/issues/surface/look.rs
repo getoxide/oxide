@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use oxide_core::{IssueStatus, PullRequestLabel};
 
-use crate::shared::state_badge::render_state_badge;
+use crate::widgets::state_badge::render_state_badge;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::markdown::render_label_badge;

@@ -6,7 +6,7 @@ use gpui_kit::{Context, KeyDownEvent, Window, px};
 use oxide_core::GithubAvailability;
 
 use super::IssuesSurface;
-use crate::shared::github_cache::GithubProjectCache;
+use crate::github_cache::GithubProjectCache;
 use oxide_ui::bridge::run_core;
 
 impl IssuesSurface {

@@ -1,18 +1,5 @@
-//! GitHub UI primitives: avatars, composer, reactions, split button, people/labels card, and
-//! Activity Timeline. The generic widgets live in `oxide-ui`.
-
-pub mod avatar;
-pub mod back_swipe;
-pub mod detail_tabs;
-pub mod github_cache;
-pub mod github_link_drag;
-pub mod markdown_editor;
-pub mod people;
-pub mod reactions;
-pub mod search_field;
-pub mod split_button;
-pub mod state_badge;
-pub mod timeline;
+//! What the shell and the Code workspace share. The GitHub widgets are in `oxide-github-ui`, the
+//! generic ones in `oxide-ui`.
 
 macro_rules! numbered_selection_handlers {
     ($target:ident, $( ($fn_name:ident, $action:ty, $idx:expr) ),+ $(,)?) => {

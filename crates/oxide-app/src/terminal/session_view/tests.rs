@@ -17,7 +17,6 @@ use super::input::set_command_line;
 use super::links::LINK_SCAN_DELAY;
 use super::scroll::REWRAP_DEBOUNCE;
 use super::*;
-use crate::shared::github_link_drag::GithubLinkDragExt as _;
 use crate::terminal::grid_element::{TerminalGridScroll, TerminalMouseKind, selected_text};
 use crate::terminal::history::CommandHistory;
 use crate::terminal::model::{
@@ -26,6 +25,7 @@ use crate::terminal::model::{
     record_shared_history_entry,
 };
 use crate::terminal::ssh::{SshClassification, classify_ssh_command};
+use gpui_kit::StatefulInteractiveElement as _;
 use oxide_ui::drag::DraggedGithubLink;
 use oxide_ui::storage::UiStorage;
 
@@ -2564,7 +2564,8 @@ impl Render for LinkRowBesideTerminal {
                     .test_support()
                     .size(px(100.))
                     .flex_none()
-                    .draggable_github_link(self.link.clone()),
+                    // A plain drag of the payload: the row that makes it belongs to another crate.
+                    .on_drag(self.link.clone(), |_, _, _, cx| cx.new(|_| gpui_kit::Empty)),
             )
             .child(
                 div()
