@@ -12,7 +12,7 @@ mod look;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,18 +26,19 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use oxide_core::{
-    FormAnswers, GithubAvailability, IssueCloseReason, IssueDetail, IssueStatus, IssueTemplateSet,
-    LinkedIssue, ParsedIssueTemplate, PullRequestCandidates, PullRequestLabel,
+    FormAnswers, GithubAvailability, IssueCloseReason, IssueStatus, IssueTemplateSet, LinkedIssue,
+    ParsedIssueTemplate, PullRequestCandidates, PullRequestLabel,
 };
 
 use self::look::IssuePhase;
+use super::model::detail::OpenIssue;
 use super::model::list::IssueList;
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::loading::ButtonLoadingExt as _;
-use crate::shared::markdown::{MarkdownBlock, MarkdownViewCache, cached_markdown_blocks};
+use crate::shared::markdown::MarkdownViewCache;
 use crate::theme::{FontRole, OxideTheme};
 
 const SEARCH_DELAY_MS: u64 = 350;
@@ -69,91 +70,6 @@ struct IssueHeaderProps<'a> {
 
 /// Right-dock GitHub Issues surface.
 type OpenPrCallback = Arc<dyn Fn(u32, &mut gpui_kit::App) + Send + Sync>;
-
-/// The tabs under the header of the issue detail, in display order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IssueDetailTab {
-    Details,
-    Description,
-    Conversation,
-}
-
-impl IssueDetailTab {
-    const ALL: [Self; 3] = [Self::Details, Self::Description, Self::Conversation];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Description => "Description",
-            Self::Conversation => "Conversation",
-            Self::Details => "Details",
-        }
-    }
-
-    fn icon(self) -> LucideIcon {
-        match self {
-            Self::Description => LucideIcon::BookMarked,
-            Self::Conversation => LucideIcon::MessageSquare,
-            Self::Details => LucideIcon::ListChecks,
-        }
-    }
-
-    fn icon_id(self) -> &'static str {
-        match self {
-            Self::Description => "issue-tab-description-icon",
-            Self::Conversation => "issue-tab-conversation-icon",
-            Self::Details => "issue-tab-details-icon",
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::Description => "issue-tab-description",
-            Self::Conversation => "issue-tab-conversation",
-            Self::Details => "issue-tab-details",
-        }
-    }
-}
-
-/// One row of the virtualized content of the open tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IssueDetailSlot {
-    DescriptionEditor,
-    DescriptionEmpty,
-    DescriptionBlock(usize),
-    DescriptionFooter,
-    SubIssues,
-    BlockedBy,
-    Blocking,
-    People,
-    Timeline(usize),
-    TimelineTruncated,
-    Composer,
-}
-
-struct IssueDetailCache {
-    description_blocks: Arc<[MarkdownBlock]>,
-    conversation_count: usize,
-}
-
-impl IssueDetailCache {
-    fn from_detail(d: &IssueDetail) -> Self {
-        let description_blocks = cached_markdown_blocks(&d.body);
-        let conversation_count = d
-            .timeline
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    oxide_core::TimelineItem::Comment(_) | oxide_core::TimelineItem::Review(_)
-                )
-            })
-            .count();
-        Self {
-            description_blocks,
-            conversation_count,
-        }
-    }
-}
 
 /// The text typed on one issue and not sent yet.
 #[derive(Default)]
@@ -210,16 +126,10 @@ pub struct IssuesSurface {
     _list_fetch_task: Option<Task<()>>,
     error: Option<String>,
 
-    detail: Option<Arc<IssueDetail>>,
-    detail_cache: Option<IssueDetailCache>,
-    detail_slots: Vec<IssueDetailSlot>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
     back_swipe: Rc<RefCell<crate::shared::back_swipe::BackSwipeGesture>>,
-    detail_loading: bool,
-    detail_request_id: u64,
-    detail_scroll_generation: u64,
+    open: OpenIssue,
     detail_list_state: ListState,
-    detail_list_generation: u64,
     _detail_fetch_task: Option<Task<()>>,
     candidates: Option<Arc<PullRequestCandidates>>,
     status_menu_open: bool,
@@ -229,17 +139,11 @@ pub struct IssuesSurface {
     duplicate_invalid: bool,
     status_menu_focus: FocusHandle,
     duplicate_input: Entity<InputState>,
-    detail_tab: IssueDetailTab,
     /// The tab strip is too narrow for the icons, as measured on the last frame.
     detail_tabs_compact: bool,
-    sub_issues_open: bool,
-    blocked_by_open: bool,
-    blocking_open: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
 
-    editing_title: bool,
-    editing_body: bool,
     edit_title_input: Entity<InputState>,
     edit_body_input: Entity<TextareaState>,
     edit_body_preview: bool,
@@ -248,8 +152,6 @@ pub struct IssuesSurface {
     comment_preview: bool,
     edit_comment_input: Entity<TextareaState>,
     edit_comment_preview: bool,
-    editing_comment: Option<(String, Entity<TextareaState>)>,
-    collapsed_comments: HashSet<String>,
 
     label_filter_input: Entity<InputState>,
     assignee_filter_input: Entity<InputState>,
@@ -392,18 +294,12 @@ impl IssuesSurface {
             search_input,
             _list_fetch_task: None,
             error: None,
-            detail: None,
-            detail_cache: None,
-            detail_slots: Vec::new(),
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             back_swipe: Rc::new(RefCell::new(
                 crate::shared::back_swipe::BackSwipeGesture::default(),
             )),
-            detail_loading: false,
-            detail_request_id: 0,
-            detail_scroll_generation: 0,
+            open: OpenIssue::default(),
             detail_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
-            detail_list_generation: 0,
             _detail_fetch_task: None,
             candidates: None,
             status_menu_open: false,
@@ -411,15 +307,9 @@ impl IssuesSurface {
             duplicate_invalid: false,
             status_menu_focus: cx.focus_handle(),
             duplicate_input,
-            detail_tab: IssueDetailTab::Details,
             detail_tabs_compact: false,
-            sub_issues_open: true,
-            blocked_by_open: true,
-            blocking_open: true,
             copied_link: false,
             _copy_reset_task: None,
-            editing_title: false,
-            editing_body: false,
             edit_title_input,
             edit_body_input,
             edit_body_preview: false,
@@ -427,8 +317,6 @@ impl IssuesSurface {
             comment_preview: false,
             edit_comment_input,
             edit_comment_preview: false,
-            editing_comment: None,
-            collapsed_comments: HashSet::new(),
             label_filter_input,
             assignee_filter_input,
             close_reason: IssueCloseReason::Completed,
@@ -542,10 +430,6 @@ impl IssuesSurface {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
-                .editing_comment
-                .as_ref()
-                .is_some_and(|(_, ta)| ta.read(cx).focus_handle(cx).is_focused(window))
-            || self
                 .label_filter_input
                 .read(cx)
                 .focus_handle(cx)
@@ -615,13 +499,10 @@ impl IssuesSurface {
         if self.mode != IssuesMode::List {
             self.mode = IssuesMode::List;
             self.issue_stack.clear();
-            self.clear_detail();
-            self.detail_loading = false;
-            self.detail_request_id = self.detail_request_id.wrapping_add(1);
-            self._detail_fetch_task = None;
-            self.editing_title = false;
-            self.editing_body = false;
-            self.editing_comment = None;
+            self.close_detail();
+            self.open.editing_title = false;
+            self.open.editing_body = false;
+            self.open.editing_comment = None;
             self.load_list(cx);
             cx.notify();
         }
@@ -678,11 +559,8 @@ impl IssuesSurface {
         self.mode = IssuesMode::List;
         self.issue_stack.clear();
         self.list.reset();
-        self.clear_detail();
-        self.detail_loading = false;
-        self.detail_request_id = self.detail_request_id.wrapping_add(1);
-        self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
-        self._detail_fetch_task = None;
+        self.close_detail();
+        self.open.scroll_generation = self.open.scroll_generation.wrapping_add(1);
         self._list_fetch_task = None;
         self.candidates = None;
         self.templates = None;
@@ -761,7 +639,7 @@ impl IssuesSurface {
                                 && this.mode == IssuesMode::Detail(number)
                             {
                                 this.set_detail(detail);
-                                this.detail_loading = false;
+                                this.open.loading = false;
                                 cx.notify();
                             }
                         }

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use gpui_kit::{Context, Window};
 use oxide_core::{IssueCloseReason, IssueEdit, ReactionContent};
 
-use super::{IssueDetailSlot, IssuesMode, IssuesSurface};
+use super::{IssuesMode, IssuesSurface};
 use crate::bridge::run_core;
+use crate::issues::model::detail::IssueDetailSlot;
 use crate::shared::github_cache::GithubProjectCache;
-use crate::shared::reactions::toggle_reaction_groups;
+
 use crate::shared::timeline::TimelineCallbacks;
 
 impl IssuesSurface {
@@ -137,8 +138,8 @@ impl IssuesSurface {
         if next.is_empty() {
             return;
         }
-        if self.detail.as_ref().is_some_and(|d| d.title == next) {
-            self.editing_title = false;
+        if self.open.detail.as_ref().is_some_and(|d| d.title == next) {
+            self.open.editing_title = false;
             cx.notify();
             return;
         }
@@ -153,7 +154,7 @@ impl IssuesSurface {
             move |core| core.edit_issue(pid, number, &edit),
             move |this, result, cx| {
                 this.submitting = false;
-                this.editing_title = false;
+                this.open.editing_title = false;
                 if let Err(err) = result {
                     this.error = Some(err.to_string());
                     cx.notify();
@@ -185,7 +186,7 @@ impl IssuesSurface {
             move |core| core.edit_issue(pid, number, &edit),
             move |this, result, cx| {
                 this.submitting = false;
-                this.editing_body = false;
+                this.open.editing_body = false;
                 if let Err(err) = result {
                     this.error = Some(err.to_string());
                     cx.notify();
@@ -272,21 +273,8 @@ impl IssuesSurface {
         let IssuesMode::Detail(number) = self.mode else {
             return;
         };
-        if let Some(detail_arc) = self.detail.as_mut() {
-            let d = Arc::make_mut(detail_arc);
-            if d.node_id == subject_id {
-                d.reactions = toggle_reaction_groups(&d.reactions, content, add);
-            } else {
-                for item in &mut d.timeline {
-                    if let oxide_core::TimelineItem::Comment(c) = item
-                        && c.id == subject_id
-                        && let Some(r) = c.reactions.as_mut()
-                    {
-                        *r = toggle_reaction_groups(r, content, add);
-                    }
-                }
-            }
-            self.refresh_detail_cache();
+        if self.open.toggle_reaction(&subject_id, content, add) {
+            self.sync_detail_slots();
             cx.notify();
         }
         run_core(
@@ -318,9 +306,9 @@ impl IssuesSurface {
                     this.edit_comment_preview = false;
                     this.edit_comment_input
                         .update(cx, |s, cx| s.set_value(body, window, cx));
-                    this.collapsed_comments.remove(&id);
+                    this.open.collapsed_comments.remove(&id);
                     this.remeasure_editing_comment_slot(&id);
-                    this.editing_comment = Some((id, this.edit_comment_input.clone()));
+                    this.open.editing_comment = Some(id);
                     cx.notify();
                 });
             }),
@@ -333,7 +321,7 @@ impl IssuesSurface {
                         return;
                     };
                     this.remeasure_editing_comment_slot(&id);
-                    this.editing_comment = None;
+                    this.open.editing_comment = None;
                     run_core(
                         cx,
                         move |core| core.edit_comment(pid, &id, &body),
@@ -351,7 +339,7 @@ impl IssuesSurface {
             }),
             on_cancel_edit_comment: Arc::new(move |cx| {
                 let _updated = weak_cancel.update(cx, |this, cx| {
-                    if let Some((id, _)) = this.editing_comment.take() {
+                    if let Some(id) = this.open.editing_comment.take() {
                         this.remeasure_editing_comment_slot(&id);
                     }
                     cx.notify();
@@ -360,7 +348,7 @@ impl IssuesSurface {
             on_toggle_edit_preview: Arc::new(move |preview, _, cx| {
                 let _updated = weak_preview.update(cx, |this, cx| {
                     this.edit_comment_preview = preview;
-                    if let Some((id, _)) = this.editing_comment.clone() {
+                    if let Some(id) = this.open.editing_comment.clone() {
                         this.remeasure_editing_comment_slot(&id);
                     }
                     cx.notify();
@@ -391,9 +379,7 @@ impl IssuesSurface {
             }),
             on_toggle_comment_collapse: Arc::new(move |key, idx, cx| {
                 let _updated = weak_collapse.update(cx, |this, cx| {
-                    if !this.collapsed_comments.remove(&key) {
-                        this.collapsed_comments.insert(key);
-                    }
+                    this.open.toggle_collapsed(&key);
                     this.remeasure_slot(IssueDetailSlot::Timeline(idx));
                     cx.notify();
                 });

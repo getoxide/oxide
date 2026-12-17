@@ -25,8 +25,9 @@ use super::look::{
     IssuePhase, is_closing_status, issue_phase, issue_status_look, render_blocked_badge,
     render_issue_state_badge, render_issue_state_icon, render_labels_row,
 };
-use super::{IssueDetailCache, IssueDetailSlot, IssueDetailTab, IssueHeaderProps, IssuesSurface};
+use super::{IssueHeaderProps, IssuesSurface};
 use crate::assets::LucideIcon;
+use crate::issues::model::detail::{IssueDetailCache, IssueDetailSlot, IssueDetailTab};
 use crate::shared::avatar::render_avatar;
 use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
 use crate::shared::links::open_external_link;
@@ -43,6 +44,40 @@ use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
 use crate::theme::OxideTheme;
+
+impl IssueDetailTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Description => "Description",
+            Self::Conversation => "Conversation",
+            Self::Details => "Details",
+        }
+    }
+
+    fn icon(self) -> LucideIcon {
+        match self {
+            Self::Description => LucideIcon::BookMarked,
+            Self::Conversation => LucideIcon::MessageSquare,
+            Self::Details => LucideIcon::ListChecks,
+        }
+    }
+
+    fn icon_id(self) -> &'static str {
+        match self {
+            Self::Description => "issue-tab-description-icon",
+            Self::Conversation => "issue-tab-conversation-icon",
+            Self::Details => "issue-tab-details-icon",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Description => "issue-tab-description",
+            Self::Conversation => "issue-tab-conversation",
+            Self::Details => "issue-tab-details",
+        }
+    }
+}
 
 impl IssuesSurface {
     #[allow(clippy::too_many_arguments)]
@@ -257,7 +292,7 @@ impl IssuesSurface {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
 
-        let title_row = if self.editing_title {
+        let title_row = if self.open.editing_title {
             h_flex()
                 .w_full()
                 .gap_1p5()
@@ -290,7 +325,7 @@ impl IssuesSurface {
                         .xsmall()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.editing_title = false;
+                            this.open.editing_title = false;
                             cx.notify();
                         })),
                 )
@@ -323,7 +358,7 @@ impl IssuesSurface {
                                 let title = title_owned.clone();
                                 this.edit_title_input
                                     .update(cx, |s, cx| s.set_value(title, window, cx));
-                                this.editing_title = true;
+                                this.open.editing_title = true;
                                 cx.notify();
                             })),
                     )
@@ -417,7 +452,7 @@ impl IssuesSurface {
             .child(
                 h_flex()
                     // Per issue, so one never inherits another's sideways scroll.
-                    .id(("issue-detail-labels", self.detail_scroll_generation))
+                    .id(("issue-detail-labels", self.open.scroll_generation))
                     .w_full()
                     .min_w_0()
                     .h(px(CARD_ROW_HEIGHT))
@@ -606,10 +641,7 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let count = self
-            .detail_cache
-            .as_ref()
-            .map_or(0, |c| c.conversation_count);
+        let count = self.open.cache.as_ref().map_or(0, |c| c.conversation_count);
         let surface = cx.entity();
         let compact_surface = cx.entity();
         render_detail_tabs(
@@ -629,7 +661,7 @@ impl IssuesSurface {
                 surface_focus: self.focus_handle.clone(),
                 selected: IssueDetailTab::ALL
                     .iter()
-                    .position(|&tab| tab == self.detail_tab)
+                    .position(|&tab| tab == self.open.tab)
                     .unwrap_or_default(),
                 compact: self.detail_tabs_compact,
                 on_select: Rc::new(move |ix, cx| {
@@ -661,7 +693,12 @@ impl IssuesSurface {
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
         // Strictly gate detail rendering so a previous issue's detail can never render here.
-        let detail = self.detail.as_ref().filter(|d| d.number == number).cloned();
+        let detail = self
+            .open
+            .detail
+            .as_ref()
+            .filter(|d| d.number == number)
+            .cloned();
         let summary = if detail.is_none() {
             self.list
                 .issues
@@ -799,12 +836,12 @@ impl IssuesSurface {
         };
         let has_header = header.is_some();
         if let Some(d) = &detail
-            && self.detail_cache.is_none()
+            && self.open.cache.is_none()
         {
-            self.detail_cache = Some(IssueDetailCache::from_detail(d));
+            self.open.cache = Some(IssueDetailCache::from_detail(d));
         }
         // Also while loading under a known header, so the content does not shift when it arrives.
-        let tabs = (detail.is_some() || (self.detail_loading && has_header))
+        let tabs = (detail.is_some() || (self.open.loading && has_header))
             .then(|| self.render_issue_detail_tabs(window, cx));
 
         let body_and_footer = if let Some(d) = detail {
@@ -819,7 +856,7 @@ impl IssuesSurface {
             let surface = cx.entity();
 
             let scroll_area = div()
-                .id(("issue-detail-scroll", self.detail_scroll_generation))
+                .id(("issue-detail-scroll", self.open.scroll_generation))
                 .relative()
                 .flex_1()
                 .min_h_0()
@@ -1020,14 +1057,14 @@ impl IssuesSurface {
                 .child(scroll_area)
                 .child(footer)
                 .into_any_element()
-        } else if self.detail_loading {
+        } else if self.open.loading {
             v_flex()
                 .flex_1()
                 .min_h_0()
                 .p_3()
                 .gap_3()
                 .overflow_y_scrollbar()
-                .id(("issue-detail-scroll", self.detail_scroll_generation))
+                .id(("issue-detail-scroll", self.open.scroll_generation))
                 .child(render_issue_detail_skeleton("issue", !has_header, cx))
                 .into_any_element()
         } else {
@@ -1041,18 +1078,18 @@ impl IssuesSurface {
             .on_key_down(cx.listener(Self::handle_detail_key_down))
             .capture_action(cx.listener(
                 |this, _: &gpui_kit::component::input::Escape, window, cx| {
-                    if this.editing_title {
-                        this.editing_title = false;
+                    if this.open.editing_title {
+                        this.open.editing_title = false;
                         this.focus_handle.focus(window, cx);
                         cx.notify();
                         cx.stop_propagation();
-                    } else if this.editing_body {
-                        this.editing_body = false;
+                    } else if this.open.editing_body {
+                        this.open.editing_body = false;
                         this.focus_handle.focus(window, cx);
                         cx.notify();
                         cx.stop_propagation();
-                    } else if this.editing_comment.is_some() {
-                        this.editing_comment = None;
+                    } else if this.open.editing_comment.is_some() {
+                        this.open.editing_comment = None;
                         this.focus_handle.focus(window, cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -1088,10 +1125,10 @@ impl IssuesSurface {
         callbacks: &TimelineCallbacks,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(&slot) = self.detail_slots.get(ix) else {
+        let Some(&slot) = self.open.slots.get(ix) else {
             return div().id(("issue-slot-missing", ix)).into_any_element();
         };
-        let (Some(d), Some(cache)) = (self.detail.as_ref(), self.detail_cache.as_ref()) else {
+        let (Some(d), Some(cache)) = (self.open.detail.as_ref(), self.open.cache.as_ref()) else {
             return div().id(("issue-slot-empty", ix)).into_any_element();
         };
         let pid = self.project_id;
@@ -1146,7 +1183,7 @@ impl IssuesSurface {
                                             .xsmall()
                                             .label("Cancel")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.editing_body = false;
+                                                this.open.editing_body = false;
                                                 this.sync_detail_slots();
                                                 cx.notify();
                                             })),
@@ -1258,7 +1295,7 @@ impl IssuesSurface {
                                 let body = body.clone();
                                 this.edit_body_input
                                     .update(cx, |s, cx| s.set_value(body, window, cx));
-                                this.editing_body = true;
+                                this.open.editing_body = true;
                                 this.edit_body_preview = false;
                                 this.sync_detail_slots();
                                 cx.notify();
@@ -1279,11 +1316,11 @@ impl IssuesSurface {
                         LucideIcon::ListChecks,
                         format!("{}/{}", d.sub_issues_completed, d.sub_issues_total),
                         &d.sub_issues,
-                        self.sub_issues_open,
+                        self.open.sub_issues_open,
                         (d.sub_issues_total > 0)
                             .then_some((d.sub_issues_completed, d.sub_issues_total)),
                         |this, cx| {
-                            this.sub_issues_open = !this.sub_issues_open;
+                            this.open.sub_issues_open = !this.open.sub_issues_open;
                             this.remeasure_slot(IssueDetailSlot::SubIssues);
                             cx.notify();
                         },
@@ -1303,10 +1340,10 @@ impl IssuesSurface {
                     LucideIcon::OctagonMinus,
                     d.blocked_by.len().to_string(),
                     &d.blocked_by,
-                    self.blocked_by_open,
+                    self.open.blocked_by_open,
                     None,
                     |this, cx| {
-                        this.blocked_by_open = !this.blocked_by_open;
+                        this.open.blocked_by_open = !this.open.blocked_by_open;
                         this.remeasure_slot(IssueDetailSlot::BlockedBy);
                         cx.notify();
                     },
@@ -1325,10 +1362,10 @@ impl IssuesSurface {
                     LucideIcon::CircleAlert,
                     d.blocking.len().to_string(),
                     &d.blocking,
-                    self.blocking_open,
+                    self.open.blocking_open,
                     None,
                     |this, cx| {
-                        this.blocking_open = !this.blocking_open;
+                        this.open.blocking_open = !this.open.blocking_open;
                         this.remeasure_slot(IssueDetailSlot::Blocking);
                         cx.notify();
                     },
@@ -1384,10 +1421,13 @@ impl IssuesSurface {
                 };
                 let has_truncated_row = d.timeline_truncated && !d.url.is_empty();
                 let timeline_rows = d.timeline.len() + usize::from(has_truncated_row);
-                let editing_ref = self
-                    .editing_comment
-                    .as_ref()
-                    .map(|(id, input)| (id.as_str(), input, self.edit_comment_preview));
+                let editing_ref = self.open.editing_comment.as_ref().map(|id| {
+                    (
+                        id.as_str(),
+                        &self.edit_comment_input,
+                        self.edit_comment_preview,
+                    )
+                });
                 let item_props = TimelineItemProps {
                     id_prefix: "issue-tl",
                     project_id: pid,
@@ -1396,7 +1436,7 @@ impl IssuesSurface {
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
                     editing_comment: editing_ref,
-                    collapsed_comments: &self.collapsed_comments,
+                    collapsed_comments: &self.open.collapsed_comments,
                     submitting: self.submitting,
                     callbacks,
                 };
@@ -1439,7 +1479,7 @@ impl IssuesSurface {
         number: u32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(d) = self.detail.as_ref() else {
+        let Some(d) = self.open.detail.as_ref() else {
             return div().into_any_element();
         };
         let pid = self.project_id;

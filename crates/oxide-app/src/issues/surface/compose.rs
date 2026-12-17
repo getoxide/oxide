@@ -40,8 +40,8 @@ impl IssuesSurface {
         };
         let parked = self.parked_create.remove(&(self.terminal_id, pid));
         self.mode = IssuesMode::Create;
-        self.detail_loading = false;
-        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        self.open.loading = false;
+        self.open.next_request();
         self._detail_fetch_task = None;
         self.error = None;
         self.chosen_template = None;

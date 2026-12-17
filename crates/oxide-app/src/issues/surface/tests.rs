@@ -1,10 +1,11 @@
 use super::*;
+use crate::issues::model::detail::IssueDetailTab;
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::shared::github_link_drag::DraggedGithubLink;
 use crate::shared::github_link_drag::test_support::drag_onto_probe;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
-use oxide_core::{Core, IssueSummary, IssuesState};
+use oxide_core::{Core, IssueDetail, IssueSummary, IssuesState};
 
 fn sample_summary(number: u32, title: &str) -> IssueSummary {
     IssueSummary {
@@ -174,7 +175,7 @@ fn switching_from_loaded_issue_to_uncached_clears_stale_detail_and_renders_summa
         assert!(window.try_find("issue-detail-description").is_some());
         assert!(window.try_find("issue-detail-skeleton").is_none());
 
-        let prev_scroll_gen = surface.read(cx).detail_scroll_generation;
+        let prev_scroll_gen = surface.read(cx).open.scroll_generation;
         surface.update(cx, |s, cx| {
             s.open_detail(2, cx);
         });
@@ -182,9 +183,9 @@ fn switching_from_loaded_issue_to_uncached_clears_stale_detail_and_renders_summa
 
         let state = surface.read(cx);
         assert_eq!(state.mode, IssuesMode::Detail(2));
-        assert!(state.detail.is_none());
-        assert!(state.detail_loading);
-        assert_eq!(state.detail_scroll_generation, prev_scroll_gen + 1);
+        assert!(state.open.detail.is_none());
+        assert!(state.open.loading);
+        assert_eq!(state.open.scroll_generation, prev_scroll_gen + 1);
 
         // Issue 1's loaded view must disappear immediately and Issue 2's header + skeleton show.
         assert!(window.try_find("issue-detail-loaded").is_none());
@@ -229,12 +230,12 @@ fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issu
             s.set_project(Some(1), cx);
             s.open_detail(1, cx);
         });
-        let req_1 = surface.read(cx).detail_request_id;
+        let req_1 = surface.read(cx).open.request_id;
 
         surface.update(cx, |s, cx| {
             s.open_detail(2, cx);
         });
-        let req_2 = surface.read(cx).detail_request_id;
+        let req_2 = surface.read(cx).open.request_id;
         assert_ne!(req_1, req_2);
 
         // Simulate a late response for Issue 1 arriving while Issue 2 is selected.
@@ -245,8 +246,8 @@ fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issu
 
         let state = surface.read(cx);
         assert_eq!(state.mode, IssuesMode::Detail(2));
-        assert!(state.detail.is_none());
-        assert!(state.detail_loading);
+        assert!(state.open.detail.is_none());
+        assert!(state.open.loading);
         assert!(window.try_find("issue-detail-loaded").is_none());
         assert!(window.try_find("issue-detail-skeleton").is_some());
 
@@ -257,8 +258,8 @@ fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issu
         window.render_frame(cx);
 
         let state = surface.read(cx);
-        assert_eq!(state.detail.as_ref().map(|d| d.number), Some(2));
-        assert!(!state.detail_loading);
+        assert_eq!(state.open.detail.as_ref().map(|d| d.number), Some(2));
+        assert!(!state.open.loading);
         assert!(window.try_find("issue-detail-loaded").is_some());
         assert!(window.try_find("issue-detail-skeleton").is_none());
     })
@@ -301,7 +302,10 @@ fn switching_to_cached_issue_renders_immediately_without_skeleton(
             s.open_detail(1, cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).detail.as_ref().map(|d| d.number), Some(1));
+        assert_eq!(
+            surface.read(cx).open.detail.as_ref().map(|d| d.number),
+            Some(1)
+        );
 
         surface.update(cx, |s, cx| {
             s.open_detail(3, cx);
@@ -310,8 +314,8 @@ fn switching_to_cached_issue_renders_immediately_without_skeleton(
 
         let state = surface.read(cx);
         assert_eq!(state.mode, IssuesMode::Detail(3));
-        assert_eq!(state.detail.as_ref().map(|d| d.number), Some(3));
-        assert!(!state.detail_loading);
+        assert_eq!(state.open.detail.as_ref().map(|d| d.number), Some(3));
+        assert!(!state.open.loading);
         assert!(window.try_find("issue-detail-skeleton").is_none());
         assert!(window.try_find("issue-detail-loaded").is_some());
         surface.update(cx, |s, cx| {
@@ -413,7 +417,7 @@ fn the_duplicate_prompt_keeps_typed_keys_and_rejects_a_bad_number(
         window.render_frame(cx);
         let state = surface.read(cx);
         assert_eq!(state.duplicate_input.read(cx).value(), "c");
-        assert_eq!(state.detail_tab, IssueDetailTab::Details);
+        assert_eq!(state.open.tab, IssueDetailTab::Details);
         assert!(window.try_find("issue-duplicate-error").is_some());
     })
     .unwrap();
@@ -431,10 +435,10 @@ fn refreshing_an_issue_keeps_its_tab_while_switching_issues_resets_it(
         window.click("issue-tab-conversation", cx);
 
         surface.update(cx, |s, cx| s.fetch_detail(1, cx));
-        assert_eq!(surface.read(cx).detail_tab, IssueDetailTab::Conversation);
+        assert_eq!(surface.read(cx).open.tab, IssueDetailTab::Conversation);
 
         surface.update(cx, |s, cx| s.open_detail(2, cx));
-        assert_eq!(surface.read(cx).detail_tab, IssueDetailTab::Details);
+        assert_eq!(surface.read(cx).open.tab, IssueDetailTab::Details);
     })
     .unwrap();
 }
@@ -593,37 +597,55 @@ fn collapsing_comment_hides_body_and_persists_across_refresh_but_resets_on_switc
         // Click collapse button on the comment.
         window.click("issue-tl-collapse-0", cx);
         window.render_frame(cx);
-        assert!(surface.read(cx).collapsed_comments.contains("IC_comment_1"));
+        assert!(
+            surface
+                .read(cx)
+                .open
+                .collapsed_comments
+                .contains("IC_comment_1")
+        );
         assert!(window.try_find("issue-tl-body-0").is_none());
 
         // Refreshing the same issue preserves the collapsed comment.
         surface.update(cx, |s, cx| {
             s.fetch_detail(1, cx);
         });
-        let req_id = surface.read(cx).detail_request_id;
+        let req_id = surface.read(cx).open.request_id;
         surface.update(cx, |s, cx| {
             s.apply_detail_result(req_id, 1, 1, Ok((d1_refreshed, None)), cx);
         });
         window.render_frame(cx);
-        assert!(surface.read(cx).collapsed_comments.contains("IC_comment_1"));
+        assert!(
+            surface
+                .read(cx)
+                .open
+                .collapsed_comments
+                .contains("IC_comment_1")
+        );
         assert!(window.try_find("issue-tl-body-0").is_none());
 
         // Clicking expand restores the comment body.
         window.click("issue-tl-collapse-0", cx);
         window.render_frame(cx);
-        assert!(surface.read(cx).collapsed_comments.is_empty());
+        assert!(surface.read(cx).open.collapsed_comments.is_empty());
         assert!(window.try_find("issue-tl-body-0").is_some());
 
         // Collapse again, then switch to another issue: collapsed state resets.
         window.click("issue-tl-collapse-0", cx);
         window.render_frame(cx);
-        assert!(surface.read(cx).collapsed_comments.contains("IC_comment_1"));
+        assert!(
+            surface
+                .read(cx)
+                .open
+                .collapsed_comments
+                .contains("IC_comment_1")
+        );
 
         surface.update(cx, |s, cx| {
             s.open_detail(2, cx);
         });
         window.render_frame(cx);
-        assert!(surface.read(cx).collapsed_comments.is_empty());
+        assert!(surface.read(cx).open.collapsed_comments.is_empty());
     })
     .unwrap();
 }
@@ -698,7 +720,10 @@ fn switching_projects_preserves_open_issue_and_stack_per_project(
         window.render_frame(cx);
         assert_eq!(surface.read(cx).mode, IssuesMode::Detail(2));
         assert_eq!(surface.read(cx).issue_stack, vec![1, 2]);
-        assert_eq!(surface.read(cx).detail.as_ref().map(|d| d.number), Some(2));
+        assert_eq!(
+            surface.read(cx).open.detail.as_ref().map(|d| d.number),
+            Some(2)
+        );
 
         // Navigating back from #2 returns to #1.
         surface.update(cx, |s, cx| {
