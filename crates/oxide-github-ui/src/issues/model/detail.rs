@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use oxide_core::{IssueDetail, ReactionContent, TimelineItem};
 
-use crate::shared::reactions::toggle_reaction_groups;
+use crate::widgets::reactions::toggle_reaction_groups;
 use oxide_ui::widgets::markdown::{MarkdownBlock, cached_markdown_blocks};
 
 /// The tabs under the header of the issue detail, in display order.

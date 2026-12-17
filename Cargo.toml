@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/oxide-platform", "crates/oxide-core", "crates/oxide-code", "crates/oxide-ui", "crates/oxide-terminal-ui", "crates/oxide-app"]
+members = ["crates/oxide-platform", "crates/oxide-core", "crates/oxide-code", "crates/oxide-ui", "crates/oxide-github-ui", "crates/oxide-terminal-ui", "crates/oxide-app"]
 
 [workspace.package]
 version = "1.0.6"

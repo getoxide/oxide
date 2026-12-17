@@ -204,7 +204,7 @@ impl Render for PullRequestsSurface {
 
             PrMode::Detail(number) => self.render_detail(number, window, cx),
         };
-        crate::shared::back_swipe::wrap_with_back_swipe(
+        crate::widgets::back_swipe::wrap_with_back_swipe(
             can_go_back,
             &self.back_swipe,
             &palette,

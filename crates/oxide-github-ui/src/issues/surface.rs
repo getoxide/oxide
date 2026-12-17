@@ -31,9 +31,9 @@ use oxide_core::{
 
 use self::look::IssuePhase;
 
+use crate::github_cache::GithubProjectCache;
 use crate::issues::model::compose::Compose;
 use crate::issues::model::{ContextSwitch, IssuesMode, IssuesModel};
-use crate::shared::github_cache::GithubProjectCache;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::run_core;
 use oxide_ui::theme::{FontRole, OxideTheme};
@@ -89,7 +89,7 @@ pub struct IssuesSurface {
     _list_fetch_task: Option<Task<()>>,
 
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
-    back_swipe: Rc<RefCell<crate::shared::back_swipe::BackSwipeGesture>>,
+    back_swipe: Rc<RefCell<crate::widgets::back_swipe::BackSwipeGesture>>,
     detail_list_state: ListState,
     _detail_fetch_task: Option<Task<()>>,
     status_menu_open: bool,
@@ -241,7 +241,7 @@ impl IssuesSurface {
             _list_fetch_task: None,
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             back_swipe: Rc::new(RefCell::new(
-                crate::shared::back_swipe::BackSwipeGesture::default(),
+                crate::widgets::back_swipe::BackSwipeGesture::default(),
             )),
             detail_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
             _detail_fetch_task: None,
@@ -677,7 +677,7 @@ impl Render for IssuesSurface {
 
             IssuesMode::Detail(number) => self.render_detail(number, window, cx),
         };
-        crate::shared::back_swipe::wrap_with_back_swipe(
+        crate::widgets::back_swipe::wrap_with_back_swipe(
             can_go_back,
             &self.back_swipe,
             &palette,

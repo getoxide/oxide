@@ -10,9 +10,9 @@ use super::IssuesSurface;
 use crate::issues::model::Back;
 use oxide_ui::bridge::run_core;
 
+use crate::github_cache::GithubProjectCache;
 use crate::issues::model::detail::SlotChange;
 use crate::issues::model::detail::{IssueDetailSlot, IssueDetailTab};
-use crate::shared::github_cache::GithubProjectCache;
 use oxide_ui::links::open_external_link;
 
 impl IssuesSurface {

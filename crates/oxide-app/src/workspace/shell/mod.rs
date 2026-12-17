@@ -35,11 +35,11 @@ use super::split_layout::{
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
 use crate::footer::{FooterTerminal, FooterView};
-use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
-use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
 use navigation::FocusLandmark;
+use oxide_github_ui::issues::surface::IssuesSurface;
+use oxide_github_ui::pull_requests::surface::PullRequestsSurface;
 use oxide_terminal_ui::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use oxide_terminal_ui::picker_search::empty_state_projects;
 use oxide_terminal_ui::session_view::{

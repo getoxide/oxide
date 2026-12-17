@@ -3,9 +3,7 @@
 
 pub mod editor;
 pub(crate) mod footer;
-pub mod issues;
 pub mod platform_ui;
-pub mod pull_requests;
 pub mod settings;
 pub mod shared;
 mod system;
@@ -21,7 +19,6 @@ use gpui_kit::{
 };
 use oxide_core::{Core, diag};
 
-use crate::shared::github_cache::GithubProjectCache;
 use crate::system::HostSystem;
 use crate::workspace::shell::WorkspaceShell;
 use crate::workspace::window_state::{self, SavedWindow};
@@ -140,8 +137,7 @@ fn usable_home_override(path: &Path) -> bool {
 pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     oxide_ui::init(core, storage, workspace::shell::quit_for_restart, cx);
     editor::language_rules::register_language_rules(cx);
-    let github_cache = GithubProjectCache::init(cx);
-    cx.set_global(github_cache);
+    oxide_github_ui::init(cx);
 }
 
 /// Builds the [`WindowOptions`] for the main Oxide window across macOS, Windows, and Linux,

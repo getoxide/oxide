@@ -1,7 +1,7 @@
 use super::*;
 use crate::issues::model::detail::IssueDetailTab;
 use crate::pull_requests::surface::PullRequestsSurface;
-use crate::shared::github_link_drag::test_support::drag_onto_probe;
+use crate::widgets::github_link_drag::test_support::drag_onto_probe;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 use oxide_core::{Core, IssueDetail, IssueSummary, IssuesState};
@@ -75,7 +75,7 @@ fn setup_surface(
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let storage = oxide_ui::storage::UiStorage::in_memory();
     let task = cx.update(|cx| {
-        crate::init_app(&core, storage, cx);
+        crate::test_support::init_app(&core, storage, cx);
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(

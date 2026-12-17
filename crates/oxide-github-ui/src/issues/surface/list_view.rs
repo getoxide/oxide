@@ -16,10 +16,10 @@ use gpui_kit::{
 
 use super::IssuesSurface;
 use super::look::{issue_phase, render_blocked_badge, render_issue_state_badge, render_labels_row};
-use crate::shared::avatar::render_avatar;
-use crate::shared::github_link_drag::GithubLinkDragExt as _;
-use crate::shared::search_field::render_search_field;
-use crate::shared::state_badge::CARD_ROW_HEIGHT;
+use crate::widgets::avatar::render_avatar;
+use crate::widgets::github_link_drag::GithubLinkDragExt as _;
+use crate::widgets::search_field::render_search_field;
+use crate::widgets::state_badge::CARD_ROW_HEIGHT;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::drag::DraggedGithubLink;
 use oxide_ui::theme::OxideTheme;

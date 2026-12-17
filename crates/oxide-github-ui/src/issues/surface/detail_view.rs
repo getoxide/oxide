@@ -27,14 +27,14 @@ use super::look::{
 };
 use super::{IssueHeaderProps, IssuesSurface};
 use crate::issues::model::detail::{IssueDetailCache, IssueDetailSlot, IssueDetailTab};
-use crate::shared::avatar::render_avatar;
-use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
-use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
-use crate::shared::people::{PeopleCardProps, render_people_card};
-use crate::shared::reactions::render_reaction_bar;
-use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
-use crate::shared::state_badge::CARD_ROW_HEIGHT;
-use crate::shared::timeline::{
+use crate::widgets::avatar::render_avatar;
+use crate::widgets::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
+use crate::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
+use crate::widgets::people::{PeopleCardProps, render_people_card};
+use crate::widgets::reactions::render_reaction_bar;
+use crate::widgets::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
+use crate::widgets::state_badge::CARD_ROW_HEIGHT;
+use crate::widgets::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
 use oxide_ui::assets::LucideIcon;

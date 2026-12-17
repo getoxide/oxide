@@ -6,12 +6,12 @@ use gpui_kit::{Context, Window};
 use oxide_core::{IssueCloseReason, IssueEdit, ReactionContent};
 
 use super::IssuesSurface;
+use crate::github_cache::GithubProjectCache;
 use crate::issues::model::IssuesMode;
 use crate::issues::model::detail::IssueDetailSlot;
-use crate::shared::github_cache::GithubProjectCache;
 use oxide_ui::bridge::run_core;
 
-use crate::shared::timeline::TimelineCallbacks;
+use crate::widgets::timeline::TimelineCallbacks;
 
 impl IssuesSurface {
     pub(super) fn submit_comment(

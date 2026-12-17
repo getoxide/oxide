@@ -12,7 +12,7 @@ use super::session::{
     PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, write_session,
 };
 use super::split_layout::{CodeTarget, Half, ProjectLayout, ProjectLayouts};
-use crate::shared::github_cache::GithubProjectCache;
+use oxide_github_ui::github_cache::GithubProjectCache;
 use oxide_terminal_ui::saved_session::read_terminal_cwd;
 use oxide_terminal_ui::session_view::PullRequestSighting;
 use oxide_terminal_ui::sidebar_entries::{

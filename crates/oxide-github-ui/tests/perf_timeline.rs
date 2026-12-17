@@ -15,17 +15,21 @@ use gpui_kit::{
     AppContext as _, Bounds, Entity, PlatformInput, ScrollDelta, ScrollEvent, TestAppContext,
     WindowBounds, WindowOptions, point, px, size,
 };
-use oxide_app_lib::init_app;
-use oxide_app_lib::issues::surface::IssuesSurface;
-use oxide_app_lib::pull_requests::surface::PullRequestsSurface;
-use oxide_app_lib::shared::github_cache::GithubProjectCache;
 use oxide_core::{
     CheckState, Core, GithubAvailability, IssueDetail, IssueSummary, IssuesState, MergeMethod,
     MergeState, PullRequest, PullRequestCheck, PullRequestDetail, PullRequestPhase,
     TimelineComment, TimelineItem,
 };
+use oxide_github_ui::github_cache::GithubProjectCache;
+use oxide_github_ui::issues::surface::IssuesSurface;
+use oxide_github_ui::pull_requests::surface::PullRequestsSurface;
 use oxide_ui::storage::UiStorage;
 use oxide_ui::widgets::images::GithubImageCache;
+
+fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut gpui_kit::App) {
+    oxide_ui::init(core, storage, |_| false, cx);
+    oxide_github_ui::init(cx);
+}
 
 fn ready_task<T: 'static>(task: gpui_kit::Task<T>) -> T {
     use std::future::Future as _;
