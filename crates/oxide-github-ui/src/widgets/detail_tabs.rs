@@ -2,10 +2,8 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, h_flex,
-    tab::{Tab, TabBar},
-};
+use gpui_kit::base::{Tab as BaseTab, Tabs};
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, FocusHandle, FontWeight, InteractiveElement as _, IntoElement as _,
@@ -61,58 +59,91 @@ pub fn render_detail_tabs(props: DetailTabsProps, window: &Window, cx: &App) -> 
     let len = tabs.len();
     let on_click = on_select.clone();
 
-    let bar = TabBar::new(SharedString::from(format!("{id}-bar")))
-        .underline()
-        .small()
+    let bar = Tabs::new(SharedString::from(format!("{id}-bar")))
+        .tab_stop(false)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
         .w_full()
         .flex_shrink_0()
         .px_3()
         .border_b_1()
         .border_color(palette.border)
-        .selected_index(selected)
-        .on_click(move |ix: &usize, window, cx| {
-            on_click(*ix, cx);
-            surface_focus.focus(window, cx);
-        })
-        .children(tabs.into_iter().map(|tab| {
+        .children(tabs.into_iter().enumerate().map(|(ix, tab)| {
             let count = tab.count.filter(|&(_, count)| count > 0);
             let name: SharedString = match count {
                 Some((_, count)) => format!("{} ({count})", tab.label).into(),
                 None => tab.label.into(),
             };
-            Tab::new().aria_label(name).child(
-                h_flex()
-                    .id(tab.id)
-                    .test_support()
-                    .gap_1p5()
-                    .items_center()
-                    .when(!compact, |row| {
-                        row.child(
-                            div()
-                                .id(tab.icon_id)
-                                .test_support()
-                                .child(Icon::new(tab.icon).size_3p5()),
-                        )
-                    })
-                    .child(tab.label)
-                    .when_some(count, |row, (count_id, count)| {
-                        row.child(
-                            div()
-                                .id(count_id)
-                                .test_support()
-                                .h(px(16.0))
-                                .px(px(5.0))
-                                .rounded_full()
-                                .bg(palette.element)
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_muted)
-                                .child(count.to_string()),
-                        )
-                    }),
-            )
+            let is_selected = ix == selected;
+            let on_click = on_click.clone();
+            let surface_focus = surface_focus.clone();
+            BaseTab::new(SharedString::from(format!("{id}-tab-{ix}")))
+                .selected(is_selected)
+                .set_position(ix + 1, len)
+                .accessibility_label(name)
+                .flex()
+                .flex_row()
+                .items_center()
+                .px_2()
+                .py_1p5()
+                .text_xs()
+                .font_weight(if is_selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_selected {
+                    palette.text_bright
+                } else {
+                    palette.text_muted
+                })
+                .hover(|s| s.text_color(palette.text_bright))
+                .border_b_2()
+                .border_color(if is_selected {
+                    cx.theme().primary
+                } else {
+                    cx.theme().transparent
+                })
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    on_click(ix, cx);
+                    surface_focus.focus(window, cx);
+                })
+                .child(
+                    h_flex()
+                        .id(tab.id)
+                        .test_support()
+                        .gap_1p5()
+                        .items_center()
+                        .when(!compact, |row| {
+                            row.child(
+                                div()
+                                    .id(tab.icon_id)
+                                    .test_support()
+                                    .child(Icon::new(tab.icon).size_3p5()),
+                            )
+                        })
+                        .child(tab.label)
+                        .when_some(count, |row, (count_id, count)| {
+                            row.child(
+                                div()
+                                    .id(count_id)
+                                    .test_support()
+                                    .h(px(16.0))
+                                    .px(px(5.0))
+                                    .rounded_full()
+                                    .bg(palette.element)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_muted)
+                                    .child(count.to_string()),
+                            )
+                        }),
+                )
         }));
 
     div()
