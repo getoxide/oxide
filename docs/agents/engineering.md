@@ -21,7 +21,7 @@ Read by `/verify`, `/judge`, `/build`, `/ship`, `/ui` and `/release`.
   - `node tools/check.mjs fast` (rustfmt, platform-layer, process-builders, crate-dependencies, maintainer-scripts, adr-numbers)
   - `node tools/check.mjs` (everything the PR lanes run on this OS: fast checks, tooling tests, Clippy, Rust + GPUI tests, release build)
 - run: `cargo run -p oxide-app`, a native GPUI desktop window
-- exercise: Core through the `oxide-core` Rust tests (real shells on PTYs, a fake `gh`, temporary repositories); the UI through `#[gpui_kit::test]` integration tests (`crates/oxide-app/tests/ui_integration.rs`) and by running the app
+- exercise: Core through the `oxide-core` Rust tests (real shells on PTYs, a fake `gh`, temporary repositories); the UI through `#[gpui_kit::test]` integration tests (a capability's in its crate's `tests/`, such as `crates/oxide-code-ui/tests/ui_integration.rs`; flows across capabilities in `crates/oxide-app/tests/ui_integration.rs`) and by running the app
 - screenshots: none automated; capture the app window by hand (see `/ship` for upload)
 - test data: fixtures in the test suites; use synthetic Projects and temporary folders, never real ones
 

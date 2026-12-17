@@ -23,5 +23,5 @@ path = "junit.xml"
 max-threads = 2
 
 [[profile.ci.overrides]]
-filter = "test(/terminal/) | binary(project_terminals) | binary(workbench)"
+filter = "test(/terminal/) | binary(project_terminals) | binary(workbench) | package(oxide-terminal-ui)"
 test-group = "process-heavy"

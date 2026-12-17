@@ -60,7 +60,15 @@ fn only_a_module_compiled_out_of_release_builds_reads_the_override_variables() {
 
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);
-    sources(&root.join("../oxide-app/src"), &mut files);
+    // Every other crate too: the update glue lives in `oxide-ui`, and a new crate must not read
+    // the override either.
+    for entry in fs::read_dir(root.join("..")).unwrap() {
+        let path = entry.unwrap().path();
+        let other_crate = path.join("src");
+        if path.file_name().is_some_and(|name| name != "oxide-core") && other_crate.is_dir() {
+            sources(&other_crate, &mut files);
+        }
+    }
     for file in files {
         let text = read_source(&file);
         let outside = if file == root.join(GUARDED) {

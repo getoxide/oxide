@@ -14,7 +14,7 @@
 //!
 //! The window, the right dock and the Terminals: the shell places the Surfaces and connects them to
 //! the rest. Talking to GitHub is Core's work, and the generic widgets, the theme and the drag
-//! payloads are `oxide-ui`'s. It depends on `gpui-kit`, `oxide-ui`, Core and the platform layer only,
+//! payloads are `oxide-ui`'s. It depends on `gpui-kit`, `oxide-ui` and Core only,
 //! never on another capability or on `oxide-app`.
 //!
 //! # Entry points

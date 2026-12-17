@@ -8,7 +8,8 @@
 //!
 //! # Does not own
 //!
-//! Any capability's state, rules or views: those are in the capability crates (`oxide-terminal-ui`,
+//! Any capability's state, rules or views, except the Terminals sidebar (`workspace/shell/sidebar.rs`: row drawing, drag and keyboard reorder), which still lives in the shell and which a follow-up moves into `oxide-terminal-ui`:
+//! those are in the capability crates (`oxide-terminal-ui`,
 //! `oxide-code-ui`, `oxide-github-ui`, `oxide-settings-ui`, `oxide-footer-ui`). The theme, assets,
 //! Core bridge, UI storage, shortcuts and generic widgets are `oxide-ui`'s.
 //!
