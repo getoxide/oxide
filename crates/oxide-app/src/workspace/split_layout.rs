@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::panel_layout::PanelBounds;
-pub use crate::preferences::{Half, ProjectLayout, ProjectLayouts};
+pub use oxide_ui::preferences::{Half, ProjectLayout, ProjectLayouts};
 
 pub const HALF_MIN: f32 = 360.0;
 pub const NARROW_CENTRE: f32 = 2.0 * HALF_MIN;

@@ -19,13 +19,13 @@ use oxide_app_lib::init_app;
 use oxide_app_lib::issues::surface::IssuesSurface;
 use oxide_app_lib::pull_requests::surface::PullRequestsSurface;
 use oxide_app_lib::shared::github_cache::GithubProjectCache;
-use oxide_app_lib::shared::images::GithubImageCache;
-use oxide_app_lib::storage::UiStorage;
 use oxide_core::{
     CheckState, Core, GithubAvailability, IssueDetail, IssueSummary, IssuesState, MergeMethod,
     MergeState, PullRequest, PullRequestCheck, PullRequestDetail, PullRequestPhase,
     TimelineComment, TimelineItem,
 };
+use oxide_ui::storage::UiStorage;
+use oxide_ui::widgets::images::GithubImageCache;
 
 fn ready_task<T: 'static>(task: gpui_kit::Task<T>) -> T {
     use std::future::Future as _;

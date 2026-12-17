@@ -18,8 +18,8 @@ use super::logic::{
     MergeBox, any_pull_request_left, conflicts_recomputing, dedupe_checks, default_merge_method,
     mark_conflicts_recomputing, merge_box_as, restore_conflicts,
 };
-use crate::shared::markdown::{MarkdownBlock, cached_markdown_blocks};
 use crate::shared::reactions::toggle_reaction_groups;
+use oxide_ui::widgets::markdown::{MarkdownBlock, cached_markdown_blocks};
 
 mod compose;
 mod detail;

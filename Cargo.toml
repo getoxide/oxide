@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/oxide-platform", "crates/oxide-core", "crates/oxide-code", "crates/oxide-app"]
+members = ["crates/oxide-platform", "crates/oxide-core", "crates/oxide-code", "crates/oxide-ui", "crates/oxide-app"]
 
 [workspace.package]
 version = "1.0.6"
@@ -30,6 +30,36 @@ unused_result_ok = "deny"
 [workspace.dependencies]
 base64 = "0.23.1"
 crossbeam-channel = "0.5.17"
+# The UI framework, for `oxide-ui` and the crates above it (ADR-0036).
+gpui-kit = { version = "0.13.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "web-threads",
+    "tree-sitter",
+    "tree-sitter-rust",
+    "tree-sitter-python",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-javascript",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-yaml",
+    "tree-sitter-toml",
+    "tree-sitter-bash",
+    "tree-sitter-sql",
+    "tree-sitter-go",
+    "tree-sitter-java",
+    "tree-sitter-diff",
+    "tree-sitter-swift",
+    "tree-sitter-csharp",
+    "tree-sitter-proto",
+    "tree-sitter-cmake",
+] }
 libc = "0.2.191"
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 serde = { version = "1.0.229", features = ["derive"] }

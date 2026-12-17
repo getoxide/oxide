@@ -22,10 +22,10 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px,
 };
 
-use crate::preferences::{OxygenMode, footer_shown};
-use crate::theme::OxideTheme;
 use local_servers::LocalServersItem;
 use memory::MemoryItem;
+use oxide_ui::preferences::{OxygenMode, footer_shown};
+use oxide_ui::theme::OxideTheme;
 use oxygen::OxygenItem;
 use reading::MachineReading;
 pub(crate) use ssh_hosts::SshHostRef;

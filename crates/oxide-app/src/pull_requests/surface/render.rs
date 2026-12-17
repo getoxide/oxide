@@ -84,7 +84,7 @@ pub(super) fn render_state_badge(
 
 pub(in crate::pull_requests) fn tone_color(
     tone: Tone,
-    palette: &crate::theme::OxidePalette,
+    palette: &oxide_ui::theme::OxidePalette,
 ) -> Hsla {
     match tone {
         Tone::Ok => palette.success,
@@ -291,7 +291,7 @@ impl PullRequestsSurface {
                 .read(cx)
                 .clone()
         });
-        let pill_focused = crate::shared::is_keyboard_focus_visible(cx)
+        let pill_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && pill_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
 
         div()

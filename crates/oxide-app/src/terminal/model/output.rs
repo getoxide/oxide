@@ -13,7 +13,6 @@ use super::history::update_shared_history_exit_code;
 use super::query::{TerminalColors, feed_parser_with_callbacks};
 use super::ssh::ActiveSshSession;
 use super::{Effect, PullRequestSighting, TerminalModel, is_gh_pr_mutation, now_ms};
-use crate::shared::paths::readable_path;
 use crate::terminal::agent_icons::{
     CliAgent, detect_cli_agent, detect_cli_agent_in_output, detect_cli_agent_process, session_name,
 };
@@ -24,6 +23,7 @@ use crate::terminal::ssh::{
 };
 use crate::terminal::status::{Reports, TerminalStatus};
 use crate::terminal::tab::RunningProgram;
+use oxide_ui::paths::readable_path;
 
 /// How much earlier output agent detection looks back over, for a title split across reads.
 const AGENT_LOOKBACK: usize = 4096;

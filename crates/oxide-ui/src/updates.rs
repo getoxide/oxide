@@ -12,7 +12,7 @@ use crate::bridge::CoreGlobal;
 
 /// How a restart to update asks the app to quit, given at start-up by whoever owns the windows.
 /// Returns false when nothing could be asked, so the restart is dropped.
-pub(crate) type RestartHook = fn(&mut App) -> bool;
+pub type RestartHook = fn(&mut App) -> bool;
 
 /// Global handle to the [`UpdateModel`] entity.
 #[derive(Clone)]

@@ -22,10 +22,10 @@ use oxide_core::SignedImage;
 
 use crate::assets::LucideIcon;
 use crate::bridge::CoreGlobal;
-use crate::shared::image_inspection::ImageInspectionState;
-pub use crate::shared::image_inspection::zoom_around_cursor;
-use crate::shared::links::open_external_link;
+use crate::links::open_external_link;
 use crate::theme::OxideTheme;
+use crate::widgets::image_inspection::ImageInspectionState;
+pub use crate::widgets::image_inspection::zoom_around_cursor;
 
 /// Maximum concurrent `fetch_github_image` calls (each holds a blocking thread & HTTP request).
 pub const MAX_IMAGE_FETCHES: usize = 4;

@@ -11,8 +11,8 @@ use gpui_kit::{
 };
 
 use super::status::TerminalStatus;
-use crate::assets::LucideIcon;
-use crate::theme::OxidePalette;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxidePalette;
 
 const SIZE: f32 = 14.0;
 const STROKE_WIDTH: f32 = 1.75;

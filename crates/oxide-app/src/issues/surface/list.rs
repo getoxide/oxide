@@ -6,8 +6,8 @@ use gpui_kit::{Context, KeyDownEvent, Window, px};
 use oxide_core::GithubAvailability;
 
 use super::IssuesSurface;
-use crate::bridge::run_core;
 use crate::shared::github_cache::GithubProjectCache;
+use oxide_ui::bridge::run_core;
 
 impl IssuesSurface {
     /// Scrolls the highlighted row into view.
@@ -47,7 +47,7 @@ impl IssuesSurface {
         let key = ev.keystroke.key.as_str();
 
         // Mod+F focuses search from anywhere in list mode.
-        if key == "f" && crate::shared::is_mod_key(m) && !m.alt && !m.shift {
+        if key == "f" && oxide_ui::widgets::is_mod_key(m) && !m.alt && !m.shift {
             self.search_input.update(cx, |s, cx| s.focus(window, cx));
             cx.stop_propagation();
             return;

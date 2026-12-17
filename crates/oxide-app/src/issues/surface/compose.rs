@@ -7,9 +7,9 @@ use gpui_kit::{AppContext as _, Context, Window};
 use oxide_core::{FormAnswer, FormElement, ParsedIssueTemplate, parse_issue_templates};
 
 use super::{IssuesSurface, ParkedCreate};
-use crate::bridge::run_core;
 use crate::issues::model::IssuesMode;
 use crate::shared::github_cache::GithubProjectCache;
+use oxide_ui::bridge::run_core;
 
 impl IssuesSurface {
     /// Sets a half-filled new issue form aside, to be there when it is opened again.

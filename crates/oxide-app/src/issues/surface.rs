@@ -31,15 +31,15 @@ use oxide_core::{
 
 use self::look::IssuePhase;
 
-use crate::assets::LucideIcon;
-use crate::bridge::run_core;
 use crate::issues::model::compose::Compose;
 use crate::issues::model::{ContextSwitch, IssuesMode, IssuesModel};
 use crate::shared::github_cache::GithubProjectCache;
-use crate::shared::images::GithubImageCache;
-use crate::shared::loading::ButtonLoadingExt as _;
-use crate::shared::markdown::MarkdownViewCache;
-use crate::theme::{FontRole, OxideTheme};
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::run_core;
+use oxide_ui::theme::{FontRole, OxideTheme};
+use oxide_ui::widgets::images::GithubImageCache;
+use oxide_ui::widgets::loading::ButtonLoadingExt as _;
+use oxide_ui::widgets::markdown::MarkdownViewCache;
 
 const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 60;

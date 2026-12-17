@@ -15,7 +15,7 @@ use gpui_kit::{
 use oxide_core::diag;
 
 use super::box_drawing::{custom_cell_quads, is_custom_cell_char};
-use crate::theme::OxideTheme;
+use oxide_ui::theme::OxideTheme;
 
 pub type TerminalResizeCallback = Rc<dyn Fn(u16, u16, &mut App)>;
 pub type TerminalSelectionCallback = Rc<dyn Fn(Option<((u32, u16), (u32, u16))>, &mut App)>;
@@ -862,10 +862,10 @@ impl Element for TerminalGridElement {
         let theme = OxideTheme::read(cx);
         let style_spec = theme
             .appearance
-            .font_style(crate::theme::FontRole::Terminal);
+            .font_style(oxide_ui::theme::FontRole::Terminal);
         let font_family: SharedString = theme
             .appearance
-            .font_family(crate::theme::FontRole::Terminal)
+            .font_family(oxide_ui::theme::FontRole::Terminal)
             .to_string()
             .into();
         let font_size = px(f32::from(style_spec.size));
@@ -3399,7 +3399,7 @@ mod tests {
 
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply_theme(crate::theme::Appearance::default(), cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
         });
 
         struct GridHarness {
@@ -3648,7 +3648,7 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
-        let storage = crate::storage::UiStorage::in_memory();
+        let storage = oxide_ui::storage::UiStorage::in_memory();
         cx.update(|cx| {
             crate::init_app(&core, storage, cx);
         });

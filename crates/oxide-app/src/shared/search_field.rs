@@ -9,7 +9,7 @@ use gpui_kit::{
     Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
-use crate::theme::OxideTheme;
+use oxide_ui::theme::OxideTheme;
 
 /// A quiet field that shows focus by lifting its border, without the accent ring.
 pub fn render_search_field(

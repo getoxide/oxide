@@ -26,15 +26,9 @@ use super::look::{
     render_issue_state_badge, render_issue_state_icon, render_labels_row,
 };
 use super::{IssueHeaderProps, IssuesSurface};
-use crate::assets::LucideIcon;
 use crate::issues::model::detail::{IssueDetailCache, IssueDetailSlot, IssueDetailTab};
 use crate::shared::avatar::render_avatar;
 use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
-use crate::shared::links::open_external_link;
-use crate::shared::loading::{ButtonLoadingExt as _, render_issue_detail_skeleton};
-use crate::shared::markdown::{
-    MarkdownBlock, MarkdownContext, format_opened_ago, render_markdown_block,
-};
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::render_reaction_bar;
@@ -43,7 +37,13 @@ use crate::shared::state_badge::CARD_ROW_HEIGHT;
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::links::open_external_link;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::{ButtonLoadingExt as _, render_issue_detail_skeleton};
+use oxide_ui::widgets::markdown::{
+    MarkdownBlock, MarkdownContext, format_opened_ago, render_markdown_block,
+};
 
 impl IssueDetailTab {
     fn label(self) -> &'static str {
@@ -571,7 +571,7 @@ impl IssuesSurface {
                     .find(|status| status.name == "Duplicate")
                     .map(|status| status.id.clone());
                 let surface_for_input = surface.clone();
-                crate::shared::wire_vertical_arrow_focus_nav(
+                oxide_ui::widgets::wire_vertical_arrow_focus_nav(
                     v_flex()
                         .w(px(220.0))
                         .gap(px(2.0))

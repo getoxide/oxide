@@ -39,9 +39,9 @@ use super::model::{Effect, PtyWriteQueue, TerminalColors, TerminalModel};
 pub use super::model::{PullRequestSighting, SshUploadStatusSnapshot};
 use super::status::TerminalStatus;
 use super::tab::RunningProgram;
-use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
-use crate::shared::smooth_scroll::SmoothPixelEase;
-use crate::theme::OxideTheme;
+use oxide_ui::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::smooth_scroll::SmoothPixelEase;
 
 const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const RUNNING_INDICATOR_DELAY: Duration = Duration::from_millis(250);

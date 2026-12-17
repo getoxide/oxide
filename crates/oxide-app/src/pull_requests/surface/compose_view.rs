@@ -35,7 +35,7 @@ impl PullRequestsSurface {
             .on_action(cx.listener(Self::handle_input_escape))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let mods = &ev.keystroke.modifiers;
-                let is_mod = crate::shared::is_mod_key(mods);
+                let is_mod = oxide_ui::widgets::is_mod_key(mods);
                 if ev.keystroke.key == "enter" && is_mod && !mods.alt {
                     this.submit_create(cx);
                     cx.stop_propagation();

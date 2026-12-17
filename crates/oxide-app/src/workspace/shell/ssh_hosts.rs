@@ -3,8 +3,8 @@
 use gpui_kit::{Context, Window};
 
 use super::WorkspaceShell;
-use crate::bridge::run_core_in;
 use crate::footer::SshHostRef;
+use oxide_ui::bridge::run_core_in;
 
 impl WorkspaceShell {
     /// Opens a new Terminal in the home folder, named after the host, that connects to it.

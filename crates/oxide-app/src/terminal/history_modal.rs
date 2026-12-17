@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use super::history::{CommandHistory, history_matches};
-use crate::theme::OxideTheme;
+use oxide_ui::theme::OxideTheme;
 
 const ROW_HEIGHT: f32 = 32.0;
 const MAX_LIST_HEIGHT: f32 = 260.0;
@@ -251,25 +251,23 @@ impl Render for TerminalHistoryModal {
             .w_full()
             .overflow_hidden()
             .rounded(theme.radius_lg)
-            .capture_action(
-                cx.listener(|this, _: &crate::shortcuts::NewTerminalPicker, _, cx| {
+            .capture_action(cx.listener(
+                |this, _: &oxide_ui::shortcuts::NewTerminalPicker, _, cx| {
                     if !cfg!(target_os = "macos")
                         && cx
-                            .try_global::<crate::shortcuts::ShortcutsGlobal>()
+                            .try_global::<oxide_ui::shortcuts::ShortcutsGlobal>()
                             .and_then(|s| {
-                                crate::shortcuts::ParsedShortcut::parse(
-                                    s.binding(
-                                        crate::shortcuts::ShortcutActionId::NewTerminalPicker,
-                                    ),
-                                )
+                                oxide_ui::shortcuts::ParsedShortcut::parse(s.binding(
+                                    oxide_ui::shortcuts::ShortcutActionId::NewTerminalPicker,
+                                ))
                             })
                             .is_some_and(|p| p.mod_key && !p.shift && !p.alt && p.key == "n")
                     {
                         this.move_selection(1, true, cx);
                         cx.stop_propagation();
                     }
-                }),
-            )
+                },
+            ))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 this.move_selection(-1, false, cx);
                 cx.stop_propagation();
@@ -528,7 +526,7 @@ mod tests {
     ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply_theme(crate::theme::Appearance::default(), cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
         });
         let picked: Rc<RefCell<Option<(String, bool)>>> = Rc::new(RefCell::new(None));
         let dismissed = Rc::new(Cell::new(false));

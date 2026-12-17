@@ -14,10 +14,10 @@ use oxide_core::MemoryUsage;
 
 use super::reading::MachineReading;
 use super::{SelectTerminal, Terminals, panel};
-use crate::assets::LucideIcon;
-use crate::preferences::{FooterShown, footer_shown};
-use crate::shared::step_list_index;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::preferences::{FooterShown, footer_shown};
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::step_list_index;
 
 /// One line of the breakdown; `terminal` is the tab it selects, and Oxide's own has none.
 struct Row {

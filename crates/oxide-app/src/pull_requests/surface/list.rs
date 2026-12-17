@@ -174,7 +174,7 @@ impl PullRequestsSurface {
             return;
         }
         let mods = &ev.keystroke.modifiers;
-        let is_mod = crate::shared::is_mod_key(mods);
+        let is_mod = oxide_ui::widgets::is_mod_key(mods);
         let plain = !mods.control && !mods.platform && !mods.alt && !mods.shift;
         if (ev.keystroke.key == "/" && plain)
             || (ev.keystroke.key == "f" && is_mod && !mods.alt && !mods.shift)

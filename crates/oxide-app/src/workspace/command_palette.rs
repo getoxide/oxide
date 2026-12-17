@@ -17,11 +17,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, uniform_list,
 };
 
-use crate::shortcuts::{
+use oxide_ui::shortcuts::{
     COMMAND_PALETTE_CONTEXT, CommandPaletteDown, CommandPaletteEnd, CommandPaletteHome,
     CommandPalettePageDown, CommandPalettePageUp, CommandPaletteUp,
 };
-use crate::theme::OxideTheme;
+use oxide_ui::theme::OxideTheme;
 
 const PAGE_STEP: isize = 8;
 const LIST_HEIGHT_PX: f32 = 320.0;
@@ -207,7 +207,8 @@ impl CommandPalette {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(next) = crate::shared::step_list_index(self.selected, self.filtered.len(), delta)
+        let Some(next) =
+            oxide_ui::widgets::step_list_index(self.selected, self.filtered.len(), delta)
         else {
             return;
         };

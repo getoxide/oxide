@@ -16,8 +16,8 @@ use gpui_kit::{
     TouchPhase, Window, div, px,
 };
 
-use crate::assets::LucideIcon;
-use crate::theme::OxidePalette;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxidePalette;
 
 const GESTURE_GAP: Duration = Duration::from_millis(160);
 const MOMENTUM_COOLDOWN: Duration = Duration::from_millis(260);
@@ -344,7 +344,7 @@ fn render_back_swipe_overlay(visual: BackSwipeVisual, palette: &OxidePalette) ->
 struct BackSwipeElement {
     child: AnyElement,
     state: Rc<RefCell<BackSwipeGesture>>,
-    on_back: crate::shared::UiAction,
+    on_back: oxide_ui::widgets::UiAction,
 }
 
 impl Element for BackSwipeElement {

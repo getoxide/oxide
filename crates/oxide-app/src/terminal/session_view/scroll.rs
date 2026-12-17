@@ -5,8 +5,8 @@ use std::time::Duration;
 use gpui_kit::{App, Context, Window, point, px};
 
 use super::TerminalSessionView;
-use crate::bridge::run_core;
 use crate::terminal::model::Resize;
+use oxide_ui::bridge::run_core;
 
 /// How long a resize settles before finished blocks are wrapped again.
 pub(super) const REWRAP_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -14,7 +14,7 @@ use crate::terminal::grid_element::{
     TerminalGridScroll, TerminalMouseKind, encode_mouse_event, fullscreen_scroll_window,
     selection_autoscroll_speed_px_per_sec, terminal_cell_line_height,
 };
-use crate::theme::OxideTheme;
+use oxide_ui::theme::OxideTheme;
 
 #[derive(Clone, Copy)]
 enum ScrollTarget {
@@ -37,7 +37,7 @@ impl TerminalSessionView {
         let size = f32::from(
             OxideTheme::read(cx)
                 .appearance
-                .font_style(crate::theme::FontRole::Terminal)
+                .font_style(oxide_ui::theme::FontRole::Terminal)
                 .size,
         );
         terminal_cell_line_height(size)

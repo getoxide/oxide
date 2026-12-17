@@ -23,10 +23,10 @@ use oxide_core::{GithubRepository, ProjectSummary};
 use super::picker_search::{
     PaletteActionId, PickerRow, initial_highlight, match_actions, move_highlight, picker_rows,
 };
-use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, run_core, run_core_in};
-use crate::shared::loading::{ButtonLoadingExt as _, MaterialSpinner};
-use crate::shortcuts::{PickerGithubEnd, PickerGithubHome};
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::{CoreGlobal, run_core, run_core_in};
+use oxide_ui::shortcuts::{PickerGithubEnd, PickerGithubHome};
+use oxide_ui::widgets::loading::{ButtonLoadingExt as _, MaterialSpinner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerStep {

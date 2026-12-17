@@ -8,8 +8,8 @@ use gpui_kit::{
     Styled as _, div, px,
 };
 
-use crate::assets::LucideIcon;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxideTheme;
 
 /// The width of every Footer popover but the widest lists.
 pub(super) const WIDTH: f32 = 320.0;

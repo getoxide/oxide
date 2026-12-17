@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use oxide_core::{SshHost, SshHostDraft, SshKeyFile};
 
-use crate::bridge::run_core_in;
+use oxide_ui::bridge::run_core_in;
 
 /// What the form tells the item that opened it.
 pub(super) enum FormEvent {

@@ -21,16 +21,16 @@ use gpui_kit::{
 use oxide_core::{CheckState, ReviewState, SignedImage, TimelineItem};
 
 use super::avatar::render_avatar;
-use super::links::open_external_link;
-use super::loading::ButtonLoadingExt as _;
-use super::markdown::{
-    MarkdownContext, MarkdownViewCache, format_relative_iso, render_label_badge, render_markdown,
-};
 use super::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use super::people::render_review_state_icon;
 use super::reactions::{ReactionToggleCallback, render_reaction_bar};
-use crate::assets::LucideIcon;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::links::open_external_link;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::ButtonLoadingExt as _;
+use oxide_ui::widgets::markdown::{
+    MarkdownContext, MarkdownViewCache, format_relative_iso, render_label_badge, render_markdown,
+};
 
 pub type CommentIdCallback = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 pub type CommentToggleCollapseCallback = Arc<dyn Fn(String, usize, &mut App) + Send + Sync>;

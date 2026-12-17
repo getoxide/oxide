@@ -17,9 +17,9 @@ use super::preview::{
     DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, DelimitedBounds, DelimitedKind,
     DelimitedTable, parse_delimited,
 };
-use crate::shared::image_inspection::ImageInspectionState;
-use crate::shared::markdown::MarkdownSegmentId;
-use crate::theme::OxideTheme;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::image_inspection::ImageInspectionState;
+use oxide_ui::widgets::markdown::MarkdownSegmentId;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MiddleScrollState {

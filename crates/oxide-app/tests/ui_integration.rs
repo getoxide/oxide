@@ -23,21 +23,19 @@ use oxide_app_lib::editor::preview::{
     DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, FileViewMode,
 };
 use oxide_app_lib::editor::workbench::CodeWorkbenchView;
-use oxide_app_lib::shared::images::{GithubImageCache, open_image_lightbox};
-use oxide_app_lib::shared::menu::context_menu_item;
-use oxide_app_lib::shortcuts::{
-    SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutsGlobal,
-};
-use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::terminal::session_view::PullRequestSighting;
 use oxide_app_lib::terminal::status::TerminalStatus;
 use oxide_app_lib::terminal::tab::RunningProgram;
-use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 use oxide_app_lib::workspace::model::{RightTool, WorkspaceModel};
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_app_lib::{init_app, schedule_startup_check};
 use oxide_core::{Core, MAX_MEDIA_BYTES};
+use oxide_ui::shortcuts::{SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutsGlobal};
+use oxide_ui::storage::UiStorage;
+use oxide_ui::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
+use oxide_ui::widgets::images::{GithubImageCache, open_image_lightbox};
+use oxide_ui::widgets::menu::context_menu_item;
 
 fn synthetic_raster_bytes(format: image::ImageFormat) -> Vec<u8> {
     let mut pixels = image::RgbImage::new(2, 3);
@@ -425,7 +423,7 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
         assert!(window.try_find("image-backdrop-light").is_none());
         assert!(window.try_find("image-backdrop-dark").is_none());
         {
-            use oxide_app_lib::theme::{
+            use oxide_ui::theme::{
                 Appearance, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, THEME_SYSTEM, apply_theme,
             };
             apply_theme(
@@ -1439,7 +1437,7 @@ fn code_workbench_delimited_files_default_to_native_preview_and_support_all_mode
 fn code_workbench_delimited_preview_scrolls_updates_live_and_reports_truncation(
     cx: &mut TestAppContext,
 ) {
-    use oxide_app_lib::theme::{Appearance, THEME_SYSTEM, apply_theme};
+    use oxide_ui::theme::{Appearance, THEME_SYSTEM, apply_theme};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -1768,7 +1766,7 @@ fn code_workbench_standalone_mermaid_supports_modes_and_native_inspection(cx: &m
 
 #[gpui_kit::test]
 fn code_workbench_standalone_mermaid_live_edits_errors_and_theme_updates(cx: &mut TestAppContext) {
-    use oxide_app_lib::theme::{Appearance, THEME_SYSTEM, apply_theme};
+    use oxide_ui::theme::{Appearance, THEME_SYSTEM, apply_theme};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -2006,8 +2004,8 @@ fn code_workbench_markdown_mermaid_renders_inline_opens_lightbox_and_recovers_er
         (THEME_OXIDE_DARK, "Mermaid diagram · Dark theme"),
     ] {
         cx.update_window(handle, |_, _, cx| {
-            oxide_app_lib::theme::apply_theme(
-                oxide_app_lib::theme::Appearance {
+            oxide_ui::theme::apply_theme(
+                oxide_ui::theme::Appearance {
                     theme_name: theme.to_string(),
                     ..Default::default()
                 },
@@ -3240,7 +3238,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
 
 #[gpui_kit::test]
 fn code_workbench_markdown_gfm_frontmatter_and_live_theme_changes(cx: &mut TestAppContext) {
-    use oxide_app_lib::theme::{Appearance, THEME_SYSTEM, apply_theme};
+    use oxide_ui::theme::{Appearance, THEME_SYSTEM, apply_theme};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -4731,7 +4729,7 @@ fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &m
         assert!(!view.settings().insert_spaces);
         assert_eq!(view.settings().tab_size, 2);
     });
-    let persisted = oxide_app_lib::preferences::code_editor(&storage);
+    let persisted = oxide_ui::preferences::code_editor(&storage);
     assert!(!persisted.insert_spaces);
     assert_eq!(persisted.tab_size, 2);
 
@@ -5131,7 +5129,7 @@ fn code_workbench_multicursor_find_replace_and_folding(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn terminal_priority_and_shortcut_rebind_for_code_editing_actions(cx: &mut TestAppContext) {
-    use oxide_app_lib::shortcuts::{SHORTCUT_SPECS, ShortcutCategory, ShortcutScope};
+    use oxide_ui::shortcuts::{SHORTCUT_SPECS, ShortcutCategory, ShortcutScope};
 
     // 1. All new editing actions are registered in Settings -> Shortcuts -> Code with Code scope.
     for id in [
@@ -6138,11 +6136,11 @@ fn code_workbench_format_on_paste_aligns_or_pastes_verbatim(cx: &mut TestAppCont
     });
 
     // Disable format_on_paste and reload settings -> pastes verbatim.
-    let updated = oxide_app_lib::preferences::CodeEditorSettings {
+    let updated = oxide_ui::preferences::CodeEditorSettings {
         format_on_paste: false,
-        ..oxide_app_lib::preferences::code_editor(&storage)
+        ..oxide_ui::preferences::code_editor(&storage)
     };
-    oxide_app_lib::preferences::set_code_editor(&storage, &updated);
+    oxide_ui::preferences::set_code_editor(&storage, &updated);
     window.update(|win, cx| {
         wb.update(cx, |view, cx| {
             view.reload_settings(win, cx);
@@ -6197,12 +6195,12 @@ fn code_workbench_auto_closing_and_indent_settings_live_update_in_restricted_mod
     });
 
     // Disable auto_closing_brackets while keeping auto_closing_quotes enabled.
-    oxide_app_lib::preferences::set_code_editor(
+    oxide_ui::preferences::set_code_editor(
         &storage,
-        &oxide_app_lib::preferences::CodeEditorSettings {
+        &oxide_ui::preferences::CodeEditorSettings {
             auto_closing_brackets: false,
             auto_closing_quotes: true,
-            auto_indent: oxide_app_lib::preferences::AutoIndentOption::None,
+            auto_indent: oxide_ui::preferences::AutoIndentOption::None,
             ..Default::default()
         },
     );
@@ -7203,9 +7201,9 @@ fn code_workbench_bracket_matching_jump_rainbow_colorization_and_word_occurrence
     assert!(cleared_words.is_empty());
 
     // 6. Toggling bracket_pair_colorization clears and restores bracket colors, and theme switching works.
-    oxide_app_lib::preferences::set_code_editor(
+    oxide_ui::preferences::set_code_editor(
         &storage,
-        &oxide_app_lib::preferences::CodeEditorSettings {
+        &oxide_ui::preferences::CodeEditorSettings {
             bracket_pair_colorization: false,
             ..Default::default()
         },
@@ -7221,20 +7219,20 @@ fn code_workbench_bracket_matching_jump_rainbow_colorization_and_word_occurrence
             .is_empty()
     );
 
-    oxide_app_lib::preferences::set_code_editor(
+    oxide_ui::preferences::set_code_editor(
         &storage,
-        &oxide_app_lib::preferences::CodeEditorSettings {
+        &oxide_ui::preferences::CodeEditorSettings {
             bracket_pair_colorization: true,
             ..Default::default()
         },
     );
     window.update(|win, cx| {
         wb.update(cx, |view, cx| view.reload_settings(win, cx));
-        let light = oxide_app_lib::theme::Appearance {
+        let light = oxide_ui::theme::Appearance {
             theme_name: THEME_OXIDE_LIGHT.to_string(),
             ..Default::default()
         };
-        oxide_app_lib::theme::apply_theme(light, cx);
+        oxide_ui::theme::apply_theme(light, cx);
         win.render_frame(cx);
     });
     window.run_until_parked();
@@ -7280,12 +7278,12 @@ fn code_workbench_live_settings_reconciliation_and_backward_compat(cx: &mut Test
         "cursorBlinking": "solid",
         "lineHeight": 0.0
     }"#;
-    let parsed: oxide_app_lib::preferences::CodeEditorSettings =
+    let parsed: oxide_ui::preferences::CodeEditorSettings =
         serde_json::from_str(legacy_json).expect("legacy settings JSON must deserialize");
     assert!(parsed.indent_guides);
 
     let storage = UiStorage::in_memory();
-    oxide_app_lib::preferences::set_code_editor(&storage, &parsed);
+    oxide_ui::preferences::set_code_editor(&storage, &parsed);
     cx.update(|cx| init_app(&core, storage.clone(), cx));
 
     let (wb, window) = cx.add_window_view(|_, cx| {
@@ -7304,10 +7302,10 @@ fn code_workbench_live_settings_reconciliation_and_backward_compat(cx: &mut Test
     window.run_until_parked();
 
     // Update render_whitespace, indent_guides, scroll_beyond_last_line, line_height and reload live.
-    oxide_app_lib::preferences::set_code_editor(
+    oxide_ui::preferences::set_code_editor(
         &storage,
-        &oxide_app_lib::preferences::CodeEditorSettings {
-            render_whitespace: oxide_app_lib::preferences::RenderWhitespaceOption::All,
+        &oxide_ui::preferences::CodeEditorSettings {
+            render_whitespace: oxide_ui::preferences::RenderWhitespaceOption::All,
             indent_guides: false,
             scroll_beyond_last_line: true,
             line_height: 1.6,
@@ -7325,7 +7323,7 @@ fn code_workbench_live_settings_reconciliation_and_backward_compat(cx: &mut Test
         let s = view.settings();
         assert_eq!(
             s.render_whitespace,
-            oxide_app_lib::preferences::RenderWhitespaceOption::All
+            oxide_ui::preferences::RenderWhitespaceOption::All
         );
         assert!(!s.indent_guides);
         assert!(s.scroll_beyond_last_line);
@@ -8195,7 +8193,7 @@ fn code_workbench_signature_help_trigger_parameter_highlight_and_dismissal(
 #[gpui_kit::test]
 fn code_workbench_semantic_tokens_and_document_colors_with_theme_switch(cx: &mut TestAppContext) {
     use oxide_app_lib::editor::lsp::LanguageServerStatus;
-    use oxide_app_lib::theme::{Appearance, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, apply_theme};
+    use oxide_ui::theme::{Appearance, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, apply_theme};
 
     let temp = tempfile::tempdir().expect("tempdir");
     write_intelligence_fixture_lsp(temp.path(), true);
@@ -9290,7 +9288,7 @@ fn code_workbench_rename_rejects_outside_project_root(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
     use oxide_app_lib::editor::lsp::LanguageServerStatus;
-    use oxide_app_lib::preferences::CodeEditorSettings;
+    use oxide_ui::preferences::CodeEditorSettings;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home");
@@ -9421,7 +9419,7 @@ fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
         format_on_save: true,
         ..Default::default()
     };
-    oxide_app_lib::preferences::set_code_editor(&storage, &updated_settings);
+    oxide_ui::preferences::set_code_editor(&storage, &updated_settings);
     cx.update_window(handle, |_, win, cx| {
         wb.update(cx, |view, cx| {
             view.reload_settings(win, cx);
@@ -9449,7 +9447,7 @@ fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn code_workbench_format_on_save_unsupported_server_falls_back_cleanly(cx: &mut TestAppContext) {
     use oxide_app_lib::editor::lsp::LanguageServerStatus;
-    use oxide_app_lib::preferences::CodeEditorSettings;
+    use oxide_ui::preferences::CodeEditorSettings;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home");
@@ -9475,7 +9473,7 @@ fn code_workbench_format_on_save_unsupported_server_falls_back_cleanly(cx: &mut 
         format_on_save: true,
         ..Default::default()
     };
-    oxide_app_lib::preferences::set_code_editor(&storage, &settings);
+    oxide_ui::preferences::set_code_editor(&storage, &settings);
 
     cx.update(|cx| init_app(&core, storage, cx));
     let (wb_pid, wb_path) = (project.id, project.path);
@@ -10758,7 +10756,7 @@ fn titlebar_ssh_upload_button_toggles_popover_and_shows_file(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn menu_update_check_opens_visible_update_status(cx: &mut TestAppContext) {
     use oxide_app_lib::settings::view::SettingsSectionId;
-    use oxide_app_lib::shortcuts::CheckForUpdates;
+    use oxide_ui::shortcuts::CheckForUpdates;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -10863,7 +10861,7 @@ fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
         // On non-macOS, Ctrl+N is yielded to the terminal when it holds focus;
         // opening via the action covers menu / sidebar triggers from a focused terminal.
         cx.update_window(handle, |_, window, cx| {
-            window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+            window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminalPicker), cx);
         })
         .expect("update window");
         cx.run_until_parked();
@@ -10977,7 +10975,7 @@ fn new_terminal_picker_browse_tab_traversal_and_focus_restoration(cx: &mut TestA
 
     // Open NewTerminalPicker via action.
     cx.update_window(handle, |_, window, cx| {
-        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminalPicker), cx);
     })
     .expect("dispatch NewTerminalPicker");
     cx.run_until_parked();
@@ -11002,7 +11000,7 @@ fn new_terminal_picker_browse_tab_traversal_and_focus_restoration(cx: &mut TestA
 
     // Re-open picker and traverse Browse items with Tab / Shift+Tab.
     cx.update_window(handle, |_, window, cx| {
-        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminalPicker), cx);
     })
     .expect("re-open picker");
     cx.run_until_parked();
@@ -11133,7 +11131,7 @@ fn new_terminal_picker_new_project_keyboard_flow(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminalPicker), cx);
     })
     .expect("open picker");
     cx.run_until_parked();
@@ -11309,7 +11307,7 @@ fn new_terminal_picker_clone_url_keyboard_flow(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminalPicker), cx);
     })
     .expect("open picker");
     cx.run_until_parked();
@@ -11501,7 +11499,7 @@ sys.exit(0)
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminalPicker), cx);
     })
     .expect("open picker");
     cx.run_until_parked();
@@ -12665,12 +12663,12 @@ fn with_the_setting_off_no_dock_opens(cx: &mut TestAppContext) {
     let tab = ui.open_terminal(Some(gh.project.id), cx);
     gh.set_pull_requests(&[(12, "me", NEW, "main")]);
     cx.update(|cx| {
-        let storage = &oxide_app_lib::bridge::CoreGlobal::read(cx).storage;
+        let storage = &oxide_ui::bridge::CoreGlobal::read(cx).storage;
         assert!(
-            oxide_app_lib::preferences::auto_open_pull_requests(storage),
+            oxide_ui::preferences::auto_open_pull_requests(storage),
             "on by default"
         );
-        oxide_app_lib::preferences::set_auto_open_pull_requests(storage, false);
+        oxide_ui::preferences::set_auto_open_pull_requests(storage, false);
     });
     ui.run_agent(&gh, tab, cx);
 
@@ -12696,8 +12694,8 @@ fn settings_has_a_switch_for_opening_new_pull_requests(cx: &mut TestAppContext) 
     };
     let enabled = |cx: &mut TestAppContext| {
         cx.update(|cx| {
-            oxide_app_lib::preferences::auto_open_pull_requests(
-                &oxide_app_lib::bridge::CoreGlobal::read(cx).storage,
+            oxide_ui::preferences::auto_open_pull_requests(
+                &oxide_ui::bridge::CoreGlobal::read(cx).storage,
             )
         })
     };
@@ -12805,8 +12803,8 @@ fn empty_terminal_centre_shows_projects_and_opens_on_click(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn sidebar_terminals_and_projects_reorder_via_drag_and_drop(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
-    use oxide_app_lib::shortcuts::NextTerminal;
     use oxide_app_lib::terminal::sidebar_entries::{SidebarEntry, SidebarTopKey, sidebar_entries};
+    use oxide_ui::shortcuts::NextTerminal;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -13785,14 +13783,14 @@ fn hiding_focused_region_or_closing_last_tab_restores_focus_deterministically(
 
     // 2. Focus IssuesSurface, then hide right dock -> focus restores to active Terminal.
     cx.update_window(handle, |_, window, cx| {
-        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::OpenIssues), cx);
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::OpenIssues), cx);
     })
     .expect("update window");
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find("issues-surface").focused(), Some(true));
-        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::ToggleTools), cx);
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::ToggleTools), cx);
     })
     .expect("update window");
     cx.run_until_parked();
@@ -16625,7 +16623,7 @@ fn raster_preview_and_lightbox_keyboard_zoom_pan_and_escape_restore(cx: &mut Tes
                     .label("Inspect")
                     .track_focus(&self.trigger_focus)
                     .on_click(move |_, window, cx| {
-                        oxide_app_lib::shared::images::open_local_image_lightbox(
+                        oxide_ui::widgets::images::open_local_image_lightbox(
                             img.clone(),
                             Some((4, 4)),
                             "Sample".to_string(),
@@ -19122,7 +19120,7 @@ fn settings_section_rail_keyboard_navigation(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     use oxide_app_lib::settings::view::SettingsSectionId;
-    use oxide_app_lib::theme::{Appearance, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
+    use oxide_ui::theme::{Appearance, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -19264,7 +19262,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            !oxide_app_lib::preferences::restore_session(&storage),
+            !oxide_ui::preferences::restore_session(&storage),
             "Space must toggle restore-session switch off"
         );
     })
@@ -19274,7 +19272,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            oxide_app_lib::preferences::restore_session(&storage),
+            oxide_ui::preferences::restore_session(&storage),
             "Enter must toggle restore-session switch back on"
         );
     })
@@ -19292,7 +19290,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     use oxide_app_lib::settings::view::SettingsSectionId;
-    use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
+    use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -19620,9 +19618,7 @@ fn command_palette_opens_from_terminal_and_other_landmarks_and_escape_restores_p
 fn command_palette_fuzzy_search_lists_all_categories_with_live_shortcut_overrides(
     cx: &mut TestAppContext,
 ) {
-    use oxide_app_lib::shortcuts::{
-        ShortcutActionId, ShortcutsGlobal, apply_keybindings_and_menus,
-    };
+    use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal, apply_keybindings_and_menus};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let repo_dir = temp.path().join("repo");
@@ -19880,7 +19876,7 @@ fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut Te
         // Reset theme back to dark for cleanliness
         let mut next = OxideTheme::read(cx).appearance.clone();
         next.theme_name = THEME_OXIDE_DARK.to_string();
-        oxide_app_lib::theme::apply_theme(next, cx);
+        oxide_ui::theme::apply_theme(next, cx);
     })
     .expect("update window");
 }
@@ -20317,7 +20313,7 @@ fn new_terminal_picker_enter_opens_single_terminal(cx: &mut TestAppContext) {
     let initial_tabs = cx
         .update_window(handle, |_, window, cx| {
             let count = shell.read(cx).model().read(cx).tabs.len();
-            window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+            window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminalPicker), cx);
             count
         })
         .expect("dispatch NewTerminalPicker");

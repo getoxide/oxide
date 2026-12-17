@@ -313,16 +313,16 @@ const BYTE_BRIDGE_SLAB_BYTES: usize = 64 * 1024;
 const BYTE_BRIDGE_MAX_TURN_BYTES: usize = 256 * 1024;
 const BYTE_BRIDGE_MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 
-pub(crate) struct ByteQueueState {
-    pub(crate) chunks: VecDeque<Vec<u8>>,
-    pub(crate) queued_bytes: usize,
-    pub(crate) closed: bool,
-    pub(crate) cancelled: bool,
-    pub(crate) waker: Option<Waker>,
+struct ByteQueueState {
+    chunks: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    closed: bool,
+    cancelled: bool,
+    waker: Option<Waker>,
 }
 
-pub(crate) struct ByteQueue {
-    pub(crate) state: Mutex<ByteQueueState>,
+struct ByteQueue {
+    state: Mutex<ByteQueueState>,
 }
 
 struct ByteCancelOnDrop {
@@ -486,7 +486,33 @@ where
     deliver_byte_batches(queue, cx, on_chunk, on_end)
 }
 
-pub(crate) fn deliver_byte_batches<V, F, E>(
+/// Delivers chunks that are already queued, as [`bridge_byte_channel`] would once its reader thread
+/// had pushed them all and closed: what a test needs to time the UI turns without that thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn deliver_queued_bytes<V, F, E>(
+    chunks: VecDeque<Vec<u8>>,
+    cx: &mut Context<V>,
+    on_chunk: F,
+    on_end: E,
+) -> Task<()>
+where
+    V: 'static,
+    F: FnMut(&mut V, &[u8], &mut Context<V>) + 'static,
+    E: FnOnce(&mut V, &mut Context<V>) + 'static,
+{
+    let queue = Arc::new(ByteQueue {
+        state: Mutex::new(ByteQueueState {
+            queued_bytes: chunks.iter().map(Vec::len).sum(),
+            chunks,
+            closed: true,
+            cancelled: false,
+            waker: None,
+        }),
+    });
+    deliver_byte_batches(queue, cx, on_chunk, on_end)
+}
+
+fn deliver_byte_batches<V, F, E>(
     queue: Arc<ByteQueue>,
     cx: &mut Context<V>,
     mut on_chunk: F,

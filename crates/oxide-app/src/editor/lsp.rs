@@ -25,7 +25,7 @@ use oxide_code::workspace_edit;
 use oxide_core::Core;
 use serde_json::{Value, json};
 
-use crate::bridge::{CoreGlobal, bridge_channel};
+use oxide_ui::bridge::{CoreGlobal, bridge_channel};
 
 pub use oxide_code::lsp::{
     FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, SignatureHelpRequest,

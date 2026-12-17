@@ -27,9 +27,9 @@ use super::images::{
     GithubImageCache, ImageEntry, is_github_image_url, open_image_lightbox,
     open_local_image_lightbox, request_cached_image, resolve_signed_url, retry_cached_image,
 };
-use super::links::open_external_link;
 use super::loading::render_image_loading_placeholder;
 use crate::assets::LucideIcon;
+use crate::links::open_external_link;
 use crate::theme::{OxideTheme, mix_hsla};
 
 /// Context needed to render GitHub Markdown with authenticated private images and external links.
@@ -40,10 +40,10 @@ pub struct MarkdownContext<'a> {
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
 }
 
-pub(crate) type ExternalLinkHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type ExternalLinkHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// Image-loading and opening policy shared by GitHub Surfaces and local Code workspace previews.
-pub(crate) struct MarkdownImageContext<'a> {
+pub struct MarkdownImageContext<'a> {
     project_id: Option<u32>,
     signed_images: &'a [SignedImage],
     /// GitHub images can also be opened in the browser from the lightbox; local ones cannot.
@@ -63,10 +63,7 @@ impl<'a> MarkdownImageContext<'a> {
         }
     }
 
-    pub(crate) fn local(
-        project_id: Option<u32>,
-        on_open_external_link: ExternalLinkHandler,
-    ) -> Self {
+    pub fn local(project_id: Option<u32>, on_open_external_link: ExternalLinkHandler) -> Self {
         Self {
             project_id,
             signed_images: &[],
@@ -86,26 +83,26 @@ pub enum MarkdownSegment {
 
 /// Optional HTML layout hints preserved for local Code workspace Markdown previews.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct MarkdownImageHints {
-    pub(crate) width: Option<u32>,
-    pub(crate) height: Option<u32>,
-    pub(crate) centered: bool,
-    pub(crate) link_href: Option<String>,
+pub struct MarkdownImageHints {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub centered: bool,
+    pub link_href: Option<String>,
 }
 
 /// A link extracted from a centered HTML navigation bar (`<p align="center"><a href="...">...</a></p>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CenteredNavLink {
-    pub(crate) label: String,
-    pub(crate) href: String,
+pub struct CenteredNavLink {
+    pub label: String,
+    pub href: String,
 }
 
 /// A local Markdown segment paired with optional HTML layout hints.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LocalMarkdownItem {
-    pub(crate) segment: MarkdownSegment,
-    pub(crate) image_hints: MarkdownImageHints,
-    pub(crate) centered_links: Option<(Vec<CenteredNavLink>, String)>,
+pub struct LocalMarkdownItem {
+    pub segment: MarkdownSegment,
+    pub image_hints: MarkdownImageHints,
+    pub centered_links: Option<(Vec<CenteredNavLink>, String)>,
 }
 
 /// Content-derived identity for a retained Markdown segment.
@@ -113,26 +110,26 @@ pub(crate) struct LocalMarkdownItem {
 /// The occurrence distinguishes repeated identical segments without coupling unrelated segments
 /// to their mutable positions in the document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct MarkdownSegmentId {
+pub struct MarkdownSegmentId {
     kind: &'static str,
     content_hash: u64,
     occurrence: usize,
 }
 
 impl MarkdownSegmentId {
-    pub(crate) fn key(self) -> String {
+    pub fn key(self) -> String {
         format!(
             "{}:{:016x}:{}",
             self.kind, self.content_hash, self.occurrence
         )
     }
 
-    pub(crate) fn occurrence(self) -> usize {
+    pub fn occurrence(self) -> usize {
         self.occurrence
     }
 }
 
-pub(crate) fn markdown_segment_ids(segments: &[MarkdownSegment]) -> Vec<MarkdownSegmentId> {
+pub fn markdown_segment_ids(segments: &[MarkdownSegment]) -> Vec<MarkdownSegmentId> {
     let mut occurrences = HashMap::new();
     segments
         .iter()
@@ -883,7 +880,7 @@ fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
 
 /// Splits Code workspace Markdown into segments while preserving HTML image size and center-alignment
 /// hints (e.g. `<p align="center"><img width="128" height="128" .../></p>`).
-pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
+pub fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
     let cleaned = clean_local_markdown_source_preserving_imgs(src);
     let mut items: Vec<LocalMarkdownItem> = Vec::new();
     let mut text_buf = String::new();
@@ -1202,7 +1199,7 @@ impl LocalMarkdownItemCache {
 }
 
 /// Returns cached local Code workspace Markdown items with HTML image size and alignment hints.
-pub(crate) fn cached_local_markdown_items(source: &str) -> Arc<[LocalMarkdownItem]> {
+pub fn cached_local_markdown_items(source: &str) -> Arc<[LocalMarkdownItem]> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Arc::from([]);
@@ -1771,7 +1768,7 @@ fn github_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
 }
 
 /// Obsidian-inspired reading typography and surface styles for Code workspace Markdown previews.
-pub(crate) fn obsidian_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
+pub fn obsidian_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
     let base_font = px(15.0);
@@ -1819,7 +1816,7 @@ pub(crate) fn obsidian_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
         .with_dark(theme.is_dark() || palette.is_dark)
 }
 
-pub(crate) fn obsidian_inline_code_style(cx: &App) -> StyleRefinement {
+pub fn obsidian_inline_code_style(cx: &App) -> StyleRefinement {
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
     StyleRefinement::default()
@@ -1838,7 +1835,7 @@ pub(crate) fn obsidian_inline_code_style(cx: &App) -> StyleRefinement {
         .text_color(palette.text_bright)
 }
 
-pub(crate) fn obsidian_blockquote_style(cx: &App) -> StyleRefinement {
+pub fn obsidian_blockquote_style(cx: &App) -> StyleRefinement {
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
     StyleRefinement::default()
@@ -1852,7 +1849,7 @@ pub(crate) fn obsidian_blockquote_style(cx: &App) -> StyleRefinement {
         .text_color(palette.text_muted)
 }
 
-pub(crate) fn obsidian_list_style(cx: &App) -> StyleRefinement {
+pub fn obsidian_list_style(cx: &App) -> StyleRefinement {
     let palette = OxideTheme::read(cx).palette;
     StyleRefinement::default().text_color(palette.text_muted)
 }
@@ -1916,7 +1913,7 @@ fn callout_surface(
 }
 
 /// Cached Obsidian / GitHub callout extensions for Code workspace Markdown previews.
-pub(crate) fn obsidian_markdown_extensions() -> MarkdownExtensions {
+pub fn obsidian_markdown_extensions() -> MarkdownExtensions {
     static EXTENSIONS: OnceLock<MarkdownExtensions> = OnceLock::new();
     EXTENSIONS
         .get_or_init(|| {
@@ -2013,11 +2010,11 @@ pub(crate) fn obsidian_markdown_extensions() -> MarkdownExtensions {
 
 /// Parsed static Shields.io badge (`img.shields.io/badge/...` or `img.shields.io/static/v1?...`).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ShieldsBadge {
-    pub(crate) label: Option<String>,
-    pub(crate) message: String,
-    pub(crate) color: Hsla,
-    pub(crate) label_color: Option<Hsla>,
+pub struct ShieldsBadge {
+    pub label: Option<String>,
+    pub message: String,
+    pub color: Hsla,
+    pub label_color: Option<Hsla>,
 }
 
 fn parse_shields_color(raw: &str) -> Option<Hsla> {
@@ -2098,7 +2095,7 @@ fn split_shields_path_parts(spec: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn parse_shields_badge(raw_url: &str) -> Option<ShieldsBadge> {
+pub fn parse_shields_badge(raw_url: &str) -> Option<ShieldsBadge> {
     let parsed = url::Url::parse(raw_url).ok()?;
     if parsed.scheme() != "https" || parsed.host_str() != Some("img.shields.io") {
         return None;
@@ -2169,10 +2166,9 @@ fn badge_contrast_text(bg: Hsla) -> Hsla {
     }
 }
 
-pub(crate) type BadgeClickHandler =
-    Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>;
+pub type BadgeClickHandler = Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>;
 
-pub(crate) fn render_shields_badge(
+pub fn render_shields_badge(
     id: SharedString,
     alt: &str,
     badge: &ShieldsBadge,
@@ -2267,7 +2263,7 @@ fn render_markdown_text_chunk(
         .into_any_element()
 }
 
-pub(crate) fn render_markdown_image(
+pub fn render_markdown_image(
     base_id: &ElementId,
     seg_idx: usize,
     alt: &str,

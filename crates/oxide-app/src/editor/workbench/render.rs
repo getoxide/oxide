@@ -305,7 +305,7 @@ impl Render for CodeWorkbenchView {
                                 } else {
                                     tab_focuses.first().cloned()
                                 };
-                                let tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+                                let tab_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                     && tab_focus.is_focused(window);
 
                                 h_flex()
@@ -1613,7 +1613,7 @@ impl Render for CodeWorkbenchView {
                                                                         )
                                                                         .read(cx)
                                                                         .clone();
-                                                                    let lang_focused = crate::shared::is_keyboard_focus_visible(cx)
+                                                                    let lang_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                                                         && lang_focus.is_focused(window);
                                                                     h_flex()
                                                                         .id(("lang-mode", idx))

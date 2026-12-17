@@ -49,7 +49,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(Core::open(temp.path()).expect("open core"));
         let task = cx.update(|cx| {
-            crate::init_app(&core, crate::storage::UiStorage::in_memory(), cx);
+            crate::init(&core, crate::storage::UiStorage::in_memory(), |_| false, cx);
             gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Empty))
         });
         cx.run_until_parked();

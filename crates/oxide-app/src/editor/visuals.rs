@@ -2,7 +2,7 @@
 
 use gpui_kit::Hsla;
 
-use crate::theme::OxidePalette;
+use oxide_ui::theme::OxidePalette;
 
 /// Returns the Titanium palette colors used to cycle nested bracket pairs by depth.
 pub fn bracket_pair_colors(palette: &OxidePalette) -> [Hsla; 4] {

@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui_kit::{AsyncApp, Context, Subscription, Task};
 use oxide_core::{LocalServers, MemoryUsage};
 
-use crate::bridge::CoreGlobal;
-use crate::preferences::{FooterShown, footer_shown};
+use oxide_ui::bridge::CoreGlobal;
+use oxide_ui::preferences::{FooterShown, footer_shown};
 
 /// How long after one reading the next one starts.
 const REFRESH: Duration = Duration::from_secs(3);

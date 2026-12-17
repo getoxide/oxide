@@ -11,7 +11,7 @@ use oxide_core::{
     PullRequestCandidates, PullRequestDetail,
 };
 
-use crate::bridge::CoreGlobal;
+use oxide_ui::bridge::CoreGlobal;
 
 /// Cached entries younger than this are served without background revalidation.
 pub const FRESH_TTL: Duration = Duration::from_secs(60);

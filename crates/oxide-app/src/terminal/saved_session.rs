@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{UiStorage, keys};
+use oxide_ui::storage::{UiStorage, keys};
 
 /// The most Command blocks saved for one Terminal.
 pub const SESSION_BLOCKS: usize = 10;

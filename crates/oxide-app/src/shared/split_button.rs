@@ -18,9 +18,9 @@ use gpui_kit::{
     px,
 };
 
-use crate::assets::LucideIcon;
-use crate::shared::loading::MaterialSpinner;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::MaterialSpinner;
 
 pub type SplitButtonAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type SplitButtonMenuBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -116,7 +116,7 @@ pub fn render_split_button(
         .text_color(fg_col)
         .when(main_disabled, |el| el.opacity(0.55))
         .when(!main_disabled, |el| {
-            crate::shared::wire_activatable(
+            oxide_ui::widgets::wire_activatable(
                 el.track_focus(&main_focus)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_col))
@@ -181,7 +181,7 @@ pub fn render_split_button(
             })
             .trigger(toggle_btn)
             .content(move |_, window, cx| {
-                crate::shared::wire_vertical_arrow_focus_nav(
+                oxide_ui::widgets::wire_vertical_arrow_focus_nav(
                     v_flex()
                         .w(px(300.0))
                         .gap_1()
@@ -236,7 +236,7 @@ pub fn render_split_menu_item(
         palette.element_active
     };
 
-    crate::shared::wire_focusable_option_row(
+    oxide_ui::widgets::wire_focusable_option_row(
         h_flex()
             .id(id_str.clone())
             .test_support()

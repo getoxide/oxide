@@ -7,7 +7,7 @@ use gpui_kit::{Hsla, Rgba};
 use mermaid_rs_renderer::{RenderOptions, Theme, render_strict};
 use oxide_core::LockExt as _;
 
-use crate::theme::OxidePalette;
+use oxide_ui::theme::OxidePalette;
 
 const MERMAID_CACHE_CAPACITY: usize = 64;
 
@@ -262,7 +262,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{MermaidCache, MermaidSvg, MermaidThemeVariant, cache_key, render_cached};
-    use crate::theme::OxidePalette;
+    use oxide_ui::theme::OxidePalette;
 
     fn mermaid_fences(document: &str) -> Vec<&str> {
         let mut diagrams = Vec::new();

@@ -6,8 +6,10 @@ use gpui_kit::{
     StyledImage as _, div, img, px,
 };
 
-use super::images::{GithubImageCache, ImageEntry, avatar_cache_key, request_cached_avatar};
-use crate::theme::OxideTheme;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::images::{
+    GithubImageCache, ImageEntry, avatar_cache_key, request_cached_avatar,
+};
 
 /// Renders a circular GitHub user avatar (`size_px` diameter), fetching via [`GithubImageCache`]
 /// when `project_id` is available and falling back to the user's initial until loaded.

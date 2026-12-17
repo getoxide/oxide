@@ -8,9 +8,9 @@ use oxide_core::{PullRequest, PullRequestPhase};
 
 use super::logic::{MergeBox, MergeRowKind, RowState, merge_box_as};
 use super::surface::tone_color;
-use crate::assets::LucideIcon;
-use crate::shared::loading::MaterialSpinner;
-use crate::theme::OxidePalette;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxidePalette;
+use oxide_ui::widgets::loading::MaterialSpinner;
 
 /// The merge box of a listed pull request, for the signed-in viewer; `None` when the list came
 /// without CI, conflict and review data.

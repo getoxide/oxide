@@ -39,13 +39,13 @@ pub use ssh::SshUploadStatusSnapshot;
 use ssh::{ActiveSshSession, ActiveSshUpload};
 pub(super) use write_queue::PtyWriteQueue;
 
-use crate::preferences;
-use crate::shared::paths::readable_path;
-use crate::storage::UiStorage;
 use crate::terminal::history::CommandHistory;
 use crate::terminal::saved_session::TerminalSession as PersistedTerminalSession;
 use crate::terminal::status::{Reports, TerminalStatus};
 use crate::terminal::tab::RunningProgram;
+use oxide_ui::paths::readable_path;
+use oxide_ui::preferences;
+use oxide_ui::storage::UiStorage;
 
 #[cfg(test)]
 type PtyWriteSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -160,8 +160,9 @@ impl TerminalModel {
     ) -> Self {
         let tab_key = tab_id.to_string();
         let restored = if preferences::restore_session(&storage) {
-            storage
-                .read::<PersistedTerminalSession>(&crate::storage::keys::terminal_session(&tab_key))
+            storage.read::<PersistedTerminalSession>(&oxide_ui::storage::keys::terminal_session(
+                &tab_key,
+            ))
         } else {
             None
         };

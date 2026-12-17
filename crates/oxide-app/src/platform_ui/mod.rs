@@ -15,11 +15,11 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
 
-use crate::assets::LucideIcon;
-use crate::shared::loading::ButtonLoadingExt as _;
-use crate::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use crate::terminal::session_view::{SshUploadStatusSnapshot, format_ssh_upload_bytes};
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::ButtonLoadingExt as _;
 
 /// Trailing inset of the macOS titlebar buttons, matching the traffic lights' leading margin.
 const TRAILING_INSET: f32 = 10.0;
@@ -234,7 +234,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                     .content(move |state, _, cx| {
                                         let palette = OxideTheme::read(cx).palette;
                                         let content_focus = state.focus_handle(cx);
-                                        crate::shared::wire_vertical_arrow_focus_nav(
+                                        oxide_ui::widgets::wire_vertical_arrow_focus_nav(
                                             v_flex()
                                                 .w_full()
                                                 .gap(px(10.0))

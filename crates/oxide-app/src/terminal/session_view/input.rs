@@ -8,11 +8,11 @@ use gpui_kit::{
 };
 
 use super::TerminalSessionView;
-use crate::bridge::run_core;
-use crate::shortcuts::{ParsedShortcut, ShortcutActionId, ShortcutsGlobal};
 use crate::terminal::completion_menu::CompletionMenu;
 use crate::terminal::history_modal::TerminalHistoryModal;
 use crate::terminal::model::{KITTY_DISAMBIGUATE, translate_pty_key};
+use oxide_ui::bridge::run_core;
+use oxide_ui::shortcuts::{ParsedShortcut, ShortcutActionId, ShortcutsGlobal};
 
 /// Puts `value` in the command line with the caret after it, where typing goes on (`set_value`
 /// alone leaves a multi-line editor's caret at the start).
@@ -164,9 +164,9 @@ impl TerminalSessionView {
         // Terminal) reach GPUI's keybinding dispatcher instead of `translate_pty_key`.
         if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>() {
             let is_mac = cfg!(target_os = "macos");
-            let matches_shortcut = crate::shortcuts::SHORTCUT_SPECS
+            let matches_shortcut = oxide_ui::shortcuts::SHORTCUT_SPECS
                 .iter()
-                .filter(|spec| spec.scope != crate::shortcuts::ShortcutScope::Code)
+                .filter(|spec| spec.scope != oxide_ui::shortcuts::ShortcutScope::Code)
                 .any(|spec| {
                     ParsedShortcut::parse(shortcuts.binding(spec.id)).is_some_and(|mut parsed| {
                         let allowed_in_terminal = !parsed.is_terminal_conflict(is_mac)

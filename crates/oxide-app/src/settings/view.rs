@@ -31,24 +31,24 @@ use super::components::{
     error_text, group_title, keyed_focus_handle, label, note_text, pill, row, switch,
     switch_focus_handle,
 };
-use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, run_core};
-use crate::preferences::{
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::{CoreGlobal, run_core};
+use oxide_ui::preferences::{
     self, AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
     MERGED_PR_LINGER_OPTIONS, RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
     footer_shown, set_footer_shown,
 };
-use crate::shared::loading::MaterialSpinner;
-use crate::shortcuts::{
+use oxide_ui::shortcuts::{
     ParsedShortcut, SETTINGS_CONTEXT, SHORTCUT_RECORDER_CONTEXT, SHORTCUT_SPECS, SettingsTab,
     SettingsTabPrev, ShortcutActionId, ShortcutCategory, ShortcutScope, ShortcutsGlobal,
     format_shortcut, format_shortcut_parts,
 };
-use crate::theme::{
+use oxide_ui::theme::{
     Appearance, FontRole, OxidePalette, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT,
     THEME_SYSTEM, apply_theme,
 };
-use crate::updates::{self, UpdatesGlobal};
+use oxide_ui::updates::{self, UpdatesGlobal};
+use oxide_ui::widgets::loading::MaterialSpinner;
 
 pub type SettingsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -1468,7 +1468,7 @@ impl SettingsView {
 
     /// The preview of a theme card: its editor colours, or half dark and half light for System.
     fn swatch(mode: Option<bool>) -> AnyElement {
-        let mono = SharedString::from(crate::theme::DEFAULT_MONO_FONT);
+        let mono = SharedString::from(oxide_ui::theme::DEFAULT_MONO_FONT);
         let aa = |color| {
             div()
                 .flex_1()
@@ -2462,7 +2462,7 @@ impl SettingsView {
                 cx,
             ));
 
-        let mut visible_by_cat: Vec<(ShortcutCategory, Vec<&crate::shortcuts::ShortcutSpec>)> =
+        let mut visible_by_cat: Vec<(ShortcutCategory, Vec<&oxide_ui::shortcuts::ShortcutSpec>)> =
             Vec::new();
         let mut flat_focuses: Vec<FocusHandle> = Vec::new();
         for category in ShortcutCategory::ALL {
@@ -2926,7 +2926,7 @@ impl SettingsView {
                                     div()
                                         .text_size(px(11.0))
                                         .font_family(SharedString::from(
-                                            crate::theme::DEFAULT_MONO_FONT,
+                                            oxide_ui::theme::DEFAULT_MONO_FONT,
                                         ))
                                         .text_color(p.text_disabled)
                                         .truncate()
@@ -3146,7 +3146,7 @@ impl SettingsView {
                                     div()
                                         .text_size(px(12.0))
                                         .font_family(SharedString::from(
-                                            crate::theme::DEFAULT_MONO_FONT,
+                                            oxide_ui::theme::DEFAULT_MONO_FONT,
                                         ))
                                         .text_color(p.text)
                                         .child(cmd),
@@ -3534,7 +3534,7 @@ mod tests {
     fn settings_sections_have_loadable_lucide_icons() {
         use gpui_kit::AssetSource as _;
 
-        let assets = crate::assets::OxideAssets;
+        let assets = oxide_ui::assets::OxideAssets;
         for sec in SettingsSectionId::ALL {
             let path = sec.icon().path();
             assert!(

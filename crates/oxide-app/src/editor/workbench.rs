@@ -94,28 +94,15 @@ use super::preview_state::{
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::visuals::bracket_pair_colors;
-use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, run_core, run_core_in};
-use crate::preferences::{
+pub use model::SignatureHelpState;
+use model::{NavLocation, WorkbenchModel, is_inside_call};
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::{CoreGlobal, run_core, run_core_in};
+use oxide_ui::preferences::{
     self, AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
     TAB_SIZE_OPTIONS, WordWrapOption,
 };
-use crate::shared::image_inspection::ImageInspectionState;
-use crate::shared::images::{
-    DecodedRasterImage, decode_raster_image, is_github_image_url, open_local_image_lightbox,
-    open_local_rendered_image_lightbox,
-};
-use crate::shared::loading::ButtonLoadingExt as _;
-use crate::shared::markdown::{
-    MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,
-    MarkdownViewCache, cached_local_markdown_items, markdown_segment_ids,
-    obsidian_blockquote_style, obsidian_inline_code_style, obsidian_list_style,
-    obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_shields_badge,
-    render_markdown_image, render_shields_badge,
-};
-use crate::shared::menu::context_menu_item;
-use crate::shared::resize_handle::resize_handle;
-use crate::shortcuts::{
+use oxide_ui::shortcuts::{
     CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine,
     DuplicateLineDown, DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument,
     GoToDefinition, GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown,
@@ -127,10 +114,23 @@ use crate::shortcuts::{
     TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp,
     Unfold, UnfoldAll,
 };
-use crate::storage::keys;
-use crate::theme::OxideTheme;
-pub use model::SignatureHelpState;
-use model::{NavLocation, WorkbenchModel, is_inside_call};
+use oxide_ui::storage::keys;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::image_inspection::ImageInspectionState;
+use oxide_ui::widgets::images::{
+    DecodedRasterImage, decode_raster_image, is_github_image_url, open_local_image_lightbox,
+    open_local_rendered_image_lightbox,
+};
+use oxide_ui::widgets::loading::ButtonLoadingExt as _;
+use oxide_ui::widgets::markdown::{
+    MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,
+    MarkdownViewCache, cached_local_markdown_items, markdown_segment_ids,
+    obsidian_blockquote_style, obsidian_inline_code_style, obsidian_list_style,
+    obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_shields_badge,
+    render_markdown_image, render_shields_badge,
+};
+use oxide_ui::widgets::menu::context_menu_item;
+use oxide_ui::widgets::resize_handle::resize_handle;
 
 mod code_actions;
 mod editing;

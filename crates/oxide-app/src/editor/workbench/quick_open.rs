@@ -458,7 +458,7 @@ mod tests {
         let project = core
             .add_project(repo.to_str().unwrap())
             .expect("add project");
-        let storage = crate::storage::UiStorage::in_memory();
+        let storage = oxide_ui::storage::UiStorage::in_memory();
         cx.update(|cx| {
             crate::init_app(&core, storage, cx);
         });

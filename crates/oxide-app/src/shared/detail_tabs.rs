@@ -13,8 +13,8 @@ use gpui_kit::{
     px,
 };
 
-use crate::assets::LucideIcon;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxideTheme;
 
 /// Below this width, in rems, the tabs drop their icons so none is clipped.
 const ICONS_MIN_REMS: f32 = 23.0;
@@ -57,7 +57,7 @@ pub fn render_detail_tabs(props: DetailTabsProps, window: &Window, cx: &App) -> 
         on_select,
         on_compact_change,
     } = props;
-    let focused = crate::shared::is_keyboard_focus_visible(cx) && focus.is_focused(window);
+    let focused = oxide_ui::widgets::is_keyboard_focus_visible(cx) && focus.is_focused(window);
     let len = tabs.len();
     let on_click = on_select.clone();
 

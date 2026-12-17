@@ -10,9 +10,9 @@ use gpui_kit::{
 use oxide_core::diag;
 
 use super::TerminalSessionView;
-use crate::bridge::CoreGlobal;
-use crate::shared::menu::context_menu_item;
 use crate::terminal::grid_element::TerminalGridElement;
+use oxide_ui::bridge::CoreGlobal;
+use oxide_ui::widgets::menu::context_menu_item;
 
 impl TerminalSessionView {
     pub(super) fn render_fullscreen(&mut self, cx: &mut Context<Self>) -> AnyElement {

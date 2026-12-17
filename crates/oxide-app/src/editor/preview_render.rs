@@ -18,7 +18,7 @@ use super::preview_state::{
     render_middle_scroll_indicator, step_middle_scroll,
 };
 use super::workbench::CodeWorkbenchView;
-use crate::theme::OxideTheme;
+use oxide_ui::theme::OxideTheme;
 
 const DELIMITED_GUTTER_REMS: f32 = 3.5;
 

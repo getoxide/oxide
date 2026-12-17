@@ -1,4 +1,4 @@
-//! Embedded Oxide assets (app icons, agent icons, Material file icons, and bundled Inter / JetBrains Mono fonts).
+//! Embedded Oxide assets (agent icons, Material file icons, and bundled Inter / JetBrains Mono fonts).
 
 pub mod file_icons;
 
@@ -74,8 +74,6 @@ icon_assets!(
         Circle,
     ]
 );
-
-const DEV_DOCK_ICON_PNG: &[u8] = include_bytes!("../icons-dev/128x128@2x.png");
 
 const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
 const FONT_INTER_ITALIC: &[u8] = include_bytes!("../assets/fonts/Inter-Italic.ttf");
@@ -209,13 +207,6 @@ const STATUS_ICONS: &[(&str, &[u8])] = &[
 /// GPUI [`AssetSource`] serving Oxide's embedded icons and delegating standard UI icons to `gpui-kit`.
 #[derive(Default, Clone, Copy)]
 pub struct OxideAssets;
-
-impl OxideAssets {
-    /// Returns the PNG bytes used for the macOS Dock icon in debug builds.
-    pub fn dev_dock_icon_png() -> &'static [u8] {
-        DEV_DOCK_ICON_PNG
-    }
-}
 
 impl AssetSource for OxideAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {

@@ -16,16 +16,17 @@ use gpui_kit::{
 
 use super::IssuesSurface;
 use super::look::{issue_phase, render_blocked_badge, render_issue_state_badge, render_labels_row};
-use crate::assets::LucideIcon;
 use crate::shared::avatar::render_avatar;
-use crate::shared::github_link_drag::{DraggedGithubLink, GithubLinkDragExt as _};
-use crate::shared::loading::{
-    GithubListSkeletonKind, render_compact_spinner, render_github_list_skeleton,
-};
-use crate::shared::markdown::format_relative_iso;
+use crate::shared::github_link_drag::GithubLinkDragExt as _;
 use crate::shared::search_field::render_search_field;
 use crate::shared::state_badge::CARD_ROW_HEIGHT;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::drag::DraggedGithubLink;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::{
+    GithubListSkeletonKind, render_compact_spinner, render_github_list_skeleton,
+};
+use oxide_ui::widgets::markdown::format_relative_iso;
 
 impl IssuesSurface {
     pub(super) fn render_list(
@@ -135,7 +136,7 @@ impl IssuesSurface {
                                         let se1 = surface_entity.clone();
                                         let se2 = surface_entity.clone();
                                         let se3 = surface_entity.clone();
-                                        crate::shared::wire_vertical_arrow_focus_nav(
+                                        oxide_ui::widgets::wire_vertical_arrow_focus_nav(
                                             v_flex()
                                                 .w(px(160.0))
                                                 .gap_1()
@@ -383,7 +384,7 @@ impl IssuesSurface {
         let mono_font = cx.theme().mono_font_family.clone();
         let pid = self.model.project_id;
         let number = issue.number;
-        let is_highlighted = crate::shared::is_keyboard_focus_visible(cx)
+        let is_highlighted = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && list_active
             && self.model.list.highlighted_number == Some(number);
         let phase = issue_phase(&issue.state, &issue.state_reason);

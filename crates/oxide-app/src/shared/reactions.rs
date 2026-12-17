@@ -11,8 +11,8 @@ use gpui_kit::{
 };
 use oxide_core::{ReactionContent, ReactionGroup};
 
-use crate::assets::LucideIcon;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxideTheme;
 
 pub const ALL_REACTIONS: &[(ReactionContent, &str, &str)] = &[
     (ReactionContent::ThumbsUp, "👍", "Thumbs up"),

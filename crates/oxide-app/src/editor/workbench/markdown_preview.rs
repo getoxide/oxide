@@ -111,7 +111,7 @@ impl CodeWorkbenchView {
                         .test_support()
                         .track_focus(&self.split_preview_focus)
                         .when(
-                            crate::shared::is_keyboard_focus_visible(cx)
+                            oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                 && self.split_preview_focus.is_focused(window),
                             |el| el.focus_ring_style(window, cx),
                         )

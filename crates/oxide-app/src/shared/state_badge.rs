@@ -7,7 +7,7 @@ use gpui_kit::{
     SharedString, Styled as _, TestSupportExt as _, px,
 };
 
-use crate::assets::LucideIcon;
+use oxide_ui::assets::LucideIcon;
 
 /// Height of the first and last row of a list card and detail header, the same for issues and
 /// pull requests so their cards are the same size.

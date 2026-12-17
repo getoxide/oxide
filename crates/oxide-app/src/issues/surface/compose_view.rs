@@ -20,14 +20,14 @@ use oxide_core::{FormAnswer, FormElement, PullRequestLabel};
 
 use super::IssuesSurface;
 use super::look::{IssuePhase, render_issue_state_icon};
-use crate::assets::LucideIcon;
 use crate::issues::model::IssuesMode;
-use crate::shared::links::open_external_link;
-use crate::shared::loading::{ButtonLoadingExt as _, render_templates_skeleton};
-use crate::shared::markdown::{MarkdownContext, render_markdown};
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::links::open_external_link;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::{ButtonLoadingExt as _, render_templates_skeleton};
+use oxide_ui::widgets::markdown::{MarkdownContext, render_markdown};
 
 impl IssuesSurface {
     pub(super) fn render_create(
@@ -120,7 +120,7 @@ impl IssuesSurface {
                         ),
                 )
                 .child(if let Some(tset) = templates {
-                    crate::shared::wire_vertical_arrow_focus_nav(
+                    oxide_ui::widgets::wire_vertical_arrow_focus_nav(
                         v_flex()
                             .id("issue-tpl-scroll")
                             .flex_1()
@@ -151,7 +151,7 @@ impl IssuesSurface {
                                 .read(cx)
                                 .clone()
                         };
-                        let tpl_focused = crate::shared::is_keyboard_focus_visible(cx)
+                        let tpl_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                             && tpl_focus.is_focused(window);
                         h_flex()
                             .id(SharedString::from(format!("issue-tpl-{idx}")))
@@ -211,7 +211,7 @@ impl IssuesSurface {
                             )
                     }))
                     .child({
-                        let blank_focused = crate::shared::is_keyboard_focus_visible(cx)
+                        let blank_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                             && blank_tpl_focus.is_focused(window);
                         h_flex()
                             .id("issue-tpl-blank")
@@ -385,7 +385,7 @@ impl IssuesSurface {
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let m = &ev.keystroke.modifiers;
-                if ev.keystroke.key == "enter" && crate::shared::is_mod_key(m) && !m.alt {
+                if ev.keystroke.key == "enter" && oxide_ui::widgets::is_mod_key(m) && !m.alt {
                     this.submit_create(cx);
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"

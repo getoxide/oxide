@@ -6,13 +6,13 @@ use super::block::{CommandBlock, compact_finished_block};
 use super::history::{MAX_COMMAND_HISTORY, record_shared_history_entry};
 use super::write_queue::PtyWriteQueue;
 use super::{Effect, TerminalModel, now_ms};
-use crate::preferences;
-use crate::storage::keys;
 use crate::terminal::history::CommandHistory;
 use crate::terminal::saved_session::{
     SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
     TerminalSessionBlock,
 };
+use oxide_ui::preferences;
+use oxide_ui::storage::keys;
 
 /// The most Command blocks a Terminal keeps.
 const BLOCK_LIMIT: usize = 24;

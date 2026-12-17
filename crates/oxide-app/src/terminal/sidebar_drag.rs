@@ -13,8 +13,8 @@ use gpui_kit::{
 
 use super::agent_icons::CliAgent;
 use super::sidebar_entries::{SidebarTopKey, SlotSpan};
-use crate::assets::LucideIcon;
-use crate::theme::{OxidePalette, OxideTheme};
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::{OxidePalette, OxideTheme};
 
 pub const PART_GAP_PX: f32 = 8.0;
 pub const INDICATOR_HEIGHT_PX: f32 = 12.0;

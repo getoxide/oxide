@@ -6,7 +6,7 @@ struct MermaidDiagramRequest {
     markdown_path: String,
     segment_id: MarkdownSegmentId,
     source: String,
-    palette: crate::theme::OxidePalette,
+    palette: oxide_ui::theme::OxidePalette,
     key: MermaidCacheKey,
     generation: u64,
     renderer: SvgRenderer,
@@ -33,7 +33,7 @@ type RenderedMermaidFrame = (std::sync::Arc<RenderImage>, Option<(u32, u32)>);
 
 fn render_mermaid_frame(
     source: &str,
-    palette: crate::theme::OxidePalette,
+    palette: oxide_ui::theme::OxidePalette,
     renderer: &SvgRenderer,
 ) -> Result<RenderedMermaidFrame, String> {
     let rendered = render_cached(source, palette)?;

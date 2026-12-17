@@ -11,12 +11,12 @@ use oxide_core::{SshUploadItem, diag};
 
 use super::TerminalSessionView;
 use super::input::set_command_line;
-use crate::shared::file_path_drag::DraggedFilePath;
-use crate::shared::github_link_drag::DraggedGithubLink;
 use crate::terminal::grid_element::selected_text;
 use crate::terminal::model::{
     block_command_and_output, block_output_text, encode_pty_paste, now_ms,
 };
+use oxide_ui::drag::DraggedFilePath;
+use oxide_ui::drag::DraggedGithubLink;
 
 pub(super) const PTY_PASTE_CHUNK_BYTES: usize = 4096;
 static NEXT_CLIPBOARD_DROP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

@@ -13,9 +13,9 @@ use gpui_kit::{
     ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
-use super::markdown::{MarkdownContext, render_markdown};
-use crate::assets::LucideIcon;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::markdown::{MarkdownContext, render_markdown};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkdownFormat {

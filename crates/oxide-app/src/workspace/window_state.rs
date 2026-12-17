@@ -9,8 +9,8 @@
 use gpui_kit::{App, Bounds, Pixels, PlatformDisplay, Size, Window, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
-use crate::bridge::CoreGlobal;
-use crate::storage::keys;
+use oxide_ui::bridge::CoreGlobal;
+use oxide_ui::storage::keys;
 
 const DEFAULT_WIDTH: f32 = 1280.0;
 const DEFAULT_HEIGHT: f32 = 800.0;

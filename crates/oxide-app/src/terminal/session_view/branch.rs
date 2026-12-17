@@ -17,12 +17,12 @@ use gpui_kit::{
 use oxide_core::BranchChoice;
 
 use super::TerminalSessionView;
-use crate::assets::LucideIcon;
-use crate::bridge::run_core;
 use crate::terminal::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
-use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::run_core;
+use oxide_ui::theme::{OxidePalette, OxideTheme, mix_hsla};
 
 /// Above this many branches the branch menu gets a filter field.
 pub(super) const BRANCH_FILTER_FROM: usize = 8;
@@ -153,7 +153,7 @@ impl TerminalSessionView {
 
     pub(super) fn step_branch_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.filtered_branch_choices(cx).len();
-        let Some(next) = crate::shared::step_list_index(self.branch_highlight_ix, len, delta)
+        let Some(next) = oxide_ui::widgets::step_list_index(self.branch_highlight_ix, len, delta)
         else {
             return;
         };

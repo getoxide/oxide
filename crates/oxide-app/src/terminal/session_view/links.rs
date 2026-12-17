@@ -16,8 +16,8 @@ use oxide_core::diag;
 
 use super::OpenLocalFileCallback;
 use super::TerminalSessionView;
-use crate::bridge::CoreGlobal;
 use crate::terminal::grid_element::TerminalLinkTarget;
+use oxide_ui::bridge::CoreGlobal;
 
 /// How long output settles before the screen is read for links, so a redraw or a link split
 /// across two reads is read whole.

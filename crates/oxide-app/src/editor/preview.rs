@@ -588,18 +588,18 @@ fn parse_html_heading_range(line: &str) -> Option<(usize, usize)> {
 
 /// Finds the first heading matching `target_slug` across local Markdown items.
 pub(crate) fn find_markdown_heading(
-    items: &[crate::shared::markdown::LocalMarkdownItem],
-    segment_ids: &[crate::shared::markdown::MarkdownSegmentId],
+    items: &[oxide_ui::widgets::markdown::LocalMarkdownItem],
+    segment_ids: &[oxide_ui::widgets::markdown::MarkdownSegmentId],
     target_slug: &str,
 ) -> Option<(
-    crate::shared::markdown::MarkdownSegmentId,
+    oxide_ui::widgets::markdown::MarkdownSegmentId,
     std::ops::Range<usize>,
     String,
 )> {
     let mut seen_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for (item, &segment_id) in items.iter().zip(segment_ids.iter()) {
-        let crate::shared::markdown::MarkdownSegment::Text(markdown) = &item.segment else {
+        let oxide_ui::widgets::markdown::MarkdownSegment::Text(markdown) = &item.segment else {
             continue;
         };
         let md = markdown.as_ref();
@@ -994,9 +994,9 @@ mod tests {
         );
 
         let readme = include_str!("../../../../README.md");
-        let items = crate::shared::markdown::split_local_markdown_items(readme);
+        let items = oxide_ui::widgets::markdown::split_local_markdown_items(readme);
         let segments: Vec<_> = items.iter().map(|i| i.segment.clone()).collect();
-        let ids = crate::shared::markdown::markdown_segment_ids(&segments);
+        let ids = oxide_ui::widgets::markdown::markdown_segment_ids(&segments);
 
         for (slug, expected_title) in [
             ("install", "Install"),

@@ -11,7 +11,7 @@ use gpui_kit::{
     Styled as _, TestSupportExt as _, Window, div, px, relative,
 };
 
-use crate::theme::{OxidePalette, with_alpha};
+use oxide_ui::theme::{OxidePalette, with_alpha};
 
 /// Returns a stable tab-stop `FocusHandle` keyed in `window` state.
 pub fn keyed_focus_handle(

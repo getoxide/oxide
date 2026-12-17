@@ -5284,10 +5284,8 @@ name = "oxide-app"
 version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
- "crossbeam-channel",
  "dunce",
  "embed-resource",
- "flate2",
  "gpui-kit",
  "image",
  "lsp-types",
@@ -5295,6 +5293,7 @@ dependencies = [
  "oxide-code",
  "oxide-core",
  "oxide-platform",
+ "oxide-ui",
  "percent-encoding",
  "roxmltree 0.21.2",
  "serde",
@@ -5362,6 +5361,24 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "oxide-ui"
+version = "1.0.6"
+dependencies = [
+ "base64 0.23.1",
+ "crossbeam-channel",
+ "flate2",
+ "gpui-kit",
+ "image",
+ "oxide-core",
+ "oxide-platform",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
 ]
 
 [[package]]

@@ -19,11 +19,11 @@ use oxide_core::{LocalProgram, LocalServers, local_server_url};
 
 use super::reading::MachineReading;
 use super::{SelectTerminal, Terminals, panel};
-use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, run_core_in};
-use crate::preferences::{self, FooterShown, footer_shown};
-use crate::shared::step_list_index;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::{CoreGlobal, run_core_in};
+use oxide_ui::preferences::{self, FooterShown, footer_shown};
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::step_list_index;
 
 /// Something to do with an entry, in the order its buttons are shown.
 #[derive(Clone, Copy)]

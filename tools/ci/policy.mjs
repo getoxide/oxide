@@ -25,7 +25,7 @@ export const PATH_RULES = [
   [/^\.github\/actions\/install-linux-deps\//, { lanes: ["rust"], bundle: ["linux"] }], // Linux native libraries for GPUI and startup checks
   [/^\.node-version$/, { lanes: ["automation"] }],
   // Packaging inputs and bundled app assets.
-  [/^crates\/oxide-app\/(assets\/.*|icons-dev\/.*)$/, { bundle: ["all"] }],
+  [/^crates\/(oxide-ui\/assets|oxide-app\/icons-dev)\//, { bundle: ["all"] }],
   [/^crates\/oxide-app\/dmg\/.*$/, { bundle: ["macos"] }],
   [/^crates\/oxide-app\/icons\/icon\.icns$/, { bundle: ["macos"] }],
   [/^crates\/oxide-app\/windows\/.*$/, { bundle: ["windows"] }],

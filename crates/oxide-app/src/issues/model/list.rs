@@ -97,7 +97,7 @@ impl IssueList {
             return None;
         }
         let next = match self.highlighted_ix {
-            Some(cur) => crate::shared::step_list_index(cur, self.issues.len(), delta)?,
+            Some(cur) => oxide_ui::widgets::step_list_index(cur, self.issues.len(), delta)?,
             None => 0,
         };
         self.highlight_at(next)

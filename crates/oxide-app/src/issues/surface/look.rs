@@ -7,10 +7,10 @@ use gpui_kit::{
 };
 use oxide_core::{IssueStatus, PullRequestLabel};
 
-use crate::assets::LucideIcon;
-use crate::shared::markdown::render_label_badge;
 use crate::shared::state_badge::render_state_badge;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::markdown::render_label_badge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IssuePhase {

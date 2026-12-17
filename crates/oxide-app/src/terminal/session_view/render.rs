@@ -16,11 +16,11 @@ use super::TerminalSessionView;
 use super::branch::BRANCH_FILTER_FROM;
 use super::clipboard::drop_target_style;
 use super::input::set_command_line;
-use crate::assets::LucideIcon;
-use crate::shared::file_path_drag::DraggedFilePath;
-use crate::shared::github_link_drag::DraggedGithubLink;
-use crate::shortcuts::{SwitchTerminalBranch, TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::drag::DraggedFilePath;
+use oxide_ui::drag::DraggedGithubLink;
+use oxide_ui::shortcuts::{SwitchTerminalBranch, TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
+use oxide_ui::theme::OxideTheme;
 
 impl Render for TerminalSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -32,7 +32,7 @@ impl Render for TerminalSessionView {
         let term_font_size = f32::from(
             OxideTheme::read(cx)
                 .appearance
-                .font_style(crate::theme::FontRole::Terminal)
+                .font_style(oxide_ui::theme::FontRole::Terminal)
                 .size,
         );
         let view_focus_click = cx.entity();
@@ -319,7 +319,7 @@ impl Render for TerminalSessionView {
                 col.child(
                     h_flex()
                         .flex_none()
-                        .min_h(px(crate::theme::BOTTOM_BAR_HEIGHT))
+                        .min_h(px(oxide_ui::theme::BOTTOM_BAR_HEIGHT))
                         .px(px(20.))
                         .py(px(10.))
                         .gap(px(12.))

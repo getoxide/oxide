@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::split_layout::Half;
-use crate::preferences;
-use crate::storage::{UiStorage, keys};
+use oxide_ui::preferences;
+use oxide_ui::storage::{UiStorage, keys};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +75,7 @@ pub fn write_session(storage: &UiStorage, snapshot: &SessionSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preferences::set_restore_session;
+    use oxide_ui::preferences::set_restore_session;
 
     #[test]
     fn disabling_session_restore_clears_saved_session() {

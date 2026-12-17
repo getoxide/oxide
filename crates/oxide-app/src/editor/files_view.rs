@@ -23,14 +23,14 @@ use gpui_kit::{
 };
 use oxide_core::{FileEntry, FolderWatcher};
 
-use crate::assets::LucideIcon;
-use crate::assets::file_icons::{file_icon_path, folder_icon_path};
-use crate::bridge::run_core;
 use crate::editor::spawn_watch_poll;
-use crate::shared::file_path_drag::DraggedFilePath;
-use crate::shared::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
-use crate::shared::paths::readable_path;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::assets::file_icons::{file_icon_path, folder_icon_path};
+use oxide_ui::bridge::run_core;
+use oxide_ui::drag::DraggedFilePath;
+use oxide_ui::paths::readable_path;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
 
 #[derive(Clone)]
 struct FlattenedRow {
@@ -976,7 +976,7 @@ impl Render for FilesView {
             .to_string();
 
         let is_focused = self.focus_handle.is_focused(window);
-        let kb_visible = crate::shared::is_keyboard_focus_visible(cx);
+        let kb_visible = oxide_ui::widgets::is_keyboard_focus_visible(cx);
         let show_container_ring = kb_visible && is_focused && self.selected_path.is_none();
         let entity_for_menu = cx.entity();
 
@@ -1033,7 +1033,7 @@ impl Render for FilesView {
                     return;
                 }
                 let mods = &ev.keystroke.modifiers;
-                let is_mod = crate::shared::is_mod_key(mods);
+                let is_mod = oxide_ui::widgets::is_mod_key(mods);
                 if is_mod && !mods.alt {
                     match (ev.keystroke.key.as_str(), mods.shift) {
                         ("c", false) => {
@@ -1371,7 +1371,7 @@ impl Render for FilesView {
                                             .rounded(theme.radius)
                                             .border_1()
                                             .border_color(
-                                                if crate::shared::is_keyboard_focus_visible(cx)
+                                                if oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                                     && is_row_highlighted
                                                 {
                                                     theme.ring

@@ -1,0 +1,40 @@
+[package]
+name = "oxide-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["x11"]
+x11 = ["gpui-kit/x11"]
+# Helpers the tests of the crates above use.
+test-support = []
+
+[dependencies]
+base64 = { workspace = true }
+crossbeam-channel = { workspace = true }
+flate2 = "1"
+gpui-kit = { workspace = true }
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "tiff",
+] }
+oxide-core = { path = "../oxide-core" }
+oxide-platform = { path = "../oxide-platform" }
+percent-encoding = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = "2"
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

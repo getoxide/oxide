@@ -17,9 +17,7 @@ use super::input::set_command_line;
 use super::links::LINK_SCAN_DELAY;
 use super::scroll::REWRAP_DEBOUNCE;
 use super::*;
-use crate::shared::github_link_drag::DraggedGithubLink;
 use crate::shared::github_link_drag::GithubLinkDragExt as _;
-use crate::storage::UiStorage;
 use crate::terminal::grid_element::{TerminalGridScroll, TerminalMouseKind, selected_text};
 use crate::terminal::history::CommandHistory;
 use crate::terminal::model::{
@@ -28,6 +26,8 @@ use crate::terminal::model::{
     record_shared_history_entry,
 };
 use crate::terminal::ssh::{SshClassification, classify_ssh_command};
+use oxide_ui::drag::DraggedGithubLink;
+use oxide_ui::storage::UiStorage;
 
 /// A view whose sidebar callback records the last running program it was told about.
 fn view_reporting_running(
@@ -783,7 +783,7 @@ async fn history_persists_across_sessions_and_tabs_even_with_restore_disabled(
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
     let storage = UiStorage::open(temp.path());
-    crate::preferences::set_restore_session(&storage, false);
+    oxide_ui::preferences::set_restore_session(&storage, false);
     cx.update(|cx| {
         crate::init_app(&core, storage.clone(), cx);
     });
@@ -813,7 +813,7 @@ async fn history_persists_across_sessions_and_tabs_even_with_restore_disabled(
         },
     );
     // Re-toggling restore_session off must preserve command history.
-    crate::preferences::set_restore_session(&storage, false);
+    oxide_ui::preferences::set_restore_session(&storage, false);
 
     // An already-open second tab sees shared history via the modal without polluting its own Up/Down history.
     tab1.update(window1, |v, _| {
@@ -1324,23 +1324,13 @@ async fn bench_terminal_burst(cx: &mut gpui_kit::TestAppContext) {
     let slab_count = bridge_target / chunk_64k.len();
     let slabs: std::collections::VecDeque<Vec<u8>> =
         (0..slab_count).map(|_| chunk_64k.clone()).collect();
-    let queue = Arc::new(crate::bridge::ByteQueue {
-        state: std::sync::Mutex::new(crate::bridge::ByteQueueState {
-            chunks: slabs,
-            queued_bytes: slab_count * chunk_64k.len(),
-            closed: true,
-            cancelled: false,
-            waker: None,
-        }),
-    });
-
     let ended = Rc::new(Cell::new(false));
     let ended_cb = Rc::clone(&ended);
     let max_turn = Rc::new(Cell::new(Duration::ZERO));
     let max_turn_cb = Rc::clone(&max_turn);
     view.update(window, |v, cx| {
-        v._bridge_tasks.push(crate::bridge::deliver_byte_batches(
-            queue,
+        v._bridge_tasks.push(oxide_ui::bridge::deliver_queued_bytes(
+            slabs,
             cx,
             move |this, chunk, cx| {
                 let turn_start = Instant::now();
@@ -3934,7 +3924,7 @@ async fn terminal_priority_delivers_navigation_and_control_bytes_with_global_sho
 ) {
     let (view, window, _) = view_reporting_running(cx);
     window.update(|_, cx| {
-        crate::shortcuts::apply_keybindings_and_menus(cx);
+        oxide_ui::shortcuts::apply_keybindings_and_menus(cx);
     });
     let writes = attach_write_sink(&view, window);
 

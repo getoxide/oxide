@@ -336,7 +336,7 @@ impl PullRequestsSurface {
             PullRequestPhase::Open
         };
         let status = card_status::status_box(pr).filter(|_| !is_merged);
-        let is_highlighted = crate::shared::is_keyboard_focus_visible(cx)
+        let is_highlighted = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && surface_focused
             && self.model.highlighted_pr == Some(number);
         let card_border = if is_highlighted {

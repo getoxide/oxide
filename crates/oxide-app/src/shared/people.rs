@@ -20,10 +20,10 @@ use gpui_kit::{
 use oxide_core::{PullRequestCandidates, PullRequestLabel, PullRequestReviewer, ReviewState};
 
 use super::avatar::render_avatar;
-use super::loading::render_compact_spinner;
-use super::markdown::{parse_hex_label_color, render_label_badge};
-use crate::assets::LucideIcon;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::render_compact_spinner;
+use oxide_ui::widgets::markdown::{parse_hex_label_color, render_label_badge};
 
 /// Renders the upstream review-state icon (`Approved`, `ChangesRequested`, `Commented`, `Dismissed`, `Requested`).
 pub fn render_review_state_icon(
@@ -439,7 +439,7 @@ fn render_user_picker_popover(
                 .filter(|u| q.is_empty() || u.to_ascii_lowercase().contains(&q))
                 .collect();
 
-            crate::shared::wire_vertical_arrow_focus_nav(
+            oxide_ui::widgets::wire_vertical_arrow_focus_nav(
                 v_flex().w(px(240.0)).max_h(px(280.0)).gap_2(),
             )
             .child(render_picker_header(title, busy, cx))
@@ -462,7 +462,7 @@ fn render_user_picker_popover(
                         let is_on = selected.iter().any(|s| s == &user);
                         let uname = user.clone();
                         let cb = Rc::clone(&on_toggle);
-                        crate::shared::wire_focusable_option_row(
+                        oxide_ui::widgets::wire_focusable_option_row(
                             h_flex()
                                 .id(SharedString::from(format!("{id_prefix}-opt-{idx}")))
                                 .test_support()
@@ -542,7 +542,7 @@ fn render_label_picker_popover(
                 .cloned()
                 .collect();
 
-            crate::shared::wire_vertical_arrow_focus_nav(
+            oxide_ui::widgets::wire_vertical_arrow_focus_nav(
                 v_flex().w(px(240.0)).max_h(px(280.0)).gap_2(),
             )
             .child(render_picker_header("Apply labels", busy, cx))
@@ -567,7 +567,7 @@ fn render_label_picker_popover(
                         let cb = Rc::clone(&on_toggle);
                         let swatch =
                             parse_hex_label_color(&lbl.color).unwrap_or(palette.text_disabled);
-                        crate::shared::wire_focusable_option_row(
+                        oxide_ui::widgets::wire_focusable_option_row(
                             h_flex()
                                 .id(SharedString::from(format!("{id_prefix}-opt-{idx}")))
                                 .test_support()

@@ -53,7 +53,7 @@ impl PullRequestsSurface {
         cx: &mut Context<Self>,
     ) {
         let mods = &ev.keystroke.modifiers;
-        let is_mod = crate::shared::is_mod_key(mods);
+        let is_mod = oxide_ui::widgets::is_mod_key(mods);
         if ev.keystroke.key == "enter" && is_mod && !mods.alt {
             self.submit_create(cx);
             cx.stop_propagation();

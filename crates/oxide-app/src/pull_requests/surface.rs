@@ -35,23 +35,10 @@ use super::logic::{
     MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, format_create_pr_error,
     merge_action_label, merge_method_help, merge_method_label,
 };
-use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, run_core};
-use crate::preferences;
 use crate::shared::avatar::render_avatar;
 use crate::shared::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
 use crate::shared::github_cache::GithubProjectCache;
-use crate::shared::github_link_drag::{DraggedGithubLink, GithubLinkDragExt as _};
-use crate::shared::images::GithubImageCache;
-use crate::shared::links::open_external_link;
-use crate::shared::loading::{
-    ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_compact_spinner,
-    render_github_list_skeleton, render_pr_detail_skeleton,
-};
-use crate::shared::markdown::{
-    MarkdownBlock, MarkdownContext, MarkdownViewCache, format_opened_ago, format_relative_iso,
-    render_markdown_block,
-};
+use crate::shared::github_link_drag::GithubLinkDragExt as _;
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::render_reaction_bar;
@@ -61,7 +48,21 @@ use crate::shared::state_badge::{self, CARD_ROW_HEIGHT};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
-use crate::theme::{FontRole, OxideTheme};
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::{CoreGlobal, run_core};
+use oxide_ui::drag::DraggedGithubLink;
+use oxide_ui::links::open_external_link;
+use oxide_ui::preferences;
+use oxide_ui::theme::{FontRole, OxideTheme};
+use oxide_ui::widgets::images::GithubImageCache;
+use oxide_ui::widgets::loading::{
+    ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_compact_spinner,
+    render_github_list_skeleton, render_pr_detail_skeleton,
+};
+use oxide_ui::widgets::markdown::{
+    MarkdownBlock, MarkdownContext, MarkdownViewCache, format_opened_ago, format_relative_iso,
+    render_markdown_block,
+};
 
 mod compose;
 mod compose_view;

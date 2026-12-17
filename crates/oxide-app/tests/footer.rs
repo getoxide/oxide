@@ -18,9 +18,9 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 use oxide_app_lib::init_app;
-use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_core::{Core, ListeningPort, LockExt as _, ProcessRow, TerminalSummary};
+use oxide_ui::storage::UiStorage;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -195,7 +195,7 @@ fn the_footer_runs_below_the_window_and_shows_memory_refreshed_every_three_secon
         let footer = window.find("workspace-footer").bounds();
         assert_eq!(footer.size.width, px(1280.));
         assert_eq!(footer.bottom(), px(800.));
-        assert!(footer.size.height < px(oxide_app_lib::theme::BOTTOM_BAR_HEIGHT));
+        assert!(footer.size.height < px(oxide_ui::theme::BOTTOM_BAR_HEIGHT));
         assert!(window.find("workspace-sidebar").bounds().bottom() <= footer.top());
         assert!(window.find("workspace-centre").bounds().bottom() <= footer.top());
         assert_eq!(window.find("footer-memory").label(), Some("200 MB"));

@@ -5,7 +5,7 @@ use super::*;
 /// Segments of the continuous CI bar, in order: failed, running, passed, skipped.
 pub(super) fn ci_bar_segments(
     checks: &[oxide_core::PullRequestCheck],
-    palette: &crate::theme::OxidePalette,
+    palette: &oxide_ui::theme::OxidePalette,
 ) -> Vec<(usize, Hsla)> {
     let count = |f: fn(CheckState) -> bool| checks.iter().filter(|c| f(c.state)).count();
     [
@@ -277,7 +277,7 @@ impl PullRequestsSurface {
                         .read(cx)
                         .clone()
                 });
-                let row_focused = crate::shared::is_keyboard_focus_visible(cx)
+                let row_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                     && row_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
                 let show_detail = row.state != RowState::Done;
                 let counts = is_ci.then(|| ci_bar_segments(&cache.deduped_checks, &palette));

@@ -12,8 +12,8 @@ use gpui_kit::{
 };
 
 use super::TerminalSessionView;
-use crate::theme::{OxidePalette, OxideTheme};
 use gpui_kit::SharedString;
+use oxide_ui::theme::{OxidePalette, OxideTheme};
 
 /// One row of the command line's history or completion menu.
 fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette) -> Stateful<Div> {
@@ -107,7 +107,7 @@ impl TerminalSessionView {
         v_flex()
             .relative()
             .w_full()
-            .min_h(px(crate::theme::BOTTOM_BAR_HEIGHT))
+            .min_h(px(oxide_ui::theme::BOTTOM_BAR_HEIGHT))
             .flex_none()
             .pl(px(14.))
             .pr(px(20.))

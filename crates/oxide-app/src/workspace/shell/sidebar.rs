@@ -21,11 +21,6 @@ use gpui_kit::{
 
 use super::navigation::FocusLandmark;
 use super::{DragSidebar, WorkspaceShell};
-use crate::assets::LucideIcon;
-use crate::shared::menu::context_menu_item;
-use crate::shared::paths::readable_path;
-use crate::shared::resize_handle::{HandleEdge, resize_handle};
-use crate::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use crate::terminal::sidebar_drag::{
     PART_GAP_PX, SidebarDragGhost, SidebarDragItem, SidebarDragPayload, SidebarDragState,
     SidebarDropFlash, fallback_spans, render_drop_flash, render_drop_indicator, spans_from_bounds,
@@ -39,7 +34,12 @@ use crate::terminal::sidebar_entries::{
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::status_mark::{status_color, status_mark};
 use crate::terminal::tab::TerminalTab;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::paths::readable_path;
+use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::menu::context_menu_item;
+use oxide_ui::widgets::resize_handle::{HandleEdge, resize_handle};
 
 /// Drag payload of the divider between the sidebar's Terminals and Files views.
 #[derive(Clone)]
@@ -371,7 +371,7 @@ impl WorkspaceShell {
     ) {
         self.sidebar_focused_item = Some(item);
         self.sidebar_keyboard_focus_visible = true;
-        crate::shared::set_keyboard_focus_visible(true, cx);
+        oxide_ui::widgets::set_keyboard_focus_visible(true, cx);
         let fh = self
             .sidebar_row_focus_handles
             .entry(item)
@@ -730,7 +730,7 @@ impl WorkspaceShell {
             .sidebar_row_focus_handles
             .get(&SidebarFocusItem::Terminal(tab_id));
         let is_row_focused = !is_renaming
-            && crate::shared::is_keyboard_focus_visible(cx)
+            && oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && self.sidebar_keyboard_focus_visible
             && row_focus_handle.is_some_and(|fh| fh.is_focused(window));
         let row_bounds_cache = Rc::clone(&self.sidebar_row_bounds);
@@ -922,11 +922,11 @@ impl WorkspaceShell {
                 .when_some(project_id, |m, pid| {
                     m.item(context_menu_item(
                         ("ctx-term-reveal", tab_id),
-                        crate::shared::menu::reveal_label(),
+                        oxide_ui::widgets::menu::reveal_label(),
                         Some(IconName::ExternalLink),
                         true,
                         move |_, _, cx| {
-                            let core = Arc::clone(&crate::bridge::CoreGlobal::read(cx).core);
+                            let core = Arc::clone(&oxide_ui::bridge::CoreGlobal::read(cx).core);
                             cx.background_executor()
                                 .spawn(async move {
                                     oxide_core::diag::best_effort(
@@ -1246,11 +1246,11 @@ impl WorkspaceShell {
                             let group_focus_handle = self
                                 .sidebar_row_focus_handles
                                 .get(&SidebarFocusItem::ProjectGroup(pid));
-                            let is_group_focused = crate::shared::is_keyboard_focus_visible(cx)
+                            let is_group_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                 && self.sidebar_keyboard_focus_visible
                                 && group_focus_handle.is_some_and(|fh| fh.is_focused(window));
                             let group_new_fh = self.group_new_focus_handles.get(&pid);
-                            let is_group_new_focused = crate::shared::is_keyboard_focus_visible(cx)
+                            let is_group_new_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                 && group_new_fh.is_some_and(|fh| fh.is_focused(window));
                             let group_bounds_cache = Rc::clone(&self.sidebar_row_bounds);
 
@@ -1329,12 +1329,12 @@ impl WorkspaceShell {
                                         .separator()
                                         .item(context_menu_item(
                                             ("ctx-proj-reveal", pid),
-                                            crate::shared::menu::reveal_label(),
+                                            oxide_ui::widgets::menu::reveal_label(),
                                             Some(IconName::ExternalLink),
                                             true,
                                             move |_, _, cx| {
                                                 let core = Arc::clone(
-                                                    &crate::bridge::CoreGlobal::read(cx).core,
+                                                    &oxide_ui::bridge::CoreGlobal::read(cx).core,
                                                 );
                                                 cx.background_executor()
                                                     .spawn(async move {

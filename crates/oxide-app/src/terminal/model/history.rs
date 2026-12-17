@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 
 use super::TerminalModel;
-use crate::preferences;
-use crate::storage::{UiStorage, keys};
 use crate::terminal::history::{CommandHistory, history_matches};
 use crate::terminal::history_modal::deduplicate_history;
 use crate::terminal::saved_session::TerminalSession as PersistedTerminalSession;
+use oxide_ui::preferences;
+use oxide_ui::storage::{UiStorage, keys};
 
 pub(super) const MAX_COMMAND_HISTORY: usize = 300;
 const LEGACY_TERMINAL_HISTORY_PREFIX: &str = "oxide:terminal-history:";

@@ -269,7 +269,7 @@ impl PullRequestsModel {
             .highlighted_pr
             .and_then(|cur| numbers.iter().position(|&n| n == cur))
             .unwrap_or(0);
-        let Some(next_ix) = crate::shared::step_list_index(cur_ix, numbers.len(), delta) else {
+        let Some(next_ix) = oxide_ui::widgets::step_list_index(cur_ix, numbers.len(), delta) else {
             return false;
         };
         self.highlighted_pr = Some(numbers[next_ix]);

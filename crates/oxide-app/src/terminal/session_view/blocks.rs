@@ -16,15 +16,15 @@ use oxide_core::diag;
 use gpui_kit::SharedString;
 
 use super::TerminalSessionView;
-use crate::assets::LucideIcon;
-use crate::bridge::CoreGlobal;
-use crate::shared::menu::context_menu_item;
 use crate::terminal::grid_element::{
     TerminalGridElement, TerminalScreenSource, first_content_row, has_visible_content,
     terminal_cell_line_height, total_content_rows,
 };
 use crate::terminal::model::ended_agent_banner;
-use crate::theme::{OxideTheme, mix_hsla};
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::CoreGlobal;
+use oxide_ui::theme::{OxideTheme, mix_hsla};
+use oxide_ui::widgets::menu::context_menu_item;
 
 fn format_block_duration(ms: i64) -> String {
     if ms < 1000 {

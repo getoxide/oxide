@@ -18,11 +18,11 @@ use gpui_kit::{
 use oxide_core::{SleepAssertion, diag};
 
 use super::{FooterTerminal, Terminals, panel};
-use crate::assets::LucideIcon;
-use crate::bridge::CoreGlobal;
-use crate::preferences::{self, OxygenMode};
-use crate::shared::step_list_index;
-use crate::theme::OxideTheme;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::CoreGlobal;
+use oxide_ui::preferences::{self, OxygenMode};
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::step_list_index;
 
 /// Oxygen's mark, idle and lit.
 const MARK: &str = "status-icons/oxygen.svg";

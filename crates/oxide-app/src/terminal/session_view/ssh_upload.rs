@@ -9,8 +9,8 @@ use oxide_core::{LockExt as _, SshUploadItem, SshUploadProgress, diag};
 
 use super::TerminalSessionView;
 use super::clipboard::format_dropped_paths_text;
-use crate::bridge::CoreGlobal;
 use crate::terminal::model::SshUploadStatusSnapshot;
+use oxide_ui::bridge::CoreGlobal;
 
 impl TerminalSessionView {
     pub(crate) fn start_ssh_upload(
