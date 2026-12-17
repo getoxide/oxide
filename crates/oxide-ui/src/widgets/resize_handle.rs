@@ -136,11 +136,12 @@ impl SharedHandleState {
 /// `radius` at the very corner.
 fn corner_drop(x: Pixels, width: Pixels, radius: Pixels) -> Pixels {
     let r: f32 = radius.into();
-    if r <= 0.0 {
+    let w: f32 = width.into();
+    // Before the first layout the width is unknown: no drop rather than a one-frame jump.
+    if r <= 0.0 || w <= 0.0 {
         return px(0.);
     }
     let x: f32 = x.into();
-    let w: f32 = width.into();
     let d = x.min(w - x).clamp(0.0, r);
     let dx = r - d;
     px(r - (r * r - dx * dx).max(0.0).sqrt())
@@ -266,7 +267,8 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
                                         + corner_radius.map_or(px(0.), |radius| {
                                             let width =
                                                 state.bounds().map_or(px(0.), |b| b.size.width);
-                                            corner_drop(offset + length * 0.5, width, radius)
+                                            let center = offset + length * 0.5;
+                                            corner_drop(center, width, radius)
                                         }),
                                 )
                                 .h(INDICATOR_THICKNESS)
@@ -487,6 +489,7 @@ mod tests {
         let mid = corner_drop(px(3.), width, radius);
         assert!(mid > px(0.) && mid < px(12.));
         assert_eq!(corner_drop(px(5.), width, px(0.)), px(0.));
+        assert_eq!(corner_drop(px(5.), px(0.), radius), px(0.));
     }
 
     #[test]

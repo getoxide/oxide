@@ -54,6 +54,14 @@ impl Render for DragSidebarFiles {
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
+/// Radius of the Files sheet's top corners; its resize handle follows the same arc.
+const FILES_SHEET_RADIUS: f32 = 12.0;
+
+/// Opacity of black laid over the sidebar surface to tint the Files sheet, and of its upward
+/// shadow, in the dark and light themes.
+const FILES_SHEET_TINT: (f32, f32) = (0.14, 0.035);
+const FILES_SHEET_SHADOW: (f32, f32) = (0.3, 0.08);
+
 impl WorkspaceShell {
     fn begin_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
         self.hovered_terminal = None;
@@ -1730,37 +1738,37 @@ impl WorkspaceShell {
                     .flex_shrink_0()
                     .h(relative(files_fraction))
                     .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
-                    // The Files view is a sheet resting on the Terminals list: same width and
-                    // colour, flush left, right and bottom, with rounded top corners and a
-                    // curved border so the two panes read as two layers.
+                    // The Files view is a sheet resting on the Terminals list: same width,
+                    // flush left, right and bottom, with rounded top corners, a slightly
+                    // darker surface and an upward shadow. Its divider is the sheet's own
+                    // top border, so it follows the corners (the handle draws no line).
                     .child(
                         div()
                             .size_full()
                             .overflow_hidden()
-                            .rounded_t(px(12.0))
+                            .rounded_t(px(FILES_SHEET_RADIUS))
                             .border_t_1()
                             .border_color(palette.border)
                             // A hair darker than the Terminals list, so the sheet reads as a
                             // separate layer without changing the sidebar's palette.
-                            .bg(palette.surface.blend(
-                                gpui_kit::black().opacity(if palette.is_dark {
-                                    0.14
+                            .bg(cx.theme().sidebar.blend(gpui_kit::black().opacity(
+                                if palette.is_dark {
+                                    FILES_SHEET_TINT.0
                                 } else {
-                                    0.035
-                                }),
-                            ))
+                                    FILES_SHEET_TINT.1
+                                },
+                            )))
                             .shadow(vec![gpui_kit::BoxShadow {
                                 color: gpui_kit::black().opacity(if palette.is_dark {
-                                    0.3
+                                    FILES_SHEET_SHADOW.0
                                 } else {
-                                    0.08
+                                    FILES_SHEET_SHADOW.1
                                 }),
                                 offset: gpui_kit::point(px(0.0), px(-1.0)),
                                 blur_radius: px(6.0),
                                 spread_radius: px(0.0),
                                 inset: false,
                             }])
-                            .border_color(palette.border)
                             .child(
                                 self.files_view
                                     .clone()
@@ -1770,7 +1778,7 @@ impl WorkspaceShell {
                     .child(
                         resize_handle("sidebar-files-resize-handle", Axis::Vertical)
                             .inside(HandleEdge::Leading)
-                            .following_rounded_corners(px(12.0))
+                            .following_rounded_corners(px(FILES_SHEET_RADIUS))
                             .on_drag(DragSidebarFiles, |drag, _, _, cx| cx.new(|_| drag.clone()))
                             .on_double_click(move |_, _, cx| {
                                 model_for_files_reset
