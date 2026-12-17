@@ -36,7 +36,9 @@ describe("lanesFor", () => {
   });
 
   test("a change to the update feed reader runs automation, whose contracts test reads it", () => {
-    assert.deepEqual(lanesFor(["crates/oxide-app/src/updates.rs"], "pull_request"), { ...ALL_OFF, rust: true, automation: true });
+    for (const path of ["crates/oxide-core/src/updates/package.rs", "crates/oxide-core/src/updates/signature.rs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, automation: true }, path);
+    }
   });
 
   test("repository metadata files turn every lane off", () => {
@@ -56,7 +58,7 @@ describe("lanesFor", () => {
   });
 
   test("a bundled app asset or dev icon change turns on rust and all bundle platforms", () => {
-    assert.deepEqual(lanesFor(["crates/oxide-app/assets/fonts/Inter.ttf"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["crates/oxide-ui/assets/fonts/Inter.ttf"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
     assert.deepEqual(lanesFor(["crates/oxide-app/icons-dev/128x128@2x.png"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
   });
 
@@ -432,12 +434,13 @@ describe("localPlan", () => {
     for (const { reason } of plan.skipped) assert.ok(reason.length > 0);
   });
 
-  test("fast has rustfmt, process-builders, platform-layer, adr-numbers and maintainer-scripts on every platform", () => {
+  test("fast has rustfmt, process-builders, platform-layer, crate-dependencies, adr-numbers and maintainer-scripts on every platform", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
       assert.deepEqual(lines(localPlan(platform, "fast")), [
         "cargo fmt --all --check",
         "node tools/checks/process-builders.mjs",
         "node tools/checks/platform-layer.mjs",
+        "node tools/checks/crate-dependencies.mjs",
         "node tools/checks/adr-numbers.mjs",
         "node --test tools/ci/maintainer-scripts.test.mjs",
       ]);
@@ -574,7 +577,7 @@ describe("checkUpdaterSignature", () => {
   });
 
   test("a signature by another key is refused, naming both key ids", () => {
-    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-core/src/updates/signature.rs", import.meta.url)), "utf8");
     const pubkeyLine = updatesRs.match(/const UPDATE_PUBKEY_LINE:\s*&str\s*=\s*"([^"]+)"/)[1];
     const appPubkey = encoded(`untrusted comment: minisign public key\n${pubkeyLine}\n`);
     const result = checkUpdaterSignature({ pubkey: appPubkey, signature: SIGNATURE, data: DATA, name: "pkg" });
@@ -1001,13 +1004,13 @@ describe("the update pipeline", () => {
   });
 
   test("the compiled-in update public key is pinned to key id 692A8984428B953D", () => {
-    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-core/src/updates/signature.rs", import.meta.url)), "utf8");
     const extracted = extractUpdatePublicKey(updatesRs);
     assert.equal(extracted.keyId, "692A8984428B953D");
   });
 
   test("verifyUpdaterPackages fails and names any package that does not verify", () => {
-    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-core/src/updates/signature.rs", import.meta.url)), "utf8");
     const { pubkey } = extractUpdatePublicKey(updatesRs);
     const result = verifyUpdaterPackages({
       pubkey,

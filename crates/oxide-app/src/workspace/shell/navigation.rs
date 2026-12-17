@@ -3,14 +3,14 @@
 use gpui_kit::{App, Context, Window};
 
 use super::WorkspaceShell;
-use crate::footer::footer_shown;
-use crate::shortcuts::{
-    FocusCodeHalf, FocusNextRegion, FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView,
-    OpenFiles, OpenIssues, OpenPullRequests, ToggleCentreHalf,
-};
 use crate::workspace::model::RightTool;
 use crate::workspace::panel_layout::{LayoutPriority, workspace_layout};
 use crate::workspace::split_layout::{Half, SplitMode, shown_half, split_mode, visible_mode};
+use oxide_ui::preferences::footer_shown;
+use oxide_ui::shortcuts::{
+    FocusCodeHalf, FocusNextRegion, FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView,
+    OpenFiles, OpenIssues, OpenPullRequests, ToggleCentreHalf,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FocusLandmark {
@@ -185,7 +185,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::shared::set_keyboard_focus_visible(true, cx);
+        oxide_ui::widgets::set_keyboard_focus_visible(true, cx);
         match landmark {
             FocusLandmark::TerminalsView => {
                 self.focus_terminals_view_row(window, cx);

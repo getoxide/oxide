@@ -9,20 +9,21 @@ use gpui_kit::{App, AsyncWindowContext, Context, EventEmitter, PromptLevel, Task
 use oxide_core::{ProjectSummary, TerminalPlace};
 
 use super::session::{
-    PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, read_terminal_cwd,
-    write_session,
+    PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, write_session,
 };
 use super::split_layout::{CodeTarget, Half, ProjectLayout, ProjectLayouts};
-use crate::bridge::{CoreGlobal, run_core};
-use crate::shared::github_cache::GithubProjectCache;
-use crate::storage::{UiStorage, keys};
-use crate::terminal::agent_icons::CliAgent;
-use crate::terminal::session_view::PullRequestSighting;
-use crate::terminal::sidebar_entries::{
+use oxide_github_ui::github_cache::GithubProjectCache;
+use oxide_terminal_ui::saved_session::read_terminal_cwd;
+use oxide_terminal_ui::session_view::PullRequestSighting;
+use oxide_terminal_ui::sidebar_entries::{
     SidebarTopKey, reorder_project_terminal, reorder_top_level_entry, sidebar_entries,
     sidebar_order,
 };
-use crate::terminal::status::TerminalStatus;
+use oxide_terminal_ui::status::TerminalStatus;
+use oxide_terminal_ui::tab::{RunningProgram, TerminalTab};
+use oxide_ui::bridge::{CoreGlobal, run_core};
+use oxide_ui::preferences::{self, MAX_FILES_FRACTION, MIN_FILES_FRACTION};
+use oxide_ui::storage::{UiStorage, keys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTool {
@@ -37,29 +38,6 @@ impl RightTool {
             Self::PullRequests => "Pull request",
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalTab {
-    pub id: u32,
-    pub shell_id: Option<u32>,
-    pub project_id: Option<u32>,
-    pub folder: Option<String>,
-    pub repository: Option<String>,
-    pub name: String,
-    pub custom_name: bool,
-    pub running: Option<RunningProgram>,
-    /// What the row's status mark says; an alert goes once the Terminal is seen (ADR-0029).
-    pub status: Option<TerminalStatus>,
-}
-
-/// Whether a new pull request opens in its Terminal's dock on its own; on until turned off.
-pub fn auto_open_pull_requests_enabled(storage: &UiStorage) -> bool {
-    storage.read::<bool>(keys::AUTO_OPEN_PULL_REQUESTS) != Some(false)
-}
-
-pub fn set_auto_open_pull_requests(storage: &UiStorage, enabled: bool) {
-    storage.write(keys::AUTO_OPEN_PULL_REQUESTS, &enabled);
 }
 
 /// A Terminal's dock was opened on a pull request it showed.
@@ -98,25 +76,8 @@ struct LinkCheck {
 /// The most links waiting at once; older ones are dropped.
 const MAX_QUEUED_LINK_CHECKS: usize = 16;
 
-/// The command a Terminal runs, as its sidebar row shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunningProgram {
-    /// The command line as typed, an alias included.
-    pub command: String,
-    /// The agent CLI it is, from the command, its foreground process or what it printed so far.
-    /// Cosmetic: it only picks the row's icon and name (ADR-0028).
-    pub agent: Option<CliAgent>,
-    /// The name of the session the agent is in, from the window title it set.
-    pub session: Option<String>,
-}
-
-/// The storage name of the Files view's share of the sidebar.
-const FILES_PANEL: &str = "sidebar-files";
 /// The sidebar opens split in half between the Terminals and the Files view.
 pub const DEFAULT_FILES_FRACTION: f32 = 0.5;
-/// Neither pane can be dragged smaller than this share of the sidebar.
-pub const MIN_FILES_FRACTION: f32 = 0.15;
-pub const MAX_FILES_FRACTION: f32 = 0.85;
 
 /// Authoritative workspace state for one Oxide window.
 pub struct WorkspaceModel {
@@ -209,15 +170,10 @@ impl WorkspaceModel {
                 )
             };
 
-        let sidebar_width = storage.read::<f32>(&keys::panel_size("sidebar"));
-        let tools_width = storage.read::<f32>(&keys::panel_size("tools"));
-        let files_fraction = storage
-            .read::<f32>(&keys::panel_size(FILES_PANEL))
-            .filter(|f| f.is_finite())
-            .map(|f| f.clamp(MIN_FILES_FRACTION, MAX_FILES_FRACTION));
-        let layouts = storage
-            .read::<ProjectLayouts>(keys::SPLIT_LAYOUTS)
-            .unwrap_or_default();
+        let sidebar_width = preferences::sidebar_width(&storage);
+        let tools_width = preferences::tools_width(&storage);
+        let files_fraction = preferences::files_fraction(&storage);
+        let layouts = preferences::split_layouts(&storage);
 
         let model = Self {
             projects: Vec::new(),
@@ -359,7 +315,7 @@ impl WorkspaceModel {
         sighting: PullRequestSighting,
         cx: &mut Context<Self>,
     ) {
-        if !auto_open_pull_requests_enabled(&CoreGlobal::read(cx).storage) {
+        if !preferences::auto_open_pull_requests(&CoreGlobal::read(cx).storage) {
             return;
         }
         let Some(project_id) = self.visible_project_of(tab_id) else {
@@ -510,7 +466,7 @@ impl WorkspaceModel {
         cx: &mut Context<Self>,
     ) {
         if self.visible_project_of(tab_id) != Some(project_id)
-            || !auto_open_pull_requests_enabled(&CoreGlobal::read(cx).storage)
+            || !preferences::auto_open_pull_requests(&CoreGlobal::read(cx).storage)
         {
             return;
         }
@@ -569,9 +525,7 @@ impl WorkspaceModel {
         if fraction.is_some() {
             self.schedule_layout_save(cx);
         } else {
-            CoreGlobal::read(cx)
-                .storage
-                .remove(&keys::panel_size(FILES_PANEL));
+            preferences::set_files_fraction(&CoreGlobal::read(cx).storage, None);
         }
         cx.notify();
     }
@@ -1089,19 +1043,10 @@ impl WorkspaceModel {
     /// Immediately persists sidebar/tools/split layout sizes to [`UiStorage`].
     pub fn flush_pending_layout(&self, cx: &App) {
         let storage = &CoreGlobal::read(cx).storage;
-        match self.sidebar_width {
-            Some(w) => storage.write(&keys::panel_size("sidebar"), &w),
-            None => storage.remove(&keys::panel_size("sidebar")),
-        }
-        match self.tools_width {
-            Some(w) => storage.write(&keys::panel_size("tools"), &w),
-            None => storage.remove(&keys::panel_size("tools")),
-        }
-        match self.files_fraction {
-            Some(f) => storage.write(&keys::panel_size(FILES_PANEL), &f),
-            None => storage.remove(&keys::panel_size(FILES_PANEL)),
-        }
-        storage.write(keys::SPLIT_LAYOUTS, &self.layouts);
+        preferences::set_sidebar_width(storage, self.sidebar_width);
+        preferences::set_tools_width(storage, self.tools_width);
+        preferences::set_files_fraction(storage, self.files_fraction);
+        preferences::set_split_layouts(storage, &self.layouts);
     }
 
     pub fn active_code_target(&self) -> Option<CodeTarget> {
@@ -1177,9 +1122,7 @@ impl WorkspaceModel {
             self.schedule_layout_save(cx);
         } else {
             self._layout_save_task = None;
-            CoreGlobal::read(cx)
-                .storage
-                .remove(&keys::panel_size("sidebar"));
+            preferences::set_sidebar_width(&CoreGlobal::read(cx).storage, None);
         }
         cx.notify();
     }
@@ -1194,9 +1137,7 @@ impl WorkspaceModel {
             self.schedule_layout_save(cx);
         } else {
             self._layout_save_task = None;
-            CoreGlobal::read(cx)
-                .storage
-                .remove(&keys::panel_size("tools"));
+            preferences::set_tools_width(&CoreGlobal::read(cx).storage, None);
         }
         cx.notify();
     }
@@ -1311,9 +1252,7 @@ impl WorkspaceModel {
     }
 
     fn persist_layouts(&self, cx: &App) {
-        CoreGlobal::read(cx)
-            .storage
-            .write(keys::SPLIT_LAYOUTS, &self.layouts);
+        preferences::set_split_layouts(&CoreGlobal::read(cx).storage, &self.layouts);
     }
 
     /// Quits Oxide, first asking with a native dialog when files have unsaved changes or programs
@@ -1365,37 +1304,6 @@ impl WorkspaceModel {
             });
         })
         .detach();
-    }
-
-    pub fn open_external_link(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let core = Arc::clone(&CoreGlobal::read(cx).core);
-        match core.open_link(url) {
-            Ok(()) => {}
-            Err(oxide_core::Error::UnlistedLinkHost { host }) => {
-                use gpui_kit::component::WindowExt as _;
-                let url_for_ok = url.to_string();
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    let core = Arc::clone(&core);
-                    let url_inner = url_for_ok.clone();
-                    alert
-                        .title(format!("Open external link to {host}?"))
-                        .description(url_for_ok.clone())
-                        .confirm()
-                        .ok_text("Open")
-                        .on_ok(move |_, _, _| {
-                            oxide_core::diag::best_effort(
-                                "open confirmed link",
-                                core.open_confirmed_link(&url_inner),
-                            );
-                            true
-                        })
-                });
-            }
-            Err(err) => {
-                use gpui_kit::component::WindowExt as _;
-                window.push_notification(err.to_string(), cx);
-            }
-        }
     }
 
     fn persist_session(&self, storage: &UiStorage) {
@@ -1571,9 +1479,9 @@ mod tests {
     async fn select_terminal_at_index_and_attention_jump_respect_sidebar_order_and_unfold(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use crate::terminal::status::TerminalStatus;
         use gpui_kit::AppContext as _;
         use oxide_core::ProjectSummary;
+        use oxide_terminal_ui::status::TerminalStatus;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));

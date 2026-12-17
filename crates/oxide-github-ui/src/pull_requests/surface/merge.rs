@@ -1,0 +1,197 @@
+//! Actions that change a pull request: merge, auto-merge, close, draft, update the branch.
+
+use super::*;
+
+impl PullRequestsSurface {
+    pub(super) fn show_outcome(&mut self, kind: &'static str, number: u32, cx: &mut Context<Self>) {
+        self.model.outcome = Some((kind, number));
+        self._outcome_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _updated = weak.update(cx, |this, cx| {
+                this.model.outcome = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn finish_pr_merge(&mut self, number: u32, cx: &mut Context<Self>) {
+        let merged = self
+            .model
+            .take_merged(number, cx.background_executor().now());
+
+        let linger_duration = preferences::merged_pr_linger_duration(&CoreGlobal::read(cx).storage);
+        if let Some(pid) = self.model.project_id
+            && let Some(cache) = GithubProjectCache::try_entity(cx)
+        {
+            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+        }
+        if !linger_duration.is_zero()
+            && let Some((pr, index)) = merged
+        {
+            let merged_at = cx.background_executor().now();
+            let dismiss_task = cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(linger_duration).await;
+                let _updated = weak.update(cx, |this, cx| {
+                    this.dismiss_recently_merged(number, cx);
+                });
+            });
+            self.model
+                .linger_merged(pr, index, merged_at, linger_duration, dismiss_task);
+        }
+
+        self.model.outcome = None;
+        self._outcome_task = None;
+        self.leave_done_pr(number, cx);
+    }
+
+    /// Goes back to the list after `number` was merged or closed, unless the dock moved on.
+    pub(super) fn leave_done_pr(&mut self, number: u32, cx: &mut Context<Self>) {
+        if self.model.leave_done(number) {
+            self.load_list(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_recently_merged(&mut self, number: u32, cx: &mut Context<Self>) {
+        if self.model.dismiss_recently_merged(number) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn merge_pr(
+        &mut self,
+        number: u32,
+        method: MergeMethod,
+        auto: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pid) = self.model.project_id else {
+            return;
+        };
+        let delete_branch = self.model.delete_branch_on_merge;
+        self.merge_menu_open = false;
+        self.model.begin_merge(method, auto);
+        cx.notify();
+
+        run_core(
+            cx,
+            move |core| core.merge_pull_request(pid, number, method, delete_branch, auto),
+            move |this, result, cx| {
+                this.model.end_merge_action();
+                if let Err(err) = result {
+                    this.model.error = Some(err.to_string());
+                    cx.notify();
+                } else if auto {
+                    this.model.auto_merge = true;
+                    this.refetch_if_open(pid, number, cx);
+                } else if this.model.project_id == Some(pid) {
+                    this.finish_pr_merge(number, cx);
+                } else if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                    cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn disable_auto_merge(&mut self, number: u32, cx: &mut Context<Self>) {
+        let Some(pid) = self.model.project_id else {
+            return;
+        };
+        self.merge_menu_open = false;
+        self.model.begin_disable_auto_merge();
+        cx.notify();
+
+        run_core(
+            cx,
+            move |core| core.disable_pull_request_auto_merge(pid, number),
+            move |this, result, cx| {
+                this.model.end_merge_action();
+                if let Err(err) = result {
+                    this.model.error = Some(err.to_string());
+                    cx.notify();
+                } else {
+                    this.model.auto_merge = false;
+                    this.refetch_if_open(pid, number, cx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn close_pr(&mut self, number: u32, cx: &mut Context<Self>) {
+        let Some(pid) = self.model.project_id else {
+            return;
+        };
+        self.model.begin_action();
+        cx.notify();
+        run_core(
+            cx,
+            move |core| core.close_pull_request(pid, number),
+            move |this, result, cx| {
+                this.model.submitting = false;
+                if let Err(err) = result {
+                    this.model.error = Some(err.to_string());
+                    cx.notify();
+                } else {
+                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                    }
+                    if this.model.project_id == Some(pid) {
+                        this.show_outcome("closed", number, cx);
+                        this.leave_done_pr(number, cx);
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn set_draft_flag(&mut self, number: u32, draft: bool, cx: &mut Context<Self>) {
+        let Some(pid) = self.model.project_id else {
+            return;
+        };
+        self.model.begin_action();
+        cx.notify();
+        run_core(
+            cx,
+            move |core| core.set_pull_request_draft(pid, number, draft),
+            move |this, result, cx| {
+                this.model.submitting = false;
+                if let Err(err) = result {
+                    this.model.error = Some(err.to_string());
+                    cx.notify();
+                } else {
+                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                    }
+                    this.refetch_if_open(pid, number, cx);
+                    this.load_list(cx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn update_branch(&mut self, number: u32, cx: &mut Context<Self>) {
+        let Some(pid) = self.model.project_id else {
+            return;
+        };
+        self.model.begin_action();
+        cx.notify();
+        run_core(
+            cx,
+            move |core| core.update_pull_request_branch(pid, number),
+            move |this, result, cx| {
+                this.model.submitting = false;
+                if let Err(err) = result {
+                    this.model.error = Some(err.to_string());
+                    cx.notify();
+                } else {
+                    this.refetch_if_open(pid, number, cx);
+                }
+            },
+        )
+        .detach();
+    }
+}

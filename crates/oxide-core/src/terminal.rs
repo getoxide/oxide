@@ -1,6 +1,9 @@
 use crate::branch::BranchTracker;
 use crate::place::{KnownProjects, PlaceTracker};
-use crate::{Error, Result};
+use crate::{
+    AvailableShell, Core, Error, Result, TerminalCompletion, TerminalPlace, github,
+    terminal_completion,
+};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, unbounded};
 use oxide_platform::ShellKind;
 use oxide_platform::diag;
@@ -16,6 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod blocks;
+pub use blocks::{
+    AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, normalize_vt_sequences,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -753,6 +761,285 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 pub fn next_id(counter: &AtomicU32) -> u32 {
     counter.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Validates an `http` or `https` link clicked in a Terminal (no whitespace, control characters,
+/// or embedded credentials).
+pub fn validate_terminal_url(url: &str) -> Result<&str> {
+    github::terminal_url(url)
+}
+
+/// Default maximum size (in MiB) for SSH image paste and file drag-and-drop uploads.
+pub const DEFAULT_SSH_UPLOAD_MAX_MB: u32 = 25;
+
+/// Minimum allowed SSH upload size limit (in MiB).
+pub const MIN_SSH_UPLOAD_MAX_MB: u32 = 1;
+
+/// Maximum allowed SSH upload size limit (in MiB).
+pub const MAX_SSH_UPLOAD_MAX_MB: u32 = 512;
+
+fn default_ssh_upload_max_mb() -> u32 {
+    DEFAULT_SSH_UPLOAD_MAX_MB
+}
+
+/// Persisted Terminal preferences (ADR-0016: shell is validated against the OS allowlist).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSettings {
+    pub shell: ShellKind,
+    pub load_user_config: bool,
+    #[serde(default = "default_ssh_upload_max_mb")]
+    pub ssh_upload_max_mb: u32,
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            shell: ShellKind::Default,
+            load_user_config: true,
+            ssh_upload_max_mb: DEFAULT_SSH_UPLOAD_MAX_MB,
+        }
+    }
+}
+
+impl Core {
+    /// Ends every terminal of every Project and returns once their shells are gone. Each
+    /// terminal's output stream ends with it.
+    pub fn close_all_terminals(&self) {
+        close_sessions(&self.take_all_terminals());
+    }
+
+    /// Takes every terminal out of Core at once, so none can be written to or listed, and ends
+    /// their shells on a background thread: a shell that ignores the hangup takes up to its
+    /// grace period to end, and the caller may be the UI thread. For when nothing shows the
+    /// terminals anymore, such as a window whose page reloaded: they would otherwise run on
+    /// unseen. A terminal started afterwards is not affected. Shutdown waits for the closes.
+    pub fn close_all_terminals_in_background(&self) {
+        let sessions = self.take_all_terminals();
+        if sessions.is_empty() {
+            return;
+        }
+        let handle = std::thread::spawn(move || close_sessions(&sessions));
+        let mut closing = self.closing_terminals.lock_recover();
+        closing.retain(|handle| !handle.is_finished());
+        closing.push(handle);
+    }
+
+    fn take_all_terminals(&self) -> Vec<Arc<TerminalSession>> {
+        let taken: Vec<_> = self.terminals.lock_recover().drain().collect();
+        self.acted_terminals.lock_recover().clear();
+        taken.into_iter().map(|(_, session)| session).collect()
+    }
+
+    /// Supported shells installed on this OS (ADR-0016 allowlist).
+    pub fn available_shells(&self) -> Vec<AvailableShell> {
+        oxide_platform::terminal::available_shells()
+    }
+
+    /// Persisted Terminal shell and user-config loading preferences.
+    pub fn terminal_settings(&self) -> Result<TerminalSettings> {
+        use rusqlite::OptionalExtension as _;
+        let db = self.db.lock_recover();
+        let stored: Option<String> = db
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'terminal_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = stored else {
+            return Ok(TerminalSettings::default());
+        };
+        let mut settings = serde_json::from_str::<TerminalSettings>(&raw)
+            .unwrap_or_else(|_| TerminalSettings::default());
+        if !(MIN_SSH_UPLOAD_MAX_MB..=MAX_SSH_UPLOAD_MAX_MB).contains(&settings.ssh_upload_max_mb) {
+            settings.ssh_upload_max_mb = DEFAULT_SSH_UPLOAD_MAX_MB;
+        }
+        if oxide_platform::terminal::is_shell_supported(settings.shell) {
+            Ok(settings)
+        } else {
+            Ok(TerminalSettings::default())
+        }
+    }
+
+    /// Validates and persists Terminal shell settings in `app_state`.
+    pub fn set_terminal_settings(&self, settings: TerminalSettings) -> Result<TerminalSettings> {
+        if !oxide_platform::terminal::is_shell_supported(settings.shell) {
+            return Err(Error::Terminal(format!(
+                "Shell {:?} is not supported or not installed on this OS.",
+                settings.shell
+            )));
+        }
+        if !(MIN_SSH_UPLOAD_MAX_MB..=MAX_SSH_UPLOAD_MAX_MB).contains(&settings.ssh_upload_max_mb) {
+            return Err(Error::Terminal(format!(
+                "SSH upload limit must be between {MIN_SSH_UPLOAD_MAX_MB} and {MAX_SSH_UPLOAD_MAX_MB} MiB."
+            )));
+        }
+        let encoded = serde_json::to_string(&settings)
+            .map_err(|error| Error::Terminal(format!("encode terminal settings: {error}")))?;
+        let db = self.db.lock_recover();
+        db.execute(
+            "INSERT INTO app_state (key, value) VALUES ('terminal_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [encoded],
+        )?;
+        Ok(settings)
+    }
+
+    /// Starts a shell with Command blocks in the Project's folder, or in the user's home folder
+    /// when `project_id` is `None`; an unknown Project id fails. Starts a process. Core owns the
+    /// PTY process until it is explicitly closed, every terminal is closed or Core shuts down.
+    pub fn start_block_terminal(&self, project_id: Option<u32>) -> Result<TerminalSummary> {
+        let settings = self.terminal_settings()?;
+        let cwd = match project_id {
+            Some(project_id) => PathBuf::from(self.checkout_path(project_id)?),
+            None => self.user_home.clone(),
+        };
+        // Marked before the shell starts: a failure afterwards would leave a shell nobody owns.
+        if let Some(project_id) = project_id {
+            self.mark_project_used(project_id)?;
+        }
+        let id = next_id(&self.next_terminal_id);
+        let session = Arc::new(TerminalSession::start(
+            id,
+            &self.home,
+            &cwd,
+            Arc::clone(&self.processes),
+            Arc::clone(&self.known_projects),
+            settings.shell,
+            settings.load_user_config,
+        )?);
+        let summary = session.summary.clone();
+        self.terminals.lock_recover().insert(id, session);
+        Ok(summary)
+    }
+
+    /// Where the Terminal is now: its folder, its Project and, outside every Project, the Git
+    /// repository it is in.
+    pub fn terminal_place(&self, terminal_id: u32) -> Result<TerminalPlace> {
+        Ok(self.terminal(terminal_id)?.place.current())
+    }
+
+    /// The Terminal's place now, then each time it changes, until the Terminal ends.
+    pub fn subscribe_terminal_place(&self, terminal_id: u32) -> Result<Receiver<TerminalPlace>> {
+        Ok(self.terminal(terminal_id)?.place.subscribe())
+    }
+
+    /// The programs still running in the Terminals `terminal_ids` besides their shells, sorted and
+    /// without duplicates (unknown and ended Terminals add none), so the app can ask before
+    /// closing them ends those programs. Reads the process table once (`ps` on Unix), so call it
+    /// off the UI thread.
+    pub fn terminal_running_programs(&self, terminal_ids: &[u32]) -> Vec<String> {
+        let shells: Vec<u32> = terminal_ids
+            .iter()
+            .filter_map(|&id| self.terminal(id).ok())
+            .filter(|session| !session.output_ended())
+            .map(|session| session.summary.pid)
+            .collect();
+        if shells.is_empty() {
+            return Vec::new();
+        }
+        oxide_platform::terminal::running_programs(&shells)
+    }
+
+    pub fn close_terminal(&self, terminal_id: u32) -> Result<()> {
+        let session = self
+            .terminals
+            .lock_recover()
+            .remove(&terminal_id)
+            .ok_or_else(|| Error::Terminal(format!("unknown terminal {terminal_id}")))?;
+        self.acted_terminals
+            .lock_recover()
+            .retain(|(terminal, _)| *terminal != terminal_id);
+        session.close();
+        Ok(())
+    }
+
+    /// Opens an `http` or `https` link explicitly clicked by the user in a Terminal.
+    pub fn open_terminal_link(&self, url: &str) -> Result<()> {
+        self.system().open_url(github::terminal_url(url)?);
+        Ok(())
+    }
+
+    pub fn subscribe_terminal(&self, terminal_id: u32) -> Result<Receiver<Vec<u8>>> {
+        Ok(self.terminal(terminal_id)?.subscribe())
+    }
+
+    /// Whether a Terminal's shell output has ended (see `TerminalSession::output_ended`).
+    pub fn terminal_output_ended(&self, terminal_id: u32) -> Result<bool> {
+        Ok(self.terminal(terminal_id)?.output_ended())
+    }
+
+    pub fn write_terminal(&self, terminal_id: u32, bytes: &[u8]) -> Result<()> {
+        let session = self.terminal(terminal_id)?;
+        self.mark_terminal_project_acted_upon(terminal_id)?;
+        session.write(bytes)
+    }
+
+    pub fn interrupt_terminal(&self, terminal_id: u32) -> Result<()> {
+        self.terminal(terminal_id)?.interrupt()
+    }
+
+    pub fn run_terminal_block(&self, terminal_id: u32, command: &str, token: &str) -> Result<()> {
+        let session = self.terminal(terminal_id)?;
+        self.mark_terminal_project_acted_upon(terminal_id)?;
+        session.run_block(command, token)
+    }
+
+    /// Marks the Project the Terminal is in now acted upon, once per Terminal and Project.
+    fn mark_terminal_project_acted_upon(&self, terminal_id: u32) -> Result<()> {
+        let Some(project) = self.terminal(terminal_id)?.place.current().project_id else {
+            return Ok(());
+        };
+        let first = self
+            .acted_terminals
+            .lock_recover()
+            .insert((terminal_id, project));
+        if !first {
+            return Ok(());
+        }
+        let result = self.mark_project_acted_upon(project);
+        if result.is_err() {
+            // Not written: the next keystroke tries again.
+            self.acted_terminals
+                .lock_recover()
+                .remove(&(terminal_id, project));
+        }
+        result
+    }
+
+    /// Completes `line` at `cursor` in the folder the terminal's shell is in now.
+    pub fn complete_terminal(
+        &self,
+        terminal_id: u32,
+        line: &str,
+        cursor: usize,
+    ) -> Result<TerminalCompletion> {
+        let session = self.terminal(terminal_id)?;
+        let cwd = session.live_cwd();
+        terminal_completion::complete(&session, line, cursor, &cwd, &self.user_home)
+    }
+
+    pub fn resize_terminal(&self, terminal_id: u32, rows: u16, cols: u16) -> Result<()> {
+        self.terminal(terminal_id)?.resize(rows, cols)
+    }
+
+    pub(crate) fn terminal(&self, id: u32) -> Result<Arc<TerminalSession>> {
+        self.terminals
+            .lock_recover()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Error::Terminal(format!("unknown terminal {id}")))
+    }
+}
+
+/// Ends the shells together, so their grace periods overlap instead of adding up.
+fn close_sessions(sessions: &[Arc<TerminalSession>]) {
+    std::thread::scope(|scope| {
+        for session in sessions {
+            scope.spawn(|| session.close());
+        }
+    });
 }
 
 #[cfg(test)]

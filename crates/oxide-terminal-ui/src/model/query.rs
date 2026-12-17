@@ -1,0 +1,309 @@
+//! What the screen parsers hear beyond text: terminal queries and their replies, the keyboard
+//! protocol stacks, status reports, clipboard writes and links.
+
+use oxide_core::pull_request_link;
+
+use crate::grid_element::Osc8Tracker;
+use crate::status::{self, Report};
+
+/// How much of a window title is kept: a program may print one of any length (ADR-0016).
+const WINDOW_TITLE_LIMIT: usize = 1024;
+/// The most hidden links kept between two scans.
+const MAX_PENDING_LINKS: usize = 64;
+
+/// The colours a program is told when it asks for the Terminal's foreground and background.
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalColors {
+    pub fg: (u8, u8, u8),
+    pub bg: (u8, u8, u8),
+}
+
+pub(crate) const OSC52_MAX_DECODED_BYTES: usize = 1024 * 1024;
+const OSC52_MAX_BASE64_BYTES: usize = (OSC52_MAX_DECODED_BYTES / 3 + 1) * 4;
+
+/// Decodes a write-only OSC 52 base64 payload, enforcing UTF-8 and a 1 MiB decoded size cap.
+pub(crate) fn decode_osc52_clipboard(data: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+    if data.len() > OSC52_MAX_BASE64_BYTES {
+        return None;
+    }
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let decoded = ENGINE.decode(data).ok()?;
+    if decoded.len() > OSC52_MAX_DECODED_BYTES {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Kitty keyboard protocol flag 1: disambiguate escape codes (e.g. `Esc` -> `CSI 27 u`).
+pub const KITTY_DISAMBIGUATE: u8 = 0b00001;
+/// Bitmask of Kitty keyboard protocol flags implemented by Oxide.
+const KITTY_SUPPORTED_FLAGS: u8 = KITTY_DISAMBIGUATE;
+/// Upper bound on each screen's Kitty keyboard stack so a misbehaving program cannot grow it
+/// unboundedly.
+pub(super) const KITTY_STACK_LIMIT: usize = 32;
+
+/// Separate Kitty keyboard progressive-enhancement stacks for the main and alternate screens.
+#[derive(Default)]
+pub struct KittyKeyboardStack {
+    pub(super) main: Vec<u8>,
+    pub(super) alt: Vec<u8>,
+}
+
+impl KittyKeyboardStack {
+    fn stack(&self, alt_screen: bool) -> &Vec<u8> {
+        if alt_screen { &self.alt } else { &self.main }
+    }
+
+    fn stack_mut(&mut self, alt_screen: bool) -> &mut Vec<u8> {
+        if alt_screen {
+            &mut self.alt
+        } else {
+            &mut self.main
+        }
+    }
+
+    pub fn flags(&self, alt_screen: bool) -> u8 {
+        self.stack(alt_screen).last().copied().unwrap_or(0)
+    }
+
+    pub(super) fn any_active(&self) -> bool {
+        !self.main.is_empty() || !self.alt.is_empty()
+    }
+
+    fn push(&mut self, alt_screen: bool, flags: u16) {
+        let masked = (flags as u8) & KITTY_SUPPORTED_FLAGS;
+        let stack = self.stack_mut(alt_screen);
+        if stack.len() >= KITTY_STACK_LIMIT {
+            stack.remove(0);
+        }
+        stack.push(masked);
+    }
+
+    fn pop(&mut self, alt_screen: bool, count: u16) {
+        let n = usize::from(count.max(1));
+        let stack = self.stack_mut(alt_screen);
+        let new_len = stack.len().saturating_sub(n);
+        stack.truncate(new_len);
+    }
+
+    fn set(&mut self, alt_screen: bool, flags: u16, mode: u16) {
+        let masked = (flags as u8) & KITTY_SUPPORTED_FLAGS;
+        let effective_mode = if mode == 0 { 1 } else { mode };
+        let current = self.flags(alt_screen);
+        let next = match effective_mode {
+            1 => masked,
+            2 => current | masked,
+            3 => current & !masked,
+            _ => return,
+        };
+        let stack = self.stack_mut(alt_screen);
+        if let Some(top) = stack.last_mut() {
+            *top = next;
+        } else {
+            stack.push(next);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.main.clear();
+        self.alt.clear();
+    }
+
+    pub(super) fn clear_alt(&mut self) {
+        self.alt.clear();
+    }
+
+    fn clear_screen(&mut self, alt_screen: bool) {
+        self.stack_mut(alt_screen).clear();
+    }
+}
+
+#[derive(Default)]
+pub struct TerminalQueryHandler {
+    pub(super) replies: Vec<u8>,
+    pub(super) sync_output: bool,
+    pub focus_reporting: bool,
+    pub kitty_keyboard: KittyKeyboardStack,
+    fg_rgb: (u8, u8, u8),
+    bg_rgb: (u8, u8, u8),
+    pub(super) window_title: Option<String>,
+    /// OSC 7501 reports not yet taken by the view.
+    pub(super) reports: Vec<Report>,
+    /// Decoded write-only OSC 52 clipboard payload not yet applied by the view.
+    pub(super) pending_clipboard: Option<String>,
+    pub(crate) osc8: Osc8Tracker,
+    /// Links to pull requests that clickable text hides, not yet taken by the view.
+    pub(super) pull_request_links: Vec<String>,
+    /// Rows of the main screen a full scrollback has dropped, so they are still counted.
+    pub(super) dropped_rows: usize,
+}
+
+impl vt100::Callbacks for TerminalQueryHandler {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        let title = &title[..title.len().min(WINDOW_TITLE_LIMIT)];
+        self.window_title = Some(String::from_utf8_lossy(title).into_owned());
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        if let Some(text) = decode_osc52_clipboard(data) {
+            self.pending_clipboard = Some(text);
+        }
+    }
+
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if i2.is_some() {
+            return;
+        }
+        match (i1, c) {
+            (None, 'n') => match params.first().and_then(|p| p.first().copied()) {
+                Some(5) => self.replies.extend_from_slice(b"\x1b[0n"),
+                Some(6) => {
+                    let (row, col) = screen.cursor_position();
+                    self.replies.extend_from_slice(
+                        format!("\x1b[{};{}R", row.saturating_add(1), col.saturating_add(1))
+                            .as_bytes(),
+                    );
+                }
+                _ => {}
+            },
+            (None, 'c') => {
+                if matches!(
+                    params.first().and_then(|p| p.first().copied()),
+                    None | Some(0)
+                ) {
+                    self.replies.extend_from_slice(b"\x1b[?62;22c");
+                }
+            }
+            (Some(b'>'), 'c') => {
+                if matches!(
+                    params.first().and_then(|p| p.first().copied()),
+                    None | Some(0)
+                ) {
+                    self.replies.extend_from_slice(b"\x1b[>0;10;1c");
+                }
+            }
+            (Some(b'?'), 'h') | (Some(b'?'), 'l') => {
+                let enable = c == 'h';
+                for p in params {
+                    match p.first().copied() {
+                        Some(2026) => self.sync_output = enable,
+                        Some(1004) => self.focus_reporting = enable,
+                        _ => {}
+                    }
+                }
+            }
+            (Some(b'?'), 'u') if !cfg!(windows) => {
+                if params.is_empty() || (params.len() == 1 && params[0].first().copied() == Some(0))
+                {
+                    let flags = self.kitty_keyboard.flags(screen.alternate_screen());
+                    self.replies
+                        .extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
+                }
+            }
+            (Some(b'>'), 'u') if !cfg!(windows) => {
+                let flags = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+                self.kitty_keyboard.push(screen.alternate_screen(), flags);
+            }
+            (Some(b'<'), 'u') if !cfg!(windows) => {
+                let count = params.first().and_then(|p| p.first().copied()).unwrap_or(1);
+                self.kitty_keyboard.pop(screen.alternate_screen(), count);
+            }
+            (Some(b'='), 'u') if !cfg!(windows) => {
+                let flags = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+                let mode = params.get(1).and_then(|p| p.first().copied()).unwrap_or(1);
+                self.kitty_keyboard
+                    .set(screen.alternate_screen(), flags, mode);
+            }
+            (Some(b'!'), 'p') => {
+                self.kitty_keyboard.clear_screen(screen.alternate_screen());
+            }
+            _ => {}
+        }
+    }
+
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        match params {
+            // A title holding `;` arrives split into parameters.
+            [b"0" | b"2", title @ ..] if title.len() > 1 => {
+                self.set_window_title(screen, &title.join(&b';'));
+            }
+            [b"10", b"?"] => {
+                let (r, g, b) = self.fg_rgb;
+                self.replies.extend_from_slice(
+                    format!(
+                        "\x1b]10;rgb:{:04x}/{:04x}/{:04x}\x1b\\",
+                        u16::from(r) * 0x0101,
+                        u16::from(g) * 0x0101,
+                        u16::from(b) * 0x0101
+                    )
+                    .as_bytes(),
+                );
+            }
+            [b"11", b"?"] => {
+                let (r, g, b) = self.bg_rgb;
+                self.replies.extend_from_slice(
+                    format!(
+                        "\x1b]11;rgb:{:04x}/{:04x}/{:04x}\x1b\\",
+                        u16::from(r) * 0x0101,
+                        u16::from(g) * 0x0101,
+                        u16::from(b) * 0x0101
+                    )
+                    .as_bytes(),
+                );
+            }
+            [b"7501", b"?"] => self.replies.extend_from_slice(status::QUERY_REPLY),
+            [b"7501", body] => self.reports.extend(Report::parse(body)),
+            [b"8", ..] => {
+                if let [_, _, url @ ..] = params
+                    && self.pull_request_links.len() < MAX_PENDING_LINKS
+                    && let Some(link) =
+                        pull_request_link(&String::from_utf8_lossy(&url.join(&b';')))
+                {
+                    self.pull_request_links.push(link);
+                }
+                self.osc8.handle_osc8(screen, params);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        self.osc8.on_scroll(alternate_screen);
+        if !alternate_screen {
+            self.dropped_rows = self.dropped_rows.saturating_add(1);
+        }
+    }
+}
+
+/// Feeds `bytes` to `parser`. Returns the replies to the queries in them and whether the program
+/// now holds its output back (synchronized output).
+pub(super) fn feed_parser_with_callbacks(
+    parser: &mut vt100::Parser<TerminalQueryHandler>,
+    bytes: &[u8],
+    colors: TerminalColors,
+    sync_output: bool,
+) -> (Vec<u8>, bool) {
+    {
+        let cb = parser.callbacks_mut();
+        cb.replies.clear();
+        cb.sync_output = sync_output;
+        cb.fg_rgb = colors.fg;
+        cb.bg_rgb = colors.bg;
+    }
+    parser.process(bytes);
+    let cb = parser.callbacks_mut();
+    (std::mem::take(&mut cb.replies), cb.sync_output)
+}

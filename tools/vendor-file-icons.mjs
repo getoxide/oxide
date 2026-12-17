@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Vendors the Material Icon Theme (https://github.com/material-extensions/vscode-material-icon-theme,
-// MIT) into the bundle the Files view reads: crates/oxide-app/assets/file-icons/material-icons.json.gz.
+// MIT) into the bundle the Files view reads: crates/oxide-ui/assets/file-icons/material-icons.json.gz.
 //
 // Usage: npm pack material-icon-theme@<version> && tar xzf material-icon-theme-<version>.tgz
 //        node tools/vendor-file-icons.mjs ./package
@@ -48,7 +48,7 @@ for (const icon of [...used].sort()) {
   bundle.icons[icon] = readFileSync(path, "utf8").trim();
 }
 
-const out = join(root, "crates/oxide-app/assets/file-icons/material-icons.json.gz");
+const out = join(root, "crates/oxide-ui/assets/file-icons/material-icons.json.gz");
 mkdirSync(dirname(out), { recursive: true });
 const gz = gzipSync(Buffer.from(JSON.stringify(bundle)), { level: 9 });
 writeFileSync(out, gz);

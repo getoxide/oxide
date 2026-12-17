@@ -8,9 +8,12 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, Context, ParentElement as _, Window, px};
 
 use super::{FocusCallback, WorkspaceShell};
-use crate::footer::OxygenMode;
-use crate::settings::view::SettingsSectionId;
-use crate::shortcuts::{
+use crate::workspace::command_palette::{CommandEntry, CommandPalette};
+use crate::workspace::model::RightTool;
+use oxide_settings_ui::view::SettingsSectionId;
+use oxide_terminal_ui::sidebar_entries::{sidebar_entries, sidebar_order};
+use oxide_ui::preferences::OxygenMode;
+use oxide_ui::shortcuts::{
     CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,
     FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion, FocusPreviousRegion,
     FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument, GoToDefinition, GoToLine,
@@ -24,10 +27,7 @@ use crate::shortcuts::{
     ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview, ToggleTools, TriggerCompletions,
     TriggerSignatureHelp, Unfold, UnfoldAll, format_shortcut,
 };
-use crate::terminal::sidebar_entries::{sidebar_entries, sidebar_order};
-use crate::updates::{self, UpdatesGlobal};
-use crate::workspace::command_palette::{CommandEntry, CommandPalette};
-use crate::workspace::model::RightTool;
+use oxide_ui::updates::{self, UpdatesGlobal};
 
 impl WorkspaceShell {
     pub(super) fn on_command_palette(
@@ -368,7 +368,7 @@ impl WorkspaceShell {
         entries.push(shell_cmd(
             "files-reveal",
             "Files",
-            &crate::shared::menu::reveal_label(),
+            &oxide_ui::widgets::menu::reveal_label(),
             None,
             Rc::new(|s, _, cx| {
                 s.files_view

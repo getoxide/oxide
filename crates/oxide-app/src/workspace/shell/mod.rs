@@ -11,7 +11,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::shared::resize_handle::{HandleEdge, resize_handle};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::AppMenuBar;
@@ -26,23 +25,38 @@ use gpui_kit::{
     ScrollHandle, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px,
 };
+use oxide_code_ui::files_view::FilesView;
+use oxide_code_ui::workbench::CodeWorkbenchView;
+use oxide_ui::widgets::resize_handle::{HandleEdge, resize_handle};
 
-use super::model::{PullRequestOpened, RightTool, TerminalTab, WorkspaceModel};
+use super::model::{PullRequestOpened, RightTool, WorkspaceModel};
 use super::panel_layout::{LayoutPriority, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
 };
-use crate::assets::LucideIcon;
-use crate::editor::files_view::FilesView;
-use crate::editor::workbench::CodeWorkbenchView;
-use crate::footer::{FooterShown, FooterView, footer_shown};
-use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
-use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
-use crate::projects::picker_search::empty_state_projects;
-use crate::pull_requests::surface::PullRequestsSurface;
-use crate::settings::view::{SettingsSectionId, SettingsView};
-use crate::shortcuts::{
+use navigation::FocusLandmark;
+use oxide_footer_ui::{FooterTerminal, FooterView};
+use oxide_github_ui::issues::surface::IssuesSurface;
+use oxide_github_ui::pull_requests::surface::PullRequestsSurface;
+use oxide_settings_ui::view::{SettingsSectionId, SettingsView};
+use oxide_terminal_ui::picker_dialog::{NewTerminalPicker, PickerCallbacks};
+use oxide_terminal_ui::picker_search::empty_state_projects;
+use oxide_terminal_ui::session_view::{
+    GhPrCommandFinished, PullRequestSighting, SshUploadChanged, SshUploadStatusSnapshot,
+    TerminalSessionView, TerminalStatusChanged,
+};
+use oxide_terminal_ui::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
+use oxide_terminal_ui::sidebar_entries::{
+    SidebarFocusItem, sidebar_entries, sidebar_order, terminal_display_title,
+};
+use oxide_terminal_ui::status::TerminalStatus;
+use oxide_terminal_ui::tab::TerminalTab;
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::links::open_external_link;
+use oxide_ui::paths::readable_path;
+use oxide_ui::preferences::{FooterShown, footer_shown};
+use oxide_ui::shortcuts::{
     CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
     NextAttentionTerminal, NextTerminal, OpenSettings, PreviousTerminal, QuickOpen, Quit,
     SaveAllFiles, SaveFile, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
@@ -50,17 +64,8 @@ use crate::shortcuts::{
     ShortcutsGlobal, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
     ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
-use crate::terminal::session_view::{
-    GhPrCommandFinished, PullRequestSighting, SshUploadChanged, SshUploadStatusSnapshot,
-    TerminalSessionView, TerminalStatusChanged,
-};
-use crate::terminal::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
-use crate::terminal::sidebar_entries::{
-    SidebarFocusItem, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
-};
-use crate::theme::{OxidePalette, OxideTheme};
-use crate::updates::{self, UpdatesGlobal};
-use navigation::FocusLandmark;
+use oxide_ui::theme::{OxidePalette, OxideTheme};
+use oxide_ui::updates::{self, UpdatesGlobal};
 
 #[derive(Clone)]
 struct DragSidebar;
@@ -102,6 +107,34 @@ struct LastSyncedChildren {
     tools_visible: bool,
     active_tool: Option<RightTool>,
     is_max_code: bool,
+}
+
+/// What the Footer shows of each Terminal.
+fn footer_terminals(model: &WorkspaceModel) -> Vec<FooterTerminal> {
+    model
+        .tabs
+        .iter()
+        .map(|tab| FooterTerminal {
+            tab_id: tab.id,
+            shell_id: tab.shell_id,
+            title: terminal_display_title(tab).into(),
+            working: tab.status == Some(TerminalStatus::Working),
+        })
+        .collect()
+}
+
+/// The restart hook the shell gives to the update glue: quits through the usual quit flow (which
+/// asks about unsaved files and running programs). False when no window could be asked.
+pub(crate) fn quit_for_restart(cx: &mut App) -> bool {
+    let shell = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<WorkspaceShell>());
+    shell.is_some_and(|shell| {
+        shell
+            .update(cx, |shell, window, cx| shell.request_quit(window, cx))
+            .is_ok()
+    })
 }
 
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
@@ -194,10 +227,8 @@ impl WorkspaceShell {
         });
 
         let shell_weak_code = cx.entity().downgrade();
-        let model_for_issues = model.clone();
-        let issues_view = cx.new(|cx| IssuesSurface::new(model_for_issues, window, cx));
-        let model_for_prs = model.clone();
-        let prs_view = cx.new(|cx| PullRequestsSurface::new(model_for_prs, window, cx));
+        let issues_view = cx.new(|cx| IssuesSurface::new(window, cx));
+        let prs_view = cx.new(|cx| PullRequestsSurface::new(window, cx));
         {
             let prs_for_issues = prs_view.downgrade();
             let model_for_open_pr = model.clone();
@@ -249,7 +280,7 @@ impl WorkspaceShell {
         let footer = {
             let shell = cx.entity().downgrade();
             let connect_shell = shell.clone();
-            let model = model.clone();
+            let terminals = footer_terminals(model.read(cx));
             cx.new(|cx| {
                 let connect_ssh_host = move |alias, window: &mut Window, cx: &mut App| {
                     let _updated = connect_shell.update(cx, |shell, cx| {
@@ -261,7 +292,7 @@ impl WorkspaceShell {
                         shell.show_terminal(tab_id, window, cx);
                     });
                 };
-                FooterView::new(model, select_terminal, connect_ssh_host, cx)
+                FooterView::new(terminals, select_terminal, connect_ssh_host, cx)
             })
         };
 
@@ -272,6 +303,12 @@ impl WorkspaceShell {
                     pv.on_external_pr_mutation(Some(event.project_id), cx);
                     pv.show_pull_request(event.terminal_id, event.project_id, event.number, cx);
                 });
+            }),
+            // The Footer does not read the model, so what it shows of the Terminals is passed on.
+            cx.observe(&model, |this, model, cx| {
+                let terminals = footer_terminals(model.read(cx));
+                this.footer
+                    .update(cx, |footer, cx| footer.set_terminals(terminals, cx));
             }),
             cx.observe_in(&model, window, |this, _, window, cx| {
                 this.sync_children(window, cx);
@@ -308,7 +345,7 @@ impl WorkspaceShell {
                 this.schedule_window_save(window, cx);
             }),
             cx.observe_keystrokes(|_, _, _, cx| {
-                crate::shared::set_keyboard_focus_visible(true, cx);
+                oxide_ui::widgets::set_keyboard_focus_visible(true, cx);
             }),
         ];
 
@@ -329,7 +366,7 @@ impl WorkspaceShell {
         let drop_task = auto_start_terminals.then(|| {
             let rx = oxide_platform::system::subscribe_dropped_files();
             let window_handle = window.window_handle();
-            crate::bridge::bridge_channel(rx, cx, move |this, batches, cx| {
+            oxide_ui::bridge::bridge_channel(rx, cx, move |this, batches, cx| {
                 let paths: Vec<std::path::PathBuf> = batches.into_iter().flatten().collect();
                 if paths.is_empty() {
                     return;
@@ -525,7 +562,6 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
-        let external_link_model = self.model.clone();
         let reveal_model = self.model.clone();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
@@ -538,10 +574,8 @@ impl WorkspaceShell {
                 cx,
             )
             .with_window_handle(window_handle)
-            .with_external_link_handler(Rc::new(move |url, window, cx| {
-                external_link_model.update(cx, |model, cx| {
-                    model.open_external_link(&url, window, cx);
-                });
+            .with_external_link_handler(Rc::new(|url, window, cx| {
+                open_external_link(&url, window, cx);
             }))
             .with_reveal_code_half_handler(Rc::new(move |cx| {
                 reveal_model.update(cx, |m, cx| m.reveal_code_half(cx));
@@ -563,7 +597,6 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
-        let external_link_model = self.model.clone();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new_folder(
@@ -574,10 +607,8 @@ impl WorkspaceShell {
                 cx,
             )
             .with_window_handle(window_handle)
-            .with_external_link_handler(Rc::new(move |url, window, cx| {
-                external_link_model.update(cx, |model, cx| {
-                    model.open_external_link(&url, window, cx);
-                });
+            .with_external_link_handler(Rc::new(|url, window, cx| {
+                open_external_link(&url, window, cx);
             }))
         });
         self._subscriptions
@@ -1127,7 +1158,7 @@ impl WorkspaceShell {
     }
 
     fn on_terminal_zoom_in(&mut self, _: &TerminalZoomIn, _: &mut Window, cx: &mut Context<Self>) {
-        crate::theme::zoom_terminal_font(Some(1), cx);
+        oxide_ui::theme::zoom_terminal_font(Some(1), cx);
         cx.notify();
     }
 
@@ -1137,7 +1168,7 @@ impl WorkspaceShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::theme::zoom_terminal_font(Some(-1), cx);
+        oxide_ui::theme::zoom_terminal_font(Some(-1), cx);
         cx.notify();
     }
 
@@ -1147,7 +1178,7 @@ impl WorkspaceShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::theme::zoom_terminal_font(None, cx);
+        oxide_ui::theme::zoom_terminal_font(None, cx);
         cx.notify();
     }
 
@@ -1541,13 +1572,13 @@ impl WorkspaceShell {
         let prs_view_reset = self.prs_view.clone();
         let prs_view_key_reset = self.prs_view.clone();
         let prs_view_focus = self.prs_view.clone();
-        let issues_tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+        let issues_tab_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && self.issues_tab_focus_handle.is_focused(window);
-        let prs_tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+        let prs_tab_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && self.prs_tab_focus_handle.is_focused(window);
         let issues_tab_fh_for_prs = self.issues_tab_focus_handle.clone();
         let prs_tab_fh_for_issues = self.prs_tab_focus_handle.clone();
-        let show_right_dock_ring = crate::shared::is_keyboard_focus_visible(cx)
+        let show_right_dock_ring = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && self.right_dock_keyboard_focus_visible
             && match active_tool {
                 RightTool::Issues => self.issues_view.read(cx).focus_handle().is_focused(window),
@@ -1864,7 +1895,7 @@ impl Render for WorkspaceShell {
                     |_, _, window, _| {
                         window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, cx| {
                             if phase == gpui_kit::DispatchPhase::Capture {
-                                crate::shared::set_keyboard_focus_visible(false, cx);
+                                oxide_ui::widgets::set_keyboard_focus_visible(false, cx);
                             }
                         });
                     },
@@ -2035,7 +2066,7 @@ fn render_tool_tab_with(
 /// Returns whether `rel` inside `project_id` can be opened in Oxide's Code pane (text, dual-mode
 /// preview, or raster image); binary/unsupported files fall back to the OS default application.
 fn is_supported_code_file(core: &oxide_core::Core, project_id: u32, rel: &str) -> bool {
-    let cap = crate::editor::preview::preview_capability(rel, None);
+    let cap = oxide_code_ui::preview::preview_capability(rel, None);
     if cap.is_preview_only() || cap.is_dual_mode() {
         return true;
     }

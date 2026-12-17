@@ -10,70 +10,31 @@ name = "oxide_app_lib"
 
 [features]
 default = ["x11"]
-x11 = ["gpui-kit/x11"]
+x11 = ["gpui-kit/x11", "oxide-github-ui/x11", "oxide-terminal-ui/x11", "oxide-ui/x11", "oxide-code-ui/x11", "oxide-settings-ui/x11", "oxide-footer-ui/x11"]
 
 [dependencies]
 base64 = { workspace = true }
-crossbeam-channel = { workspace = true }
-dunce = "1"
-flate2 = "1"
-image = { version = "0.25.10", default-features = false, features = [
-    "png",
-    "jpeg",
-    "gif",
-    "webp",
-    "bmp",
-    "ico",
-    "tiff",
-] }
-gpui-kit = { version = "0.13.0", default-features = false, features = [
-    "gpui-pre",
-    "component",
-    "assets",
-    "web-threads",
-    "tree-sitter",
-    "tree-sitter-rust",
-    "tree-sitter-python",
-    "tree-sitter-typescript",
-    "tree-sitter-tsx",
-    "tree-sitter-javascript",
-    "tree-sitter-c",
-    "tree-sitter-cpp",
-    "tree-sitter-css",
-    "tree-sitter-html",
-    "tree-sitter-markdown",
-    "tree-sitter-markdown-inline",
-    "tree-sitter-yaml",
-    "tree-sitter-toml",
-    "tree-sitter-bash",
-    "tree-sitter-sql",
-    "tree-sitter-go",
-    "tree-sitter-java",
-    "tree-sitter-diff",
-    "tree-sitter-swift",
-    "tree-sitter-csharp",
-    "tree-sitter-proto",
-    "tree-sitter-cmake",
-] }
-lsp-types = { version = "0.97.0", features = ["proposed"] }
-mermaid-rs-renderer = { version = "0.3.1", default-features = false }
-minisign-verify = "0.3.0"
+gpui-kit = { workspace = true }
+lsp-types = { workspace = true }
+oxide-code = { path = "../oxide-code" }
+oxide-code-ui = { path = "../oxide-code-ui", default-features = false }
 oxide-core = { path = "../oxide-core" }
+oxide-footer-ui = { path = "../oxide-footer-ui", default-features = false }
+oxide-github-ui = { path = "../oxide-github-ui", default-features = false }
 oxide-platform = { path = "../oxide-platform" }
-percent-encoding = "2"
-regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
-roxmltree = "0.21"
-semver = "1.0.28"
+oxide-settings-ui = { path = "../oxide-settings-ui", default-features = false }
+oxide-terminal-ui = { path = "../oxide-terminal-ui", default-features = false }
+oxide-ui = { path = "../oxide-ui", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tar = "0.4"
-tree-sitter = "0.27"
 url = "2"
-vt100 = "0.18.1"
 
 [dev-dependencies]
-gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "test-support"] }
+oxide-code = { path = "../oxide-code", features = ["test-support"] }
+oxide-terminal-ui = { path = "../oxide-terminal-ui", default-features = false, features = ["test-support"] }
+oxide-ui = { path = "../oxide-ui", default-features = false, features = ["test-support"] }
+gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 
 [build-dependencies]

@@ -160,7 +160,7 @@ const commands = {
     const pubkeyFlagIdx = rest.indexOf("--pubkey");
     const pubkey = pubkeyFlagIdx >= 0
       ? rest[pubkeyFlagIdx + 1]
-      : extractUpdatePublicKey(read("crates/oxide-app/src/updates.rs")).pubkey;
+      : extractUpdatePublicKey(read("crates/oxide-core/src/updates/signature.rs")).pubkey;
     const walk = (dir) => {
       if (!existsSync(dir)) return [];
       const entries = [];
@@ -187,7 +187,7 @@ const commands = {
   },
   "updater-feed"([tag, dir]) {
     const signatures = {};
-    const { pubkey } = extractUpdatePublicKey(read("crates/oxide-app/src/updates.rs"));
+    const { pubkey } = extractUpdatePublicKey(read("crates/oxide-core/src/updates/signature.rs"));
     const packages = [];
     for (const { asset: name } of UPDATER_PLATFORMS) {
       const path = join(dir, `${name}.sig`);

@@ -54,7 +54,7 @@ describe("minisign Node signer", () => {
     assert.equal(verified.ok, true, verified.message);
   });
 
-  test("verifies the same Node-signed fixture tested by Rust updates.rs", () => {
+  test("verifies the same Node-signed fixture tested by Rust updates/signature.rs", () => {
     const pubkeyLine = "RWSxY/hFKYH0F5yEfouUAePjneTeEbluK/j5xBnlYSFpF2SWF4zHISlG";
     const pubkey = Buffer.from(`untrusted comment: minisign public key\n${pubkeyLine}\n`, "utf8").toString("base64");
     const signature = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG94aWRlIHNlY3JldCBrZXkKUlVTeFkvaEZLWUgwRnc0cHFoN2o2ZjYvZXJxWjlBN3lrTUNqU2RLYTAvcTd1a2hmNjhzZ1lkUU1UUVd6SHp6dGVrSGNvUGhtL3ZBbXBPN0o1RzcwVW9HTSs1NU0xKzJjOUE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzMzMTg0MDAwCWZpbGU6T3hpZGUteDY0LmV4ZQl2ZXJzaW9uOjEuMC4yCjFKb1dSRktwVXZCWmJMdmVTZHAzVWJKVXlBUm9rbkRTbzdJNVZyN3lZRXdDT0FRQlkrbnBidVUyMHJkRTZhdmRqVFNXcjY1c3JwRXE3K2VhY001VUFBPT0K";

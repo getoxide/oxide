@@ -18,9 +18,9 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 use oxide_app_lib::init_app;
-use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_core::{Core, ListeningPort, LockExt as _, ProcessRow, TerminalSummary};
+use oxide_ui::storage::UiStorage;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -195,7 +195,7 @@ fn the_footer_runs_below_the_window_and_shows_memory_refreshed_every_three_secon
         let footer = window.find("workspace-footer").bounds();
         assert_eq!(footer.size.width, px(1280.));
         assert_eq!(footer.bottom(), px(800.));
-        assert!(footer.size.height < px(oxide_app_lib::workspace::WORKSPACE_FOOTER_HEIGHT));
+        assert!(footer.size.height < px(oxide_ui::theme::BOTTOM_BAR_HEIGHT));
         assert!(window.find("workspace-sidebar").bounds().bottom() <= footer.top());
         assert!(window.find("workspace-centre").bounds().bottom() <= footer.top());
         assert_eq!(window.find("footer-memory").label(), Some("200 MB"));
@@ -274,6 +274,23 @@ fn the_memory_breakdown_lists_oxide_then_terminals_and_a_click_selects_one(
     assert_eq!(harness.selected(cx), Some(2));
     harness.update(cx, |window, _| {
         assert!(window.try_find("footer-memory-breakdown").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn an_open_memory_breakdown_follows_a_terminals_new_name(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.two_terminals(cx);
+    harness.update(cx, |window, cx| window.click("footer-memory", cx));
+
+    harness.update(cx, |_, cx| {
+        let model = harness.shell.read(cx).model().clone();
+        model.update(cx, |model, cx| model.rename_terminal(2, "Build", cx));
+    });
+
+    harness.update(cx, |window, _| {
+        let row = window.find(("footer-memory-terminal", 2u32));
+        assert_eq!(row.label(), Some("Build, 800 MB"));
     });
 }
 

@@ -16,12 +16,19 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod image;
+mod operations;
 mod origin;
 mod reactions;
+mod templates;
 mod timeline;
 pub use image::{SignedImage, fetch_github_image};
 pub use origin::{NewPullRequest, new_pull_request, new_pull_request_on_branch, pull_request_link};
 pub use reactions::{ReactionContent, ReactionGroup, toggle_reaction};
+pub use templates::{
+    CheckboxOption, ContactLink, FormAnswer, FormAnswers, FormElement, IssueTemplateSet,
+    ParsedIssueTemplate, initial_answers, missing_required, parse_issue_templates,
+    render_form_body,
+};
 use timeline::{Subject, Timeline};
 pub use timeline::{
     TimelineAction, TimelineClosed, TimelineComment, TimelineCommit, TimelineForcePush,
@@ -2543,7 +2550,7 @@ pub fn set_issue_status(
 }
 
 /// The issue templates the repository offers on GitHub, as the files they are written in.
-/// Parsing stays with the caller: the YAML forms and Markdown templates are the web's format.
+/// [`parse_issue_templates`] reads them: the YAML forms and Markdown templates are the web's format.
 pub fn issue_templates(gh: &Gh, cwd: &Path) -> Result<Vec<IssueTemplateFile>> {
     gh.require_ready(cwd)?;
     const DIR: &str = "repos/{owner}/{repo}/contents/.github/ISSUE_TEMPLATE";

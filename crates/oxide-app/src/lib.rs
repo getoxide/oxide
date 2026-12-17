@@ -1,21 +1,25 @@
-//! Oxide native GPUI application shell.
+//! The Oxide desktop app's shell (ADR-0036).
+//!
+//! # Owns
+//!
+//! Start-up, the main window and its placement, the workspace that composes the Terminals, the Code
+//! workspace, the Surfaces, Settings and the Footer ([`workspace`]), the command palette and the
+//! platform window chrome ([`platform_ui`]).
+//!
+//! # Does not own
+//!
+//! Any capability's state, rules or views, except the Terminals sidebar (`workspace/shell/sidebar.rs`: row drawing, drag and keyboard reorder), which still lives in the shell and which a follow-up moves into `oxide-terminal-ui`:
+//! those are in the capability crates (`oxide-terminal-ui`,
+//! `oxide-code-ui`, `oxide-github-ui`, `oxide-settings-ui`, `oxide-footer-ui`). The theme, assets,
+//! Core bridge, UI storage, shortcuts and generic widgets are `oxide-ui`'s.
+//!
+//! # Entry points
+//!
+//! [`run`] launches the app; [`init_app`] sets up the foundation and the capabilities.
 
-pub mod assets;
-pub mod bridge;
-pub mod editor;
-pub(crate) mod footer;
-pub mod issues;
 pub mod platform_ui;
-pub mod projects;
-pub mod pull_requests;
-pub mod settings;
 pub mod shared;
-pub mod shortcuts;
-pub mod storage;
 mod system;
-pub mod terminal;
-pub mod theme;
-pub mod updates;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -28,21 +32,20 @@ use gpui_kit::{
 };
 use oxide_core::{Core, diag};
 
-use crate::assets::{OxideAssets, register_bundled_fonts};
-use crate::bridge::CoreGlobal;
-use crate::shared::github_cache::GithubProjectCache;
-use crate::shared::images::GithubImageCache;
-use crate::shortcuts::{ShortcutsGlobal, apply_keybindings_and_menus, install_menu_flash_observer};
-use crate::storage::UiStorage;
 use crate::system::HostSystem;
-use crate::theme::{Appearance, apply_theme};
 use crate::workspace::shell::WorkspaceShell;
 use crate::workspace::window_state::{self, SavedWindow};
+use oxide_ui::assets::OxideAssets;
+use oxide_ui::bridge::CoreGlobal;
+use oxide_ui::storage::UiStorage;
 
 /// The folder an installed Oxide keeps its data in.
 const INSTALLED_HOME: &str = ".oxide";
 /// The folder a development build keeps its data in, so it never touches the installed Oxide's.
 const DEVELOPMENT_HOME: &str = ".oxide-dev";
+
+/// The Dock icon of a macOS development build.
+const DEV_DOCK_ICON_PNG: &[u8] = include_bytes!("../icons-dev/128x128@2x.png");
 
 /// Ready line printed to stdout when `OXIDE_STARTUP_CHECK=1` opens the first window.
 pub const STARTUP_READY_LINE: &str = "OXIDE_STARTUP_READY";
@@ -143,31 +146,11 @@ fn usable_home_override(path: &Path) -> bool {
     }
 }
 
-/// Initializes `gpui-kit`, bundled fonts, Oxide globals, theme, shortcuts, and the updater.
+/// Initializes the UI foundation, then what the capabilities add to it.
 pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
-    gpui_kit::init(cx);
-    gpui_kit::base::Root::register_plugin(cx, shared::smooth_scroll::SmoothWheelPlugin::new);
-    editor::language_rules::register_language_rules(cx);
-    register_bundled_fonts(cx);
-
-    let appearance = Appearance::load(&storage);
-    let shortcuts = ShortcutsGlobal::load(&storage);
-    footer::init(&storage, cx);
-
-    cx.set_global(CoreGlobal {
-        core: Arc::clone(core),
-        storage,
-    });
-    let image_cache = GithubImageCache::init(cx);
-    cx.set_global(image_cache);
-    let github_cache = GithubProjectCache::init(cx);
-    cx.set_global(github_cache);
-    cx.set_global(shortcuts);
-
-    apply_theme(appearance, cx);
-    apply_keybindings_and_menus(cx);
-    install_menu_flash_observer(cx);
-    updates::init(core, cx);
+    oxide_ui::init(core, storage, workspace::shell::quit_for_restart, cx);
+    oxide_code_ui::init(cx);
+    oxide_github_ui::init(cx);
 }
 
 /// Builds the [`WindowOptions`] for the main Oxide window across macOS, Windows, and Linux,
@@ -220,7 +203,9 @@ pub fn main_window_options(
 /// Where the main window opens: as it was when last saved, or maximized on the primary display
 /// on a first launch or when its saved display is gone.
 pub fn main_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
-    let saved: Option<SavedWindow> = CoreGlobal::read(cx).storage.read(storage::keys::WINDOW);
+    let saved: Option<SavedWindow> = CoreGlobal::read(cx)
+        .storage
+        .read(oxide_ui::storage::keys::WINDOW);
     let saved_display = saved
         .as_ref()
         .and_then(|s| s.display.as_deref())
@@ -268,7 +253,7 @@ pub fn run() {
             // After GPUI registers its NSApplication subclass: calling
             // `sharedApplication` earlier creates a plain NSApplication and GPUI panics.
             if cfg!(debug_assertions) {
-                oxide_platform::system::set_dev_dock_icon(OxideAssets::dev_dock_icon_png());
+                oxide_platform::system::set_dev_dock_icon(DEV_DOCK_ICON_PNG);
             }
 
             init_app(&core_for_run, storage, cx);
@@ -278,7 +263,7 @@ pub fn run() {
                 CoreGlobal::read(cx).storage.flush_sync();
                 core_on_quit.quit();
                 let restart = core_on_quit.take_update_restart_request();
-                updates::run_staged_install(&core_on_quit, cx);
+                core_on_quit.run_staged_update_install();
                 // Windows relaunches through its installer; elsewhere Oxide reopens itself once
                 // this process is gone, so the Dock shows a single icon.
                 if restart && !cfg!(windows) {

@@ -3,7 +3,7 @@
 //! per checkout.
 
 use crate::git_command::GitCommand;
-use crate::{Error, Result};
+use crate::{BranchChoice, Core, Error, Result, TerminalBranch, branch};
 use oxide_platform::sync::LockExt as _;
 use std::collections::HashMap;
 use std::fs::File;
@@ -321,4 +321,123 @@ fn count_lines(path: &Path) -> u32 {
         Ok(Some(newlines + u32::from(unterminated)))
     };
     read().ok().flatten().unwrap_or(0)
+}
+
+impl Core {
+    /// The Terminal's branch now, then each time it changes, until the Terminal ends; `None`
+    /// while it is outside every Git repository. Reading it starts `git` (read-only).
+    pub fn subscribe_terminal_branch(
+        &self,
+        terminal_id: u32,
+    ) -> Result<crossbeam_channel::Receiver<Option<TerminalBranch>>> {
+        Ok(self.terminal(terminal_id)?.branch.subscribe())
+    }
+
+    /// Asks `origin` whether the Terminal's branch or the default branch moved, and fetches when
+    /// one did; the Terminal's branch then follows by itself. Starts `git` and contacts the
+    /// network, and only for a Terminal at the checkout of a Project the user has acted in, since
+    /// a folder's own configuration may name what a fetch runs, at most once per
+    /// [`REMOTE_CHECK_INTERVAL`] per checkout. Returns whether it fetched.
+    pub fn check_terminal_branch_remote(&self, terminal_id: u32) -> Result<bool> {
+        self.check_terminal_branch_remote_at(terminal_id, Instant::now())
+    }
+
+    /// Like [`Core::check_terminal_branch_remote`], with the current time injected.
+    pub fn check_terminal_branch_remote_at(&self, terminal_id: u32, now: Instant) -> Result<bool> {
+        let session = self.terminal(terminal_id)?;
+        let Some(project_id) = session.place.current().project_id else {
+            return Ok(false);
+        };
+        if !self.project_acted_upon(project_id)? {
+            return Ok(false);
+        }
+        let checkout = self.main_checkout(project_id)?;
+        let (Some(root), Some(branch)) = (session.branch.root(), session.branch.current()) else {
+            return Ok(false);
+        };
+        if !branch::same_folder(&root, &checkout) || !self.git.claim_remote_check(&checkout, now) {
+            return Ok(false);
+        }
+        let tracked = branch
+            .upstream
+            .as_deref()
+            .and_then(|upstream| upstream.strip_prefix("origin/"));
+        let mut names: Vec<&str> = tracked.into_iter().collect();
+        if let Some(default) = branch.default_branch.as_deref()
+            && !names.contains(&default)
+        {
+            names.push(default);
+        }
+        if !branch::remote_moved(&checkout, &names) {
+            return Ok(false);
+        }
+        let fetched = self.git.fetch(&checkout, now)?;
+        session.branch.refresh();
+        Ok(fetched)
+    }
+
+    /// The branches the repository a Terminal is in can switch to, each with how it stands
+    /// against its upstream: local ones, most recently committed first, then those only `origin`
+    /// has. Starts `git` (read-only); fails for an
+    /// unknown Terminal or one outside every repository.
+    pub fn terminal_branches(&self, terminal_id: u32) -> Result<Vec<BranchChoice>> {
+        let root = self.terminal_repository(terminal_id)?;
+        branch::switchable(&root)
+    }
+
+    /// Checks out `name` in the repository a Terminal is in, as `git switch` would: a local
+    /// branch, or one only `origin` has, which becomes a local branch tracking it. Starts `git`
+    /// with the user's hooks and counts as acting in the Terminal's Project. Fails for an unknown
+    /// Terminal, one outside every repository, while a Command block runs in it (the switch would
+    /// change files under it), for an invalid name, a name no branch has, and whatever Git refuses
+    /// (changes a checkout would overwrite).
+    pub fn switch_terminal_branch(&self, terminal_id: u32, name: &str) -> Result<()> {
+        let root = self.terminal_repository(terminal_id)?;
+        let session = self.terminal(terminal_id)?;
+        if session.runs_block() {
+            return Err(Error::Git(
+                "A command is running in this Terminal. Switch branch once it ends.".into(),
+            ));
+        }
+        if let Some(project_id) = session.place.current().project_id {
+            self.mark_project_acted_upon(project_id)?;
+        }
+        let result = self.git.mutate(&root, || branch::switch(&root, name));
+        session.branch.refresh();
+        result
+    }
+
+    /// The root of the repository a Terminal is in, as of its last look.
+    fn terminal_repository(&self, terminal_id: u32) -> Result<PathBuf> {
+        self.terminal(terminal_id)?
+            .branch
+            .root()
+            .ok_or_else(|| Error::Git("This Terminal is not in a Git repository.".into()))
+    }
+
+    /// `git fetch`, skipped when the last one was under [`FETCH_INTERVAL`] ago.
+    /// Returns whether it fetched.
+    pub fn fetch_project(&self, project_id: u32) -> Result<bool> {
+        self.fetch_project_at(project_id, Instant::now())
+    }
+
+    /// Like [`Core::fetch_project`], with the current time injected.
+    pub fn fetch_project_at(&self, project_id: u32, now: Instant) -> Result<bool> {
+        // A folder the user has not acted in yet is not contacted: its own configuration may
+        // name what a fetch would run.
+        if !self.project_acted_upon(project_id)? {
+            return Ok(false);
+        }
+        let checkout = self.main_checkout(project_id)?;
+        self.git.fetch(&checkout, now)
+    }
+
+    /// The branch checked out in `folder`; `None` when detached or not a repository.
+    pub fn folder_branch(&self, folder: &Path) -> Option<String> {
+        current_branch(folder).ok().flatten()
+    }
+
+    pub(crate) fn main_checkout(&self, project_id: u32) -> Result<PathBuf> {
+        Ok(PathBuf::from(self.checkout_path(project_id)?))
+    }
 }

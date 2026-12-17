@@ -236,7 +236,7 @@ collects it from ADR-0016, ADR-0021, docs/workbench.md and docs/devops.md.
 | Store | Owner | What it holds |
 | --- | --- | --- |
 | `oxide.db` (SQLite, `crates/oxide-core/src/db.rs`) | `oxide-core` | `projects` (id, name, path, created_at, hidden, opened_at, acted_upon, last_used_at) and `app_state` key–value rows (`selection`, `terminal_settings`) |
-| `ui-state.json` (`crates/oxide-app/src/storage.rs`) | `oxide-app` | Versioned keys: appearance, Code editor options, split layouts, Session restore switch and session (`oxide:session:v2`), shortcuts, per-Terminal history and session, Code tabs, dismissed language offers |
+| `ui-state.json` (`crates/oxide-ui/src/storage.rs`) | `oxide-ui` | Versioned keys: appearance, Code editor options, split layouts, Session restore switch and session (`oxide:session:v2`), shortcuts, per-Terminal history and session, Code tabs, dismissed language offers |
 | `processes.json` (`oxide_platform::registry`) | `oxide-core` via `oxide-platform` | The process groups of running shells and language servers, so stale ones can be stopped |
 | `language-servers.json` | the user, read by `oxide-core` | Servers named by hand (docs/workbench.md) |
 | `tools/` in the application home | `oxide-core` | Installed language support |
@@ -322,7 +322,7 @@ the module names in AGENTS.md "Layout" and README "How it works" match `crates/o
 **Verdict: partial.** Inside the process, one Rust type serves both sides (for example `TerminalPlace` in
 `crates/oxide-core/src/place.rs`), and the compiler keeps them in agreement. Out of the process, nothing written exists
 to agree with. The shell-integration markers are parsed twice: by `ShellMarkers` in `crates/oxide-core/src/terminal.rs`
-and by the Command block parser in `crates/oxide-app/src/terminal/block_parser.rs`, with separate constants for the
+and by the Command block parser in `crates/oxide-terminal-ui/src/block_parser.rs`, with separate constants for the
 prefix and the size limit. **Recommendation:** [R2](#r2-a-data-dictionary-for-what-oxide-stores),
 [R3](#r3-a-contract-for-the-shell-integration-markers).
 
@@ -499,11 +499,11 @@ For a coding agent, this table answers where it would be guessing:
 | --- | --- | --- | --- |
 | Platform contract | `oxide-core`, `oxide-app` → `oxide-platform` | **Contract** | ADR-0022; contract modules at `crates/oxide-platform/src/`; `tools/checks/platform-layer.mjs` |
 | Core API | `oxide-app` → `Core`, in-process | **Defined by the code**, which is enough here: one repository, one compiler, rustdoc on `Core` | `crates/oxide-core/src/lib.rs`; ADR-0024 (`bridge::run_core`) |
-| Shell-integration markers | shell hooks (zsh, bash, PowerShell) → Core and the app | **Defined by the code**, one doc comment | `crates/oxide-core/src/terminal.rs` (`ShellMarker`), `terminal_completion.rs`, `crates/oxide-app/src/terminal/block_parser.rs`, `crates/oxide-platform/src/imp/{posix,windows}/terminal.rs` |
+| Shell-integration markers | shell hooks (zsh, bash, PowerShell) → Core and the app | **Defined by the code**, one doc comment | `crates/oxide-core/src/terminal.rs` (`ShellMarker`), `terminal_completion.rs`, `crates/oxide-terminal-ui/src/block_parser.rs`, `crates/oxide-platform/src/imp/{posix,windows}/terminal.rs` |
 | Terminal place | Core → app, own channel | **Partly**: ADR-0023 states the rule, not the message | `crates/oxide-core/src/place.rs` (`TerminalPlace`) |
 | `gh` JSON | `gh` → Core | **Defined by the code** and a fake `gh` in tests | `crates/oxide-core/src/github.rs`; `crates/oxide-core/fixtures/gh/gh.py` |
 | `git` | `git` → Core | **Partly**: ADR-0016 sets the security rules for invoking it, not the output read | ADR-0016 "Git filters, hooks and the home"; `git.rs`, `git_command.rs` |
-| Update feeds | release pipeline → app | **Partly**: addresses, redirect and signing key in docs/devops.md; manifest fields not written | docs/devops.md "The update feeds"; ADR-0021; `crates/oxide-core/src/updates.rs`, `crates/oxide-app/src/updates.rs` |
+| Update feeds | release pipeline → app | **Partly**: addresses, redirect and signing key in docs/devops.md; manifest fields not written | docs/devops.md "The update feeds"; ADR-0021; `crates/oxide-core/src/updates.rs`, `crates/oxide-ui/src/updates.rs` |
 | Language-server downloads | GitHub releases, nodejs.org, npm → Core | **Partly**: sources and checksum rule written | docs/workbench.md "First-use language support"; `language_pins.rs`, `language_install.rs` |
 | Language servers | Core ↔ server, LSP over stdio | **Standard** (LSP); Oxide's choices (which servers, how they start) in docs/workbench.md | `language_server.rs` |
 | README content sync | README.md → the website's content sync (getoxide/website) | **Partly**: a comment asks not to remove or rename the `site:` markers (`site:definition`, `site:features`, `site:install`, `site:quick-start`, `site:faq`); what the website does with each lives in the website's repository | README.md, the comment under the title |

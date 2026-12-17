@@ -1,0 +1,24 @@
+[package]
+name = "oxide-settings-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["x11"]
+x11 = ["gpui-kit/x11", "oxide-ui/x11"]
+
+[dependencies]
+gpui-kit = { workspace = true }
+oxide-core = { path = "../oxide-core" }
+oxide-ui = { path = "../oxide-ui", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+oxide-ui = { path = "../oxide-ui", default-features = false, features = ["test-support"] }
+
+[lints]
+workspace = true

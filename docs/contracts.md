@@ -62,7 +62,7 @@ The addresses, redirects, deployment and signing key are in [docs/devops.md](dev
 
 ### `latest.json`
 
-The release workflow writes it (`buildUpdateFeed` in `tools/ci/policy.mjs`); the app reads it (`FeedManifest` and `FeedPlatform` in `crates/oxide-app/src/updates.rs`). Oxide reads only the fields marked.
+The release workflow writes it (`buildUpdateFeed` in `tools/ci/policy.mjs`); the app reads it (`FeedManifest` and `FeedPlatform` in `crates/oxide-core/src/updates/package.rs`). Oxide reads only the fields marked.
 
 | Field | Written | Read by Oxide | Meaning |
 | --- | --- | --- | --- |
@@ -85,7 +85,7 @@ The keys, one per platform and written by every release: `darwin-aarch64` (`Oxid
 
 The release workflow checks the other side: it verifies each `.sig` against the same key before the draft exists and checks the published feeds (`checkPublishedFeeds`, [docs/devops.md](devops.md)).
 
-**Kept current by:** `tools/ci/contracts.test.mjs`, which fails when this section does not name a platform key, a field `buildUpdateFeed` writes or a field the app reads. A change to the verification steps updates "What the app does" in the same pull request (`updates.rs` is a high-risk path, see [ADR-0016](adr/0016-security-boundaries.md)).
+**Kept current by:** `tools/ci/contracts.test.mjs`, which fails when this section does not name a platform key, a field `buildUpdateFeed` writes or a field the app reads. A change to the verification steps updates "What the app does" in the same pull request (`crates/oxide-core/src/updates/` is a high-risk path, see [ADR-0016](adr/0016-security-boundaries.md)).
 
 ## Language support downloads
 

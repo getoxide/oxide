@@ -1,0 +1,929 @@
+//! Multi-tab Code workbench with `gpui-kit` `Editor`, Markdown/delimited/SVG/Mermaid
+//! Code/Preview/Split modes, preview-only raster inspection, optimistic saves, Quick Open,
+//! Problems, and native LSP integration.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::base::text::TextView;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogId;
+use gpui_kit::component::input::{
+    DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
+    Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
+    GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
+    OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, TabSize, TextDecoration,
+    TextDecorationCollection, ToggleCodeActions,
+};
+use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _,
+    Selectable as _, Sizable as _, Size, StyledExt as _, ThemeStyled as _, WindowExt as _, h_flex,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, App, AppContext as _, Axis, Bounds, ClipboardItem, Context,
+    DragMoveEvent, ElementId, Empty, Entity, EntityInputHandler as _, FocusHandle, Focusable as _,
+    FontWeight, HighlightStyle, Hsla, ImageFormat, ImageSource, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement as _, Pixels, Point, Render, RenderImage, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, SvgRenderer,
+    Task, TestSupportExt as _, WeakEntity, Window, canvas, deferred, div, img, point, px, relative,
+    rems,
+};
+use lsp_types::{DiagnosticSeverity as LspSeverity, Documentation, SignatureHelpTriggerKind};
+use oxide_code::brackets::{
+    BracketPairInfo, find_matching_bracket, find_matching_bracket_in_pairs, scan_brackets,
+};
+use oxide_code::editing::{
+    TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
+    compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
+    compute_toggle_block_comment, compute_toggle_line_comment, word_range_at,
+};
+use oxide_code::indentation::{
+    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,
+    compute_html_auto_close_tag, compute_html_enter_between_tags, compute_outdent,
+    compute_surround_edit, is_rust_lifetime_context, reindent_pasted_text,
+    soft_tab_backspace_range, surround_pair_for,
+};
+use oxide_code::languages::{
+    ALL_EDITOR_LANGUAGES, editor_language, effective_server_language, has_builtin_installer,
+    language_display_label,
+};
+use oxide_code::navigation::{
+    DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
+    parse_line_col_input, path_segments, symbol_kind_label,
+};
+use oxide_code::occurrences::find_word_occurrences;
+use oxide_code::snippets::{SnippetSession, detect_inserted_snippet};
+use oxide_code::workspace_edit;
+use oxide_core::{BinaryFileRead, FolderWatcher, ProjectTrustState, diag};
+
+use super::completions::{
+    OxideCompositeCompletionProvider, SnippetRegistry, highlight_completion_match,
+};
+use super::diagnostics::{
+    ProblemsScopeFilter, ProblemsSeverityFilter, build_line_decorations, filter_file_diagnostics,
+    format_diagnostic_metadata, format_hover_diagnostic_message, next_problem_target,
+    sort_file_diagnostics, syntax_diagnostics_for_text,
+};
+use super::lsp::{
+    FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, LspManager,
+    SignatureHelpRequest, WorkspaceEditApplier, active_parameter_byte_range,
+    server_binary_display_name, server_language_display_name, should_trigger_signature_help,
+};
+use super::mermaid::{MermaidCacheKey, cache_key, render_cached};
+use super::preview::{
+    FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, find_markdown_heading,
+    markdown_image_format, normalize_markdown_image, normalize_markdown_link, svg_dimensions,
+};
+use super::preview_render::human_readable_size;
+use super::preview_state::{
+    LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState, RasterLoad,
+    RasterPreviewError, cancel_smooth_scroll, middle_scroll_velocity,
+    render_middle_scroll_indicator, smooth_scroll_anchor_y, start_smooth_scroll,
+    step_middle_scroll,
+};
+use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
+use super::visuals::bracket_pair_colors;
+pub use model::SignatureHelpState;
+use model::{NavLocation, WorkbenchModel, is_inside_call};
+use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::{CoreGlobal, run_core, run_core_in};
+use oxide_ui::preferences::{
+    self, AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
+    TAB_SIZE_OPTIONS, WordWrapOption,
+};
+use oxide_ui::shortcuts::{
+    CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine,
+    DuplicateLineDown, DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument,
+    GoToDefinition, GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown,
+    MoveLineUp, NavigateBack, NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover,
+    OpenLanguagePopover, PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen,
+    RenameSymbol, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectFileTab1, SelectFileTab2,
+    SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8,
+    SelectFileTab9, SelectNextOccurrence, ShowHover, ToggleBlockComment, ToggleLineComment,
+    TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp,
+    Unfold, UnfoldAll,
+};
+use oxide_ui::storage::keys;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::image_inspection::ImageInspectionState;
+use oxide_ui::widgets::images::{
+    DecodedRasterImage, decode_raster_image, is_github_image_url, open_local_image_lightbox,
+    open_local_rendered_image_lightbox,
+};
+use oxide_ui::widgets::loading::ButtonLoadingExt as _;
+use oxide_ui::widgets::markdown::{
+    MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,
+    MarkdownViewCache, cached_local_markdown_items, markdown_segment_ids,
+    obsidian_blockquote_style, obsidian_inline_code_style, obsidian_list_style,
+    obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_shields_badge,
+    render_markdown_image, render_shields_badge,
+};
+use oxide_ui::widgets::menu::context_menu_item;
+use oxide_ui::widgets::resize_handle::resize_handle;
+
+mod code_actions;
+mod editing;
+mod go_to_line;
+mod go_to_symbol;
+mod language;
+mod markdown_preview;
+mod middle_scroll;
+mod model;
+mod navigation;
+mod previews;
+mod quick_open;
+mod render;
+mod tabs;
+
+/// What the view keeps for a tab's buffer.
+struct TabBuffer {
+    code_middle_scroll: Option<MiddleScrollState>,
+    code_middle_scroll_tick: bool,
+    editor_state: Entity<EditorState>,
+    gutter_decorations: GutterDecorationCollection,
+    overview_decorations: OverviewRulerDecorationCollection,
+    _syntax_diag_task: Option<Task<()>>,
+    snippets: SnippetRegistry,
+    snippet_session: Option<SnippetSession>,
+    bracket_match_decorations: RangeDecorationCollection,
+    bracket_color_decorations: TextDecorationCollection,
+    word_occurrence_decorations: RangeDecorationCollection,
+    last_selection: Range<usize>,
+    cached_bracket_pairs: Vec<BracketPairInfo>,
+    last_bracket_match_ranges: Vec<Range<usize>>,
+    last_word_occurrence_ranges: Vec<Range<usize>>,
+    symbols_task: Option<Task<()>>,
+    _sub: Subscription,
+    _observe_sub: Subscription,
+    _edits_sub: Subscription,
+}
+
+type EditorTab = model::EditorTab<TabBuffer>;
+
+impl EditorTab {
+    fn editor_text(&self, cx: &App) -> String {
+        self.buffer.editor_state.read(cx).value().to_string()
+    }
+}
+
+type GoToLineCallback = Rc<dyn Fn(u32, Option<u32>, &mut Window, &mut App)>;
+
+fn close_dialog_slot(slot: &Cell<Option<DialogId>>, window: &mut Window, cx: &mut App) {
+    if let Some(id) = slot.get() {
+        window.close_dialog_by_id(id, cx);
+    } else {
+        window.close_dialog(cx);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorModalKind {
+    QuickOpen,
+    GoToLine,
+    GoToSymbol,
+}
+
+type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+type ExternalLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
+
+/// The view's side of a rename: the field it is typed in.
+struct RenamePrompt {
+    field: Entity<InputState>,
+    _sub: Subscription,
+}
+
+/// Retained per-Project multi-tab Code workbench.
+#[derive(Clone)]
+struct DragPreviewSplit;
+
+impl Render for DragPreviewSplit {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+pub struct CodeWorkbenchView {
+    project_id: Option<u32>,
+    root_path: String,
+    trust_state: ProjectTrustState,
+    trust_prompt_open: bool,
+    lsp: LspManager,
+    model: WorkbenchModel<TabBuffer, RenamePrompt>,
+    problems_open: bool,
+    problems_severity_filter: ProblemsSeverityFilter,
+    problems_scope_filter: ProblemsScopeFilter,
+    language_popover_open: bool,
+    indentation_popover_open: bool,
+    dismissed_notices: BTreeSet<String>,
+    installing_language: Option<String>,
+    install_progress: Option<String>,
+    save_error: Option<String>,
+    settings: CodeEditorSettings,
+    custom_server_languages: Vec<String>,
+    markdown_views: Rc<RefCell<MarkdownViewCache>>,
+    focus_handle: FocusHandle,
+    split_preview_focus: FocusHandle,
+    focus_language_popover_on_next_render: bool,
+    focus_indentation_popover_on_next_render: bool,
+    restore_editor_focus_on_popover_close: bool,
+    on_toggle_maximize: MaximizeCallback,
+    on_open_external_link: ExternalLinkCallback,
+    on_reveal_code_half: Rc<dyn Fn(&mut App)>,
+    _theme_sub: Subscription,
+    _signature_help_task: Task<()>,
+    active_modal_dialog: Option<(EditorModalKind, DialogId)>,
+    watcher: Option<FolderWatcher>,
+    watch_generation: u64,
+    _watch_poll: Task<()>,
+    disk_check_generation: u64,
+    trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
+    preview_split_ratio: Option<f32>,
+    preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
+    code_editor_bounds: Rc<Cell<Bounds<Pixels>>>,
+    window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
+}
+
+impl CodeWorkbenchView {
+    pub fn new(
+        project_id: u32,
+        root_path: String,
+        on_toggle_maximize: MaximizeCallback,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(Some(project_id), root_path, on_toggle_maximize, cx)
+    }
+
+    pub fn new_folder(
+        root_path: String,
+        on_toggle_maximize: MaximizeCallback,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(None, root_path, on_toggle_maximize, cx)
+    }
+
+    fn build(
+        project_id: Option<u32>,
+        root_path: String,
+        on_toggle_maximize: MaximizeCallback,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let storage = CoreGlobal::read(cx).storage.clone();
+        let window_handle = Rc::new(Cell::new(None));
+        let trust_state = match project_id {
+            Some(pid) => CoreGlobal::read(cx)
+                .core
+                .project_trust_state(pid)
+                .unwrap_or(ProjectTrustState::Undecided),
+            None => ProjectTrustState::Restricted,
+        };
+        let settings = preferences::code_editor(&storage);
+        let custom_server_languages = Self::load_custom_server_languages(cx);
+        let weak = cx.entity().downgrade();
+        let lsp = LspManager::new(
+            project_id.unwrap_or(0),
+            root_path.clone(),
+            // Every caller of `on_update` runs while this view is already being updated (inside
+            // `did_open` or a `this.update` of an LSP task), so updating it again right away would
+            // panic with a double lease. Defer to the end of the current effect cycle instead.
+            std::sync::Arc::new(move |cx| {
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.sync_lsp_to_tabs(cx);
+                        cx.notify();
+                    });
+                });
+            }),
+        );
+
+        let theme_sub = cx.observe_global::<OxideTheme>(|this, cx| {
+            this.sync_all_tabs_visuals(true, cx);
+            let paths: Vec<String> = this
+                .model
+                .tabs()
+                .iter()
+                .map(|tab| tab.path.clone())
+                .collect();
+            for path in paths {
+                this.reconcile_mermaid_diagrams(&path, cx);
+                this.refresh_vector_preview(&path, cx);
+            }
+            cx.notify();
+        });
+
+        Self {
+            project_id,
+            root_path,
+            trust_state,
+            trust_prompt_open: false,
+            lsp,
+            model: WorkbenchModel::default(),
+            problems_open: false,
+            problems_severity_filter: ProblemsSeverityFilter::default(),
+            problems_scope_filter: ProblemsScopeFilter::default(),
+            language_popover_open: false,
+            indentation_popover_open: false,
+            dismissed_notices: BTreeSet::new(),
+            installing_language: None,
+            install_progress: None,
+            save_error: None,
+            settings,
+            custom_server_languages,
+            markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
+            focus_handle: cx.focus_handle(),
+            split_preview_focus: cx.focus_handle(),
+            focus_language_popover_on_next_render: false,
+            focus_indentation_popover_on_next_render: false,
+            restore_editor_focus_on_popover_close: false,
+            on_toggle_maximize,
+            on_open_external_link: Rc::new(|_, _, _| {}),
+            on_reveal_code_half: Rc::new(|_| {}),
+            _theme_sub: theme_sub,
+            _signature_help_task: Task::ready(()),
+            active_modal_dialog: None,
+            watcher: None,
+            watch_generation: 0,
+            _watch_poll: super::spawn_watch_poll(
+                Duration::from_millis(250),
+                window_handle.clone(),
+                cx,
+                |this, cx| {
+                    if this
+                        .watcher
+                        .as_ref()
+                        .is_some_and(FolderWatcher::take_changed)
+                    {
+                        this.check_open_tabs_on_disk(cx);
+                    }
+                },
+            ),
+            disk_check_generation: 0,
+            trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
+            preview_split_ratio: None,
+            preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
+            code_editor_bounds: Rc::new(Cell::new(Bounds::default())),
+            window_handle,
+        }
+    }
+
+    pub fn with_window_handle(self, handle: AnyWindowHandle) -> Self {
+        self.window_handle.set(Some(handle));
+        self
+    }
+
+    pub fn with_external_link_handler(mut self, handler: ExternalLinkCallback) -> Self {
+        self.on_open_external_link = handler;
+        self
+    }
+
+    pub fn with_reveal_code_half_handler(mut self, handler: Rc<dyn Fn(&mut App)>) -> Self {
+        self.on_reveal_code_half = handler;
+        self
+    }
+
+    pub fn signature_help(&self) -> Option<&SignatureHelpState> {
+        self.model.signature_help()
+    }
+
+    pub fn project_id(&self) -> u32 {
+        self.project_id.unwrap_or(0)
+    }
+
+    pub fn active_path(&self) -> Option<&str> {
+        self.model.active_path()
+    }
+
+    pub fn has_open_tabs(&self) -> bool {
+        !self.model.tabs().is_empty()
+    }
+
+    pub fn active_editor_state(&self) -> Option<&Entity<EditorState>> {
+        self.active_tab().map(|t| &t.buffer.editor_state)
+    }
+
+    pub fn active_view_mode(&self) -> Option<FileViewMode> {
+        self.active_tab().map(|tab| tab.view_mode)
+    }
+
+    pub fn active_preview_source(&self) -> Option<&str> {
+        self.active_tab()
+            .filter(|tab| tab.preview_capability.is_dual_mode())
+            .map(|tab| tab.preview_state.content.as_str())
+    }
+
+    pub fn active_tab_is_pinned(&self) -> bool {
+        self.active_tab().is_some_and(|tab| !tab.unpinned)
+    }
+
+    pub fn open_tab_count(&self) -> usize {
+        self.model.tabs().len()
+    }
+
+    pub fn split_preview_has_focus(&self, window: &Window) -> bool {
+        self.split_preview_focus.is_focused(window)
+    }
+
+    pub fn is_language_popover_open(&self) -> bool {
+        self.language_popover_open
+    }
+
+    pub fn is_indentation_popover_open(&self) -> bool {
+        self.indentation_popover_open
+    }
+
+    pub fn active_language(&self) -> Option<String> {
+        self.active_tab().map(EditorTab::effective_language)
+    }
+
+    pub fn active_markdown_scroll_y(&self) -> Option<f32> {
+        self.active_tab()
+            .map(|t| f32::from(t.preview_state.markdown_scroll_handle.offset().y))
+    }
+
+    pub fn active_delimited_scroll_y(&self) -> Option<f32> {
+        self.active_tab()
+            .map(|t| f32::from(t.preview_state.delimited_scroll_handle.offset().y))
+    }
+
+    pub fn active_image_inspection(&self) -> Option<Entity<ImageInspectionState>> {
+        self.active_tab()
+            .and_then(|t| t.preview_state.image_inspection.clone())
+    }
+
+    pub fn active_bracket_match_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.buffer.bracket_match_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    pub fn active_bracket_color_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.buffer.bracket_color_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    pub fn active_word_occurrence_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.buffer.word_occurrence_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the gutter decoration byte ranges for the active tab.
+    pub fn active_gutter_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.buffer.gutter_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the overview-ruler decoration byte ranges for the active tab.
+    pub fn active_overview_ruler_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.buffer.overview_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the effective diagnostics (LSP or local tree-sitter fallback) for the active tab.
+    pub fn active_diagnostics(&self) -> Vec<lsp_types::Diagnostic> {
+        self.active_tab()
+            .map(|t| self.effective_diagnostics_for_tab(t))
+            .unwrap_or_default()
+    }
+
+    pub fn set_problems_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.problems_open = open;
+        cx.notify();
+    }
+
+    pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
+        self.lsp.state_for(language).status
+    }
+
+    pub fn language_server_state(&self, language: &str) -> LanguageServerState {
+        self.lsp.state_for(language)
+    }
+
+    pub fn is_active_dirty(&self) -> bool {
+        self.active_tab().is_some_and(|t| t.dirty)
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        self.model.dirty_count()
+    }
+
+    pub fn settings(&self) -> &CodeEditorSettings {
+        &self.settings
+    }
+
+    pub fn active_line_ending(&self) -> Option<LineEnding> {
+        self.active_tab().map(|t| t.line_ending)
+    }
+
+    pub fn apply_indentation_settings(
+        &mut self,
+        insert_spaces: bool,
+        tab_size: u16,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.insert_spaces = insert_spaces;
+        self.settings.tab_size = tab_size;
+        let storage = CoreGlobal::read(cx).storage.clone();
+        self.settings = preferences::set_code_editor(&storage, &self.settings);
+        let tab = TabSize {
+            tab_size: usize::from(self.settings.tab_size),
+            hard_tabs: !self.settings.insert_spaces,
+        };
+        for open_tab in self.model.tabs() {
+            open_tab.buffer.editor_state.update(cx, |s, cx| {
+                s.set_tab_size(tab, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn set_maximized_code(&mut self, maximized: bool, cx: &mut Context<Self>) {
+        if self.model.set_maximized_code(maximized) {
+            cx.notify();
+        }
+    }
+
+    fn load_custom_server_languages(cx: &App) -> Vec<String> {
+        CoreGlobal::read(cx)
+            .core
+            .language_tools()
+            .into_iter()
+            .filter(|t| t.custom)
+            .map(|t| t.language)
+            .collect()
+    }
+
+    fn server_language_for(&self, language: &str) -> Option<String> {
+        effective_server_language(language, &self.custom_server_languages)
+    }
+
+    pub fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let storage = CoreGlobal::read(cx).storage.clone();
+        self.settings = preferences::code_editor(&storage);
+        self.custom_server_languages = Self::load_custom_server_languages(cx);
+        let soft_wrap = self.settings.word_wrap != WordWrapOption::Off;
+        let line_numbers = self.settings.line_numbers != LineNumbersOption::Off;
+        let tab_size = TabSize {
+            tab_size: usize::from(self.settings.tab_size),
+            hard_tabs: !self.settings.insert_spaces,
+        };
+        let auto_close = self.settings.auto_closing_brackets || self.settings.auto_closing_quotes;
+        let smart_indent = matches!(
+            self.settings.auto_indent,
+            AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
+        );
+        let show_whitespaces = self.settings.render_whitespace != RenderWhitespaceOption::None;
+        let indent_guides = self.settings.indent_guides;
+        let scroll_beyond = if self.settings.scroll_beyond_last_line {
+            None
+        } else {
+            Some(0)
+        };
+        for tab in self.model.tabs() {
+            tab.buffer.editor_state.update(cx, |s, cx| {
+                s.set_soft_wrap(soft_wrap, window, cx);
+                s.set_line_number(line_numbers, window, cx);
+                s.set_tab_size(tab_size, cx);
+                s.set_auto_close(auto_close, window, cx);
+                s.set_smart_indent(smart_indent, window, cx);
+                s.set_indent_guides(indent_guides, window, cx);
+                s.set_show_whitespaces(show_whitespaces, window, cx);
+                s.set_scroll_beyond_last_line(scroll_beyond, window, cx);
+            });
+        }
+        self.sync_all_tabs_visuals(true, cx);
+        cx.notify();
+    }
+
+    fn active_tab(&self) -> Option<&EditorTab> {
+        self.model.active_tab()
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut EditorTab> {
+        self.model.active_tab_mut()
+    }
+
+    fn dirty_key(&self, rel_path: &str) -> String {
+        match self.project_id {
+            Some(pid) => format!("{pid}:{rel_path}"),
+            None => format!("folder:{}:{rel_path}", self.root_path),
+        }
+    }
+
+    fn create_editor_state(
+        &self,
+        lang: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorState> {
+        let soft_wrap = self.settings.word_wrap != WordWrapOption::Off;
+        let line_numbers = self.settings.line_numbers != LineNumbersOption::Off;
+        let tab_size = TabSize {
+            tab_size: usize::from(self.settings.tab_size),
+            hard_tabs: !self.settings.insert_spaces,
+        };
+        let weak = cx.entity().downgrade();
+        let auto_close = self.settings.auto_closing_brackets || self.settings.auto_closing_quotes;
+        let smart_indent = matches!(
+            self.settings.auto_indent,
+            AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
+        );
+        let show_whitespaces = self.settings.render_whitespace != RenderWhitespaceOption::None;
+        let indent_guides = self.settings.indent_guides;
+        let scroll_beyond = if self.settings.scroll_beyond_last_line {
+            None
+        } else {
+            Some(0)
+        };
+        cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language(lang.to_string())
+                .line_number(line_numbers)
+                .soft_wrap(soft_wrap)
+                .tab_size(tab_size)
+                .auto_close(auto_close)
+                .smart_indent(smart_indent)
+                .indent_guides(indent_guides)
+                .show_whitespaces(show_whitespaces)
+                .scroll_beyond_last_line(scroll_beyond)
+                .gutter_decorations_width(px(2.))
+                .folding(true);
+            state.lsp_mut().completion_menu.max_width = px(480.);
+            state
+                .lsp_mut()
+                .set_completion_highlighter(Rc::new(highlight_completion_match));
+            state.lsp_mut().show_document = Some(Rc::new(move |params, window, cx| {
+                let external = params.external == Some(true)
+                    || url::Url::parse(params.uri.as_str())
+                        .is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+                if external {
+                    return false;
+                }
+                let params = params.clone();
+                let weak = weak.clone();
+                window.defer(cx, move |window, cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.handle_show_document(&params, window, cx);
+                    });
+                });
+                true
+            }));
+            state
+        })
+    }
+
+    /// Moves the keyboard focus into the active editor or preview.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.active_tab()
+            && tab.has_text_buffer()
+            && tab.view_mode != FileViewMode::Preview
+            && !tab.loading
+        {
+            tab.buffer
+                .editor_state
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    /// Returns whether the code workbench or any of its editor tabs has focus.
+    pub(crate) fn focus_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+            || self.model.tabs().iter().any(|t| {
+                t.buffer
+                    .editor_state
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+    }
+
+    pub fn error_notice(&self) -> Option<&str> {
+        self.save_error.as_deref()
+    }
+
+    pub fn is_rename_prompt_open(&self) -> bool {
+        self.model.rename().is_some()
+    }
+
+    pub fn rename_prompt_value(&self, cx: &App) -> Option<String> {
+        self.model
+            .rename()
+            .map(|p| p.input.field.read(cx).value().to_string())
+    }
+
+    pub fn active_breadcrumb_parts(&self, cx: &App) -> Option<BreadcrumbParts> {
+        let tab = self.active_tab()?;
+        let segments = path_segments(&tab.path)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let pos = tab.buffer.editor_state.read(cx).cursor_position();
+        let symbol_chain = enclosing_symbol_chain(&tab.symbols, pos.line, pos.character)
+            .into_iter()
+            .map(|s| (s.name.clone(), symbol_kind_label(s.kind)))
+            .collect();
+        Some((segments, symbol_chain))
+    }
+
+    fn render_editor(&self, tab: &EditorTab, view: &WeakEntity<Self>, cx: &App) -> AnyElement {
+        let settings = &self.settings;
+        let trackpad_scroll_filter = &self.trackpad_scroll_filter;
+        let palette = OxideTheme::read(cx).palette;
+        let paste_state = tab.buffer.editor_state.clone();
+        let format_on_paste = settings.format_on_paste;
+        let tab_truncated = tab.truncated;
+        let line_height = settings.line_height;
+        let bounds_cell = Rc::clone(&self.code_editor_bounds);
+        let viewport_bounds = bounds_cell.get();
+        let middle_scroll = tab.buffer.code_middle_scroll;
+        let view_down = view.clone();
+        let view_move = view.clone();
+        let view_up = view.clone();
+
+        div()
+            .id("code-editor-view")
+            .test_support()
+            .relative()
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .w_full()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                        bounds
+                    },
+                    move |bounds, _, window, _cx| {
+                        let view_down = view_down.clone();
+                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                            if phase != gpui_kit::DispatchPhase::Capture {
+                                return;
+                            }
+                            match ev.button {
+                                MouseButton::Middle if bounds.contains(&ev.position) => {
+                                    let _res = view_down.update(cx, |this, cx| {
+                                        this.toggle_code_middle_scroll(ev.position, window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                MouseButton::Left | MouseButton::Right => {
+                                    let _res = view_down.update(cx, |this, cx| {
+                                        this.clear_code_middle_scroll(cx);
+                                    });
+                                }
+                                _ => {}
+                            }
+                        });
+
+                        let view_move = view_move.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase != gpui_kit::DispatchPhase::Capture {
+                                return;
+                            }
+                            let _res = view_move.update(cx, |this, cx| {
+                                this.update_code_middle_scroll(
+                                    ev.position,
+                                    ev.pressed_button == Some(MouseButton::Middle),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+
+                        window.on_mouse_event(
+                            move |ev: &gpui_kit::MouseUpEvent, phase, _window, cx| {
+                                if phase != gpui_kit::DispatchPhase::Capture
+                                    || ev.button != MouseButton::Middle
+                                {
+                                    return;
+                                }
+                                let _res = view_up.update(cx, |this, cx| {
+                                    this.finish_code_middle_scroll(cx);
+                                });
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(CodeScrollFilterElement::new(
+                trackpad_scroll_filter,
+                Editor::new(&tab.buffer.editor_state)
+                    .bordered(false)
+                    .appearance(false)
+                    .readonly(tab.truncated)
+                    .gutter_style(
+                        GutterStyle::default()
+                            .with_gap(px(2.))
+                            .with_line_number_color(palette.editor_line_number)
+                            .with_active_line_number_color(palette.editor_active_line_number),
+                    )
+                    .when(line_height > 0.0, |this| {
+                        this.line_height(relative(line_height))
+                    })
+                    .on_paste(move |clipboard, window, cx| {
+                        if !format_on_paste || tab_truncated {
+                            return false;
+                        }
+                        let Some(pasted) = clipboard.text() else {
+                            return false;
+                        };
+                        if !pasted.contains('\n') {
+                            return false;
+                        }
+                        paste_state.update(cx, |state, cx| {
+                            let text = state.value().to_string();
+                            let sel = state.selected_range();
+                            let Some(formatted) = reindent_pasted_text(&text, sel.clone(), &pasted)
+                            else {
+                                return false;
+                            };
+                            state.set_selected_range(sel.clone(), cx);
+                            let utf16 = byte_range_to_utf16(&text, sel);
+                            state.replace_text_in_range(Some(utf16), &formatted, window, cx);
+                            true
+                        })
+                    })
+                    .h_full()
+                    .w_full(),
+            ))
+            .when_some(
+                middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
+                |el, ms| {
+                    el.child(render_middle_scroll_indicator(
+                        ms,
+                        viewport_bounds,
+                        true,
+                        true,
+                        cx,
+                    ))
+                },
+            )
+            .into_any_element()
+    }
+
+    fn take_or_toggle_modal(
+        &mut self,
+        kind: EditorModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some((open_kind, id)) = self.active_modal_dialog.take() {
+            window.close_dialog_by_id(id, cx);
+            if open_kind == kind {
+                return true;
+            }
+        }
+        false
+    }
+
+    crate::numbered_selection_handlers!(
+        activate_tab_by_index,
+        (on_select_file_tab_1, SelectFileTab1, 0),
+        (on_select_file_tab_2, SelectFileTab2, 1),
+        (on_select_file_tab_3, SelectFileTab3, 2),
+        (on_select_file_tab_4, SelectFileTab4, 3),
+        (on_select_file_tab_5, SelectFileTab5, 4),
+        (on_select_file_tab_6, SelectFileTab6, 5),
+        (on_select_file_tab_7, SelectFileTab7, 6),
+        (on_select_file_tab_8, SelectFileTab8, 7),
+        (on_select_file_tab_9, SelectFileTab9, 8),
+    );
+}
+
+impl Drop for CodeWorkbenchView {
+    fn drop(&mut self) {
+        let _ = &self.root_path;
+    }
+}

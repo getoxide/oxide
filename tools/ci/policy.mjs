@@ -25,7 +25,7 @@ export const PATH_RULES = [
   [/^\.github\/actions\/install-linux-deps\//, { lanes: ["rust"], bundle: ["linux"] }], // Linux native libraries for GPUI and startup checks
   [/^\.node-version$/, { lanes: ["automation"] }],
   // Packaging inputs and bundled app assets.
-  [/^crates\/oxide-app\/(assets\/.*|icons-dev\/.*)$/, { bundle: ["all"] }],
+  [/^crates\/(oxide-ui\/assets|oxide-app\/icons-dev)\//, { bundle: ["all"] }],
   [/^crates\/oxide-app\/dmg\/.*$/, { bundle: ["macos"] }],
   [/^crates\/oxide-app\/icons\/icon\.icns$/, { bundle: ["macos"] }],
   [/^crates\/oxide-app\/windows\/.*$/, { bundle: ["windows"] }],
@@ -48,7 +48,7 @@ export const PATH_RULES = [
   // Documents that tests read: docs/data.md (Rust data-dictionary tests), docs/contracts.md (Rust and
   // tools/ci/contracts.test.mjs), and the update feed reader that contracts.test.mjs parses.
   [/^docs\/(data|contracts)\.md$/, { lanes: ["rust", "automation"] }],
-  [/^crates\/oxide-app\/src\/updates\.rs$/, { lanes: ["automation"] }],
+  [/^crates\/oxide-core\/src\/updates\/(package|signature)\.rs$/, { lanes: ["automation"] }],
   [/^(docs|assets)\//, {}],
   [/^[^/]+\.md$/, {}],
   [/^(LICENSE|llms\.txt|\.gitignore|\.gitattributes)$/, {}],
@@ -572,15 +572,15 @@ export function buildUpdateFeed({ tag, repository, signatures, pubDate }) {
 }
 
 /**
- * Extracts `UPDATE_PUBKEY_LINE` from `crates/oxide-app/src/updates.rs`, wraps it in the base64
+ * Extracts `UPDATE_PUBKEY_LINE` from `crates/oxide-core/src/updates/signature.rs`, wraps it in the base64
  * minisign public-key format, and computes its uppercase 16-hex key ID.
  */
 export function extractUpdatePublicKey(updatesRs) {
   const pubkeyLine = String(updatesRs ?? "").match(/const UPDATE_PUBKEY_LINE:\s*&str\s*=\s*"([^"]+)"/)?.[1];
-  if (!pubkeyLine) throw new Error("Cannot find UPDATE_PUBKEY_LINE in crates/oxide-app/src/updates.rs.");
+  if (!pubkeyLine) throw new Error("Cannot find UPDATE_PUBKEY_LINE in crates/oxide-core/src/updates/signature.rs.");
   const keyBytes = Buffer.from(pubkeyLine, "base64");
   if (keyBytes.length !== 42 || keyBytes.subarray(0, 2).toString("latin1") !== "Ed") {
-    throw new Error("UPDATE_PUBKEY_LINE in crates/oxide-app/src/updates.rs is not a valid minisign Ed25519 public key.");
+    throw new Error("UPDATE_PUBKEY_LINE in crates/oxide-core/src/updates/signature.rs is not a valid minisign Ed25519 public key.");
   }
   const keyId = Buffer.from(keyBytes.subarray(2, 10)).reverse().toString("hex").toUpperCase();
   const pubkey = Buffer.from(`untrusted comment: minisign public key: ${keyId}\n${pubkeyLine}\n`, "utf8").toString("base64");
@@ -603,7 +603,7 @@ export function verifyUpdaterPackages({ pubkey, packages }) {
 
 /**
  * Whether `signature` (a package's `.sig` minisign file) is a valid minisign
- * signature of `data` by `pubkey` (`UPDATE_PUBKEY_LINE` in `crates/oxide-app/src/updates.rs`), checked the way the
+ * signature of `data` by `pubkey` (`UPDATE_PUBKEY_LINE` in `crates/oxide-core/src/updates/signature.rs`), checked the way the
  * in-app updater checks it: the package signature and the signature over its trusted comment. A release
  * signed with any other key would be refused by every install, so the feed is never written for it.
  */
@@ -972,6 +972,8 @@ const CHECKS = [
   { id: "process-builders", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/process-builders.mjs"] },
   // ADR-0019: OS-specific code lives in crates/oxide-platform. Pure Node, so it is cheap enough for `fast`.
   { id: "platform-layer", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/platform-layer.mjs"] },
+  // ADR-0036: crate dependencies point one way. Reads the manifests with `cargo metadata --no-deps`, so it is cheap enough for `fast`.
+  { id: "crate-dependencies", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/crate-dependencies.mjs"] },
   // docs/adr/README.md: ADR numbers are unique. Pure Node, so it is cheap enough for `fast`.
   { id: "adr-numbers", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/adr-numbers.mjs"] },
   // ADR-0016: Maintainer scripts run as root; pure Node test, cheap enough for `fast` (`pr` runs it via `tooling-tests`).

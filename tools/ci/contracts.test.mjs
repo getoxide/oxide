@@ -1,12 +1,12 @@
 // docs/contracts.md "The update feeds" must name what the feed carries and what the app reads.
-// Keeps the document tied to tools/ci/policy.mjs (the writer) and crates/oxide-app/src/updates.rs (the reader).
+// Keeps the document tied to tools/ci/policy.mjs (the writer) and crates/oxide-core/src/updates/package.rs (the reader).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { UPDATER_PLATFORMS, buildUpdateFeed } from "./policy.mjs";
 
 const doc = readFileSync(new URL("../../docs/contracts.md", import.meta.url), "utf8");
-const reader = readFileSync(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url), "utf8");
+const reader = readFileSync(new URL("../../crates/oxide-core/src/updates/package.rs", import.meta.url), "utf8");
 
 const missing = (names) => names.filter((name) => !doc.includes(`\`${name}\``));
 
@@ -25,7 +25,7 @@ test("the contracts doc names every field the app reads", () => {
   // The struct body, found by matching braces: a field attribute or a type with braces cannot cut it short.
   const body = (struct) => {
     const open = reader.indexOf("{", reader.search(new RegExp(`struct ${struct}\\b`)));
-    assert.ok(open > 0, `struct ${struct} not found in updates.rs`);
+    assert.ok(open > 0, `struct ${struct} not found in updates/package.rs`);
     let depth = 0;
     for (let i = open; i < reader.length; i++) {
       if (reader[i] === "{") depth++;

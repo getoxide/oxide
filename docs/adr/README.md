@@ -19,6 +19,7 @@ Read [docs/agents/domain.md](../agents/domain.md) for how ADRs fit the domain do
 | [ADR-0033](0033-terminal-sidebar-labels-and-status.md) | Terminals | Cosmetic agent CLI row labels (window title) and Terminal status marks (OSC 7501, exit status, alternate screen) |
 | [ADR-0034](0034-the-footer-reads-the-machine.md) | Footer | Process, port and memory reads, Stop only for Oxide's own programs, idle sleep assertion, SSH hosts without secrets |
 | [ADR-0035](0035-new-pull-requests-open-themselves.md) | GitHub | One right dock per Terminal, which opens on a new pull request the Terminal shows |
+| [ADR-0036](0036-structure-the-workspace-by-capability.md) | Structure | Layered crates by capability, one-way dependencies, logic below the UI line |
 
 ## Superseded ADRs (historical)
 

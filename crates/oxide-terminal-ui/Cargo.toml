@@ -1,0 +1,30 @@
+[package]
+name = "oxide-terminal-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["x11"]
+x11 = ["gpui-kit/x11", "oxide-ui/x11"]
+# Helpers the shell's tests use.
+test-support = []
+
+[dependencies]
+base64 = { workspace = true }
+dunce = "1"
+gpui-kit = { workspace = true }
+oxide-core = { path = "../oxide-core" }
+oxide-platform = { path = "../oxide-platform" }
+oxide-ui = { path = "../oxide-ui", default-features = false }
+serde = { workspace = true }
+vt100 = "0.18.1"
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+oxide-ui = { path = "../oxide-ui", default-features = false, features = ["test-support"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

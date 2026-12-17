@@ -5284,29 +5284,57 @@ name = "oxide-app"
 version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
- "crossbeam-channel",
- "dunce",
  "embed-resource",
- "flate2",
  "gpui-kit",
- "image",
  "lsp-types",
- "mermaid-rs-renderer",
- "minisign-verify",
+ "oxide-code",
+ "oxide-code-ui",
  "oxide-core",
+ "oxide-footer-ui",
+ "oxide-github-ui",
  "oxide-platform",
- "percent-encoding",
- "regex",
- "reqwest",
- "roxmltree 0.21.2",
- "semver",
+ "oxide-settings-ui",
+ "oxide-terminal-ui",
+ "oxide-ui",
  "serde",
  "serde_json",
  "tar",
  "tempfile",
+ "url",
+]
+
+[[package]]
+name = "oxide-code"
+version = "1.0.6"
+dependencies = [
+ "lsp-types",
+ "oxide-core",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+]
+
+[[package]]
+name = "oxide-code-ui"
+version = "1.0.6"
+dependencies = [
+ "base64 0.23.1",
+ "gpui-kit",
+ "image",
+ "lsp-types",
+ "mermaid-rs-renderer",
+ "oxide-code",
+ "oxide-core",
+ "oxide-platform",
+ "oxide-ui",
+ "percent-encoding",
+ "roxmltree 0.21.2",
+ "serde_json",
+ "tempfile",
  "tree-sitter",
  "url",
- "vt100",
 ]
 
 [[package]]
@@ -5318,6 +5346,7 @@ dependencies = [
  "dunce",
  "flate2",
  "ignore",
+ "minisign-verify",
  "notify",
  "oxide-platform",
  "portable-pty",
@@ -5336,6 +5365,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxide-footer-ui"
+version = "1.0.6"
+dependencies = [
+ "gpui-kit",
+ "oxide-core",
+ "oxide-ui",
+]
+
+[[package]]
+name = "oxide-github-ui"
+version = "1.0.6"
+dependencies = [
+ "gpui-kit",
+ "oxide-core",
+ "oxide-ui",
+ "tempfile",
+]
+
+[[package]]
 name = "oxide-platform"
 version = "1.0.6"
 dependencies = [
@@ -5351,6 +5399,50 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "oxide-settings-ui"
+version = "1.0.6"
+dependencies = [
+ "gpui-kit",
+ "oxide-core",
+ "oxide-ui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "oxide-terminal-ui"
+version = "1.0.6"
+dependencies = [
+ "base64 0.23.1",
+ "dunce",
+ "gpui-kit",
+ "oxide-core",
+ "oxide-platform",
+ "oxide-ui",
+ "serde",
+ "tempfile",
+ "vt100",
+]
+
+[[package]]
+name = "oxide-ui"
+version = "1.0.6"
+dependencies = [
+ "base64 0.23.1",
+ "crossbeam-channel",
+ "flate2",
+ "gpui-kit",
+ "image",
+ "oxide-core",
+ "oxide-platform",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
 ]
 
 [[package]]
