@@ -128,30 +128,14 @@ impl Core {
 
     /// `draft` with every field checked. Whether the alias is free is the caller's to check.
     fn checked_host(&self, draft: &SshHostDraft) -> Result<SshHost> {
-        if draft.alias.is_empty() {
-            return Err(invalid("Alias is required."));
-        }
-        if draft.alias.len() > MAX_ALIAS || !is_name(&draft.alias) {
-            return Err(invalid(format!(
-                "Alias can have up to {MAX_ALIAS} letters, digits, '.', '_' and '-', and cannot start with '-'."
-            )));
-        }
-        if draft.address.is_empty() {
-            return Err(invalid("Address is required."));
-        }
-        if !is_address(&draft.address) {
-            return Err(invalid("Address must be a host name or an IP address."));
-        }
+        validate_ssh_host_alias(&draft.alias).map_err(invalid)?;
+        validate_ssh_host_address(&draft.address).map_err(invalid)?;
         if !draft.user.is_empty() && !is_name(&draft.user) {
             return Err(invalid(
                 "User can have letters, digits, '.', '_' and '-', and cannot start with '-'.",
             ));
         }
-        let port = Some(draft.port.as_str())
-            .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|port| port.parse::<u16>().ok())
-            .filter(|port| *port != 0)
-            .ok_or_else(|| invalid("Port must be a number from 1 to 65535."))?;
+        let port = parse_ssh_host_port(&draft.port).map_err(invalid)?;
         let key_file = (!draft.key_file.is_empty())
             .then(|| self.checked_key_file(&draft.key_file))
             .transpose()?;
@@ -211,6 +195,39 @@ impl Core {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::SshHost(message.into())
+}
+
+/// Validates an SSH host alias, returning a user-facing error message if invalid.
+pub fn validate_ssh_host_alias(alias: &str) -> std::result::Result<(), String> {
+    if alias.is_empty() {
+        return Err("Alias is required.".into());
+    }
+    if alias.len() > MAX_ALIAS || !is_name(alias) {
+        return Err(format!(
+            "Alias can have up to {MAX_ALIAS} letters, digits, '.', '_' and '-', and cannot start with '-'."
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an SSH host address, returning a user-facing error message if invalid.
+pub fn validate_ssh_host_address(address: &str) -> std::result::Result<(), String> {
+    if address.is_empty() {
+        return Err("Address is required.".into());
+    }
+    if !is_address(address) {
+        return Err("Address must be a host name or an IP address.".into());
+    }
+    Ok(())
+}
+
+/// Parses and validates an SSH host port string (1–65535).
+pub fn parse_ssh_host_port(port: &str) -> std::result::Result<u16, String> {
+    Some(port)
+        .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(|| "Port must be a number from 1 to 65535.".into())
 }
 
 /// Letters, digits, `.`, `_` and `-`, not starting with `-`: an alias or a user.
@@ -424,5 +441,45 @@ mod tests {
         }
         assert!(quote_argument("a\" -x\"", ShellKind::PowerShell).is_err());
         assert_eq!(quote_argument("a\"b", ShellKind::Bash).unwrap(), "'a\"b'");
+    }
+
+    #[test]
+    fn validates_alias_address_and_port_with_user_facing_errors() {
+        assert_eq!(
+            validate_ssh_host_alias(""),
+            Err("Alias is required.".into())
+        );
+        assert!(validate_ssh_host_alias("-bad").is_err());
+        assert!(validate_ssh_host_alias(&"a".repeat(MAX_ALIAS + 1)).is_err());
+        assert_eq!(validate_ssh_host_alias("prod_1.eu-west"), Ok(()));
+
+        assert_eq!(
+            validate_ssh_host_address(""),
+            Err("Address is required.".into())
+        );
+        assert_eq!(
+            validate_ssh_host_address("bad host"),
+            Err("Address must be a host name or an IP address.".into())
+        );
+        assert_eq!(validate_ssh_host_address("server.example.com"), Ok(()));
+        assert_eq!(validate_ssh_host_address("192.168.1.10"), Ok(()));
+
+        assert_eq!(
+            parse_ssh_host_port(""),
+            Err("Port must be a number from 1 to 65535.".into())
+        );
+        assert_eq!(
+            parse_ssh_host_port("0"),
+            Err("Port must be a number from 1 to 65535.".into())
+        );
+        assert_eq!(
+            parse_ssh_host_port("70000"),
+            Err("Port must be a number from 1 to 65535.".into())
+        );
+        assert_eq!(
+            parse_ssh_host_port("22a"),
+            Err("Port must be a number from 1 to 65535.".into())
+        );
+        assert_eq!(parse_ssh_host_port("2222"), Ok(2222));
     }
 }
