@@ -64,13 +64,13 @@ use crate::shared::timeline::{
 use crate::theme::{FontRole, OxideTheme};
 
 mod compose;
-mod compose_render;
+mod compose_view;
 mod detail;
-mod detail_render;
+mod detail_view;
 mod list;
-mod list_render;
+mod list_view;
 mod merge;
-mod merge_render;
+mod merge_view;
 mod render;
 #[cfg(test)]
 mod tests;

@@ -1,4 +1,4 @@
-use super::list_render::merged_countdown_remaining;
+use super::list_view::merged_countdown_remaining;
 use super::*;
 use crate::shared::github_link_drag::DraggedGithubLink;
 use crate::shared::github_link_drag::test_support::drag_onto_probe;
