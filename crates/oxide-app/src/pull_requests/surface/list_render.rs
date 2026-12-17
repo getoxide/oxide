@@ -156,7 +156,7 @@ impl PullRequestsSurface {
                         ),
                     ),
             )
-            .when_some(self.error.clone(), |col, err| {
+            .when_some(self.model.error.clone(), |col, err| {
                 col.child(
                     div()
                         .px_3()

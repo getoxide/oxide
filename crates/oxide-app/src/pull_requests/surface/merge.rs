@@ -2,13 +2,6 @@
 
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MergeActionInFlight {
-    Merging,
-    EnablingAutoMerge,
-    DisablingAutoMerge,
-}
-
 impl PullRequestsSurface {
     pub(super) fn show_outcome(&mut self, kind: &'static str, number: u32, cx: &mut Context<Self>) {
         self.model.outcome = Some((kind, number));
@@ -53,8 +46,8 @@ impl PullRequestsSurface {
 
     /// Goes back to the list after `number` was merged or closed, unless the dock moved on.
     pub(super) fn leave_done_pr(&mut self, number: u32, cx: &mut Context<Self>) {
-        if self.mode == PrMode::List || self.mode == PrMode::Detail(number) {
-            self.mode = PrMode::List;
+        if self.model.mode == PrMode::List || self.model.mode == PrMode::Detail(number) {
+            self.model.mode = PrMode::List;
             self.load_list(cx);
         }
         cx.notify();
@@ -76,29 +69,21 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        self.selected_merge_method = Some(method);
-        let delete_branch = self.delete_branch_on_merge;
+        let delete_branch = self.model.delete_branch_on_merge;
         self.merge_menu_open = false;
-        self.merge_in_flight = Some(if auto {
-            MergeActionInFlight::EnablingAutoMerge
-        } else {
-            MergeActionInFlight::Merging
-        });
-        self.submitting = true;
-        self.error = None;
+        self.model.begin_merge(method, auto);
         cx.notify();
 
         run_core(
             cx,
             move |core| core.merge_pull_request(pid, number, method, delete_branch, auto),
             move |this, result, cx| {
-                this.submitting = false;
-                this.merge_in_flight = None;
+                this.model.end_merge_action();
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else if auto {
-                    this.auto_merge = true;
+                    this.model.auto_merge = true;
                     this.refetch_if_open(pid, number, cx);
                 } else if this.model.project_id == Some(pid) {
                     this.finish_pr_merge(number, cx);
@@ -115,22 +100,19 @@ impl PullRequestsSurface {
             return;
         };
         self.merge_menu_open = false;
-        self.merge_in_flight = Some(MergeActionInFlight::DisablingAutoMerge);
-        self.submitting = true;
-        self.error = None;
+        self.model.begin_disable_auto_merge();
         cx.notify();
 
         run_core(
             cx,
             move |core| core.disable_pull_request_auto_merge(pid, number),
             move |this, result, cx| {
-                this.submitting = false;
-                this.merge_in_flight = None;
+                this.model.end_merge_action();
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.auto_merge = false;
+                    this.model.auto_merge = false;
                     this.refetch_if_open(pid, number, cx);
                 }
             },
@@ -142,16 +124,15 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        self.submitting = true;
-        self.error = None;
+        self.model.begin_action();
         cx.notify();
         run_core(
             cx,
             move |core| core.close_pull_request(pid, number),
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -171,16 +152,15 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        self.submitting = true;
-        self.error = None;
+        self.model.begin_action();
         cx.notify();
         run_core(
             cx,
             move |core| core.set_pull_request_draft(pid, number, draft),
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -198,16 +178,15 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        self.submitting = true;
-        self.error = None;
+        self.model.begin_action();
         cx.notify();
         run_core(
             cx,
             move |core| core.update_pull_request_branch(pid, number),
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     this.refetch_if_open(pid, number, cx);

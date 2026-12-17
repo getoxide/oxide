@@ -195,9 +195,9 @@ impl Render for PullRequestsSurface {
                 .into_any_element();
         }
 
-        let can_go_back = !matches!(self.mode, PrMode::List) && !self.submitting;
+        let can_go_back = !matches!(self.model.mode, PrMode::List) && !self.model.submitting;
         let entity = cx.entity();
-        let content = match self.mode {
+        let content = match self.model.mode {
             PrMode::List => self.render_list(surfaces_font, window, cx),
 
             PrMode::Create => self.render_create(cx),

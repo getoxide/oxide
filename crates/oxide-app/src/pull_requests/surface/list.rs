@@ -35,7 +35,7 @@ impl PullRequestsSurface {
             }
         }
         if let Some((cands, _)) = cache.get_candidates(pid) {
-            self.candidates = Some(Arc::new(cands.clone()));
+            self.model.candidates = Some(Arc::new(cands.clone()));
         }
         if has_data && !prefetching {
             self.model.loading = false;
@@ -75,7 +75,7 @@ impl PullRequestsSurface {
             self.model.pr_list_generation = self.model.pr_list_generation.wrapping_add(1);
             self.model.loading = false;
             self.model.awaiting_prefetch = false;
-            self.error = None;
+            self.model.error = None;
             cx.notify();
             if GithubProjectCache::is_fresh(at) {
                 return;
@@ -83,7 +83,7 @@ impl PullRequestsSurface {
         } else {
             self.model.loading = true;
             self.model.awaiting_prefetch = false;
-            self.error = None;
+            self.model.error = None;
             cx.notify();
         }
 
@@ -114,7 +114,7 @@ impl PullRequestsSurface {
                             this.model.list_refresh_pulse_gen = 0;
                         }
                     }
-                    Err(err) => this.error = Some(err.to_string()),
+                    Err(err) => this.model.error = Some(err.to_string()),
                 }
                 cx.notify();
             },

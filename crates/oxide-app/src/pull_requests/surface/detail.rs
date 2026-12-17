@@ -2,119 +2,6 @@
 
 use super::*;
 
-/// The tabs under the header of the pull request detail, in display order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrDetailTab {
-    Overview,
-    Description,
-    Conversation,
-}
-
-impl PrDetailTab {
-    pub(super) const ALL: [Self; 3] = [Self::Overview, Self::Description, Self::Conversation];
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Overview => "Overview",
-            Self::Description => "Description",
-            Self::Conversation => "Conversation",
-        }
-    }
-
-    pub(super) fn icon(self) -> LucideIcon {
-        match self {
-            Self::Overview => LucideIcon::ListChecks,
-            Self::Description => LucideIcon::BookMarked,
-            Self::Conversation => LucideIcon::MessageSquare,
-        }
-    }
-
-    pub(super) fn icon_id(self) -> &'static str {
-        match self {
-            Self::Overview => "pr-tab-overview-icon",
-            Self::Description => "pr-tab-description-icon",
-            Self::Conversation => "pr-tab-conversation-icon",
-        }
-    }
-
-    pub(super) fn id(self) -> &'static str {
-        match self {
-            Self::Overview => "pr-tab-overview",
-            Self::Description => "pr-tab-description",
-            Self::Conversation => "pr-tab-conversation",
-        }
-    }
-}
-
-/// One row of the virtualized content of the open tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrDetailSlot {
-    DescriptionEmpty,
-    DescriptionBlock(usize),
-    DescriptionReactions,
-    MergeBox,
-    People,
-    Timeline(usize),
-    TimelineTruncated,
-    Composer,
-}
-
-pub(super) struct PrDetailCache {
-    pub(super) description_blocks: Arc<[MarkdownBlock]>,
-    /// One entry per job, failed first, then running, passed and skipped.
-    pub(super) deduped_checks: Vec<oxide_core::PullRequestCheck>,
-    pub(super) has_required_checks: bool,
-    /// Only for live (open or draft) pull requests.
-    pub(super) merge_box: Option<MergeBox>,
-    /// Open or draft; finished pull requests show the CI row and its jobs only.
-    pub(super) live: bool,
-    pub(super) conversation_count: usize,
-}
-
-impl PrDetailCache {
-    pub(super) fn from_detail(d: &PullRequestDetail) -> Self {
-        let description_blocks = cached_markdown_blocks(&d.body);
-        let deduped_checks = dedupe_checks(&d.checks);
-        let has_required_checks = d.checks.iter().any(|c| c.required);
-        let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
-        let merge_box = (live || !deduped_checks.is_empty()).then(|| {
-            merge_box_as(
-                d.phase,
-                &d.checks,
-                d.merge_state,
-                d.review_decision,
-                d.viewer_is_admin,
-            )
-        });
-        let conversation_count = d
-            .timeline
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    oxide_core::TimelineItem::Comment(_) | oxide_core::TimelineItem::Review(_)
-                )
-            })
-            .count();
-        Self {
-            description_blocks,
-            deduped_checks,
-            has_required_checks,
-            merge_box,
-            live,
-            conversation_count,
-        }
-    }
-}
-
-/// The text typed on one pull request and not sent yet.
-#[derive(Default)]
-pub(super) struct UnsentText {
-    pub(super) comment: String,
-    /// The comment being edited and its new text.
-    pub(super) editing: Option<(String, String)>,
-}
-
 impl PullRequestsSurface {
     pub fn comment_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.comment_input
@@ -135,24 +22,16 @@ impl PullRequestsSurface {
     /// Gives the comment inputs the text typed on the open pull request, setting aside what was
     /// typed on the one they held before.
     pub(super) fn sync_unsent_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(pid), PrMode::Detail(number)) = (self.model.project_id, self.mode) else {
+        let comment_input = self.comment_input.clone();
+        let editing_comment = &mut self.editing_comment;
+        let Some(text) = self.model.hold_unsent(|| UnsentText {
+            comment: comment_input.read(cx).value().to_string(),
+            editing: editing_comment
+                .take()
+                .map(|(id, input)| (id, input.read(cx).value().to_string())),
+        }) else {
             return;
         };
-        let key = (pid, number);
-        if self.inputs_for == Some(key) {
-            return;
-        }
-        if let Some(previous) = self.inputs_for.replace(key) {
-            let text = UnsentText {
-                comment: self.comment_text(cx),
-                editing: self
-                    .editing_comment
-                    .take()
-                    .map(|(id, input)| (id, input.read(cx).value().to_string())),
-            };
-            self.unsent.insert(previous, text);
-        }
-        let text = self.unsent.remove(&key).unwrap_or_default();
         self.comment_preview = false;
         self.comment_input
             .update(cx, |s, cx| s.set_value(text.comment, window, cx));
@@ -163,23 +42,24 @@ impl PullRequestsSurface {
         }
     }
 
-    pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
-        self.model.highlighted_pr = Some(number);
-        self.detail_tab = PrDetailTab::Overview;
-        self.collapsed_comments.clear();
+    /// Closes the parts of the detail that only the view keeps.
+    fn reset_detail_disclosures(&mut self) {
         self.checks_open = false;
         self.checks_anim = 0.0;
         self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
-        self.auto_merge = false;
-        self.manual_merge_chosen = false;
         self.merge_menu_open = false;
-        self.unknown_merge_polls = 0;
+    }
+
+    pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
+        self.model.highlighted_pr = Some(number);
+        self.model.reset_detail_choices();
+        self.reset_detail_disclosures();
         self.fetch_detail(number, cx);
     }
 
     /// Reads an item again after a change to it, unless the dock has moved on since.
     pub(super) fn refetch_if_open(&mut self, project_id: u32, number: u32, cx: &mut Context<Self>) {
-        if self.model.project_id == Some(project_id) && self.mode == PrMode::Detail(number) {
+        if self.model.project_id == Some(project_id) && self.model.mode == PrMode::Detail(number) {
             self.fetch_detail(number, cx);
         }
     }
@@ -188,61 +68,29 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        let switching_pr = self.mode != PrMode::Detail(number);
-        self.mode = PrMode::Detail(number);
-        self.model.list_refresh_pulse_gen = 0;
-        if switching_pr {
-            self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
-            self.detail_refresh_pulse_gen = 0;
+        let fetch = self.model.begin_detail_fetch(number);
+        if fetch.switching {
             self.markdown_views.borrow_mut().clear();
-            self.detail_tab = PrDetailTab::Overview;
-            self.collapsed_comments.clear();
-            self.checks_open = false;
-            self.checks_anim = 0.0;
-            self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
-            self.auto_merge = false;
-            self.manual_merge_chosen = false;
-            self.merge_menu_open = false;
-            self.unknown_merge_polls = 0;
+            self.reset_detail_disclosures();
             self.copied_link = false;
             self._copy_reset_task = None;
-        }
-        // On a switch the edit in progress stays for `sync_unsent_text` to set aside.
-        if !switching_pr {
+        } else {
+            // On a switch the edit in progress stays for `sync_unsent_text` to set aside.
             self.editing_comment = None;
         }
-        self.error = None;
 
-        self.detail_request_id = self.detail_request_id.wrapping_add(1);
-        let req_id = self.detail_request_id;
-
-        let cached_detail = GithubProjectCache::try_entity(cx)
-            .and_then(|c| c.read(cx).get_pr_detail(pid, number).cloned());
-        if let Some((detail, _)) = cached_detail {
-            self.selected_merge_method = default_merge_method(
-                &detail.merge_methods,
-                self.selected_merge_method,
-                detail.default_merge_method,
-            );
-            self.delete_branch_on_merge = detail.delete_branch_on_merge;
-            self.detail_loading = false;
-            self.detail_refreshing = true;
-            self.set_detail(detail);
-        } else if self
-            .model
-            .detail
-            .as_ref()
-            .is_some_and(|d| d.pull_request.number == number)
-        {
-            self.detail_loading = false;
-            self.detail_refreshing = true;
+        let cached = GithubProjectCache::try_entity(cx)
+            .and_then(|c| c.read(cx).get_pr_detail(pid, number).cloned())
+            .map(|(detail, _)| detail);
+        self.model.show_while_fetching(number, cached);
+        if self.model.detail.is_none() {
+            self.reset_detail_rows();
         } else {
-            self.clear_detail();
-            self.detail_loading = true;
-            self.detail_refreshing = false;
+            self.sync_detail_slots();
         }
         cx.notify();
 
+        let request_id = fetch.request_id;
         self._detail_fetch_task = Some(run_core(
             cx,
             move |core| {
@@ -251,14 +99,14 @@ impl PullRequestsSurface {
                 Ok::<_, oxide_core::Error>((detail, candidates))
             },
             move |this, result, cx| {
-                this.apply_detail_result(req_id, pid, number, result, cx);
+                this.apply_detail_result(request_id, pid, number, result, cx);
             },
         ));
     }
 
     pub(super) fn apply_detail_result(
         &mut self,
-        req_id: u64,
+        request_id: u64,
         pid: u32,
         number: u32,
         result: oxide_core::Result<(PullRequestDetail, Option<PullRequestCandidates>)>,
@@ -274,38 +122,12 @@ impl PullRequestsSurface {
                 }
             });
         }
-        if req_id != self.detail_request_id
-            || self.model.project_id != Some(pid)
-            || self.mode != PrMode::Detail(number)
-        {
+        if !self.model.is_current_fetch(request_id, pid, number) {
             return;
         }
-        self.detail_loading = false;
-        self.detail_refreshing = false;
-        match result {
-            Ok((detail, candidates)) => {
-                self.selected_merge_method = default_merge_method(
-                    &detail.merge_methods,
-                    self.selected_merge_method,
-                    detail.default_merge_method,
-                );
-                self.delete_branch_on_merge = detail.delete_branch_on_merge;
-                self.set_detail(detail);
-                if let Some(cands) = candidates {
-                    self.candidates = Some(Arc::new(cands));
-                }
-            }
-            Err(err) => {
-                if self
-                    .model
-                    .detail
-                    .as_ref()
-                    .is_none_or(|d| d.pull_request.number != number)
-                {
-                    self.error = Some(err.to_string());
-                }
-            }
-        }
+        self.model
+            .finish_detail_fetch(number, result.map_err(|err| err.to_string()));
+        self.sync_detail_slots();
         cx.notify();
     }
 
@@ -480,7 +302,7 @@ impl PullRequestsSurface {
         if body.is_empty() {
             return;
         }
-        self.submitting = true;
+        self.model.submitting = true;
         self.comment_preview = false;
         self.comment_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -490,9 +312,9 @@ impl PullRequestsSurface {
             cx,
             move |core| core.comment_pull_request(pid, number, &body),
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     this.refetch_if_open(pid, number, cx);
@@ -512,31 +334,11 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        let PrMode::Detail(number) = self.mode else {
+        let PrMode::Detail(number) = self.model.mode else {
             return;
         };
-        if let Some(detail_arc) = self.model.detail.as_mut() {
-            let d = Arc::make_mut(detail_arc);
-            if d.node_id == subject_id {
-                d.reactions = toggle_reaction_groups(&d.reactions, content, add);
-            } else {
-                for item in &mut d.timeline {
-                    match item {
-                        oxide_core::TimelineItem::Comment(c) if c.id == subject_id => {
-                            if let Some(r) = c.reactions.as_mut() {
-                                *r = toggle_reaction_groups(r, content, add);
-                            }
-                        }
-                        oxide_core::TimelineItem::Review(r_item) if r_item.id == subject_id => {
-                            if let Some(r) = r_item.reactions.as_mut() {
-                                *r = toggle_reaction_groups(r, content, add);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            self.refresh_detail_cache();
+        if self.model.toggle_reaction(&subject_id, content, add) {
+            self.sync_detail_slots();
             cx.notify();
         }
         run_core(
@@ -544,7 +346,7 @@ impl PullRequestsSurface {
             move |core| core.toggle_reaction(pid, &subject_id, content, add),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     this.refetch_if_open(pid, number, cx);
                 }
             },
@@ -553,31 +355,19 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn set_detail(&mut self, detail: PullRequestDetail) {
-        let same_pr_changed = self.model.detail.as_ref().is_some_and(|prev| {
-            prev.pull_request.number == detail.pull_request.number && **prev != detail
-        });
-        if same_pr_changed && !self.detail_refreshing {
-            self.detail_refresh_pulse_gen = self.detail_refresh_pulse_gen.wrapping_add(1);
-        }
-        let arc = Arc::new(detail);
-        self.detail_cache = Some(PrDetailCache::from_detail(&arc));
-        self.model.detail = Some(arc);
+        self.model.set_detail(detail);
         self.sync_detail_slots();
     }
 
     pub(super) fn clear_detail(&mut self) {
-        self.model.detail = None;
-        self.detail_cache = None;
-        self.detail_slots.clear();
-        self.detail_list_state.reset(0);
-        self.collapsed_comments.clear();
+        self.model.clear_detail();
+        self.reset_detail_rows();
     }
 
-    pub(super) fn refresh_detail_cache(&mut self) {
-        if let Some(d) = &self.model.detail {
-            self.detail_cache = Some(PrDetailCache::from_detail(d));
-            self.sync_detail_slots();
-        }
+    /// Drops the rows of a detail that is no longer shown.
+    pub(super) fn reset_detail_rows(&mut self) {
+        self.detail_slots.clear();
+        self.detail_list_state.reset(0);
     }
 
     /// Opens or closes the job list with a smooth, monitor-refresh-rate height transition.
@@ -656,48 +446,14 @@ impl PullRequestsSurface {
         self.remeasure_slot(PrDetailSlot::Timeline(tl_ix));
     }
 
-    pub(super) fn build_detail_slots(
-        &self,
-        d: &PullRequestDetail,
-        cache: &PrDetailCache,
-    ) -> Vec<PrDetailSlot> {
-        let mut slots = Vec::new();
-        match self.detail_tab {
-            PrDetailTab::Overview => {
-                if cache.merge_box.is_some() {
-                    slots.push(PrDetailSlot::MergeBox);
-                }
-                slots.push(PrDetailSlot::People);
-            }
-            PrDetailTab::Description => {
-                if d.body.trim().is_empty() || cache.description_blocks.is_empty() {
-                    slots.push(PrDetailSlot::DescriptionEmpty);
-                } else {
-                    slots.extend(
-                        (0..cache.description_blocks.len()).map(PrDetailSlot::DescriptionBlock),
-                    );
-                }
-                slots.push(PrDetailSlot::DescriptionReactions);
-            }
-            PrDetailTab::Conversation => {
-                slots.extend((0..d.timeline.len()).map(PrDetailSlot::Timeline));
-                if d.timeline_truncated && !d.pull_request.url.is_empty() {
-                    slots.push(PrDetailSlot::TimelineTruncated);
-                }
-                slots.push(PrDetailSlot::Composer);
-            }
-        }
-        slots
-    }
-
     /// Opens a tab of the detail at its top.
     pub(super) fn set_detail_tab(&mut self, tab: PrDetailTab, cx: &mut Context<Self>) {
-        if self.detail_tab == tab {
+        if self.model.detail_tab == tab {
             return;
         }
-        self.detail_tab = tab;
-        if let (Some(d), Some(cache)) = (&self.model.detail, &self.detail_cache) {
-            self.detail_slots = self.build_detail_slots(d, cache);
+        self.model.detail_tab = tab;
+        if let Some(slots) = self.model.detail_slots() {
+            self.detail_slots = slots;
             self.detail_list_state
                 .reset_with_uniform_height(self.detail_slots.len(), px(48.0));
         }
@@ -705,12 +461,11 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn sync_detail_slots(&mut self) {
-        let (Some(d), Some(cache)) = (&self.model.detail, &self.detail_cache) else {
+        let Some(new_slots) = self.model.detail_slots() else {
             return;
         };
-        let new_slots = self.build_detail_slots(d, cache);
-        if self.detail_list_generation != self.detail_scroll_generation {
-            self.detail_list_generation = self.detail_scroll_generation;
+        if self.detail_list_generation != self.model.detail_scroll_generation {
+            self.detail_list_generation = self.model.detail_scroll_generation;
             self.detail_slots = new_slots;
             self.detail_list_state
                 .reset_with_uniform_height(self.detail_slots.len(), px(48.0));
@@ -761,7 +516,7 @@ impl PullRequestsSurface {
                     this.edit_comment_preview = false;
                     this.edit_comment_input
                         .update(cx, |s, cx| s.set_value(body, window, cx));
-                    this.collapsed_comments.remove(&id);
+                    this.model.collapsed_comments.remove(&id);
                     this.remeasure_editing_comment_slot(&id);
                     this.editing_comment = Some((id, this.edit_comment_input.clone()));
                     cx.notify();
@@ -772,7 +527,7 @@ impl PullRequestsSurface {
                     let Some(pid) = this.model.project_id else {
                         return;
                     };
-                    let PrMode::Detail(number) = this.mode else {
+                    let PrMode::Detail(number) = this.model.mode else {
                         return;
                     };
                     this.remeasure_editing_comment_slot(&id);
@@ -782,7 +537,7 @@ impl PullRequestsSurface {
                         move |core| core.edit_comment(pid, &id, &body),
                         move |this, res, cx| {
                             if let Err(e) = res {
-                                this.error = Some(e.to_string());
+                                this.model.error = Some(e.to_string());
                                 cx.notify();
                             } else {
                                 this.refetch_if_open(pid, number, cx);
@@ -814,7 +569,7 @@ impl PullRequestsSurface {
                     let Some(pid) = this.model.project_id else {
                         return;
                     };
-                    let PrMode::Detail(number) = this.mode else {
+                    let PrMode::Detail(number) = this.model.mode else {
                         return;
                     };
                     run_core(
@@ -822,7 +577,7 @@ impl PullRequestsSurface {
                         move |core| core.delete_comment(pid, &id),
                         move |this, res, cx| {
                             if let Err(e) = res {
-                                this.error = Some(e.to_string());
+                                this.model.error = Some(e.to_string());
                                 cx.notify();
                             } else {
                                 this.refetch_if_open(pid, number, cx);
@@ -834,8 +589,8 @@ impl PullRequestsSurface {
             }),
             on_toggle_comment_collapse: Arc::new(move |key, idx, cx| {
                 let _updated = weak_collapse.update(cx, |this, cx| {
-                    if !this.collapsed_comments.remove(&key) {
-                        this.collapsed_comments.insert(key);
+                    if !this.model.collapsed_comments.remove(&key) {
+                        this.model.collapsed_comments.insert(key);
                     }
                     this.remeasure_slot(PrDetailSlot::Timeline(idx));
                     cx.notify();

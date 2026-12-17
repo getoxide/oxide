@@ -2,6 +2,42 @@
 
 use super::*;
 
+impl PrDetailTab {
+    pub(super) const ALL: [Self; 3] = [Self::Overview, Self::Description, Self::Conversation];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Description => "Description",
+            Self::Conversation => "Conversation",
+        }
+    }
+
+    pub(super) fn icon(self) -> LucideIcon {
+        match self {
+            Self::Overview => LucideIcon::ListChecks,
+            Self::Description => LucideIcon::BookMarked,
+            Self::Conversation => LucideIcon::MessageSquare,
+        }
+    }
+
+    pub(super) fn icon_id(self) -> &'static str {
+        match self {
+            Self::Overview => "pr-tab-overview-icon",
+            Self::Description => "pr-tab-description-icon",
+            Self::Conversation => "pr-tab-conversation-icon",
+        }
+    }
+
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Overview => "pr-tab-overview",
+            Self::Description => "pr-tab-description",
+            Self::Conversation => "pr-tab-conversation",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PrHeaderProps<'a> {
     pub(super) pid: Option<u32>,
@@ -113,7 +149,7 @@ impl PullRequestsSurface {
             .child(
                 h_flex()
                     // Per pull request, so one never inherits another's sideways scroll.
-                    .id(("pr-detail-branches", self.detail_scroll_generation))
+                    .id(("pr-detail-branches", self.model.detail_scroll_generation))
                     .w_full()
                     .min_w_0()
                     .h(px(CARD_ROW_HEIGHT))
@@ -130,6 +166,7 @@ impl PullRequestsSurface {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = self
+            .model
             .detail_cache
             .as_ref()
             .map_or(0, |c| c.conversation_count);
@@ -152,7 +189,7 @@ impl PullRequestsSurface {
                 surface_focus: self.focus_handle.clone(),
                 selected: PrDetailTab::ALL
                     .iter()
-                    .position(|&tab| tab == self.detail_tab)
+                    .position(|&tab| tab == self.model.detail_tab)
                     .unwrap_or_default(),
                 compact: self.detail_tabs_compact,
                 on_select: Rc::new(move |ix, cx| {
@@ -310,19 +347,18 @@ impl PullRequestsSurface {
             })
         };
         let has_header = header.is_some();
-        if let Some(d) = &detail
-            && self.detail_cache.is_none()
-        {
-            self.detail_cache = Some(PrDetailCache::from_detail(d));
+        if detail.is_some() {
+            self.model.ensure_detail_cache();
         }
         // Also while loading under a known header, so the content does not shift when it arrives.
-        let tabs = (detail.is_some() || (self.detail_loading && has_header))
+        let tabs = (detail.is_some() || (self.model.detail_loading && has_header))
             .then(|| self.render_pr_detail_tabs(window, cx));
 
         let body_and_footer = if let Some(d) = detail {
             self.sync_detail_slots();
 
             let verdict = self
+                .model
                 .detail_cache
                 .as_ref()
                 .and_then(|c| c.merge_box.as_ref().map(|m| m.verdict))
@@ -333,7 +369,7 @@ impl PullRequestsSurface {
             let surface = cx.entity();
 
             let scroll_area = div()
-                .id(("pr-detail-scroll", self.detail_scroll_generation))
+                .id(("pr-detail-scroll", self.model.detail_scroll_generation))
                 .relative()
                 .flex_1()
                 .min_h_0()
@@ -369,18 +405,21 @@ impl PullRequestsSurface {
                 .child(footer);
             apply_refresh_opacity(
                 detail_el,
-                self.detail_refreshing,
-                ("pr-detail-refresh-pulse", self.detail_refresh_pulse_gen),
-                self.detail_refresh_pulse_gen,
+                self.model.detail_refreshing,
+                (
+                    "pr-detail-refresh-pulse",
+                    self.model.detail_refresh_pulse_gen,
+                ),
+                self.model.detail_refresh_pulse_gen,
             )
-        } else if self.detail_loading {
+        } else if self.model.detail_loading {
             v_flex()
                 .flex_1()
                 .min_h_0()
                 .p_3()
                 .gap_3()
                 .overflow_y_scrollbar()
-                .id(("pr-detail-scroll", self.detail_scroll_generation))
+                .id(("pr-detail-scroll", self.model.detail_scroll_generation))
                 .child(render_pr_detail_skeleton("pr", !has_header, cx))
                 .into_any_element()
         } else {
@@ -396,7 +435,7 @@ impl PullRequestsSurface {
             .size_full()
             .bg(palette.background)
             .child(nav)
-            .when_some(self.error.clone(), |col, err| {
+            .when_some(self.model.error.clone(), |col, err| {
                 col.child(
                     div()
                         .px_3()
@@ -423,7 +462,7 @@ impl PullRequestsSurface {
         let Some(&slot) = self.detail_slots.get(ix) else {
             return div().id(("pr-slot-missing", ix)).into_any_element();
         };
-        let (Some(d), Some(cache)) = (self.model.detail.as_ref(), self.detail_cache.as_ref())
+        let (Some(d), Some(cache)) = (self.model.detail.as_ref(), self.model.detail_cache.as_ref())
         else {
             return div().id(("pr-slot-empty", ix)).into_any_element();
         };
@@ -524,14 +563,14 @@ impl PullRequestsSurface {
                             id_prefix: "pr-detail",
                             project_id: pid,
                             editable: live,
-                            busy: self.submitting,
+                            busy: self.model.submitting,
                             viewer: &d.viewer,
                             author: &pr.author,
                             assignees: &d.assignees,
                             labels: &d.labels,
                             reviewers: Some(&d.reviewers),
                             show_convert_to_draft: live && !is_draft,
-                            candidates: self.candidates.as_ref(),
+                            candidates: self.model.candidates.as_ref(),
                             reviewer_filter: Some(&self.reviewer_filter_input),
                             assignee_filter: &self.assignee_filter_input,
                             label_filter: &self.label_filter_input,
@@ -597,8 +636,8 @@ impl PullRequestsSurface {
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
                     editing_comment: editing_ref,
-                    collapsed_comments: &self.collapsed_comments,
-                    submitting: self.submitting,
+                    collapsed_comments: &self.model.collapsed_comments,
+                    submitting: self.model.submitting,
                     callbacks,
                 };
                 div()
@@ -680,7 +719,7 @@ impl PullRequestsSurface {
                             id_prefix: "pr-comment-md",
                             textarea: &self.comment_input,
                             preview_active: self.comment_preview,
-                            disabled: self.submitting,
+                            disabled: self.model.submitting,
                             md: md_ctx,
                             on_toggle_preview: Arc::new(move |preview, _, cx| {
                                 entity_comment_preview.update(cx, |this, cx| {
@@ -700,7 +739,7 @@ impl PullRequestsSurface {
                         Button::new("pr-comment-submit")
                             .outline()
                             .small()
-                            .disabled(self.submitting || !has_comment_draft)
+                            .disabled(self.model.submitting || !has_comment_draft)
                             .label("Comment")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_comment(number, window, cx);

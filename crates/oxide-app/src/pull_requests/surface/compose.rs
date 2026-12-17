@@ -43,7 +43,7 @@ impl PullRequestsSurface {
 
     /// Sets a half-filled new pull request form aside, to be there when it is opened again.
     pub(super) fn park_create(&mut self, cx: &App) {
-        if self.mode != PrMode::Create {
+        if self.model.mode != PrMode::Create {
             return;
         }
         let Some(pid) = self.model.project_id else {
@@ -89,14 +89,11 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        self.mode = PrMode::Create;
-        self.detail_loading = false;
-        self.detail_refreshing = false;
-        self.detail_refresh_pulse_gen = 0;
+        self.model.mode = PrMode::Create;
+        self.model.stop_detail_fetch();
         self.model.list_refresh_pulse_gen = 0;
-        self.detail_request_id = self.detail_request_id.wrapping_add(1);
         self._detail_fetch_task = None;
-        self.error = None;
+        self.model.error = None;
         self.draft = None;
         let parked = self.parked_create.remove(&(self.terminal_id, pid));
         self.create_draft_flag = parked.as_ref().is_some_and(|p| p.draft);
@@ -126,7 +123,7 @@ impl PullRequestsSurface {
                 Ok::<_, oxide_core::Error>((draft, bases))
             },
             move |this, result, cx| {
-                if this.model.project_id != Some(pid) || this.mode != PrMode::Create {
+                if this.model.project_id != Some(pid) || this.model.mode != PrMode::Create {
                     return;
                 }
                 match result {
@@ -187,7 +184,7 @@ impl PullRequestsSurface {
                             }
                         });
                     }
-                    Err(err) => this.error = Some(err.to_string()),
+                    Err(err) => this.model.error = Some(err.to_string()),
                 }
                 cx.notify();
             },
@@ -287,7 +284,7 @@ impl PullRequestsSurface {
         };
         let title = self.create_title_input.read(cx).value().trim().to_string();
         if title.is_empty() {
-            self.error = Some("Enter a pull request title.".to_string());
+            self.model.error = Some("Enter a pull request title.".to_string());
             cx.notify();
             return;
         }
@@ -298,8 +295,8 @@ impl PullRequestsSurface {
             head: self.create_head.clone(),
             draft: self.create_draft_flag,
         };
-        self.submitting = true;
-        self.error = None;
+        self.model.submitting = true;
+        self.model.error = None;
         cx.notify();
         let terminal_id = self.terminal_id;
 
@@ -307,7 +304,7 @@ impl PullRequestsSurface {
             cx,
             move |core| core.create_pull_request(pid, &input),
             move |this, result, cx| {
-                this.submitting = false;
+                this.model.submitting = false;
                 match result {
                     Ok(pr) => {
                         // A form set aside while it was being sent is done with.
@@ -321,12 +318,12 @@ impl PullRequestsSurface {
                         }
                         if !here {
                             this.open_pr.insert((terminal_id, pid), pr.number);
-                        } else if this.mode == PrMode::Create {
+                        } else if this.model.mode == PrMode::Create {
                             this.open_detail(pr.number, cx);
                         }
                     }
                     Err(err) => {
-                        this.error = Some(format_create_pr_error(&err.to_string()));
+                        this.model.error = Some(format_create_pr_error(&err.to_string()));
                         cx.notify();
                     }
                 }
@@ -344,7 +341,7 @@ impl PullRequestsSurface {
             move |core| core.edit_pull_request(pid, number, &edit),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
                     this.refetch_if_open(pid, number, cx);

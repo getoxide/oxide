@@ -16,7 +16,7 @@ impl PullRequestsSurface {
         };
         let same_branch = !self.create_head.is_empty() && self.create_head == self.create_base;
         let no_diff = self.commits_beyond == Some(0);
-        let can_create = !self.submitting
+        let can_create = !self.model.submitting
             && !self.create_title_input.read(cx).value().trim().is_empty()
             && !self.create_base.is_empty()
             && !self.create_head.is_empty()
@@ -58,10 +58,10 @@ impl PullRequestsSurface {
                             .xsmall()
                             .icon(IconName::ArrowLeft)
                             .label("Pull requests")
-                            .disabled(self.submitting)
-                            .when(!self.submitting, |b| b.cursor_pointer())
+                            .disabled(self.model.submitting)
+                            .when(!self.model.submitting, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.mode = PrMode::List;
+                                this.model.mode = PrMode::List;
                                 this.focus_handle.focus(window, cx);
                                 this.scroll_highlighted_into_view();
                                 cx.notify();
@@ -140,7 +140,7 @@ impl PullRequestsSurface {
                                     id_prefix: "pr-create-md",
                                     textarea: &self.create_body_input,
                                     preview_active: self.create_body_preview,
-                                    disabled: self.submitting,
+                                    disabled: self.model.submitting,
                                     md: md_ctx,
                                     on_toggle_preview: Arc::new(move |preview, _, cx| {
                                         entity_preview.update(cx, |this, cx| {
@@ -194,7 +194,7 @@ impl PullRequestsSurface {
                                 )
                             }),
                     )
-                    .when_some(self.error.clone(), |col, err| {
+                    .when_some(self.model.error.clone(), |col, err| {
                         col.child(div().text_xs().text_color(palette.error).child(err))
                     })
                     .child(
@@ -205,9 +205,9 @@ impl PullRequestsSurface {
                             .disabled(!can_create)
                             .material_loading(
                                 "pr-create-submit-spinner",
-                                self.submitting,
+                                self.model.submitting,
                                 Some(LucideIcon::GitPullRequest),
-                                if self.submitting {
+                                if self.model.submitting {
                                     "Creating…"
                                 } else if self.create_draft_flag {
                                     "Create draft pull request"

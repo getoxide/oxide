@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::Task;
-use oxide_core::{MergeState, PullRequest, PullRequestListStatus};
+use oxide_core::{
+    MergeMethod, MergeState, PullRequest, PullRequestDetail, PullRequestListStatus,
+    PullRequestPhase, ReactionContent,
+};
 
 use super::*;
 
@@ -39,6 +42,204 @@ fn merge_state(model: &PullRequestsModel, number: u32) -> Option<MergeState> {
         .find(|pr| pr.number == number)
         .and_then(|pr| pr.status.as_ref())
         .map(|status| status.merge_state)
+}
+
+fn detail(number: u32, body: &str) -> PullRequestDetail {
+    PullRequestDetail {
+        pull_request: pr(number),
+        phase: PullRequestPhase::Open,
+        body: body.to_string(),
+        head_sha: format!("sha-{number}"),
+        checks: Vec::new(),
+        merge_state: MergeState::Clean,
+        review_decision: None,
+        reviewers: Vec::new(),
+        assignees: Vec::new(),
+        labels: Vec::new(),
+        additions: 10,
+        deletions: 2,
+        viewer: "viewer".to_string(),
+        merge_methods: vec![MergeMethod::Squash, MergeMethod::Merge],
+        default_merge_method: Some(MergeMethod::Squash),
+        delete_branch_on_merge: true,
+        viewer_can_merge: true,
+        viewer_is_admin: false,
+        changed_files: 1,
+        node_id: format!("node-{number}"),
+        participants: Vec::new(),
+        timeline: Vec::new(),
+        timeline_truncated: false,
+        reactions: Vec::new(),
+        signed_images: Vec::new(),
+    }
+}
+
+/// A model of project 1 showing `number`, loaded.
+fn showing(number: u32) -> PullRequestsModel {
+    let mut model = PullRequestsModel {
+        project_id: Some(1),
+        ..PullRequestsModel::default()
+    };
+    let fetch = model.begin_detail_fetch(number);
+    model.show_while_fetching(number, None);
+    assert!(model.is_current_fetch(fetch.request_id, 1, number));
+    model.finish_detail_fetch(number, Ok((detail(number, "body"), None)));
+    model
+}
+
+#[test]
+fn fetching_another_pull_request_starts_on_overview_with_its_own_choices() {
+    let mut model = showing(1);
+    model.detail_tab = PrDetailTab::Conversation;
+    model.auto_merge = true;
+    model.collapsed_comments.insert("c1".to_string());
+
+    assert!(!model.begin_detail_fetch(1).switching);
+    assert_eq!(model.detail_tab, PrDetailTab::Conversation);
+    assert!(model.auto_merge);
+
+    assert!(model.begin_detail_fetch(2).switching);
+    model.show_while_fetching(2, None);
+    assert_eq!(model.mode, PrMode::Detail(2));
+    assert_eq!(model.detail_tab, PrDetailTab::Overview);
+    assert!(!model.auto_merge);
+    assert!(model.collapsed_comments.is_empty());
+    assert!(model.detail.is_none());
+    assert!(model.detail_loading);
+}
+
+#[test]
+fn a_cached_pull_request_shows_at_once_with_its_merge_choices_while_it_refreshes() {
+    let mut model = PullRequestsModel {
+        project_id: Some(1),
+        ..PullRequestsModel::default()
+    };
+
+    model.begin_detail_fetch(3);
+    model.show_while_fetching(3, Some(detail(3, "cached")));
+
+    assert!(!model.detail_loading);
+    assert!(model.detail_refreshing);
+    assert_eq!(model.selected_merge_method, Some(MergeMethod::Squash));
+    assert!(model.delete_branch_on_merge);
+}
+
+#[test]
+fn a_late_result_for_an_earlier_request_is_not_current() {
+    let mut model = PullRequestsModel {
+        project_id: Some(1),
+        ..PullRequestsModel::default()
+    };
+    let first = model.begin_detail_fetch(1);
+    let second = model.begin_detail_fetch(2);
+
+    assert!(!model.is_current_fetch(first.request_id, 1, 1));
+    assert!(model.is_current_fetch(second.request_id, 1, 2));
+    assert!(!model.is_current_fetch(second.request_id, 2, 2));
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_shown_pull_request_without_an_error() {
+    let mut model = showing(1);
+    model.finish_detail_fetch(1, Err("offline".to_string()));
+    assert_eq!(model.error, None);
+
+    model.begin_detail_fetch(2);
+    model.show_while_fetching(2, None);
+    model.finish_detail_fetch(2, Err("offline".to_string()));
+    assert_eq!(model.error.as_deref(), Some("offline"));
+}
+
+#[test]
+fn only_new_content_of_the_shown_pull_request_pulses() {
+    let mut model = showing(1);
+
+    model.set_detail(detail(1, "body"));
+    assert_eq!(model.detail_refresh_pulse_gen, 0);
+    model.set_detail(detail(1, "edited"));
+    assert_eq!(model.detail_refresh_pulse_gen, 1);
+    model.set_detail(detail(2, "other"));
+    assert_eq!(model.detail_refresh_pulse_gen, 1);
+}
+
+#[test]
+fn each_tab_lists_its_rows() {
+    let mut model = showing(1);
+
+    assert_eq!(
+        model.detail_slots(),
+        Some(vec![PrDetailSlot::MergeBox, PrDetailSlot::People])
+    );
+    model.detail_tab = PrDetailTab::Conversation;
+    assert_eq!(model.detail_slots(), Some(vec![PrDetailSlot::Composer]));
+    model.detail_tab = PrDetailTab::Description;
+    model.set_detail(detail(1, "  "));
+    assert_eq!(
+        model.detail_slots(),
+        Some(vec![
+            PrDetailSlot::DescriptionEmpty,
+            PrDetailSlot::DescriptionReactions
+        ])
+    );
+}
+
+#[test]
+fn a_reaction_shows_before_github_answers() {
+    let mut model = showing(1);
+
+    assert!(model.toggle_reaction("node-1", ReactionContent::ThumbsUp, true));
+
+    let reactions = &model.detail.as_ref().expect("shown").reactions;
+    assert_eq!(reactions.len(), 1);
+    assert_eq!(reactions[0].content, ReactionContent::ThumbsUp);
+}
+
+#[test]
+fn an_unknown_merge_state_is_polled_a_limited_number_of_times() {
+    let mut model = showing(1);
+    assert!(!model.checks_poll_due());
+
+    let mut unknown = detail(1, "body");
+    unknown.merge_state = MergeState::Unknown;
+    model.set_detail(unknown);
+
+    assert_eq!((0..20).filter(|_| model.checks_poll_due()).count(), 10);
+}
+
+#[test]
+fn unsent_text_stays_with_the_pull_request_it_was_typed_on() {
+    let mut model = showing(1);
+    let first = model.hold_unsent(UnsentText::default).expect("first hold");
+    assert!(first.comment.is_empty());
+    assert!(model.hold_unsent(|| unreachable!()).is_none());
+
+    model.begin_detail_fetch(2);
+    let second = model
+        .hold_unsent(|| UnsentText {
+            comment: "about one".to_string(),
+            editing: None,
+        })
+        .expect("switched");
+    assert!(second.comment.is_empty());
+
+    model.begin_detail_fetch(1);
+    let back = model
+        .hold_unsent(UnsentText::default)
+        .expect("switched back");
+    assert_eq!(back.comment, "about one");
+}
+
+#[test]
+fn closing_the_detail_forgets_it_and_outdates_its_fetch() {
+    let mut model = showing(1);
+    let fetch = model.begin_detail_fetch(1);
+
+    model.close_detail();
+
+    assert_eq!(model.mode, PrMode::List);
+    assert!(model.detail.is_none());
+    assert!(!model.detail_refreshing);
+    assert!(!model.is_current_fetch(fetch.request_id, 1, 1));
 }
 
 fn key() -> ListKey {

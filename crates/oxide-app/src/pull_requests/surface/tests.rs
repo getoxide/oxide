@@ -176,17 +176,19 @@ fn switching_from_loaded_pr_to_uncached_clears_stale_detail_and_renders_summary_
         assert!(window.try_find("pr-detail-loaded").is_some());
         assert!(window.try_find("pr-detail-skeleton").is_none());
 
-        let prev_scroll_gen = surface.read(cx).detail_scroll_generation;
+        let prev_scroll_gen = surface.read(cx).model.detail_scroll_generation;
         surface.update(cx, |s, cx| {
             s.open_detail(11, cx);
         });
         window.render_frame(cx);
 
         let state = surface.read(cx);
-        assert_eq!(state.mode, PrMode::Detail(11));
+        assert_eq!(state.model.mode, PrMode::Detail(11));
         assert!(state.model.detail.is_none());
-        assert!(state.detail_loading);
-        assert_eq!(state.detail_scroll_generation, prev_scroll_gen + 1);
+        assert!(state.model.detail_loading);
+        assert!(state.detail_slots.is_empty());
+        assert_eq!(state.detail_list_state.item_count(), 0);
+        assert_eq!(state.model.detail_scroll_generation, prev_scroll_gen + 1);
         assert!(window.try_find("pr-detail-loaded").is_none());
         assert!(window.try_find("pr-detail-title").is_some());
         assert!(window.try_find("pr-detail-header-meta").is_some());
@@ -226,12 +228,12 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
             s.set_project(Some(1), cx);
             s.open_detail(10, cx);
         });
-        let req_1 = surface.read(cx).detail_request_id;
+        let req_1 = surface.read(cx).model.detail_request_id;
 
         surface.update(cx, |s, cx| {
             s.open_detail(11, cx);
         });
-        let req_2 = surface.read(cx).detail_request_id;
+        let req_2 = surface.read(cx).model.detail_request_id;
 
         surface.update(cx, |s, cx| {
             s.apply_detail_result(req_1, 1, 10, Ok((d1, None)), cx);
@@ -239,9 +241,9 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
         window.render_frame(cx);
 
         let state = surface.read(cx);
-        assert_eq!(state.mode, PrMode::Detail(11));
+        assert_eq!(state.model.mode, PrMode::Detail(11));
         assert!(state.model.detail.is_none());
-        assert!(state.detail_loading);
+        assert!(state.model.detail_loading);
         assert!(window.try_find("pr-detail-loaded").is_none());
 
         surface.update(cx, |s, cx| {
@@ -254,7 +256,7 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
             state.model.detail.as_ref().map(|d| d.pull_request.number),
             Some(11)
         );
-        assert!(!state.detail_loading);
+        assert!(!state.model.detail_loading);
         assert!(window.try_find("pr-detail-loaded").is_some());
         assert!(window.try_find("pr-detail-skeleton").is_none());
     })
@@ -299,12 +301,12 @@ fn switching_to_cached_pr_renders_immediately_without_skeleton(cx: &mut gpui_kit
         window.render_frame(cx);
 
         let state = surface.read(cx);
-        assert_eq!(state.mode, PrMode::Detail(12));
+        assert_eq!(state.model.mode, PrMode::Detail(12));
         assert_eq!(
             state.model.detail.as_ref().map(|d| d.pull_request.number),
             Some(12)
         );
-        assert!(!state.detail_loading);
+        assert!(!state.model.detail_loading);
         assert!(window.try_find("pr-detail-skeleton").is_none());
         assert!(window.try_find("pr-detail-loaded").is_some());
     })
@@ -340,8 +342,8 @@ fn merge_split_button_shows_material_spinner_while_merging(cx: &mut gpui_kit::Te
         assert!(window.try_find("pr-merge-split-loading").is_none());
 
         surface.update(cx, |s, cx| {
-            s.submitting = true;
-            s.merge_in_flight = Some(MergeActionInFlight::Merging);
+            s.model.submitting = true;
+            s.model.merge_in_flight = Some(MergeActionInFlight::Merging);
             cx.notify();
         });
         window.render_frame(cx);
@@ -385,7 +387,7 @@ fn merged_pr_lingers_as_purple_card_with_progress_bar_then_disappears(
         window.render_frame(cx);
 
         let state = surface.read(cx);
-        assert_eq!(state.mode, PrMode::List);
+        assert_eq!(state.model.mode, PrMode::List);
         assert!(state.model.outcome.is_none());
         assert_eq!(state.model.visible_pr_count(), 1);
         assert!(window.try_find("pr-list-outcome").is_none());
@@ -637,7 +639,7 @@ fn clicking_list_branch_pill_does_not_copy_and_opens_detail(cx: &mut gpui_kit::T
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
         surface.read_with(cx, |s, _| {
             assert_eq!(s.copied_branch, None);
-            assert_eq!(s.mode, PrMode::Detail(1));
+            assert_eq!(s.model.mode, PrMode::Detail(1));
             assert!(s.model.detail.is_some());
         });
     })
@@ -775,10 +777,10 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
 
         let req_id = {
             let state = surface.read(cx);
-            assert!(state.detail_refreshing);
-            assert_eq!(state.detail_refresh_pulse_gen, 0);
+            assert!(state.model.detail_refreshing);
+            assert_eq!(state.model.detail_refresh_pulse_gen, 0);
             assert!(window.try_find("pr-detail-loaded").is_some());
-            state.detail_request_id
+            state.model.detail_request_id
         };
 
         // Identical refresh finishes: clears `detail_refreshing` without pulsing.
@@ -788,8 +790,8 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
         window.render_frame(cx);
         {
             let state = surface.read(cx);
-            assert!(!state.detail_refreshing);
-            assert_eq!(state.detail_refresh_pulse_gen, 0);
+            assert!(!state.model.detail_refreshing);
+            assert_eq!(state.model.detail_refresh_pulse_gen, 0);
         }
 
         // Background poll delivers identical data: no pulse.
@@ -798,7 +800,7 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
             cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).detail_refresh_pulse_gen, 0);
+        assert_eq!(surface.read(cx).model.detail_refresh_pulse_gen, 0);
 
         // Background poll delivers updated checks: triggers a brief opacity pulse.
         surface.update(cx, |s, cx| {
@@ -806,7 +808,7 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
             cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).detail_refresh_pulse_gen, 1);
+        assert_eq!(surface.read(cx).model.detail_refresh_pulse_gen, 1);
         assert!(window.try_find("pr-detail-loaded").is_some());
     })
     .unwrap();
@@ -921,12 +923,14 @@ fn collapsing_pr_comment_and_review_hides_body_and_resets_on_switch(
         assert!(
             surface
                 .read(cx)
+                .model
                 .collapsed_comments
                 .contains("IC_pr_comment_1")
         );
         assert!(
             surface
                 .read(cx)
+                .model
                 .collapsed_comments
                 .contains("PRR_pr_review_1")
         );
@@ -938,7 +942,7 @@ fn collapsing_pr_comment_and_review_hides_body_and_resets_on_switch(
             s.open_detail(2, cx);
         });
         window.render_frame(cx);
-        assert!(surface.read(cx).collapsed_comments.is_empty());
+        assert!(surface.read(cx).model.collapsed_comments.is_empty());
     })
     .unwrap();
 }
@@ -1164,27 +1168,27 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::Detail(10));
+        assert_eq!(surface.read(cx).model.mode, PrMode::Detail(10));
 
         // Switch to project 2 (starts on list) and open PR #20.
         surface.update(cx, |s, cx| {
             s.set_project(Some(2), cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::List);
+        assert_eq!(surface.read(cx).model.mode, PrMode::List);
 
         surface.update(cx, |s, cx| {
             s.open_detail(20, cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::Detail(20));
+        assert_eq!(surface.read(cx).model.mode, PrMode::Detail(20));
 
         // Switch back to project 1: PR #10 is still open.
         surface.update(cx, |s, cx| {
             s.set_project(Some(1), cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::Detail(10));
+        assert_eq!(surface.read(cx).model.mode, PrMode::Detail(10));
         assert_eq!(
             surface
                 .read(cx)
@@ -1200,7 +1204,7 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
             s.set_project(Some(2), cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::Detail(20));
+        assert_eq!(surface.read(cx).model.mode, PrMode::Detail(20));
 
         // Go back to list on project 2, switch to project 1 and back: project 2 stays on list.
         surface.update(cx, |s, cx| {
@@ -1209,7 +1213,7 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
             s.set_project(Some(2), cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::List);
+        assert_eq!(surface.read(cx).model.mode, PrMode::List);
     })
     .unwrap();
 }
@@ -1232,7 +1236,7 @@ fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppCont
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::Detail(10));
+        assert_eq!(surface.read(cx).model.mode, PrMode::Detail(10));
 
         let pos = window.find("prs-surface").bounds().center();
 
@@ -1264,7 +1268,7 @@ fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppCont
             cx,
         );
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::Detail(10));
+        assert_eq!(surface.read(cx).model.mode, PrMode::Detail(10));
 
         // Full rightward swipe past threshold navigates back to list.
         for (phase, dx) in [
@@ -1294,7 +1298,7 @@ fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppCont
             cx,
         );
         window.render_frame(cx);
-        assert_eq!(surface.read(cx).mode, PrMode::List);
+        assert_eq!(surface.read(cx).model.mode, PrMode::List);
         assert!(window.try_find("back-swipe-indicator").is_none());
     })
     .unwrap();

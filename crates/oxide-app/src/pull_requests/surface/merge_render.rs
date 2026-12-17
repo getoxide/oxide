@@ -361,12 +361,12 @@ impl PullRequestsSurface {
                                         Button::new("pr-update-branch")
                                             .outline()
                                             .xsmall()
-                                            .disabled(self.submitting)
+                                            .disabled(self.model.submitting)
                                             .material_loading(
                                                 "pr-update-branch-spinner",
-                                                self.submitting,
+                                                self.model.submitting,
                                                 None,
-                                                if self.submitting {
+                                                if self.model.submitting {
                                                     "Updating…"
                                                 } else {
                                                     "Update branch"
@@ -484,7 +484,7 @@ impl PullRequestsSurface {
         let close_btn = Button::new("pr-close-btn")
             .outline()
             .h(px(32.0))
-            .disabled(self.submitting)
+            .disabled(self.model.submitting)
             .icon(Icon::new(LucideIcon::GitPullRequestClosed).text_color(palette.error))
             .label("Close")
             .tooltip("Close without merging")
@@ -532,12 +532,12 @@ impl PullRequestsSurface {
                                 .small()
                                 .flex_1()
                                 .h(px(32.0))
-                                .disabled(self.submitting)
+                                .disabled(self.model.submitting)
                                 .material_loading(
                                     "pr-ready-btn-spinner",
-                                    self.submitting,
+                                    self.model.submitting,
                                     None,
-                                    if self.submitting {
+                                    if self.model.submitting {
                                         "Marking ready…"
                                     } else {
                                         "Ready for review"
@@ -552,7 +552,7 @@ impl PullRequestsSurface {
                 .into_any_element();
         }
 
-        let Some(method) = self.selected_merge_method else {
+        let Some(method) = self.model.selected_merge_method else {
             return v_flex()
                 .w_full()
                 .px_3()
@@ -575,22 +575,22 @@ impl PullRequestsSurface {
             d.merge_state,
             MergeState::Conflicting | MergeState::Blocked | MergeState::Behind
         );
-        let can_merge = !self.submitting && !merge_blocked;
+        let can_merge = !self.model.submitting && !merge_blocked;
         let can_auto_merge = d.merge_state == MergeState::Blocked;
-        let auto = self.auto_merge || (can_auto_merge && !self.manual_merge_chosen);
+        let auto = self.model.auto_merge || (can_auto_merge && !self.model.manual_merge_chosen);
         let checks_running = count_deciding_checks(&d.checks).pending > 0;
         let waiting_for_checks = !auto && checks_running;
         let risky = verdict == Verdict::Blocked && !auto && !waiting_for_checks;
 
         let (main_label, main_icon): (SharedString, LucideIcon) =
-            if let Some(in_flight) = self.merge_in_flight {
+            if let Some(in_flight) = self.model.merge_in_flight {
                 let text = match in_flight {
                     MergeActionInFlight::Merging => "Merging…",
                     MergeActionInFlight::EnablingAutoMerge => "Enabling auto-merge…",
                     MergeActionInFlight::DisablingAutoMerge => "Disabling auto-merge…",
                 };
                 (text.into(), LucideIcon::GitMerge)
-            } else if self.auto_merge {
+            } else if self.model.auto_merge {
                 ("Disable auto-merge".into(), LucideIcon::GitMerge)
             } else if auto {
                 ("Merge when ready".into(), LucideIcon::GitMerge)
@@ -609,11 +609,11 @@ impl PullRequestsSurface {
         let entity_menu = cx.entity();
         let entity_menu_open = cx.entity();
         let methods = d.merge_methods.clone();
-        let delete_branch = self.delete_branch_on_merge;
+        let delete_branch = self.model.delete_branch_on_merge;
         let head_for_menu = d.pull_request.head.clone();
-        let submitting = self.submitting;
-        let auto_merge_on = self.auto_merge;
-        let manual_merge_chosen = self.manual_merge_chosen;
+        let submitting = self.model.submitting;
+        let auto_merge_on = self.model.auto_merge;
+        let manual_merge_chosen = self.model.manual_merge_chosen;
 
         v_flex()
             .w_full()
@@ -639,7 +639,7 @@ impl PullRequestsSurface {
                                     label: main_label,
                                     icon: Some(main_icon),
                                     disabled: submitting || (!auto && (checks_running || !can_merge)),
-                                    loading: self.merge_in_flight.is_some(),
+                                    loading: self.model.merge_in_flight.is_some(),
                                     menu_disabled: submitting,
                                     risky,
                                     menu_open: Some(self.merge_menu_open),
@@ -688,8 +688,8 @@ impl PullRequestsSurface {
                                                 risky,
                                                 Rc::new(move |_, cx| {
                                                     em.update(cx, |this, cx| {
-                                                        this.selected_merge_method = Some(m);
-                                                        this.manual_merge_chosen = true;
+                                                        this.model.selected_merge_method = Some(m);
+                                                        this.model.manual_merge_chosen = true;
                                                         this.merge_menu_open = false;
                                                         cx.notify();
                                                     });
@@ -710,7 +710,7 @@ impl PullRequestsSurface {
                                                 false,
                                                 Rc::new(move |_, cx| {
                                                     ea.update(cx, |this, cx| {
-                                                        this.manual_merge_chosen = false;
+                                                        this.model.manual_merge_chosen = false;
                                                         this.merge_menu_open = false;
                                                         cx.notify();
                                                     });
@@ -759,7 +759,7 @@ impl PullRequestsSurface {
                                                         .on_change(move |next: &bool, _, cx| {
                                                             let val = *next;
                                                             esw.update(cx, |this, cx| {
-                                                                this.delete_branch_on_merge = val;
+                                                                this.model.delete_branch_on_merge = val;
                                                                 cx.notify();
                                                             });
                                                         }),
