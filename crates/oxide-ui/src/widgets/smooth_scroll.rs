@@ -512,4 +512,110 @@ mod tests {
             "expected immediate negative reversal, got {reversed}"
         );
     }
+
+    #[gpui_kit::test]
+    async fn smooth_wheel_element_repaints_eased_scroll_and_stays_retained_when_idle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        use gpui_kit::{InteractiveElement as _, Styled as _, div, px};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+
+        struct Harness {
+            state: Rc<RefCell<SmoothWheelState>>,
+            renders: Rc<Cell<usize>>,
+            received_dy: Rc<Cell<f32>>,
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let received_dy = Rc::clone(&self.received_dy);
+                let child = div()
+                    .id("smooth-wheel-test-target")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .on_scroll(cx.listener(move |_, event: &ScrollEvent, _, cx| {
+                        if let ScrollDelta::Lines(lines) = event.delta
+                            && lines.y != 0.0
+                        {
+                            received_dy.set(received_dy.get() + lines.y);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element();
+                SmoothWheelElement {
+                    child,
+                    state: Rc::clone(&self.state),
+                }
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let received_dy = Rc::new(Cell::new(0.0));
+        let (_, window) = cx.add_window_view(|_, _| Harness {
+            state: Rc::new(RefCell::new(SmoothWheelState::default())),
+            renders: Rc::clone(&renders),
+            received_dy: Rc::clone(&received_dy),
+        });
+        window.run_until_parked();
+        assert_eq!(renders.get(), 1);
+        let retained = window.update(|window, _| window.view_retention());
+
+        // Idle mouse moves and zero-line scroll events must not trigger repaints in retained mode.
+        window.simulate_mouse_move(point(px(100.), px(100.)), None, Modifiers::default());
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Lines(point(0.0, 0.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        window.run_until_parked();
+        if retained {
+            assert_eq!(renders.get(), 1);
+        }
+        assert_eq!(received_dy.get(), 0.0);
+
+        // A discrete wheel notch is eased across frames and repaints the target.
+        let before_scroll = renders.get();
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        for _ in 0..40 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            window.run_until_parked();
+            if (received_dy.get() - (-3.0)).abs() < 1e-3 {
+                break;
+            }
+        }
+        assert!(
+            renders.get() > before_scroll,
+            "eased wheel scroll must repaint target"
+        );
+        assert!(
+            (received_dy.get() - (-3.0)).abs() < 1e-3,
+            "expected total eased dy -3.0, got {}",
+            received_dy.get()
+        );
+
+        // Once settled, idle mouse moves must stay retained.
+        let settled_renders = renders.get();
+        window.simulate_mouse_move(point(px(120.), px(120.)), None, Modifiers::default());
+        window.run_until_parked();
+        if retained {
+            assert_eq!(renders.get(), settled_renders);
+        }
+    }
 }

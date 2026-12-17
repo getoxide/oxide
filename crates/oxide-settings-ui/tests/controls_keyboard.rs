@@ -87,7 +87,7 @@ fn settings_switch_exposes_native_role_and_activates_by_pointer_and_keyboard(
     }
 
     impl Render for SwitchHarness {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let p = OxideTheme::read(cx).palette;
             let view = cx.entity();
             v_flex().p_4().child(switch(
@@ -101,8 +101,6 @@ fn settings_switch_exposes_native_role_and_activates_by_pointer_and_keyboard(
                         cx.notify();
                     });
                 },
-                window,
-                cx,
             ))
         }
     }
@@ -328,7 +326,7 @@ fn settings_controls_focus_traversal_and_disabled_skip(cx: &mut TestAppContext) 
             v_flex()
                 .p_4()
                 .gap_2()
-                .child(switch(p, "trav-switch-1", false, |_, _, _| {}, window, cx))
+                .child(switch(p, "trav-switch-1", false, |_, _, _| {}))
                 .child(button(
                     p,
                     "trav-btn-enabled",
@@ -349,7 +347,7 @@ fn settings_controls_focus_traversal_and_disabled_skip(cx: &mut TestAppContext) 
                     window,
                     cx,
                 ))
-                .child(switch(p, "trav-switch-2", true, |_, _, _| {}, window, cx))
+                .child(switch(p, "trav-switch-2", true, |_, _, _| {}))
         }
     }
 

@@ -144,8 +144,6 @@ pub fn switch(
     id: impl Into<ElementId>,
     on: bool,
     on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
-    _window: &mut Window,
-    _cx: &mut App,
 ) -> AnyElement {
     Switch::new(id)
         .checked(on)

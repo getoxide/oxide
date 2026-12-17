@@ -45,15 +45,7 @@ impl IssuesSurface {
                     this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    if window_handle
-                        .update(cx, |_, window, cx| {
-                            this.comment_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                        })
-                        .is_err()
-                    {
-                        // Window closed while the comment request was in flight.
-                    }
+                    crate::clear_textarea_in_window(window_handle, &this.comment_input, cx);
                     this.refetch_if_open(pid, number, cx);
                 }
             },

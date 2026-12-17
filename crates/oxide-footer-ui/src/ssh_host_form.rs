@@ -16,7 +16,10 @@ use gpui_kit::{
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, div, px,
 };
-use oxide_core::{SshHost, SshHostDraft, SshKeyFile};
+use oxide_core::{
+    SshHost, SshHostDraft, SshKeyFile, parse_ssh_host_port, validate_ssh_host_address,
+    validate_ssh_host_alias,
+};
 
 use oxide_ui::bridge::run_core_in;
 
@@ -71,18 +74,15 @@ fn key_choices(files: Vec<SshKeyFile>, current: &str) -> SearchableVec<KeyChoice
 }
 
 fn alias_error(alias: &str) -> Option<SharedString> {
-    alias.is_empty().then(|| "Alias is required.".into())
+    validate_ssh_host_alias(alias).err().map(Into::into)
 }
 
 fn address_error(address: &str) -> Option<SharedString> {
-    address.is_empty().then(|| "Address is required.".into())
+    validate_ssh_host_address(address).err().map(Into::into)
 }
 
 fn port_error(port: &str) -> Option<SharedString> {
-    let valid = !port.is_empty()
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|port| port != 0);
-    (!valid).then(|| "Port must be a number from 1 to 65535.".into())
+    parse_ssh_host_port(port).err().map(Into::into)
 }
 
 fn clear_error_on_valid_change(
