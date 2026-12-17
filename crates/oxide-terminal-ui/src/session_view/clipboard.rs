@@ -11,10 +11,8 @@ use oxide_core::{SshUploadItem, diag};
 
 use super::TerminalSessionView;
 use super::input::set_command_line;
-use crate::terminal::grid_element::selected_text;
-use crate::terminal::model::{
-    block_command_and_output, block_output_text, encode_pty_paste, now_ms,
-};
+use crate::grid_element::selected_text;
+use crate::model::{block_command_and_output, block_output_text, encode_pty_paste, now_ms};
 use oxide_ui::drag::DraggedFilePath;
 use oxide_ui::drag::DraggedGithubLink;
 
@@ -229,7 +227,7 @@ impl TerminalSessionView {
         false
     }
 
-    pub(crate) fn insert_dropped_paths(
+    pub fn insert_dropped_paths(
         &mut self,
         paths: &[PathBuf],
         window: &mut Window,

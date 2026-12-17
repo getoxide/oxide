@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oxide_core::ProjectSummary;
 
-use crate::terminal::tab::TerminalTab;
+use crate::tab::TerminalTab;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebarTopKey {
@@ -293,8 +293,8 @@ pub fn terminal_display_title(tab: &TerminalTab) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::agent_icons::detect_cli_agent;
-    use crate::terminal::tab::RunningProgram;
+    use crate::agent_icons::detect_cli_agent;
+    use crate::tab::RunningProgram;
 
     fn tab(id: u32, project_id: Option<u32>) -> TerminalTab {
         TerminalTab {

@@ -16,7 +16,7 @@ use oxide_core::diag;
 
 use super::OpenLocalFileCallback;
 use super::TerminalSessionView;
-use crate::terminal::grid_element::TerminalLinkTarget;
+use crate::grid_element::TerminalLinkTarget;
 use oxide_ui::bridge::CoreGlobal;
 
 /// How long output settles before the screen is read for links, so a redraw or a link split
@@ -55,8 +55,8 @@ impl TerminalSessionView {
         self.on_open_file = Some(cb);
     }
 
-    #[cfg(test)]
-    pub(crate) fn on_open_file_for_test(&self) -> Option<OpenLocalFileCallback> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn on_open_file_for_test(&self) -> Option<OpenLocalFileCallback> {
         self.on_open_file.clone()
     }
 

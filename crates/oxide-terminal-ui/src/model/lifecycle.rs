@@ -6,8 +6,8 @@ use super::block::{CommandBlock, compact_finished_block};
 use super::history::{MAX_COMMAND_HISTORY, record_shared_history_entry};
 use super::write_queue::PtyWriteQueue;
 use super::{Effect, TerminalModel, now_ms};
-use crate::terminal::history::CommandHistory;
-use crate::terminal::saved_session::{
+use crate::history::CommandHistory;
+use crate::saved_session::{
     SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
     TerminalSessionBlock,
 };
@@ -28,7 +28,7 @@ fn change_directory_line(cwd: &str, windows: bool) -> String {
 impl TerminalModel {
     /// What shows as soon as a command is entered, before its shell has it. Returns the block's
     /// token.
-    pub(in crate::terminal) fn begin_block(&mut self, command: String) -> String {
+    pub(crate) fn begin_block(&mut self, command: String) -> String {
         let token = format!("blk-{}-{}", self.tab_id, now_ms());
         self.blocks.push(CommandBlock::new(
             token.clone(),
@@ -60,20 +60,20 @@ impl TerminalModel {
     }
 
     /// Forgets the Command blocks, as `clear` does.
-    pub(in crate::terminal) fn clear_blocks(&mut self) {
+    pub(crate) fn clear_blocks(&mut self) {
         self.blocks.clear();
         self.persist_terminal_state();
     }
 
     /// Takes hold of the shell that just started.
-    pub(in crate::terminal) fn attach_shell(&mut self, shell_id: u32, queue: PtyWriteQueue) {
+    pub(crate) fn attach_shell(&mut self, shell_id: u32, queue: PtyWriteQueue) {
         self.shell_id = Some(shell_id);
         self.pty_write_queue = Some(Arc::new(queue));
     }
 
     /// Types `bytes` into the shell. A returned queue has to be drained off the UI thread.
     #[must_use]
-    pub(in crate::terminal) fn write(&self, bytes: Vec<u8>) -> Option<Arc<PtyWriteQueue>> {
+    pub(crate) fn write(&self, bytes: Vec<u8>) -> Option<Arc<PtyWriteQueue>> {
         if bytes.is_empty() {
             return None;
         }
@@ -87,7 +87,7 @@ impl TerminalModel {
 
     /// Lets go of the current shell before a new one starts, and returns its id so it can be closed.
     /// The new shell goes back to the folder the old one was in, by the `cd` a restored one gets.
-    pub(in crate::terminal) fn forget_shell(&mut self) -> Option<u32> {
+    pub(crate) fn forget_shell(&mut self) -> Option<u32> {
         let old_id = self.shell_id.take();
         if old_id.is_some() {
             self.restore_cwd = self.shell_cwd.clone();
@@ -112,14 +112,14 @@ impl TerminalModel {
     }
 
     /// The line typed into a new shell first: a `cd` back to the saved or the old shell's folder.
-    pub(in crate::terminal) fn take_return_line(&mut self) -> Option<String> {
+    pub(crate) fn take_return_line(&mut self) -> Option<String> {
         self.restore_cwd
             .take()
             .map(|cwd| change_directory_line(&cwd, cfg!(windows)))
     }
 
     /// The shell is gone: its unfinished blocks end with no exit status.
-    pub(in crate::terminal) fn shell_exited(&mut self) {
+    pub(crate) fn shell_exited(&mut self) {
         self.reset_shell_state();
         self.closed = true;
         self.leave_fullscreen();
@@ -134,7 +134,7 @@ impl TerminalModel {
     }
 
     /// The shell did not start.
-    pub(in crate::terminal) fn shell_failed_to_start(&mut self, error: String) {
+    pub(crate) fn shell_failed_to_start(&mut self, error: String) {
         self.error = Some(error);
         if self.first_command.take().is_some() {
             self.set_running(false, String::new());
@@ -143,13 +143,13 @@ impl TerminalModel {
     }
 
     /// The shell did not take the command of the running block.
-    pub(in crate::terminal) fn command_failed_to_start(&mut self, error: String) {
+    pub(crate) fn command_failed_to_start(&mut self, error: String) {
         self.error = Some(error);
         self.set_running(false, String::new());
         self.active_token = None;
     }
 
-    pub(in crate::terminal) fn persist_terminal_state(&self) {
+    pub(crate) fn persist_terminal_state(&self) {
         let storage = &self.storage;
         let key = self.tab_id.to_string();
         if preferences::restore_session(storage) {

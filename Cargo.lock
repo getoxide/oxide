@@ -5284,7 +5284,6 @@ name = "oxide-app"
 version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
- "dunce",
  "embed-resource",
  "gpui-kit",
  "lsp-types",
@@ -5293,13 +5292,13 @@ dependencies = [
  "oxide-core",
  "oxide-github-ui",
  "oxide-platform",
+ "oxide-terminal-ui",
  "oxide-ui",
  "serde",
  "serde_json",
  "tar",
  "tempfile",
  "url",
- "vt100",
 ]
 
 [[package]]
@@ -5389,6 +5388,21 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "oxide-terminal-ui"
+version = "1.0.6"
+dependencies = [
+ "base64 0.23.1",
+ "dunce",
+ "gpui-kit",
+ "oxide-core",
+ "oxide-platform",
+ "oxide-ui",
+ "serde",
+ "tempfile",
+ "vt100",
 ]
 
 [[package]]

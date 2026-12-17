@@ -8,9 +8,9 @@ use gpui_kit::{
 };
 
 use super::TerminalSessionView;
-use crate::terminal::completion_menu::CompletionMenu;
-use crate::terminal::history_modal::TerminalHistoryModal;
-use crate::terminal::model::{KITTY_DISAMBIGUATE, translate_pty_key};
+use crate::completion_menu::CompletionMenu;
+use crate::history_modal::TerminalHistoryModal;
+use crate::model::{KITTY_DISAMBIGUATE, translate_pty_key};
 use oxide_ui::bridge::run_core;
 use oxide_ui::shortcuts::{ParsedShortcut, ShortcutActionId, ShortcutsGlobal};
 

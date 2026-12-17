@@ -9,9 +9,9 @@ use gpui_kit::{App, AppContext as _, Context, ParentElement as _, Window, px};
 
 use super::{FocusCallback, WorkspaceShell};
 use crate::settings::view::SettingsSectionId;
-use crate::terminal::sidebar_entries::{sidebar_entries, sidebar_order};
 use crate::workspace::command_palette::{CommandEntry, CommandPalette};
 use crate::workspace::model::RightTool;
+use oxide_terminal_ui::sidebar_entries::{sidebar_entries, sidebar_order};
 use oxide_ui::preferences::OxygenMode;
 use oxide_ui::shortcuts::{
     CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,

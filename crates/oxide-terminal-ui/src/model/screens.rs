@@ -36,7 +36,7 @@ pub struct Rewrapped {
 }
 
 impl Rewrap {
-    pub(in crate::terminal) fn build(self) -> Rewrapped {
+    pub(crate) fn build(self) -> Rewrapped {
         let (rows, cols) = (self.rows, self.cols);
         Rewrapped {
             cols,
@@ -50,23 +50,23 @@ impl Rewrap {
 }
 
 impl TerminalModel {
-    pub(in crate::terminal) fn fullscreen_parser_active(&self) -> bool {
+    pub(crate) fn fullscreen_parser_active(&self) -> bool {
         self.fullscreen_parser.screen().alternate_screen() || self.ssh_session.is_some()
     }
 
-    pub(in crate::terminal) fn is_fullscreen_viewport(&self) -> bool {
+    pub(crate) fn is_fullscreen_viewport(&self) -> bool {
         self.fullscreen_parser.screen().alternate_screen()
             || (self.ssh_session.is_some() && !self.ssh_peek_blocks)
     }
 
     /// The full-screen parser's screen as drawn until it changes.
-    pub(in crate::terminal) fn fullscreen_snapshot(&mut self) -> Rc<RefCell<vt100::Screen>> {
+    pub(crate) fn fullscreen_snapshot(&mut self) -> Rc<RefCell<vt100::Screen>> {
         self.fullscreen_screen
             .get_or_insert_with(|| Rc::new(RefCell::new(self.fullscreen_parser.screen().clone())))
             .clone()
     }
 
-    pub(in crate::terminal) fn clear_fullscreen_scrollback(&mut self) {
+    pub(crate) fn clear_fullscreen_scrollback(&mut self) {
         self.fullscreen_parser.screen_mut().clear_scrollback();
         self.fullscreen_screen = None;
     }
@@ -74,7 +74,7 @@ impl TerminalModel {
     /// A command ended: whatever full-screen mode it left on goes with it, as when each command
     /// has its own terminal. A program killed before it restored the screen would otherwise keep
     /// the Terminal full-screen with its last frame.
-    pub(in crate::terminal) fn leave_fullscreen(&mut self) {
+    pub(crate) fn leave_fullscreen(&mut self) {
         let screen = self.fullscreen_parser.screen();
         let needs_reset = screen.alternate_screen()
             || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
@@ -122,7 +122,7 @@ impl TerminalModel {
             .map(|b| &b.parser)
     }
 
-    pub(in crate::terminal) fn active_focus_reporting(&self) -> bool {
+    pub(crate) fn active_focus_reporting(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
         if screen.alternate_screen() || self.ssh_session.is_some() {
             return self.fullscreen_parser.callbacks().focus_reporting;
@@ -135,14 +135,14 @@ impl TerminalModel {
     }
 
     /// Tells a program that asked for it that the Terminal gained or lost focus.
-    pub(in crate::terminal) fn send_focus_report(&mut self, focused: bool) {
+    pub(crate) fn send_focus_report(&mut self, focused: bool) {
         if self.active_focus_reporting() {
             let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
             self.emit(Effect::Write(seq.to_vec()));
         }
     }
 
-    pub(in crate::terminal) fn active_bracketed_paste(&self) -> bool {
+    pub(crate) fn active_bracketed_paste(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
         if screen.alternate_screen() || self.ssh_session.is_some() {
             return screen.bracketed_paste();
@@ -154,7 +154,7 @@ impl TerminalModel {
             .is_some_and(|p| p.lock_recover().screen().bracketed_paste())
     }
 
-    pub(in crate::terminal) fn active_application_cursor(&self) -> bool {
+    pub(crate) fn active_application_cursor(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
         if screen.alternate_screen() || self.ssh_session.is_some() {
             return screen.application_cursor();
@@ -166,7 +166,7 @@ impl TerminalModel {
             .is_some_and(|p| p.lock_recover().screen().application_cursor())
     }
 
-    pub(in crate::terminal) fn active_kitty_keyboard_flags(&self) -> u8 {
+    pub(crate) fn active_kitty_keyboard_flags(&self) -> u8 {
         // Windows ConPTY drops Kitty `CSI u` input sequences (including `CSI 99;5 u` for Ctrl+C)
         // instead of forwarding them to the child process; keep legacy byte encoding on Windows.
         if cfg!(windows) {
@@ -197,7 +197,7 @@ impl TerminalModel {
         })
     }
 
-    pub(in crate::terminal) fn active_mouse_protocol(
+    pub(crate) fn active_mouse_protocol(
         &self,
     ) -> (vt100::MouseProtocolMode, vt100::MouseProtocolEncoding) {
         let screen = self.fullscreen_parser.screen();
@@ -272,7 +272,7 @@ impl TerminalModel {
 
     /// Takes the PTY's new size. Running blocks resize in place, so live programs keep their
     /// state.
-    pub(in crate::terminal) fn resize(&mut self, rows: u16, cols: u16) -> Resize {
+    pub(crate) fn resize(&mut self, rows: u16, cols: u16) -> Resize {
         if rows == self.pty_rows && cols == self.pty_cols {
             return Resize::Unchanged;
         }
@@ -321,7 +321,7 @@ impl TerminalModel {
     }
 
     /// Reads the finished blocks still wrapped at another width, once resizing has settled.
-    pub(in crate::terminal) fn collect_rewrap(&self, mut rewrap: Rewrap) -> Option<Rewrap> {
+    pub(crate) fn collect_rewrap(&self, mut rewrap: Rewrap) -> Option<Rewrap> {
         rewrap.blocks = self
             .blocks
             .iter()
@@ -331,7 +331,7 @@ impl TerminalModel {
         (!rewrap.blocks.is_empty()).then_some(rewrap)
     }
 
-    pub(in crate::terminal) fn apply_rewrap(&mut self, rewrapped: Rewrapped) {
+    pub(crate) fn apply_rewrap(&mut self, rewrapped: Rewrapped) {
         for (token, (screen, has_visible, start_row, content_rows)) in rewrapped.blocks {
             if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                 block.screen_cache = Some(Rc::new(RefCell::new(screen)));

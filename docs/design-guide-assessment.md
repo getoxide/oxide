@@ -322,7 +322,7 @@ the module names in AGENTS.md "Layout" and README "How it works" match `crates/o
 **Verdict: partial.** Inside the process, one Rust type serves both sides (for example `TerminalPlace` in
 `crates/oxide-core/src/place.rs`), and the compiler keeps them in agreement. Out of the process, nothing written exists
 to agree with. The shell-integration markers are parsed twice: by `ShellMarkers` in `crates/oxide-core/src/terminal.rs`
-and by the Command block parser in `crates/oxide-app/src/terminal/block_parser.rs`, with separate constants for the
+and by the Command block parser in `crates/oxide-terminal-ui/src/block_parser.rs`, with separate constants for the
 prefix and the size limit. **Recommendation:** [R2](#r2-a-data-dictionary-for-what-oxide-stores),
 [R3](#r3-a-contract-for-the-shell-integration-markers).
 
@@ -499,7 +499,7 @@ For a coding agent, this table answers where it would be guessing:
 | --- | --- | --- | --- |
 | Platform contract | `oxide-core`, `oxide-app` → `oxide-platform` | **Contract** | ADR-0022; contract modules at `crates/oxide-platform/src/`; `tools/checks/platform-layer.mjs` |
 | Core API | `oxide-app` → `Core`, in-process | **Defined by the code**, which is enough here: one repository, one compiler, rustdoc on `Core` | `crates/oxide-core/src/lib.rs`; ADR-0024 (`bridge::run_core`) |
-| Shell-integration markers | shell hooks (zsh, bash, PowerShell) → Core and the app | **Defined by the code**, one doc comment | `crates/oxide-core/src/terminal.rs` (`ShellMarker`), `terminal_completion.rs`, `crates/oxide-app/src/terminal/block_parser.rs`, `crates/oxide-platform/src/imp/{posix,windows}/terminal.rs` |
+| Shell-integration markers | shell hooks (zsh, bash, PowerShell) → Core and the app | **Defined by the code**, one doc comment | `crates/oxide-core/src/terminal.rs` (`ShellMarker`), `terminal_completion.rs`, `crates/oxide-terminal-ui/src/block_parser.rs`, `crates/oxide-platform/src/imp/{posix,windows}/terminal.rs` |
 | Terminal place | Core → app, own channel | **Partly**: ADR-0023 states the rule, not the message | `crates/oxide-core/src/place.rs` (`TerminalPlace`) |
 | `gh` JSON | `gh` → Core | **Defined by the code** and a fake `gh` in tests | `crates/oxide-core/src/github.rs`; `crates/oxide-core/fixtures/gh/gh.py` |
 | `git` | `git` → Core | **Partly**: ADR-0016 sets the security rules for invoking it, not the output read | ADR-0016 "Git filters, hooks and the home"; `git.rs`, `git_command.rs` |

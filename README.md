@@ -241,6 +241,9 @@ flowchart LR
   CodeUI --> Core
   GitHubUI --> UI
   GitHubUI --> Core
+  App --> TerminalUI["oxide-terminal-ui<br/>Terminal session, grid,<br/>sidebar entries, New Terminal picker"]
+  TerminalUI --> UI
+  TerminalUI --> Core
   UI --> Core
   UI --> Platform
   Code --> Core
@@ -251,6 +254,7 @@ flowchart LR
 - **`oxide-code`** owns the Code workspace's rules that do not draw: comments and line commands, indentation and auto-closed pairs, snippets, symbol navigation, a language server's workspace edits and the language server protocol client, which does no I/O. It has no UI dependency ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-ui`** is the UI foundation every capability builds on: theme, assets and fonts, the bridge to Core, UI storage and typed preferences, keyboard shortcuts, link opening, the update glue and generic widgets such as Markdown and images ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-github-ui`** owns the GitHub Surfaces: the Issues and Pull request Surfaces (each split into a model and a view), the per-Project GitHub cache and the widgets only they use, such as the Activity Timeline, the people card, reactions and the issue link drag. It depends on `oxide-ui` and Core, never on another capability or on the shell ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
+- **`oxide-terminal-ui`** is the Terminal's UI: the session model and view, the GPU-accelerated `vt100` grid and Command block drawing, completion and history menus, sidebar entries and drag, status marks, agent icons, the branch chip, SSH and the New Terminal picker. It depends only on `oxide-ui`, Core and UI-free crates ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-code-ui`** owns the Code workspace: the Files view, the multi-tab Code workbench (a model and a view), the adapter that connects the editor component to the language server client, and the previews (Markdown, images, SVG, Mermaid, delimited files). It depends on `oxide-ui`, `oxide-code` and Core, never on another capability or on the shell ([ADR-0036](docs/adr/0036-structure-the-workspace-by-capability.md)).
 - **`oxide-app`** is the native GPUI + `gpui-kit` app: a custom GPU-accelerated `vt100` terminal grid, the `gpui-kit` editor with tree-sitter, and the GitHub Surfaces, all in Rust, with blocking work kept off the UI thread.
 

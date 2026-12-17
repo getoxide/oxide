@@ -33,7 +33,7 @@ use self::links::TerminalLinkHint;
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{DragViewportGeometry, MouseTrackState, TerminalMouseTrack};
 use super::history_modal::TerminalHistoryModal;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use super::model::CommandBlock;
 use super::model::{Effect, PtyWriteQueue, TerminalColors, TerminalModel};
 pub use super::model::{PullRequestSighting, SshUploadStatusSnapshot};
@@ -72,7 +72,7 @@ pub struct SshUploadChanged;
 
 impl EventEmitter<SshUploadChanged> for TerminalSessionView {}
 
-pub(crate) fn format_ssh_upload_bytes(bytes: u64) -> String {
+pub fn format_ssh_upload_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
@@ -632,7 +632,7 @@ impl TerminalSessionView {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn set_running(&mut self, running: bool, command: String, cx: &mut Context<Self>) {
         self.model.set_running(running, command);
         self.apply_effects(cx);
@@ -671,7 +671,7 @@ impl TerminalSessionView {
     /// Runs `command` as the first Command block of a Terminal whose shell is still starting: the
     /// block shows at once and is sent when the shell has started (ADR-0034, the `ssh` of an SSH
     /// host). Call it right after the view is created.
-    pub(crate) fn run_first_command(&mut self, command: String, cx: &mut Context<Self>) {
+    pub fn run_first_command(&mut self, command: String, cx: &mut Context<Self>) {
         let token = self.begin_block(command.clone(), cx);
         self.model.first_command = Some((command, token));
     }
@@ -716,13 +716,8 @@ impl TerminalSessionView {
     }
 
     /// Runs `command` as far as the view is concerned and shows `output` from it.
-    #[cfg(test)]
-    pub(crate) fn run_command_for_test(
-        &mut self,
-        command: &str,
-        output: &str,
-        cx: &mut Context<Self>,
-    ) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_command_for_test(&mut self, command: &str, output: &str, cx: &mut Context<Self>) {
         let token = "blk-test".to_string();
         let mut block = CommandBlock::new(token.clone(), command.into(), 24, 80);
         block.started = true;

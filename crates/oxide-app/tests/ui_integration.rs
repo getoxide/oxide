@@ -18,9 +18,6 @@ use gpui_kit::{
     ParentElement as _, Render, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions,
     div, point, px, size,
 };
-use oxide_app_lib::terminal::session_view::PullRequestSighting;
-use oxide_app_lib::terminal::status::TerminalStatus;
-use oxide_app_lib::terminal::tab::RunningProgram;
 use oxide_app_lib::workspace::model::{RightTool, WorkspaceModel};
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
@@ -32,6 +29,9 @@ use oxide_code::test_support::{
 use oxide_code_ui::preview::FileViewMode;
 use oxide_code_ui::workbench::CodeWorkbenchView;
 use oxide_core::Core;
+use oxide_terminal_ui::session_view::PullRequestSighting;
+use oxide_terminal_ui::status::TerminalStatus;
+use oxide_terminal_ui::tab::RunningProgram;
 use oxide_ui::shortcuts::{SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutsGlobal};
 use oxide_ui::storage::UiStorage;
 use oxide_ui::test_support::{mod_dot_keystroke, wait_until};
@@ -2066,7 +2066,7 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn titlebar_ssh_upload_button_toggles_popover_and_shows_file(cx: &mut TestAppContext) {
     use oxide_app_lib::platform_ui::{TitlebarProps, render_titlebar};
-    use oxide_app_lib::terminal::session_view::SshUploadStatusSnapshot;
+    use oxide_terminal_ui::session_view::SshUploadStatusSnapshot;
 
     struct Harness {
         open: bool,
@@ -3641,7 +3641,7 @@ impl DockHarness {
                 tab,
                 Some(RunningProgram {
                     command: "claude".into(),
-                    agent: oxide_app_lib::terminal::agent_icons::detect_cli_agent(Some("claude")),
+                    agent: oxide_terminal_ui::agent_icons::detect_cli_agent(Some("claude")),
                     session: None,
                 }),
                 cx,
@@ -3954,7 +3954,7 @@ fn empty_terminal_centre_shows_projects_and_opens_on_click(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn sidebar_terminals_and_projects_reorder_via_drag_and_drop(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
-    use oxide_app_lib::terminal::sidebar_entries::{SidebarEntry, SidebarTopKey, sidebar_entries};
+    use oxide_terminal_ui::sidebar_entries::{SidebarEntry, SidebarTopKey, sidebar_entries};
     use oxide_ui::shortcuts::NextTerminal;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -10313,7 +10313,7 @@ fn titlebar_all_actions_and_ssh_upload_popover_keyboard_operable(cx: &mut TestAp
 
     use gpui_kit::{FocusHandle, InteractiveElement as _};
     use oxide_app_lib::platform_ui::{TitlebarProps, render_titlebar};
-    use oxide_app_lib::terminal::session_view::SshUploadStatusSnapshot;
+    use oxide_terminal_ui::session_view::SshUploadStatusSnapshot;
 
     struct Harness {
         root_focus: FocusHandle,

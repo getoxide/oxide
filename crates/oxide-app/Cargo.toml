@@ -10,11 +10,10 @@ name = "oxide_app_lib"
 
 [features]
 default = ["x11"]
-x11 = ["gpui-kit/x11", "oxide-ui/x11", "oxide-github-ui/x11", "oxide-code-ui/x11"]
+x11 = ["gpui-kit/x11", "oxide-github-ui/x11", "oxide-terminal-ui/x11", "oxide-ui/x11", "oxide-code-ui/x11"]
 
 [dependencies]
 base64 = { workspace = true }
-dunce = "1"
 gpui-kit = { workspace = true }
 lsp-types = { workspace = true }
 oxide-code = { path = "../oxide-code" }
@@ -22,15 +21,16 @@ oxide-code-ui = { path = "../oxide-code-ui", default-features = false }
 oxide-core = { path = "../oxide-core" }
 oxide-github-ui = { path = "../oxide-github-ui", default-features = false }
 oxide-platform = { path = "../oxide-platform" }
+oxide-terminal-ui = { path = "../oxide-terminal-ui", default-features = false }
 oxide-ui = { path = "../oxide-ui", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tar = "0.4"
 url = "2"
-vt100 = "0.18.1"
 
 [dev-dependencies]
 oxide-code = { path = "../oxide-code", features = ["test-support"] }
+oxide-terminal-ui = { path = "../oxide-terminal-ui", default-features = false, features = ["test-support"] }
 oxide-ui = { path = "../oxide-ui", default-features = false, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

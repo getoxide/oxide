@@ -15,7 +15,7 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
 
-use crate::terminal::session_view::{SshUploadStatusSnapshot, format_ssh_upload_bytes};
+use oxide_terminal_ui::session_view::{SshUploadStatusSnapshot, format_ssh_upload_bytes};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use oxide_ui::theme::OxideTheme;

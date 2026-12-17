@@ -8,17 +8,17 @@ use oxide_core::{AltScreenFilter, normalize_vt_sequences};
 
 use super::now_ms;
 use super::query::TerminalQueryHandler;
-use crate::terminal::agent_icons::{CliAgent, detect_cli_agent, detect_cli_agent_in_output};
-use crate::terminal::grid_element::{
+use crate::agent_icons::{CliAgent, detect_cli_agent, detect_cli_agent_in_output};
+use crate::grid_element::{
     LineShapeCache, TerminalLineCache, first_content_row, has_visible_content, selected_text,
     total_content_rows,
 };
-use crate::terminal::saved_session::TerminalSessionBlock;
-use crate::terminal::ssh::{SshClassification, classify_ssh_command};
+use crate::saved_session::TerminalSessionBlock;
+use crate::ssh::{SshClassification, classify_ssh_command};
 
 pub(super) const OUTPUT_LIMIT: usize = 256 * 1024;
 const RUNNING_BLOCK_SCROLLBACK: usize = 4000;
-pub(in crate::terminal) const FINISHED_BLOCK_SCROLLBACK: usize = 1000;
+pub(crate) const FINISHED_BLOCK_SCROLLBACK: usize = 1000;
 
 #[derive(Clone)]
 pub struct CommandBlock {
@@ -68,7 +68,7 @@ pub(super) fn nz(v: u16) -> std::num::NonZeroU16 {
 }
 
 impl CommandBlock {
-    pub(in crate::terminal) fn new(token: String, command: String, rows: u16, cols: u16) -> Self {
+    pub(crate) fn new(token: String, command: String, rows: u16, cols: u16) -> Self {
         Self {
             agent: detect_cli_agent(Some(&command)),
             window_title: None,
@@ -183,7 +183,7 @@ pub(super) fn build_finished_block_screen(
     (screen.clone(), has_visible, start_row, content_rows)
 }
 
-pub(in crate::terminal) fn compact_finished_block(block: &mut CommandBlock, rows: u16, cols: u16) {
+pub(crate) fn compact_finished_block(block: &mut CommandBlock, rows: u16, cols: u16) {
     if block.output.len() > OUTPUT_LIMIT {
         let cut = block.output.len() - OUTPUT_LIMIT;
         let safe = block.output.ceil_char_boundary(cut);
@@ -215,7 +215,7 @@ pub(in crate::terminal) fn compact_finished_block(block: &mut CommandBlock, rows
 }
 
 /// Extracts the visible output text of a command block from its VT screen.
-pub(in crate::terminal) fn block_output_text(block: &CommandBlock) -> String {
+pub(crate) fn block_output_text(block: &CommandBlock) -> String {
     if !block.has_visible_output {
         return String::new();
     }
@@ -241,7 +241,7 @@ pub(in crate::terminal) fn block_output_text(block: &CommandBlock) -> String {
 }
 
 /// Formats both the command and output of a block for clipboard copy.
-pub(in crate::terminal) fn block_command_and_output(block: &CommandBlock) -> String {
+pub(crate) fn block_command_and_output(block: &CommandBlock) -> String {
     let cmd = block.command.trim_end_matches('\n');
     let out = block_output_text(block);
     match (cmd.is_empty(), out.is_empty()) {
@@ -252,7 +252,7 @@ pub(in crate::terminal) fn block_command_and_output(block: &CommandBlock) -> Str
     }
 }
 
-pub(in crate::terminal) fn ended_agent_banner(
+pub(crate) fn ended_agent_banner(
     agent: Option<CliAgent>,
     finished: bool,
     agent_ran: bool,

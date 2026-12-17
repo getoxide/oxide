@@ -5,12 +5,12 @@ use std::time::Duration;
 use gpui_kit::{App, Context, Window, point, px};
 
 use super::TerminalSessionView;
-use crate::terminal::model::Resize;
+use crate::model::Resize;
 use oxide_ui::bridge::run_core;
 
 /// How long a resize settles before finished blocks are wrapped again.
 pub(super) const REWRAP_DEBOUNCE: Duration = Duration::from_millis(120);
-use crate::terminal::grid_element::{
+use crate::grid_element::{
     TerminalGridScroll, TerminalMouseKind, encode_mouse_event, fullscreen_scroll_window,
     selection_autoscroll_speed_px_per_sec, terminal_cell_line_height,
 };

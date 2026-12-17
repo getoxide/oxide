@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use super::TerminalModel;
-use crate::terminal::history::{CommandHistory, history_matches};
-use crate::terminal::history_modal::deduplicate_history;
-use crate::terminal::saved_session::TerminalSession as PersistedTerminalSession;
+use crate::history::{CommandHistory, history_matches};
+use crate::history_modal::deduplicate_history;
+use crate::saved_session::TerminalSession as PersistedTerminalSession;
 use oxide_ui::preferences;
 use oxide_ui::storage::{UiStorage, keys};
 
@@ -28,7 +28,7 @@ fn merge_command_history(base: &[CommandHistory], extra: &[CommandHistory]) -> V
     merged
 }
 
-pub(in crate::terminal) fn load_shared_history(storage: &UiStorage) -> Vec<CommandHistory> {
+pub(crate) fn load_shared_history(storage: &UiStorage) -> Vec<CommandHistory> {
     if let Some(mut global) = storage.read::<Vec<CommandHistory>>(keys::TERMINAL_HISTORY) {
         if global.len() > MAX_COMMAND_HISTORY {
             let excess = global.len() - MAX_COMMAND_HISTORY;
@@ -77,7 +77,7 @@ pub(super) fn load_terminal_history(
     load_shared_history(storage)
 }
 
-pub(in crate::terminal) fn record_shared_history_entry(storage: &UiStorage, entry: CommandHistory) {
+pub(crate) fn record_shared_history_entry(storage: &UiStorage, entry: CommandHistory) {
     let mut shared = load_shared_history(storage);
     let needs_sort = shared.last().is_some_and(|last| last.at > entry.at);
     shared.push(entry);
@@ -123,7 +123,7 @@ pub(super) fn initial_history(
 
 impl TerminalModel {
     /// This Terminal's history merged with what every Terminal ran, for history search.
-    pub(in crate::terminal) fn shared_history(&self) -> Vec<CommandHistory> {
+    pub(crate) fn shared_history(&self) -> Vec<CommandHistory> {
         let shared = load_shared_history(&self.storage);
         if shared.is_empty() {
             self.history.clone()
@@ -133,7 +133,7 @@ impl TerminalModel {
     }
 
     /// The newest command that starts with `line`, offered after the caret.
-    pub(in crate::terminal) fn suggestion(&self, line: &str) -> Option<String> {
+    pub(crate) fn suggestion(&self, line: &str) -> Option<String> {
         if line.is_empty() || line.contains('\n') {
             return None;
         }
@@ -145,18 +145,18 @@ impl TerminalModel {
     }
 
     /// The command line is no longer showing an entry of the history.
-    pub(in crate::terminal) fn leave_history(&mut self) {
+    pub(crate) fn leave_history(&mut self) {
         self.history_cursor = None;
         self.history_draft = None;
     }
 
     /// Whether the command line shows an entry of the history.
-    pub(in crate::terminal) fn is_navigating_history(&self) -> bool {
+    pub(crate) fn is_navigating_history(&self) -> bool {
         self.history_cursor.is_some()
     }
 
     /// The older entry to show in place of `line`; `line` is kept to come back to.
-    pub(in crate::terminal) fn history_up(&mut self, line: &str) -> Option<String> {
+    pub(crate) fn history_up(&mut self, line: &str) -> Option<String> {
         let entries = deduplicate_history(&self.history);
         if entries.is_empty() {
             return None;
@@ -174,7 +174,7 @@ impl TerminalModel {
 
     /// The newer entry to show, or the kept line after the newest one. `None` when the history
     /// is not being shown.
-    pub(in crate::terminal) fn history_down(&mut self) -> Option<String> {
+    pub(crate) fn history_down(&mut self) -> Option<String> {
         let ix = self.history_cursor?;
         if ix > 0 {
             let entries = deduplicate_history(&self.history);

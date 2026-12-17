@@ -7,8 +7,8 @@ use super::history::{load_terminal_history, record_shared_history_entry};
 use super::query::KITTY_STACK_LIMIT;
 use super::query::TerminalQueryHandler;
 use super::*;
-use crate::terminal::agent_icons::detect_cli_agent;
-use crate::terminal::saved_session::TerminalSessionBlock;
+use crate::agent_icons::detect_cli_agent;
+use crate::saved_session::TerminalSessionBlock;
 use oxide_ui::storage::keys;
 
 fn model() -> TerminalModel {
