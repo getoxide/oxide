@@ -1,5 +1,20 @@
-//! Oxide Core: all application logic, in-app updates included, with no dependency on the UI framework.
-//! The GPUI App shell calls [`Core`] directly in-process; tests drive it headless.
+//! Oxide Core: the application logic that does not draw, with no dependency on the UI framework.
+//!
+//! **Owns.** Projects and their trust, storage (the database and its migrations), Terminals (the
+//! shells on PTYs, Command block parsing, completion, branch and status), files and the folder
+//! watcher, Git, GitHub (issues, pull requests, issue templates), language servers (install and
+//! lifecycle), SSH hosts and uploads, local servers and memory, and the in-app update check,
+//! download and signature verification (ADR-0016, ADR-0021). Tests drive it headless, with real
+//! shells, a fake `gh` and temporary repositories.
+//!
+//! **Does not own.** Anything that draws or reads input (the `*-ui` crates and `oxide-app`), the
+//! rules of the Code workspace and the language server protocol client (`oxide-code`), or code
+//! that exists on one OS only (`oxide-platform`).
+//!
+//! **Entry points.** [`Core`] is the one type the UI calls, in-process. Its operations are grouped by
+//! area, one module each (`projects`, `terminal`, `files`, `git`, `github`, `language_server`,
+//! `updates`, `ssh_hosts`, `ssh_upload`, `system`); this root module only declares them, re-exports
+//! their types and holds `Core`'s construction and shutdown.
 
 mod branch;
 mod clock;
