@@ -33,6 +33,8 @@ pub mod paths;
 pub mod preferences;
 pub mod shortcuts;
 pub mod storage;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod theme;
 pub mod updates;
 pub mod widgets;

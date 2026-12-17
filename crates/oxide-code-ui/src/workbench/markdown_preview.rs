@@ -147,19 +147,14 @@ impl CodeWorkbenchView {
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
         if tab.preview_capability.delimited_kind().is_some() {
-            crate::editor::preview_render::render_delimited_preview(
-                &tab.preview_state,
-                view,
-                window,
-                cx,
-            )
+            crate::preview_render::render_delimited_preview(&tab.preview_state, view, window, cx)
         } else if tab.preview_capability.is_svg() {
-            Some(crate::editor::preview_render::render_svg_preview(
+            Some(crate::preview_render::render_svg_preview(
                 &tab.preview_state,
                 cx,
             ))
         } else if tab.preview_capability.is_mermaid() {
-            Some(crate::editor::preview_render::render_mermaid_preview(
+            Some(crate::preview_render::render_mermaid_preview(
                 &tab.preview_state,
                 cx,
             ))

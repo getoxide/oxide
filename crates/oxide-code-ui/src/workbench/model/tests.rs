@@ -3,7 +3,7 @@ use lsp_types::{Position, SignatureHelp, SignatureInformation};
 use oxide_core::FileContent;
 
 use super::*;
-use crate::editor::preview::FileViewMode;
+use crate::preview::FileViewMode;
 
 fn file(content: &str) -> FileContent {
     FileContent {

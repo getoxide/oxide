@@ -11,8 +11,8 @@ use oxide_code::languages::editor_language;
 use oxide_code::navigation::DocumentSymbolItem;
 use oxide_core::FileContent;
 
-use crate::editor::preview::{FileViewMode, PreviewCapability, preview_capability};
-use crate::editor::preview_state::PreviewState;
+use crate::preview::{FileViewMode, PreviewCapability, preview_capability};
+use crate::preview_state::PreviewState;
 
 const NAV_HISTORY_CAP: usize = 64;
 

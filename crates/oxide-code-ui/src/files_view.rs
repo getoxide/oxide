@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use oxide_core::{FileEntry, FolderWatcher};
 
-use crate::editor::spawn_watch_poll;
+use crate::spawn_watch_poll;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::assets::file_icons::{file_icon_path, folder_icon_path};
 use oxide_ui::bridge::run_core;

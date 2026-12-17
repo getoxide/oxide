@@ -460,7 +460,7 @@ mod tests {
             .expect("add project");
         let storage = oxide_ui::storage::UiStorage::in_memory();
         cx.update(|cx| {
-            crate::init_app(&core, storage, cx);
+            crate::test_support::init_app(&core, storage, cx);
         });
 
         let (modal, window) = cx.add_window_view(|window, cx| {

@@ -25,6 +25,8 @@ use gpui_kit::{
     ScrollHandle, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px,
 };
+use oxide_code_ui::files_view::FilesView;
+use oxide_code_ui::workbench::CodeWorkbenchView;
 use oxide_ui::widgets::resize_handle::{HandleEdge, resize_handle};
 
 use super::model::{PullRequestOpened, RightTool, WorkspaceModel};
@@ -32,8 +34,6 @@ use super::panel_layout::{LayoutPriority, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
 };
-use crate::editor::files_view::FilesView;
-use crate::editor::workbench::CodeWorkbenchView;
 use crate::footer::{FooterTerminal, FooterView};
 use crate::platform_ui::{TitlebarProps, render_titlebar};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
@@ -2066,7 +2066,7 @@ fn render_tool_tab_with(
 /// Returns whether `rel` inside `project_id` can be opened in Oxide's Code pane (text, dual-mode
 /// preview, or raster image); binary/unsupported files fall back to the OS default application.
 fn is_supported_code_file(core: &oxide_core::Core, project_id: u32, rel: &str) -> bool {
-    let cap = crate::editor::preview::preview_capability(rel, None);
+    let cap = oxide_code_ui::preview::preview_capability(rel, None);
     if cap.is_preview_only() || cap.is_dual_mode() {
         return true;
     }

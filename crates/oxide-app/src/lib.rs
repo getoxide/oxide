@@ -1,7 +1,6 @@
 //! Oxide native GPUI application shell. The theme, assets, Core bridge, UI storage, shortcuts and
 //! generic widgets it composes come from `oxide-ui`.
 
-pub mod editor;
 pub(crate) mod footer;
 pub mod platform_ui;
 pub mod projects;
@@ -138,7 +137,7 @@ fn usable_home_override(path: &Path) -> bool {
 /// Initializes the UI foundation, then what the capabilities add to it.
 pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     oxide_ui::init(core, storage, workspace::shell::quit_for_restart, cx);
-    editor::language_rules::register_language_rules(cx);
+    oxide_code_ui::init(cx);
     oxide_github_ui::init(cx);
 }
 

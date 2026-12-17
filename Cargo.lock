@@ -5287,21 +5287,17 @@ dependencies = [
  "dunce",
  "embed-resource",
  "gpui-kit",
- "image",
  "lsp-types",
- "mermaid-rs-renderer",
  "oxide-code",
+ "oxide-code-ui",
  "oxide-core",
  "oxide-github-ui",
  "oxide-platform",
  "oxide-ui",
- "percent-encoding",
- "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "tar",
  "tempfile",
- "tree-sitter",
  "url",
  "vt100",
 ]
@@ -5316,6 +5312,27 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "url",
+]
+
+[[package]]
+name = "oxide-code-ui"
+version = "1.0.6"
+dependencies = [
+ "base64 0.23.1",
+ "gpui-kit",
+ "image",
+ "lsp-types",
+ "mermaid-rs-renderer",
+ "oxide-code",
+ "oxide-core",
+ "oxide-platform",
+ "oxide-ui",
+ "percent-encoding",
+ "roxmltree 0.21.2",
+ "serde_json",
+ "tempfile",
+ "tree-sitter",
  "url",
 ]
 

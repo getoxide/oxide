@@ -908,7 +908,7 @@ impl CodeWorkbenchView {
         false
     }
 
-    crate::shared::numbered_selection_handlers!(
+    crate::numbered_selection_handlers!(
         activate_tab_by_index,
         (on_select_file_tab_1, SelectFileTab1, 0),
         (on_select_file_tab_2, SelectFileTab2, 1),

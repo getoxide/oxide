@@ -206,8 +206,7 @@ impl CodeWorkbenchView {
         };
         let kind = match tab.preview_capability {
             PreviewCapability::DualMode(
-                kind @ (crate::editor::preview::PreviewKind::Svg
-                | crate::editor::preview::PreviewKind::Mermaid),
+                kind @ (crate::preview::PreviewKind::Svg | crate::preview::PreviewKind::Mermaid),
             ) => kind,
             _ => return,
         };
@@ -220,7 +219,7 @@ impl CodeWorkbenchView {
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    if kind == crate::editor::preview::PreviewKind::Svg {
+                    if kind == crate::preview::PreviewKind::Svg {
                         let natural_size = svg_dimensions(&source)?;
                         let image = renderer
                             .render_single_frame(source.as_bytes(), 1.0)

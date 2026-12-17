@@ -5,7 +5,7 @@ Oxide's running parts, the systems it talks to, and the contract of each flow. R
 ```mermaid
 flowchart LR
   subgraph App["Oxide app process"]
-    UI["oxide-app, oxide-ui, oxide-github-ui<br/>GPUI UI"]
+    UI["oxide-app, oxide-ui, oxide-github-ui, oxide-code-ui<br/>GPUI UI"]
     Core["oxide-core<br/>Core, in-process"]
     UI -- "bridge::run_core, bridge_channel (1)" --> Core
     Code["oxide-code<br/>editing rules and LSP client, no UI"]

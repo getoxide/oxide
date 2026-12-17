@@ -32,4 +32,6 @@ pub mod lsp;
 pub mod navigation;
 pub mod occurrences;
 pub mod snippets;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod workspace_edit;

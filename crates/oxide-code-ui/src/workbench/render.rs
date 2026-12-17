@@ -16,7 +16,7 @@ fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, Stri
             PreviewState::image_format_label(format),
             tab.size,
         ),
-        PreviewCapability::DualMode(crate::editor::preview::PreviewKind::Svg)
+        PreviewCapability::DualMode(crate::preview::PreviewKind::Svg)
             if tab.view_mode != FileViewMode::Code =>
         {
             (
@@ -25,7 +25,7 @@ fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, Stri
                 tab.preview_state.content.len() as u64,
             )
         }
-        PreviewCapability::DualMode(crate::editor::preview::PreviewKind::Mermaid)
+        PreviewCapability::DualMode(crate::preview::PreviewKind::Mermaid)
             if tab.view_mode != FileViewMode::Code =>
         {
             (
@@ -878,7 +878,7 @@ impl Render for CodeWorkbenchView {
                     })
                     .child(if let Some(tab) = self.active_tab() {
                         if tab.preview_capability.is_preview_only() {
-                            crate::editor::preview_render::render_raster_preview(
+                            crate::preview_render::render_raster_preview(
                                 &tab.preview_state,
                                 tab.loading,
                                 cx,

@@ -193,14 +193,14 @@ pub fn parse_delimited(
 /// Preview surfaces available for a file. Later preview kinds extend this classification without
 /// changing the per-tab view-mode state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreviewCapability {
+pub enum PreviewCapability {
     None,
     DualMode(PreviewKind),
     PreviewOnly(ImageFormat),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreviewKind {
+pub enum PreviewKind {
     Markdown,
     Delimited(DelimitedKind),
     Svg,
@@ -219,7 +219,7 @@ impl PreviewKind {
 }
 
 impl PreviewCapability {
-    pub(crate) fn is_dual_mode(self) -> bool {
+    pub fn is_dual_mode(self) -> bool {
         matches!(self, Self::DualMode(_))
     }
 
@@ -242,7 +242,7 @@ impl PreviewCapability {
         matches!(self, Self::DualMode(PreviewKind::Mermaid))
     }
 
-    pub(crate) fn is_preview_only(self) -> bool {
+    pub fn is_preview_only(self) -> bool {
         matches!(self, Self::PreviewOnly(_))
     }
 
@@ -279,7 +279,7 @@ pub(crate) fn markdown_image_format(path: &str) -> Option<ImageFormat> {
     }
 }
 
-pub(crate) fn preview_capability(path: &str, language_override: Option<&str>) -> PreviewCapability {
+pub fn preview_capability(path: &str, language_override: Option<&str>) -> PreviewCapability {
     let is_markdown = match language_override {
         Some(language) => language == "markdown",
         None => path.rsplit_once('.').is_some_and(|(_, extension)| {
@@ -993,7 +993,7 @@ mod tests {
             "linux-add-the-apt-repository-debian-ubuntu"
         );
 
-        let readme = include_str!("../../../../README.md");
+        let readme = include_str!("../../../README.md");
         let items = oxide_ui::widgets::markdown::split_local_markdown_items(readme);
         let segments: Vec<_> = items.iter().map(|i| i.segment.clone()).collect();
         let ids = oxide_ui::widgets::markdown::markdown_segment_ids(&segments);
