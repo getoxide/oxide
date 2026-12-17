@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::Task;
 use oxide_core::{
-    MergeMethod, MergeState, PullRequest, PullRequestDetail, PullRequestListStatus,
-    PullRequestPhase, ReactionContent,
+    MergeMethod, MergeState, PullRequest, PullRequestDetail, PullRequestDraft,
+    PullRequestListStatus, PullRequestPhase, ReactionContent,
 };
 
 use super::*;
@@ -240,6 +240,163 @@ fn closing_the_detail_forgets_it_and_outdates_its_fetch() {
     assert!(model.detail.is_none());
     assert!(!model.detail_refreshing);
     assert!(!model.is_current_fetch(fetch.request_id, 1, 1));
+}
+
+fn parked(title: &str) -> ParkedCreate {
+    ParkedCreate {
+        title: title.to_string(),
+        body: "body".to_string(),
+        head: "feat/x".to_string(),
+        base: "main".to_string(),
+        draft: true,
+    }
+}
+
+fn draft(head: &str, base: &str) -> PullRequestDraft {
+    PullRequestDraft {
+        title: "Suggested".to_string(),
+        body: "Suggested body".to_string(),
+        base: base.to_string(),
+        head: head.to_string(),
+        commits_beyond: Some(2),
+        protected: false,
+        heads: vec!["feat/y".to_string(), head.to_string()],
+    }
+}
+
+/// A model of Terminal 1 in project 1.
+fn in_terminal() -> PullRequestsModel {
+    let mut model = PullRequestsModel::default();
+    model.switch_context(Some(1), Some(1), None);
+    model
+}
+
+#[test]
+fn each_terminal_reopens_its_own_pull_request() {
+    let mut model = in_terminal();
+    model.begin_detail_fetch(7);
+
+    assert_eq!(
+        model.switch_context(Some(2), Some(1), None),
+        ContextSwitch::SameProject(None)
+    );
+    model.close_detail();
+    assert_eq!(
+        model.switch_context(Some(1), Some(1), None),
+        ContextSwitch::SameProject(Some(7))
+    );
+    assert_eq!(
+        model.switch_context(Some(1), Some(1), None),
+        ContextSwitch::Unchanged
+    );
+}
+
+#[test]
+fn another_project_starts_from_an_empty_list() {
+    let mut model = in_terminal();
+    model.replace_list(vec![pr(1)], key(), Instant::now());
+    model.outcome = Some(("closed", 1));
+    model.begin_detail_fetch(7);
+
+    assert_eq!(
+        model.switch_context(Some(1), Some(2), None),
+        ContextSwitch::NewProject(None)
+    );
+
+    assert_eq!(model.mode, PrMode::List);
+    assert!(model.prs.is_empty() && model.detail.is_none() && model.outcome.is_none());
+    assert_eq!(
+        model.switch_context(Some(1), Some(1), None),
+        ContextSwitch::NewProject(Some(7))
+    );
+}
+
+#[test]
+fn a_pull_request_shown_in_another_terminal_waits_for_it() {
+    let mut model = in_terminal();
+
+    assert!(model.show_pull_request(1, 1, 3));
+    assert!(!model.show_pull_request(2, 1, 9));
+
+    assert_eq!(
+        model.switch_context(Some(2), Some(1), None),
+        ContextSwitch::SameProject(Some(9))
+    );
+}
+
+#[test]
+fn a_form_left_half_filled_comes_back_when_opened_again() {
+    let mut model = in_terminal();
+    assert!(model.begin_create().is_some_and(|c| c.parked.is_none()));
+    model.switch_context(Some(2), Some(1), Some(parked("Half")));
+    model.switch_context(Some(1), Some(1), None);
+
+    let create = model.begin_create().expect("in a project");
+
+    assert_eq!(model.mode, PrMode::Create);
+    assert!(model.create_draft_flag);
+    assert_eq!(
+        create.parked.as_ref().map(|p| p.title.as_str()),
+        Some("Half")
+    );
+    let fields = model.load_draft(
+        draft("feat/x", "develop"),
+        Vec::new(),
+        create.parked.as_ref(),
+    );
+    assert_eq!(fields.title, "Half");
+    assert_eq!(model.create_base, "main");
+    assert_eq!(model.base_branches, vec!["develop".to_string()]);
+}
+
+#[test]
+fn a_fresh_form_takes_the_suggested_text_and_base() {
+    let mut model = in_terminal();
+    model.begin_create();
+
+    let fields = model.load_draft(
+        draft("feat/x", "develop"),
+        vec!["main".to_string(), "develop".to_string()],
+        None,
+    );
+
+    assert_eq!(
+        (fields.title.as_str(), fields.body.as_str()),
+        ("Suggested", "Suggested body")
+    );
+    assert_eq!(fields.head_index, Some(1));
+    assert_eq!(fields.base_index, Some(1));
+    assert_eq!(model.create_head, "feat/x");
+    assert_eq!(model.commits_beyond, Some(2));
+}
+
+#[test]
+fn a_blank_title_is_refused_before_anything_is_sent() {
+    let mut model = in_terminal();
+    model.begin_create();
+
+    assert!(model.submit_create("  ", "body").is_none());
+    assert_eq!(model.error.as_deref(), Some("Enter a pull request title."));
+    assert!(!model.submitting);
+
+    let input = model.submit_create(" Title ", "body").expect("titled");
+    assert_eq!(input.title, "Title");
+    assert!(model.submitting);
+    assert_eq!(model.error, None);
+}
+
+#[test]
+fn a_created_pull_request_opens_only_where_it_was_sent_from() {
+    let mut model = in_terminal();
+    model.begin_create();
+    assert!(model.settle_created(Some(1), 1, 4));
+
+    model.switch_context(Some(2), Some(1), None);
+    assert!(!model.settle_created(Some(1), 1, 5));
+    assert_eq!(
+        model.switch_context(Some(1), Some(1), None),
+        ContextSwitch::SameProject(Some(5))
+    );
 }
 
 fn key() -> ListKey {

@@ -5,21 +5,22 @@ use super::*;
 impl PullRequestsSurface {
     pub(super) fn render_create(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
-        let draft = self.draft.clone();
+        let draft = self.model.draft.clone();
         let heads = draft.as_ref().map(|d| d.heads.clone()).unwrap_or_default();
         let protected = draft.as_ref().is_some_and(|d| d.protected);
-        let bases = self.base_branches.clone();
+        let bases = self.model.base_branches.clone();
         let md_ctx = MarkdownContext {
             project_id: self.model.project_id,
             signed_images: &[],
             text_views: None,
         };
-        let same_branch = !self.create_head.is_empty() && self.create_head == self.create_base;
-        let no_diff = self.commits_beyond == Some(0);
+        let same_branch =
+            !self.model.create_head.is_empty() && self.model.create_head == self.model.create_base;
+        let no_diff = self.model.commits_beyond == Some(0);
         let can_create = !self.model.submitting
             && !self.create_title_input.read(cx).value().trim().is_empty()
-            && !self.create_base.is_empty()
-            && !self.create_head.is_empty()
+            && !self.model.create_base.is_empty()
+            && !self.model.create_head.is_empty()
             && !protected
             && !same_branch
             && !no_diff;
@@ -159,10 +160,10 @@ impl PullRequestsSurface {
                     )
                     .child(
                         Checkbox::new("pr-create-draft-toggle")
-                            .checked(self.create_draft_flag)
+                            .checked(self.model.create_draft_flag)
                             .label("Create as draft")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.create_draft_flag = *checked;
+                                this.model.create_draft_flag = *checked;
                                 cx.notify();
                             })),
                     )
@@ -177,7 +178,7 @@ impl PullRequestsSurface {
                             .child(if protected {
                                 format!(
                                     "Create a feature branch to open a pull request: {} can’t be the head.",
-                                    self.create_head
+                                    self.model.create_head
                                 )
                             } else if same_branch {
                                 "The head and the base are the same branch. Choose a different head or base."
@@ -185,12 +186,12 @@ impl PullRequestsSurface {
                             } else if no_diff {
                                 format!(
                                     "No commits on {} beyond {}. Commit changes before creating a pull request.",
-                                    self.create_head, self.create_base
+                                    self.model.create_head, self.model.create_base
                                 )
                             } else {
                                 format!(
                                     "{} will be pushed before the pull request is created.",
-                                    self.create_head
+                                    self.model.create_head
                                 )
                             }),
                     )
@@ -209,7 +210,7 @@ impl PullRequestsSurface {
                                 Some(LucideIcon::GitPullRequest),
                                 if self.model.submitting {
                                     "Creating…"
-                                } else if self.create_draft_flag {
+                                } else if self.model.create_draft_flag {
                                     "Create draft pull request"
                                 } else {
                                     "Create pull request"

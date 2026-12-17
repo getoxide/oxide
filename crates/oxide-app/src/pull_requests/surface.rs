@@ -1,7 +1,6 @@
 //! Retained [`PullRequestsSurface`] entity for browsing, creating, reviewing, and merging PRs.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,9 +26,8 @@ use gpui_kit::{
     bounce, canvas, div, ease_in_out, fill, list, px, size,
 };
 use oxide_core::{
-    CheckState, GithubAvailability, IssuesState, MergeMethod, MergeState, PullRequest,
-    PullRequestCandidates, PullRequestDetail, PullRequestDraft, PullRequestEdit, PullRequestInput,
-    PullRequestPhase, ReactionContent,
+    CheckState, GithubAvailability, MergeMethod, MergeState, PullRequest, PullRequestCandidates,
+    PullRequestDetail, PullRequestEdit, PullRequestPhase, ReactionContent,
 };
 
 use super::card_status;
@@ -78,11 +76,10 @@ mod render;
 mod tests;
 
 use super::model::{
-    ConflictsTick, MergeActionInFlight, PrDetailCache, PrDetailSlot, PrDetailTab, PrListEntry,
-    PrMode, PullRequestsModel, UnsentText,
+    ConflictsTick, ContextSwitch, CreateFields, MergeActionInFlight, NewCreate, ParkedCreate,
+    PrDetailCache, PrDetailSlot, PrDetailTab, PrListEntry, PrMode, PullRequestsModel, UnsentText,
 };
 
-use compose::ParkedCreate;
 pub(super) use render::tone_color;
 use render::{apply_refresh_opacity, render_state_badge};
 
@@ -97,17 +94,11 @@ type OpenIssueCallback = Arc<dyn Fn(u32, &mut App) + Send + Sync>;
 
 pub struct PullRequestsSurface {
     model: PullRequestsModel,
-    /// The Terminal whose dock the surface shows.
-    terminal_id: Option<u32>,
     focus_handle: FocusHandle,
     detail_tabs_focus: FocusHandle,
     active: bool,
-    /// The pull request each Terminal has open, per Project.
-    open_pr: HashMap<(Option<u32>, u32), u32>,
-    parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
     /// Set when the dock changes pull request on its own, so typing does not land on the new one.
     release_input_focus: bool,
-    state: Option<IssuesState>,
     pr_list_state: ListState,
     pr_list_synced_generation: u64,
     search_input: Entity<InputState>,
@@ -142,14 +133,8 @@ pub struct PullRequestsSurface {
     assignee_filter_input: Entity<InputState>,
     search_debounce: Option<Task<()>>,
 
-    draft: Option<PullRequestDraft>,
-    base_branches: Vec<String>,
-    create_head: String,
-    create_base: String,
     head_select: Entity<SelectState<SearchableVec<String>>>,
     base_select: Entity<SelectState<SearchableVec<String>>>,
-    create_draft_flag: bool,
-    commits_beyond: Option<u32>,
     create_title_input: Entity<InputState>,
     create_body_input: Entity<TextareaState>,
     create_body_preview: bool,
@@ -292,14 +277,10 @@ impl PullRequestsSurface {
 
         Self {
             model: PullRequestsModel::default(),
-            terminal_id: None,
             focus_handle,
             detail_tabs_focus: cx.focus_handle().tab_stop(true),
             active: false,
-            open_pr: HashMap::new(),
-            parked_create: HashMap::new(),
             release_input_focus: false,
-            state: None,
             pr_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
             pr_list_synced_generation: 0,
             search_input,
@@ -331,14 +312,8 @@ impl PullRequestsSurface {
             reviewer_filter_input,
             assignee_filter_input,
             search_debounce: None,
-            draft: None,
-            base_branches: Vec::new(),
-            create_head: String::new(),
-            create_base: String::new(),
             head_select,
             base_select,
-            create_draft_flag: false,
-            commits_beyond: None,
             create_title_input,
             create_body_input,
             create_body_preview: false,
@@ -425,9 +400,7 @@ impl PullRequestsSurface {
     }
 
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
-        if let Some(pid) = self.model.project_id {
-            self.open_pr.remove(&(self.terminal_id, pid));
-        }
+        self.model.forget_open();
         if !matches!(self.model.mode, PrMode::List) {
             self.model.close_detail();
             self.reset_detail_rows();
@@ -440,10 +413,7 @@ impl PullRequestsSurface {
 
     /// The number of the open pull request; `None` on the list and the new pull request form.
     pub fn open_number(&self) -> Option<u32> {
-        match self.model.mode {
-            PrMode::Detail(number) => Some(number),
-            PrMode::List | PrMode::Create => None,
-        }
+        self.model.open_number()
     }
 
     /// Opens a pull request its Terminal showed, without moving focus: at once when the surface
@@ -455,17 +425,20 @@ impl PullRequestsSurface {
         number: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_id == Some(terminal_id) && self.model.project_id == Some(project_id) {
-            self.park_create(cx);
+        if self
+            .model
+            .show_pull_request(terminal_id, project_id, number)
+        {
+            if let Some(typed) = self.typed_create(cx) {
+                self.model.park_create(typed);
+            }
             self.release_input_focus = true;
             self.open_detail(number, cx);
-        } else {
-            self.open_pr.insert((Some(terminal_id), project_id), number);
         }
     }
 
     pub fn set_project(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
-        self.set_context(self.terminal_id, project_id, cx);
+        self.set_context(self.model.terminal_id, project_id, cx);
     }
 
     /// Shows what `terminal_id`'s dock had open in `project_id`.
@@ -475,57 +448,25 @@ impl PullRequestsSurface {
         project_id: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_id == terminal_id && self.model.project_id == project_id {
-            return;
-        }
-        if let Some(prev_pid) = self.model.project_id {
-            let key = (self.terminal_id, prev_pid);
-            match self.model.mode {
-                PrMode::Detail(number) => {
-                    self.open_pr.insert(key, number);
+        let typed = self.typed_create(cx);
+        let number = match self.model.switch_context(terminal_id, project_id, typed) {
+            ContextSwitch::Unchanged => return,
+            ContextSwitch::SameProject(number) => {
+                match number {
+                    Some(number) => self.fetch_detail(number, cx),
+                    None => self.leave_to_list(cx),
                 }
-                PrMode::List => {
-                    self.open_pr.remove(&key);
-                }
-                PrMode::Create => {
-                    self.open_pr.remove(&key);
-                    self.park_create(cx);
-                }
+                return;
             }
-        }
-        self.terminal_id = terminal_id;
-        if self.model.project_id == project_id {
-            // Same repository: the list stays, only what is open changes.
-            let number = project_id.and_then(|pid| self.open_pr.get(&(terminal_id, pid)).copied());
-            match number {
-                Some(number) => self.fetch_detail(number, cx),
-                None => self.leave_to_list(cx),
-            }
-            return;
-        }
-        self.model.project_id = project_id;
-        self.model.mode = PrMode::List;
-        self.state = None;
-        self.model.prs.clear();
-        self.model.pr_list_generation = self.model.pr_list_generation.wrapping_add(1);
-        self.clear_detail();
-        self.model.stop_detail_fetch();
-        self.model.list_refresh_pulse_gen = 0;
-        self.model.detail_scroll_generation = self.model.detail_scroll_generation.wrapping_add(1);
+            ContextSwitch::NewProject(number) => number,
+        };
+        self.reset_detail_rows();
         self._detail_fetch_task = None;
-        self.model.list_request_id = self.model.list_request_id.wrapping_add(1);
         self._list_fetch_task = None;
-        self.model.awaiting_prefetch = false;
-        self.model.candidates = None;
-        self.draft = None;
-        self.model.outcome = None;
         self._outcome_task = None;
-        self.model.recently_merged.clear();
-        self.model.merge_in_flight = None;
-        self.model.error = None;
         if let Some(pid) = project_id {
             let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
-            if let Some(number) = self.open_pr.get(&(terminal_id, pid)).copied() {
+            if let Some(number) = number {
                 self.model.loading = false;
                 self.model.awaiting_prefetch = false;
                 self.fetch_detail(number, cx);
@@ -648,7 +589,7 @@ impl PullRequestsSurface {
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
                             cache.update(cx, |c, _| c.put_state(pid, st.clone()));
                         }
-                        this.state = Some(st);
+                        this.model.state = Some(st);
                         if ready {
                             this.load_list(cx);
                         } else {

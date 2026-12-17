@@ -1,5 +1,5 @@
 //! The Pull request Surface's state and rules: which Terminal and Project it shows, the list with
-//! its highlight, merged rows and conflicts being recomputed, and the pull request open in detail.
+//! its highlight, merged rows and conflicts being recomputed, the pull request open in detail and the new pull request form, per Terminal and Project.
 //! It opens no window: the view owns it
 //! and keeps focus, scroll, popovers, input handling and drawing.
 
@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::Task;
 use oxide_core::{
-    CheckState, MergeMethod, MergeState, PullRequest, PullRequestCandidates, PullRequestCheck,
-    PullRequestDetail, PullRequestPhase, ReactionContent, TimelineItem,
+    CheckState, IssuesState, MergeMethod, MergeState, PullRequest, PullRequestCandidates,
+    PullRequestCheck, PullRequestDetail, PullRequestDraft, PullRequestInput, PullRequestPhase,
+    ReactionContent, TimelineItem,
 };
 
 use super::logic::{
@@ -123,6 +124,42 @@ pub(super) struct UnsentText {
     pub(super) editing: Option<(String, String)>,
 }
 
+/// A new pull request form the user was moved away from before sending it.
+#[derive(Clone)]
+pub(super) struct ParkedCreate {
+    pub(super) title: String,
+    pub(super) body: String,
+    pub(super) head: String,
+    pub(super) base: String,
+    pub(super) draft: bool,
+}
+
+/// What a change of Terminal or Project leaves to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContextSwitch {
+    Unchanged,
+    /// Same repository: the list stays; open this pull request, or else show the list.
+    SameProject(Option<u32>),
+    /// Another repository, shown from scratch; reopen this pull request, if any.
+    NewProject(Option<u32>),
+}
+
+/// The new pull request form being opened.
+pub(super) struct NewCreate {
+    pub(super) project_id: u32,
+    /// What was typed in it before, to bring back.
+    pub(super) parked: Option<ParkedCreate>,
+}
+
+/// What the form's inputs and branch pickers show once its draft loaded.
+pub(super) struct CreateFields {
+    pub(super) title: String,
+    pub(super) body: String,
+    pub(super) heads: Vec<String>,
+    pub(super) head_index: Option<usize>,
+    pub(super) base_index: Option<usize>,
+}
+
 /// A started fetch of a pull request's detail.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DetailFetch {
@@ -159,7 +196,21 @@ pub(super) enum ConflictsTick {
 
 #[derive(Default)]
 pub(super) struct PullRequestsModel {
+    /// The Terminal whose dock the surface shows.
+    pub(super) terminal_id: Option<u32>,
     pub(super) project_id: Option<u32>,
+    /// The pull request each Terminal has open, per Project.
+    open_pr: HashMap<(Option<u32>, u32), u32>,
+    parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
+    /// Whether GitHub can be asked about the project.
+    pub(super) state: Option<IssuesState>,
+    pub(super) draft: Option<PullRequestDraft>,
+    pub(super) base_branches: Vec<String>,
+    pub(super) create_head: String,
+    pub(super) create_base: String,
+    pub(super) create_draft_flag: bool,
+    /// How many commits the head has beyond the base, when it can be told.
+    pub(super) commits_beyond: Option<u32>,
     pub(super) mode: PrMode,
     /// What a failed load or action says.
     pub(super) error: Option<String>,
@@ -727,6 +778,209 @@ impl PullRequestsModel {
     pub(super) fn end_merge_action(&mut self) {
         self.submitting = false;
         self.merge_in_flight = None;
+    }
+}
+
+impl PullRequestsModel {
+    /// The number of the open pull request; `None` on the list and the new pull request form.
+    pub(super) fn open_number(&self) -> Option<u32> {
+        match self.mode {
+            PrMode::Detail(number) => Some(number),
+            PrMode::List | PrMode::Create => None,
+        }
+    }
+
+    /// Forgets the pull request this Terminal had open in the project.
+    pub(super) fn forget_open(&mut self) {
+        if let Some(pid) = self.project_id {
+            self.open_pr.remove(&(self.terminal_id, pid));
+        }
+    }
+
+    /// Sets a half-filled new pull request form aside, to be there when it is opened again.
+    pub(super) fn park_create(&mut self, parked: ParkedCreate) {
+        if let Some(pid) = self.project_id {
+            self.parked_create.insert((self.terminal_id, pid), parked);
+        }
+    }
+
+    /// Moves to another Terminal or Project, remembering what this one had open; `typed` is the
+    /// new pull request form, if it is shown.
+    pub(super) fn switch_context(
+        &mut self,
+        terminal_id: Option<u32>,
+        project_id: Option<u32>,
+        typed: Option<ParkedCreate>,
+    ) -> ContextSwitch {
+        if self.terminal_id == terminal_id && self.project_id == project_id {
+            return ContextSwitch::Unchanged;
+        }
+        if let Some(prev_pid) = self.project_id {
+            let key = (self.terminal_id, prev_pid);
+            match self.mode {
+                PrMode::Detail(number) => {
+                    self.open_pr.insert(key, number);
+                }
+                PrMode::List => {
+                    self.open_pr.remove(&key);
+                }
+                PrMode::Create => {
+                    self.open_pr.remove(&key);
+                    if let Some(typed) = typed {
+                        self.park_create(typed);
+                    }
+                }
+            }
+        }
+        self.terminal_id = terminal_id;
+        let number = project_id.and_then(|pid| self.open_pr.get(&(terminal_id, pid)).copied());
+        if self.project_id == project_id {
+            return ContextSwitch::SameProject(number);
+        }
+        self.project_id = project_id;
+        self.reset_project();
+        ContextSwitch::NewProject(number)
+    }
+
+    fn reset_project(&mut self) {
+        self.close_detail();
+        self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+        self.state = None;
+        self.prs.clear();
+        self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+        self.list_refresh_pulse_gen = 0;
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        self.awaiting_prefetch = false;
+        self.candidates = None;
+        self.draft = None;
+        self.outcome = None;
+        self.recently_merged.clear();
+        self.merge_in_flight = None;
+        self.error = None;
+    }
+
+    /// Whether a pull request a Terminal showed can open now; else it waits for that Terminal.
+    pub(super) fn show_pull_request(
+        &mut self,
+        terminal_id: u32,
+        project_id: u32,
+        number: u32,
+    ) -> bool {
+        let here = self.terminal_id == Some(terminal_id) && self.project_id == Some(project_id);
+        if !here {
+            self.open_pr.insert((Some(terminal_id), project_id), number);
+        }
+        here
+    }
+
+    /// Switches to the new pull request form; `None` outside a Project.
+    pub(super) fn begin_create(&mut self) -> Option<NewCreate> {
+        let project_id = self.project_id?;
+        self.mode = PrMode::Create;
+        self.stop_detail_fetch();
+        self.list_refresh_pulse_gen = 0;
+        self.error = None;
+        self.draft = None;
+        let parked = self.parked_create.remove(&(self.terminal_id, project_id));
+        self.create_draft_flag = parked.as_ref().is_some_and(|p| p.draft);
+        Some(NewCreate { project_id, parked })
+    }
+
+    /// Fills the form from GitHub's draft, keeping what was typed or picked before.
+    pub(super) fn load_draft(
+        &mut self,
+        draft: PullRequestDraft,
+        bases: Vec<String>,
+        parked: Option<&ParkedCreate>,
+    ) -> CreateFields {
+        self.create_head = draft.head.clone();
+        self.create_base = parked
+            .map(|p| p.base.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| draft.base.clone());
+        self.commits_beyond = draft.commits_beyond;
+        // A form set aside before its draft loaded has nothing to restore.
+        let (title, body) = match parked {
+            Some(p) if !p.title.is_empty() || !p.body.is_empty() => {
+                (p.title.clone(), p.body.clone())
+            }
+            _ => (draft.title.clone(), draft.body.clone()),
+        };
+        self.base_branches = if bases.is_empty() {
+            vec![draft.base.clone()]
+        } else {
+            bases
+        };
+        let heads = draft.heads.clone();
+        let head_index = heads.iter().position(|h| h == &draft.head);
+        let base_index = self
+            .base_branches
+            .iter()
+            .position(|b| b == &self.create_base);
+        self.draft = Some(draft);
+        CreateFields {
+            title,
+            body,
+            heads,
+            head_index,
+            base_index,
+        }
+    }
+
+    /// What to send to open the pull request; `None`, saying why, without a title.
+    pub(super) fn submit_create(&mut self, title: &str, body: &str) -> Option<PullRequestInput> {
+        let title = title.trim();
+        if title.is_empty() {
+            self.error = Some("Enter a pull request title.".to_string());
+            return None;
+        }
+        self.begin_action();
+        Some(PullRequestInput {
+            title: title.to_string(),
+            body: body.to_string(),
+            base: self.create_base.clone(),
+            head: self.create_head.clone(),
+            draft: self.create_draft_flag,
+        })
+    }
+
+    /// Takes in a pull request just opened from `terminal_id`'s form in project `pid`. Returns
+    /// whether to open it now: not when the dock has moved on, and another Terminal or Project
+    /// keeps it for later.
+    pub(super) fn settle_created(
+        &mut self,
+        terminal_id: Option<u32>,
+        pid: u32,
+        number: u32,
+    ) -> bool {
+        // A form set aside while it was being sent is done with.
+        self.parked_create.remove(&(terminal_id, pid));
+        if self.terminal_id != terminal_id || self.project_id != Some(pid) {
+            self.open_pr.insert((terminal_id, pid), number);
+            return false;
+        }
+        self.mode == PrMode::Create
+    }
+
+    /// Puts a pull request just opened at the top of the list, unless a search is on.
+    pub(super) fn insert_created(&mut self, pid: u32, pr: &PullRequest, search_empty: bool) {
+        if self.project_id == Some(pid)
+            && search_empty
+            && !self.prs.iter().any(|existing| existing.number == pr.number)
+        {
+            self.prs.insert(0, pr.clone());
+            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+        }
+    }
+
+    /// Goes back to the list after `number` was merged or closed. Returns whether it did: not
+    /// when the dock moved on.
+    pub(super) fn leave_done(&mut self, number: u32) -> bool {
+        let leaving = self.mode == PrMode::List || self.mode == PrMode::Detail(number);
+        if leaving {
+            self.mode = PrMode::List;
+        }
+        leaving
     }
 }
 

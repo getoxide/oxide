@@ -359,11 +359,6 @@ impl PullRequestsSurface {
         self.sync_detail_slots();
     }
 
-    pub(super) fn clear_detail(&mut self) {
-        self.model.clear_detail();
-        self.reset_detail_rows();
-    }
-
     /// Drops the rows of a detail that is no longer shown.
     pub(super) fn reset_detail_rows(&mut self) {
         self.detail_slots.clear();

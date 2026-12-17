@@ -23,7 +23,7 @@ impl PullRequestsSurface {
         let mut has_data = false;
         let mut fresh = false;
         if let Some((st, st_at)) = cache.get_state(pid) {
-            self.state = Some(st.clone());
+            self.model.state = Some(st.clone());
             if st.availability != GithubAvailability::Ready {
                 has_data = true;
                 fresh = GithubProjectCache::is_fresh(*st_at);

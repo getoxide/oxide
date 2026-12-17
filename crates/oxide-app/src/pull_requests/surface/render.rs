@@ -151,7 +151,7 @@ impl Render for PullRequestsSurface {
                 .into_any_element();
         }
 
-        if let Some(st) = &self.state
+        if let Some(st) = &self.model.state
             && st.availability != GithubAvailability::Ready
         {
             let guidance = st.guidance.clone().unwrap_or_else(|| {

@@ -2,23 +2,17 @@
 
 use super::*;
 
-/// A new pull request form the user was moved away from before sending it.
-#[derive(Clone)]
-pub(super) struct ParkedCreate {
-    pub(super) title: String,
-    pub(super) body: String,
-    pub(super) head: String,
-    pub(super) base: String,
-    pub(super) draft: bool,
-}
-
 impl PullRequestsSurface {
     pub fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_create(window, cx);
     }
 
     pub fn create_first_field_focused(&self, window: &Window, cx: &App) -> bool {
-        let has_heads = self.draft.as_ref().is_some_and(|d| !d.heads.is_empty());
+        let has_heads = self
+            .model
+            .draft
+            .as_ref()
+            .is_some_and(|d| !d.heads.is_empty());
         if has_heads {
             self.head_select
                 .read(cx)
@@ -41,22 +35,15 @@ impl PullRequestsSurface {
             .update(cx, |input, cx| input.focus(window, cx));
     }
 
-    /// Sets a half-filled new pull request form aside, to be there when it is opened again.
-    pub(super) fn park_create(&mut self, cx: &App) {
-        if self.model.mode != PrMode::Create {
-            return;
-        }
-        let Some(pid) = self.model.project_id else {
-            return;
-        };
-        let parked = ParkedCreate {
+    /// The new pull request form as typed, when it is shown.
+    pub(super) fn typed_create(&self, cx: &App) -> Option<ParkedCreate> {
+        (self.model.mode == PrMode::Create).then(|| ParkedCreate {
             title: self.create_title_input.read(cx).value().to_string(),
             body: self.create_body_input.read(cx).value().to_string(),
-            head: self.create_head.clone(),
-            base: self.create_base.clone(),
-            draft: self.create_draft_flag,
-        };
-        self.parked_create.insert((self.terminal_id, pid), parked);
+            head: self.model.create_head.clone(),
+            base: self.model.create_base.clone(),
+            draft: self.model.create_draft_flag,
+        })
     }
 
     pub(super) fn handle_create_key_down(
@@ -86,17 +73,14 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(NewCreate {
+            project_id: pid,
+            parked,
+        }) = self.model.begin_create()
+        else {
             return;
         };
-        self.model.mode = PrMode::Create;
-        self.model.stop_detail_fetch();
-        self.model.list_refresh_pulse_gen = 0;
         self._detail_fetch_task = None;
-        self.model.error = None;
-        self.draft = None;
-        let parked = self.parked_create.remove(&(self.terminal_id, pid));
-        self.create_draft_flag = parked.as_ref().is_some_and(|p| p.draft);
         self.create_body_preview = false;
         let (title, body) = parked
             .as_ref()
@@ -128,60 +112,9 @@ impl PullRequestsSurface {
                 }
                 match result {
                     Ok((draft, bases)) => {
-                        this.create_head = draft.head.clone();
-                        this.create_base = parked
-                            .as_ref()
-                            .map(|p| p.base.clone())
-                            .filter(|b| !b.is_empty())
-                            .unwrap_or_else(|| draft.base.clone());
-                        this.commits_beyond = draft.commits_beyond;
-                        // A form set aside before its draft loaded has nothing to restore.
-                        let (title, body) = match &parked {
-                            Some(p) if !p.title.is_empty() || !p.body.is_empty() => {
-                                (p.title.clone(), p.body.clone())
-                            }
-                            _ => (draft.title.clone(), draft.body.clone()),
-                        };
-                        this.base_branches = if bases.is_empty() {
-                            vec![draft.base.clone()]
-                        } else {
-                            bases
-                        };
-                        let heads = draft.heads.clone();
-                        let has_heads = !heads.is_empty();
-                        let head_idx = heads.iter().position(|h| h == &draft.head);
-                        let base_list = this.base_branches.clone();
-                        let base_idx = base_list.iter().position(|b| b == &this.create_base);
-                        this.draft = Some(draft);
+                        let fields = this.model.load_draft(draft, bases, parked.as_ref());
                         let _updated = window_handle.update(cx, |_, window, cx| {
-                            this.head_select.update(cx, |s, cx| {
-                                s.set_items(SearchableVec::new(heads), window, cx);
-                                s.set_selected_index(
-                                    head_idx.map(|i| IndexPath::default().row(i)),
-                                    window,
-                                    cx,
-                                );
-                            });
-                            this.base_select.update(cx, |s, cx| {
-                                s.set_items(SearchableVec::new(base_list), window, cx);
-                                s.set_selected_index(
-                                    base_idx.map(|i| IndexPath::default().row(i)),
-                                    window,
-                                    cx,
-                                );
-                            });
-                            this.create_title_input.update(cx, |s, cx| {
-                                s.set_value(title, window, cx);
-                            });
-                            this.create_body_input.update(cx, |s, cx| {
-                                s.set_value(body, window, cx);
-                            });
-                            if has_heads {
-                                this.head_select.read(cx).focus_handle(cx).focus(window, cx);
-                            } else {
-                                this.create_title_input
-                                    .update(cx, |s, cx| s.focus(window, cx));
-                            }
+                            this.show_create_fields(fields, window, cx);
                         });
                     }
                     Err(err) => this.model.error = Some(err.to_string()),
@@ -190,6 +123,39 @@ impl PullRequestsSurface {
             },
         )
         .detach();
+    }
+
+    /// Fills the branch pickers and inputs of the form and focuses its first field.
+    fn show_create_fields(&mut self, fields: CreateFields, window: &mut Window, cx: &mut App) {
+        let CreateFields {
+            title,
+            body,
+            heads,
+            head_index,
+            base_index,
+        } = fields;
+        let has_heads = !heads.is_empty();
+        self.head_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(heads), window, cx);
+            s.set_selected_index(head_index.map(|i| IndexPath::default().row(i)), window, cx);
+        });
+        let bases = self.model.base_branches.clone();
+        self.base_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(bases), window, cx);
+            s.set_selected_index(base_index.map(|i| IndexPath::default().row(i)), window, cx);
+        });
+        self.create_title_input.update(cx, |s, cx| {
+            s.set_value(title, window, cx);
+        });
+        self.create_body_input.update(cx, |s, cx| {
+            s.set_value(body, window, cx);
+        });
+        if has_heads {
+            self.head_select.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.create_title_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        }
     }
 
     pub(super) fn select_head_branch(
@@ -201,17 +167,17 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        self.create_head = head.clone();
+        self.model.create_head = head.clone();
         let window_handle = window.window_handle();
         run_core(
             cx,
             move |core| core.pull_request_draft(pid, Some(&head)),
             move |this, result, cx| {
                 if let Ok(draft) = result {
-                    this.commits_beyond = draft.commits_beyond;
+                    this.model.commits_beyond = draft.commits_beyond;
                     let title = draft.title.clone();
                     let body = draft.body.clone();
-                    this.draft = Some(draft);
+                    this.model.draft = Some(draft);
                     let _updated = window_handle.update(cx, |_, window, cx| {
                         this.create_title_input
                             .update(cx, |s, cx| s.set_value(title, window, cx));
@@ -229,14 +195,14 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        self.create_base = base.clone();
-        let head = self.create_head.clone();
+        self.model.create_base = base.clone();
+        let head = self.model.create_head.clone();
         run_core(
             cx,
             move |core| core.pull_request_commits_beyond(pid, &head, &base),
             |this, result, cx| {
                 if let Ok(beyond) = result {
-                    this.commits_beyond = beyond;
+                    this.model.commits_beyond = beyond;
                     cx.notify();
                 }
             },
@@ -246,17 +212,7 @@ impl PullRequestsSurface {
 
     pub(super) fn insert_created_pr(&mut self, pid: u32, pr: &PullRequest, cx: &mut Context<Self>) {
         let search_empty = self.search_input.read(cx).value().trim().is_empty();
-        if self.model.project_id == Some(pid)
-            && search_empty
-            && !self
-                .model
-                .prs
-                .iter()
-                .any(|existing| existing.number == pr.number)
-        {
-            self.model.prs.insert(0, pr.clone());
-            self.model.pr_list_generation = self.model.pr_list_generation.wrapping_add(1);
-        }
+        self.model.insert_created(pid, pr, search_empty);
         if let Some(cache) = GithubProjectCache::try_entity(cx) {
             cache.update(cx, |c, _| {
                 let mut updated_lists = Vec::new();
@@ -282,23 +238,14 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.project_id else {
             return;
         };
-        let title = self.create_title_input.read(cx).value().trim().to_string();
-        if title.is_empty() {
-            self.model.error = Some("Enter a pull request title.".to_string());
-            cx.notify();
-            return;
-        }
-        let input = PullRequestInput {
-            title,
-            body: self.create_body_input.read(cx).value().to_string(),
-            base: self.create_base.clone(),
-            head: self.create_head.clone(),
-            draft: self.create_draft_flag,
-        };
-        self.model.submitting = true;
-        self.model.error = None;
+        let title = self.create_title_input.read(cx).value();
+        let body = self.create_body_input.read(cx).value();
+        let input = self.model.submit_create(&title, &body);
         cx.notify();
-        let terminal_id = self.terminal_id;
+        let Some(input) = input else {
+            return;
+        };
+        let terminal_id = self.model.terminal_id;
 
         run_core(
             cx,
@@ -307,18 +254,12 @@ impl PullRequestsSurface {
                 this.model.submitting = false;
                 match result {
                     Ok(pr) => {
-                        // A form set aside while it was being sent is done with.
-                        this.parked_create.remove(&(terminal_id, pid));
-                        let here =
-                            this.terminal_id == terminal_id && this.model.project_id == Some(pid);
                         if this.model.project_id == Some(pid) {
                             this.insert_created_pr(pid, &pr, cx);
                         } else if let Some(cache) = GithubProjectCache::try_entity(cx) {
                             cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
                         }
-                        if !here {
-                            this.open_pr.insert((terminal_id, pid), pr.number);
-                        } else if this.model.mode == PrMode::Create {
+                        if this.model.settle_created(terminal_id, pid, pr.number) {
                             this.open_detail(pr.number, cx);
                         }
                     }

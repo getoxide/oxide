@@ -5,6 +5,7 @@ use crate::shared::github_link_drag::test_support::drag_onto_probe;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 use oxide_core::Core;
+use oxide_core::IssuesState;
 
 fn sample_pr(number: u32, title: &str) -> PullRequest {
     PullRequest {

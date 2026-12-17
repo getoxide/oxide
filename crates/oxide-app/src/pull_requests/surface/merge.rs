@@ -46,8 +46,7 @@ impl PullRequestsSurface {
 
     /// Goes back to the list after `number` was merged or closed, unless the dock moved on.
     pub(super) fn leave_done_pr(&mut self, number: u32, cx: &mut Context<Self>) {
-        if self.model.mode == PrMode::List || self.model.mode == PrMode::Detail(number) {
-            self.model.mode = PrMode::List;
+        if self.model.leave_done(number) {
             self.load_list(cx);
         }
         cx.notify();
