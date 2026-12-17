@@ -1730,16 +1730,47 @@ impl WorkspaceShell {
                     .flex_shrink_0()
                     .h(relative(files_fraction))
                     .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
-                    .border_t_1()
-                    .border_color(palette.border)
+                    // The Files view is a sheet resting on the Terminals list: same width and
+                    // colour, flush left, right and bottom, with rounded top corners and a
+                    // curved border so the two panes read as two layers.
                     .child(
-                        self.files_view
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .rounded_t(px(12.0))
+                            .border_t_1()
+                            .border_color(palette.border)
+                            // A hair darker than the Terminals list, so the sheet reads as a
+                            // separate layer without changing the sidebar's palette.
+                            .bg(palette.surface.blend(
+                                gpui_kit::black().opacity(if palette.is_dark {
+                                    0.14
+                                } else {
+                                    0.035
+                                }),
+                            ))
+                            .shadow(vec![gpui_kit::BoxShadow {
+                                color: gpui_kit::black().opacity(if palette.is_dark {
+                                    0.3
+                                } else {
+                                    0.08
+                                }),
+                                offset: gpui_kit::point(px(0.0), px(-1.0)),
+                                blur_radius: px(6.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }])
+                            .border_color(palette.border)
+                            .child(
+                                self.files_view
+                                    .clone()
+                                    .cached(StyleRefinement::default().size_full()),
+                            ),
                     )
                     .child(
                         resize_handle("sidebar-files-resize-handle", Axis::Vertical)
                             .inside(HandleEdge::Leading)
+                            .following_rounded_corners(px(12.0))
                             .on_drag(DragSidebarFiles, |drag, _, _, cx| cx.new(|_| drag.clone()))
                             .on_double_click(move |_, _, cx| {
                                 model_for_files_reset
