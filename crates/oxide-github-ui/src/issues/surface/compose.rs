@@ -204,6 +204,9 @@ impl IssuesSurface {
     }
 
     pub(super) fn submit_create(&mut self, cx: &mut Context<Self>) {
+        if self.model.submitting {
+            return;
+        }
         let Some(pid) = self.model.project_id else {
             return;
         };
