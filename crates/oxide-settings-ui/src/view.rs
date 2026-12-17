@@ -29,7 +29,6 @@ use serde::de::DeserializeOwned;
 use super::components::{
     ButtonKind, ClickHandler, PillKind, block, button, button_focus_handle, card, controls,
     error_text, group_title, keyed_focus_handle, label, note_text, pill, row, switch,
-    switch_focus_handle,
 };
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core};
@@ -315,6 +314,7 @@ pub struct SettingsView {
     _copy_reset_task: Option<Task<()>>,
 
     focus_handle: FocusHandle,
+    content_focus_handle: FocusHandle,
     record_focus: FocusHandle,
     recording_return_focus: Option<FocusHandle>,
     theme_focus: [FocusHandle; 3],
@@ -819,6 +819,7 @@ impl SettingsView {
                 cx.focus_handle().tab_stop(true),
             ],
             section_entry_focus: None,
+            content_focus_handle: cx.focus_handle().tab_stop(false),
             on_close,
             on_code_settings_changed,
             _subscriptions: subscriptions,
@@ -868,6 +869,9 @@ impl SettingsView {
     fn focus_section_content(&self, window: &mut Window, cx: &mut App) {
         if let Some(handle) = &self.section_entry_focus {
             handle.focus(window, cx);
+        } else {
+            self.content_focus_handle.focus(window, cx);
+            window.focus_next(cx);
         }
     }
 
@@ -2380,11 +2384,6 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.section_entry_focus = Some(switch_focus_handle(
-            "settings-restore-session-switch",
-            window,
-            cx,
-        ));
         let toggle = Self::toggle(cx, |this, value, _, cx| {
             let storage = CoreGlobal::read(cx).storage.clone();
             preferences::set_restore_session(&storage, value);
@@ -3483,9 +3482,14 @@ impl Render for SettingsView {
                             .gap(px(28.0))
                             .child(nav)
                             .child(
-                                div().flex_1().min_w_0().h_full().child(
-                                    v_flex().size_full().overflow_y_scrollbar().child(content),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .track_focus(&self.content_focus_handle)
+                                    .child(
+                                        v_flex().size_full().overflow_y_scrollbar().child(content),
+                                    ),
                             ),
                     ),
             )
