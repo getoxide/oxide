@@ -4248,3 +4248,115 @@ async fn inline_scroll_up_pauses_auto_follow_and_scrolling_to_bottom_resumes(
         );
     });
 }
+
+#[gpui_kit::test]
+async fn managed_ssh_terminal_routes_clipboard_image_and_drops_to_sftp_upload_and_handles_osc52(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+
+    view.update_in(window, |v, window, cx| {
+        v.focus_handle.focus(window, cx);
+        v.set_ssh(
+            Some(oxide_core::TerminalSshHost {
+                connection_key: "oxide:prod-ssh".into(),
+                alias: "prod-ssh".into(),
+                endpoint: "alice@prod.example".into(),
+            }),
+            cx,
+        );
+        assert!(v.model.ssh.is_some());
+        assert!(v.model.ssh_session.is_none());
+    });
+
+    // 1. Clipboard image paste on macOS (Cmd+V), Linux (Ctrl+V), and Windows (Ctrl+Shift+V).
+    let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+    window.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png)],
+        });
+    });
+
+    let cases = [
+        (
+            TerminalOs::MacOs,
+            gpui_kit::Keystroke {
+                modifiers: gpui_kit::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                key: "v".into(),
+                key_char: None,
+            },
+        ),
+        (
+            TerminalOs::Linux,
+            gpui_kit::Keystroke {
+                modifiers: gpui_kit::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                key: "v".into(),
+                key_char: None,
+            },
+        ),
+        (
+            TerminalOs::Windows,
+            gpui_kit::Keystroke {
+                modifiers: gpui_kit::Modifiers {
+                    control: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                key: "v".into(),
+                key_char: None,
+            },
+        ),
+    ];
+
+    for (os, keystroke) in cases {
+        let handled = view.update_in(window, |v, window, cx| {
+            v.handle_paste_keystroke_for_os(os, &keystroke, true, window, cx)
+        });
+        assert!(handled, "expected image paste handled on {os:?}");
+        view.update_in(window, |v, _, cx| {
+            assert!(
+                v.model.ssh_upload.is_some(),
+                "pasting image on managed SSH Terminal must start ssh_upload on {os:?}"
+            );
+            v.cancel_ssh_upload(cx);
+            assert!(v.model.ssh_upload.is_none());
+        });
+    }
+
+    // 2. Multi-file drop starts ssh_upload and can be cancelled cleanly with zero PTY bytes.
+    let drop_paths = vec![
+        PathBuf::from("/tmp/first.png"),
+        PathBuf::from("/tmp/second.txt"),
+    ];
+    view.update_in(window, |v, window, cx| {
+        v.on_drop_paths(&ExternalPaths(drop_paths.into()), window, cx);
+    });
+    view.update_in(window, |v, _, cx| {
+        let snap = v.ssh_upload_snapshot().expect("upload snapshot");
+        assert_eq!(snap.file_count, 2);
+        v.cancel_ssh_upload(cx);
+        assert!(v.model.ssh_upload.is_none());
+    });
+    assert!(
+        writes.lock_recover().is_empty(),
+        "cancelled managed SSH upload must write zero PTY bytes"
+    );
+
+    // 3. OSC 52 write emitted on managed SSH Terminal updates the local OS clipboard.
+    feed(&view, window, "\x1b]52;c;cmVtb3RlLWNvcHk=\x07");
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("OSC 52 clipboard text");
+        assert_eq!(text, "remote-copy");
+    });
+}
