@@ -43,7 +43,7 @@ jobs:
         timeout-minutes: 2
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 2
         with:
           node-version-file: .node-version
@@ -94,7 +94,7 @@ jobs:
             exit 1
           }
       - run: cargo fmt --all --check
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 2
         with:
           node-version-file: .node-version
@@ -145,7 +145,7 @@ jobs:
       - if: failure() && steps.install-linux-deps.outcome == 'failure'
         run: echo "::error::Linux native library setup failed (Ubuntu APT package index)."
       - id: install-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         timeout-minutes: 2
         with:
           tool: cargo-nextest@0.9.150
@@ -153,7 +153,7 @@ jobs:
         run: echo "::error::GitHub Releases failed to download cargo-nextest (taiki-e/install-action)."
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo nextest run --locked --workspace --profile ci
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 2
         with:
           node-version-file: .node-version
@@ -204,7 +204,7 @@ jobs:
             exit 1
           }
       - id: install-deny
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         timeout-minutes: 2
         with:
           tool: cargo-deny@0.20.2
@@ -242,13 +242,13 @@ jobs:
         timeout-minutes: 2
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 2
         with:
           node-version-file: .node-version
           package-manager-cache: false
       - id: install-zizmor
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         timeout-minutes: 2
         with:
           tool: zizmor@1.31.1
@@ -291,7 +291,7 @@ jobs:
         timeout-minutes: 2
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 2
         with:
           node-version-file: .node-version
@@ -326,7 +326,7 @@ jobs:
         timeout-minutes: 2
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 2
         with:
           node-version-file: .node-version
@@ -350,7 +350,7 @@ jobs:
         timeout-minutes: 2
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 2
         with:
           node-version-file: .node-version
