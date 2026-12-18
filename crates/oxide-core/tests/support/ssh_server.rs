@@ -22,6 +22,8 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast};
 
+pub type ExecResponder = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TestSshServerConfig {
     pub host_key: PrivateKey,
@@ -29,6 +31,7 @@ pub struct TestSshServerConfig {
     pub expected_password: Option<String>,
     pub accepted_pubkeys: Vec<PublicKey>,
     pub allow_direct_tcpip: bool,
+    pub exec_responder: Option<ExecResponder>,
 }
 
 impl TestSshServerConfig {
@@ -40,6 +43,7 @@ impl TestSshServerConfig {
             expected_password: None,
             accepted_pubkeys: Vec::new(),
             allow_direct_tcpip: false,
+            exec_responder: None,
         }
     }
 
@@ -57,6 +61,14 @@ impl TestSshServerConfig {
         self.allow_direct_tcpip = allow;
         self
     }
+
+    pub fn with_exec_responder(
+        mut self,
+        responder: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Self {
+        self.exec_responder = Some(Arc::new(responder));
+        self
+    }
 }
 
 pub struct TestSshServer {
@@ -65,40 +77,79 @@ pub struct TestSshServer {
     auth_count: Arc<AtomicUsize>,
     connection_count: Arc<AtomicUsize>,
     channel_count: Arc<AtomicUsize>,
-    sftp_entries: Arc<Mutex<HashMap<String, MemoryFsEntry>>>,
+    sftp_entries: Arc<Mutex<HashMap<String, SftpEntry>>>,
     shutdown_tx: broadcast::Sender<()>,
     runtime: Arc<tokio::runtime::Runtime>,
 }
 
 #[derive(Clone, Debug)]
-pub struct MemoryFsEntry {
-    pub kind: MemoryFsKind,
-    pub permissions: u32,
+pub enum SftpEntry {
+    Dir {
+        permissions: u32,
+        uid: u32,
+    },
+    File {
+        data: Vec<u8>,
+        permissions: u32,
+        uid: u32,
+    },
+    Symlink {
+        target: String,
+        uid: u32,
+    },
 }
 
-#[derive(Clone, Debug)]
-pub enum MemoryFsKind {
-    Dir,
-    File(Vec<u8>),
-    Symlink(String),
+impl SftpEntry {
+    fn to_attrs(&self) -> FileAttributes {
+        match self {
+            Self::Dir { permissions, uid } => FileAttributes {
+                uid: Some(*uid),
+                permissions: Some(0o040000 | (*permissions & 0o7777)),
+                ..Default::default()
+            },
+            Self::File {
+                data,
+                permissions,
+                uid,
+            } => FileAttributes {
+                size: Some(data.len() as u64),
+                uid: Some(*uid),
+                permissions: Some(0o100000 | (*permissions & 0o7777)),
+                ..Default::default()
+            },
+            Self::Symlink { uid, .. } => FileAttributes {
+                uid: Some(*uid),
+                permissions: Some(0o120777),
+                ..Default::default()
+            },
+        }
+    }
 }
 
-fn default_sftp_entries() -> HashMap<String, MemoryFsEntry> {
+fn default_sftp_entries() -> HashMap<String, SftpEntry> {
     let mut map = HashMap::new();
     for dir in ["/", "/home", "/home/test", "/etc"] {
         map.insert(
             dir.to_owned(),
-            MemoryFsEntry {
-                kind: MemoryFsKind::Dir,
-                permissions: 0o040755,
+            SftpEntry::Dir {
+                permissions: 0o755,
+                uid: 1000,
             },
         );
     }
     map.insert(
+        "/tmp".to_owned(),
+        SftpEntry::Dir {
+            permissions: 0o1777,
+            uid: 0,
+        },
+    );
+    map.insert(
         "/etc/passwd".to_owned(),
-        MemoryFsEntry {
-            kind: MemoryFsKind::File(b"root:x:0:0:root:/root:/bin/sh\n".to_vec()),
-            permissions: 0o100644,
+        SftpEntry::File {
+            data: b"root:x:0:0:root:/root:/bin/sh\n".to_vec(),
+            permissions: 0o644,
+            uid: 0,
         },
     );
     map
@@ -176,9 +227,9 @@ impl TestSshServer {
             let mut entries = self.sftp_entries.lock().await;
             entries.insert(
                 normalize_posix_path(path),
-                MemoryFsEntry {
-                    kind: MemoryFsKind::Dir,
-                    permissions: 0o040755,
+                SftpEntry::Dir {
+                    permissions: 0o755,
+                    uid: 1000,
                 },
             );
         });
@@ -190,9 +241,10 @@ impl TestSshServer {
             let mut entries = self.sftp_entries.lock().await;
             entries.insert(
                 normalize_posix_path(path),
-                MemoryFsEntry {
-                    kind: MemoryFsKind::File(bytes.to_vec()),
-                    permissions: 0o100000 | mode,
+                SftpEntry::File {
+                    data: bytes.to_vec(),
+                    permissions: mode,
+                    uid: 1000,
                 },
             );
         });
@@ -203,9 +255,9 @@ impl TestSshServer {
             let mut entries = self.sftp_entries.lock().await;
             entries.insert(
                 normalize_posix_path(link_path),
-                MemoryFsEntry {
-                    kind: MemoryFsKind::Symlink(target.to_owned()),
-                    permissions: 0o120777,
+                SftpEntry::Symlink {
+                    target: target.to_owned(),
+                    uid: 1000,
                 },
             );
         });
@@ -215,8 +267,21 @@ impl TestSshServer {
         self.runtime.block_on(async {
             let entries = self.sftp_entries.lock().await;
             let entry = entries.get(&normalize_posix_path(path))?;
-            match &entry.kind {
-                MemoryFsKind::File(bytes) => Some((bytes.clone(), entry.permissions)),
+            match entry {
+                SftpEntry::File {
+                    data, permissions, ..
+                } => Some((data.clone(), 0o100000 | (*permissions & 0o7777))),
+                _ => None,
+            }
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn sftp_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        self.runtime.block_on(async {
+            let entries = self.sftp_entries.lock().await;
+            match entries.get(path) {
+                Some(SftpEntry::File { data, .. }) => Some(data.clone()),
                 _ => None,
             }
         })
@@ -229,6 +294,42 @@ impl TestSshServer {
                 .await
                 .contains_key(&normalize_posix_path(path))
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn sftp_permissions(&self, path: &str) -> Option<u32> {
+        self.runtime.block_on(async {
+            let entries = self.sftp_entries.lock().await;
+            entries.get(path).and_then(|entry| match entry {
+                SftpEntry::Dir { permissions, .. } | SftpEntry::File { permissions, .. } => {
+                    Some(*permissions)
+                }
+                SftpEntry::Symlink { .. } => None,
+            })
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn insert_sftp_symlink(&self, path: &str, target: &str, uid: u32) {
+        self.runtime.block_on(async {
+            self.sftp_entries.lock().await.insert(
+                path.to_owned(),
+                SftpEntry::Symlink {
+                    target: target.to_owned(),
+                    uid,
+                },
+            );
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn insert_sftp_dir(&self, path: &str, permissions: u32, uid: u32) {
+        self.runtime.block_on(async {
+            self.sftp_entries
+                .lock()
+                .await
+                .insert(path.to_owned(), SftpEntry::Dir { permissions, uid });
+        });
     }
 
     pub fn port(&self) -> u16 {
@@ -267,7 +368,7 @@ struct SshTestServerFactory {
     auth_count: Arc<AtomicUsize>,
     connection_count: Arc<AtomicUsize>,
     channel_count: Arc<AtomicUsize>,
-    sftp_entries: Arc<Mutex<HashMap<String, MemoryFsEntry>>>,
+    sftp_entries: Arc<Mutex<HashMap<String, SftpEntry>>>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -291,7 +392,7 @@ struct SshTestHandler {
     config: Arc<TestSshServerConfig>,
     auth_count: Arc<AtomicUsize>,
     channel_count: Arc<AtomicUsize>,
-    sftp_entries: Arc<Mutex<HashMap<String, MemoryFsEntry>>>,
+    sftp_entries: Arc<Mutex<HashMap<String, SftpEntry>>>,
     channels: HashMap<ChannelId, Channel<Msg>>,
     shell_channels: HashSet<ChannelId>,
 }
@@ -426,6 +527,25 @@ impl Handler for SshTestHandler {
         Ok(())
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd = String::from_utf8_lossy(data);
+        session.channel_success(channel)?;
+        if let Some(responder) = &self.config.exec_responder {
+            let out = responder(&cmd);
+            if !out.is_empty() {
+                session.data(channel, out)?;
+            }
+        }
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         channel_id: ChannelId,
@@ -471,18 +591,14 @@ fn normalize_posix_path(raw: &str) -> String {
     }
 }
 
-fn resolve_sftp_path(entries: &HashMap<String, MemoryFsEntry>, raw: &str) -> String {
+fn resolve_sftp_path(entries: &HashMap<String, SftpEntry>, raw: &str) -> String {
     let mut cur = if raw.is_empty() || raw == "." {
         "/home/test".to_owned()
     } else {
         normalize_posix_path(raw)
     };
     for _ in 0..8 {
-        if let Some(MemoryFsEntry {
-            kind: MemoryFsKind::Symlink(target),
-            ..
-        }) = entries.get(&cur)
-        {
+        if let Some(SftpEntry::Symlink { target, .. }) = entries.get(&cur) {
             if target.starts_with('/') {
                 cur = normalize_posix_path(target);
             } else {
@@ -498,19 +614,6 @@ fn resolve_sftp_path(entries: &HashMap<String, MemoryFsEntry>, raw: &str) -> Str
     cur
 }
 
-fn entry_attrs(entry: &MemoryFsEntry) -> FileAttributes {
-    let size = match &entry.kind {
-        MemoryFsKind::File(bytes) => Some(bytes.len() as u64),
-        MemoryFsKind::Dir => Some(0),
-        MemoryFsKind::Symlink(t) => Some(t.len() as u64),
-    };
-    FileAttributes {
-        size,
-        permissions: Some(entry.permissions),
-        ..Default::default()
-    }
-}
-
 fn ok_status(id: u32) -> Status {
     Status {
         id,
@@ -521,7 +624,7 @@ fn ok_status(id: u32) -> Status {
 }
 
 struct MemorySftpHandler {
-    entries: Arc<Mutex<HashMap<String, MemoryFsEntry>>>,
+    entries: Arc<Mutex<HashMap<String, SftpEntry>>>,
     dir_handles: HashMap<String, (String, bool)>,
     next_handle: u64,
 }
@@ -575,16 +678,14 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
             let mode = attrs.permissions.unwrap_or(0o644) & 0o7777;
             entries.insert(
                 key.clone(),
-                MemoryFsEntry {
-                    kind: MemoryFsKind::File(Vec::new()),
-                    permissions: 0o100000 | mode,
+                SftpEntry::File {
+                    data: Vec::new(),
+                    permissions: mode,
+                    uid: 1000,
                 },
             );
         } else if truncate
-            && let Some(MemoryFsEntry {
-                kind: MemoryFsKind::File(buf),
-                ..
-            }) = entries.get_mut(&key)
+            && let Some(SftpEntry::File { data: buf, .. }) = entries.get_mut(&key)
         {
             buf.clear();
         }
@@ -607,7 +708,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         let Some(entry) = entries.get_mut(key) else {
             return Err(StatusCode::NoSuchFile);
         };
-        let MemoryFsKind::File(buf) = &mut entry.kind else {
+        let SftpEntry::File { data: buf, .. } = entry else {
             return Err(StatusCode::Failure);
         };
         let off = offset as usize;
@@ -631,7 +732,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         let Some(entry) = entries.get(key) else {
             return Err(StatusCode::NoSuchFile);
         };
-        let MemoryFsKind::File(buf) = &entry.kind else {
+        let SftpEntry::File { data: buf, .. } = entry else {
             return Err(StatusCode::Failure);
         };
         let start = offset as usize;
@@ -653,7 +754,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         };
         Ok(Attrs {
             id,
-            attrs: entry_attrs(entry),
+            attrs: entry.to_attrs(),
         })
     }
 
@@ -665,7 +766,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         };
         Ok(Attrs {
             id,
-            attrs: entry_attrs(entry),
+            attrs: entry.to_attrs(),
         })
     }
 
@@ -680,9 +781,19 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         let Some(entry) = entries.get_mut(&resolved) else {
             return Err(StatusCode::NoSuchFile);
         };
-        if let Some(perms) = attrs.permissions {
-            let type_bits = entry.permissions & 0o170000;
-            entry.permissions = type_bits | (perms & 0o7777);
+        match entry {
+            SftpEntry::Dir { permissions, uid }
+            | SftpEntry::File {
+                permissions, uid, ..
+            } => {
+                if let Some(p) = attrs.permissions {
+                    *permissions = p & 0o7777;
+                }
+                if let Some(u) = attrs.uid {
+                    *uid = u;
+                }
+            }
+            SftpEntry::Symlink { .. } => {}
         }
         Ok(ok_status(id))
     }
@@ -704,7 +815,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         let Some(entry) = entries.get(&resolved) else {
             return Err(StatusCode::NoSuchFile);
         };
-        if !matches!(entry.kind, MemoryFsKind::Dir) {
+        if !matches!(entry, SftpEntry::Dir { .. }) {
             return Err(StatusCode::Failure);
         }
         let handle = format!("dir:{}", self.next_handle);
@@ -740,7 +851,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
             {
                 files.push(russh_sftp::protocol::File::new(
                     rest.to_owned(),
-                    entry_attrs(entry),
+                    entry.to_attrs(),
                 ));
             }
         }
@@ -758,12 +869,12 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         if entries.contains_key(&norm) {
             return Err(StatusCode::Failure);
         }
-        let mode = attrs.permissions.unwrap_or(0o755) & 0o7777;
+        let permissions = attrs.permissions.unwrap_or(0o755) & 0o7777;
         entries.insert(
             norm,
-            MemoryFsEntry {
-                kind: MemoryFsKind::Dir,
-                permissions: 0o040000 | mode,
+            SftpEntry::Dir {
+                permissions,
+                uid: 1000,
             },
         );
         Ok(ok_status(id))
@@ -775,7 +886,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         let Some(entry) = entries.get(&norm) else {
             return Err(StatusCode::NoSuchFile);
         };
-        if !matches!(entry.kind, MemoryFsKind::Dir) {
+        if !matches!(entry, SftpEntry::Dir { .. }) {
             return Err(StatusCode::Failure);
         }
         let prefix = format!("{norm}/");
@@ -792,7 +903,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         let Some(entry) = entries.get(&norm) else {
             return Err(StatusCode::NoSuchFile);
         };
-        if matches!(entry.kind, MemoryFsKind::Dir) {
+        if matches!(entry, SftpEntry::Dir { .. }) {
             return Err(StatusCode::Failure);
         }
         entries.remove(&norm);
@@ -811,12 +922,12 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
         let Some(entry) = entries.remove(&old_norm) else {
             return Err(StatusCode::NoSuchFile);
         };
-        let is_dir = matches!(entry.kind, MemoryFsKind::Dir);
+        let is_dir = matches!(entry, SftpEntry::Dir { .. });
         entries.insert(new_norm.clone(), entry);
         if is_dir {
             let old_prefix = format!("{old_norm}/");
             let new_prefix = format!("{new_norm}/");
-            let children: Vec<(String, MemoryFsEntry)> = entries
+            let children: Vec<(String, SftpEntry)> = entries
                 .iter()
                 .filter(|(k, _)| k.starts_with(&old_prefix))
                 .map(|(k, v)| (k.clone(), v.clone()))

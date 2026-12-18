@@ -41,6 +41,7 @@ use oxide_github_ui::issues::surface::IssuesSurface;
 use oxide_github_ui::pull_requests::surface::PullRequestsSurface;
 use oxide_settings_ui::view::{SettingsSectionId, SettingsView};
 use oxide_terminal_ui::picker_dialog::{NewTerminalPicker, PickerCallbacks};
+use oxide_terminal_ui::picker_search::PickerSshHost;
 use oxide_terminal_ui::picker_search::empty_state_projects;
 use oxide_terminal_ui::session_view::{
     GhPrCommandFinished, PullRequestSighting, SshUploadChanged, SshUploadStatusSnapshot,
@@ -170,6 +171,7 @@ pub struct WorkspaceShell {
     right_dock_keyboard_focus_visible: bool,
     sidebar_row_focus_handles: HashMap<SidebarFocusItem, FocusHandle>,
     group_new_focus_handles: HashMap<u32, FocusHandle>,
+    ssh_group_new_focus_handles: HashMap<u64, FocusHandle>,
     pending_sidebar_scroll: Option<SidebarFocusItem>,
     preserve_sidebar_focus: bool,
     empty_terminal_focus_handle: FocusHandle,
@@ -442,6 +444,7 @@ impl WorkspaceShell {
             right_dock_keyboard_focus_visible: false,
             sidebar_row_focus_handles: HashMap::new(),
             group_new_focus_handles: HashMap::new(),
+            ssh_group_new_focus_handles: HashMap::new(),
             pending_sidebar_scroll: None,
             preserve_sidebar_focus: false,
             empty_terminal_focus_handle,
@@ -453,6 +456,9 @@ impl WorkspaceShell {
             _subscriptions,
         };
         shell.sync_children(window, cx);
+        if auto_start_terminals {
+            shell.restore_ssh_sessions(window, cx);
+        }
         shell
     }
 
@@ -945,8 +951,59 @@ impl WorkspaceShell {
         let model = self.model.read(cx);
         let projects = model.projects.clone();
         let current_project = model.selected_project().map(|p| p.id);
+        let current_ssh_key = model
+            .selected_tab()
+            .and_then(|t| t.ssh.as_ref().map(|s| s.connection_key.clone()));
+        let core = Arc::clone(&oxide_ui::bridge::CoreGlobal::read(cx).core);
+        let connected_keys: std::collections::HashSet<String> = core
+            .connected_ssh_hosts()
+            .into_iter()
+            .map(|c| c.connection_key)
+            .collect();
+        let mut ssh_hosts = Vec::new();
+        if let Ok(oxide_hosts) = core.oxide_ssh_hosts() {
+            for host in oxide_hosts {
+                let target = oxide_core::SshHostTarget::Oxide(host.alias.clone());
+                let connection_key = target.connection_key();
+                let user = host
+                    .user
+                    .as_deref()
+                    .map_or_else(String::new, |u| format!("{u}@"));
+                let detail = if host.port == 22 {
+                    format!("{user}{}", host.address)
+                } else {
+                    format!("{user}{}:{}", host.address, host.port)
+                };
+                ssh_hosts.push(PickerSshHost {
+                    connected: connected_keys.contains(&connection_key),
+                    target,
+                    connection_key,
+                    alias: host.alias,
+                    detail,
+                });
+            }
+        }
+        for host in core.ssh_config_hosts() {
+            let target = oxide_core::SshHostTarget::Config(host.alias.clone());
+            let connection_key = target.connection_key();
+            let detail = match (&host.user, &host.hostname, host.port) {
+                (Some(u), Some(h), Some(p)) if p != 22 => format!("{u}@{h}:{p}"),
+                (Some(u), Some(h), _) => format!("{u}@{h}"),
+                (None, Some(h), Some(p)) if p != 22 => format!("{h}:{p}"),
+                (None, Some(h), _) => h.clone(),
+                _ => "SSH config".to_string(),
+            };
+            ssh_hosts.push(PickerSshHost {
+                connected: connected_keys.contains(&connection_key),
+                target,
+                connection_key,
+                alias: host.alias,
+                detail,
+            });
+        }
         let model_home = self.model.clone();
         let model_proj = self.model.clone();
+        let shell_ssh = cx.entity().downgrade();
         let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
         let restore_on_cancel: FocusCallback = {
             let confirmed = Arc::clone(&confirmed);
@@ -963,6 +1020,7 @@ impl WorkspaceShell {
         };
         let confirmed_home = Arc::clone(&confirmed);
         let confirmed_proj = Arc::clone(&confirmed);
+        let confirmed_ssh = Arc::clone(&confirmed);
         let callbacks = PickerCallbacks {
             on_open_home: Rc::new(move |_, cx| {
                 confirmed_home.store(true, Ordering::Relaxed);
@@ -972,10 +1030,30 @@ impl WorkspaceShell {
                 confirmed_proj.store(true, Ordering::Relaxed);
                 model_proj.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
             }),
+            on_open_ssh_host: Rc::new(move |target, window, cx| {
+                confirmed_ssh.store(true, Ordering::Relaxed);
+                let _updated = shell_ssh.update(cx, |shell, cx| {
+                    shell.connect_ssh_host_with_options(
+                        target,
+                        oxide_core::SshConnectOptions::default(),
+                        window,
+                        cx,
+                    );
+                });
+            }),
             on_cancel: Rc::clone(&restore_on_cancel),
         };
-        let picker =
-            cx.new(|cx| NewTerminalPicker::new(projects, current_project, callbacks, window, cx));
+        let picker = cx.new(|cx| {
+            NewTerminalPicker::new(
+                projects,
+                ssh_hosts,
+                current_project,
+                current_ssh_key,
+                callbacks,
+                window,
+                cx,
+            )
+        });
         let picker_for_dialog = picker.clone();
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
             let on_close_restore = Rc::clone(&restore_on_cancel);

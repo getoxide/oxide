@@ -9,18 +9,19 @@ use gpui_kit::{App, AsyncWindowContext, Context, EventEmitter, PromptLevel, Task
 use oxide_core::{ProjectSummary, TerminalPlace};
 
 use super::session::{
-    PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, write_session,
+    PersistedSshHost, PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session,
+    write_session,
 };
 use super::split_layout::{CodeTarget, Half, ProjectLayout, ProjectLayouts};
 use oxide_github_ui::github_cache::GithubProjectCache;
 use oxide_terminal_ui::saved_session::read_terminal_cwd;
 use oxide_terminal_ui::session_view::PullRequestSighting;
 use oxide_terminal_ui::sidebar_entries::{
-    SidebarTopKey, reorder_project_terminal, reorder_top_level_entry, sidebar_entries,
-    sidebar_order,
+    SidebarTopKey, reorder_project_terminal, reorder_ssh_terminal, reorder_top_level_entry,
+    sidebar_entries, sidebar_order,
 };
 use oxide_terminal_ui::status::TerminalStatus;
-use oxide_terminal_ui::tab::{RunningProgram, TerminalTab};
+use oxide_terminal_ui::tab::{RunningProgram, SshConnectionState, TerminalTab};
 use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{self, MAX_FILES_FRACTION, MIN_FILES_FRACTION};
 use oxide_ui::storage::{UiStorage, keys};
@@ -86,6 +87,8 @@ pub struct WorkspaceModel {
     pub selected_tab_id: Option<u32>,
     pub next_tab_id: u32,
     pub folded_projects: BTreeSet<u32>,
+    pub folded_ssh_hosts: BTreeSet<String>,
+    pub ssh_states: BTreeMap<String, SshConnectionState>,
     pub show_sidebar: bool,
     /// Each Terminal's own right dock, by tab id; one never touched is closed, on Issues.
     docks: BTreeMap<Option<u32>, Dock>,
@@ -126,53 +129,77 @@ impl WorkspaceModel {
         let storage = CoreGlobal::read(cx).storage.clone();
         let restored = read_session(&storage);
 
-        let (tabs, selected_tab_id, next_tab_id, last_half, folded_projects) =
-            if let Some(snap) = restored {
-                let tabs = snap
-                    .terminals
-                    .tabs
-                    .into_iter()
-                    .map(|t| TerminalTab {
+        let (
+            tabs,
+            selected_tab_id,
+            next_tab_id,
+            last_half,
+            folded_projects,
+            folded_ssh_hosts,
+            ssh_states,
+        ) = if let Some(snap) = restored {
+            let mut ssh_states = BTreeMap::new();
+            let tabs: Vec<TerminalTab> = snap
+                .terminals
+                .tabs
+                .into_iter()
+                .map(|t| {
+                    let ssh = t.ssh.map(|s| {
+                        ssh_states
+                            .entry(s.connection_key.clone())
+                            .or_insert(SshConnectionState::Disconnected);
+                        oxide_core::TerminalSshHost {
+                            connection_key: s.connection_key,
+                            alias: s.alias,
+                            endpoint: s.endpoint,
+                        }
+                    });
+                    TerminalTab {
                         id: t.id,
                         shell_id: None,
                         project_id: t.project_id,
                         folder: read_terminal_cwd(&storage, t.id),
                         repository: None,
-                        ssh: None,
+                        ssh,
                         name: t.name,
                         custom_name: t.custom_name,
                         running: None,
                         status: None,
-                    })
-                    .collect();
-                (
-                    tabs,
-                    snap.terminals.selected_id,
-                    snap.terminals.next_id,
-                    snap.last_half,
-                    snap.folded.into_iter().collect(),
-                )
-            } else {
-                let default_tab = TerminalTab {
-                    id: 1,
-                    shell_id: None,
-                    project_id: None,
-                    folder: None,
-                    repository: None,
-                    ssh: None,
-                    name: "Terminal 1".to_string(),
-                    custom_name: false,
-                    running: None,
-                    status: None,
-                };
-                (
-                    vec![default_tab],
-                    Some(1),
-                    2,
-                    BTreeMap::new(),
-                    BTreeSet::new(),
-                )
+                    }
+                })
+                .collect();
+            (
+                tabs,
+                snap.terminals.selected_id,
+                snap.terminals.next_id,
+                snap.last_half,
+                snap.folded.into_iter().collect(),
+                snap.folded_ssh.into_iter().collect(),
+                ssh_states,
+            )
+        } else {
+            let default_tab = TerminalTab {
+                id: 1,
+                shell_id: None,
+                project_id: None,
+                folder: None,
+                repository: None,
+                ssh: None,
+                name: "Terminal 1".to_string(),
+                custom_name: false,
+                running: None,
+                status: None,
             };
+            (
+                vec![default_tab],
+                Some(1),
+                2,
+                BTreeMap::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeMap::new(),
+            )
+        };
 
         let sidebar_width = preferences::sidebar_width(&storage);
         let tools_width = preferences::tools_width(&storage);
@@ -185,6 +212,8 @@ impl WorkspaceModel {
             selected_tab_id,
             next_tab_id,
             folded_projects,
+            folded_ssh_hosts,
+            ssh_states,
             show_sidebar: true,
             docks: BTreeMap::new(),
             shown_pull_requests: HashSet::new(),
@@ -614,21 +643,25 @@ impl WorkspaceModel {
     ) -> TerminalTab {
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let connection_key = ssh.connection_key.clone();
         let tab = TerminalTab {
             id,
             shell_id: None,
             project_id: None,
             folder: None,
             repository: None,
-            name: ssh.alias.clone(),
+            name: format!("Terminal {id}"),
             ssh: Some(ssh),
-            custom_name: true,
+            custom_name: false,
             running: None,
             status: None,
         };
         self.tabs.push(tab.clone());
         self.selected_tab_id = Some(id);
         self.show_settings = false;
+        self.folded_ssh_hosts.remove(&connection_key);
+        self.ssh_states
+            .insert(connection_key, SshConnectionState::Connected);
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
         tab
@@ -642,6 +675,12 @@ impl WorkspaceModel {
         self.show_settings = false;
         if let Some(project_id) = self.selected_tab().and_then(|t| t.project_id) {
             self.folded_projects.remove(&project_id);
+        }
+        if let Some(key) = self
+            .selected_tab()
+            .and_then(|t| t.ssh.as_ref().map(|s| s.connection_key.clone()))
+        {
+            self.folded_ssh_hosts.remove(&key);
         }
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
@@ -714,6 +753,26 @@ impl WorkspaceModel {
             .tabs
             .iter()
             .filter(|t| t.project_id == Some(project_id))
+            .map(|t| t.id)
+            .collect();
+        self.confirm_close_terminals(ids, window, cx);
+    }
+
+    /// Closes every Terminal of an SSH host, asking first as [`Self::request_close_terminal`] does.
+    pub fn request_close_ssh_terminals(
+        &mut self,
+        connection_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.ssh
+                    .as_ref()
+                    .is_some_and(|s| s.connection_key == connection_key)
+            })
             .map(|t| t.id)
             .collect();
         self.confirm_close_terminals(ids, window, cx);
@@ -800,6 +859,33 @@ impl WorkspaceModel {
         cx.notify();
     }
 
+    pub fn toggle_ssh_host_fold(&mut self, connection_key: &str, cx: &mut Context<Self>) {
+        if !self.folded_ssh_hosts.remove(connection_key) {
+            self.folded_ssh_hosts.insert(connection_key.to_string());
+        }
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    pub fn ssh_host_state(&self, connection_key: &str) -> SshConnectionState {
+        self.ssh_states
+            .get(connection_key)
+            .copied()
+            .unwrap_or(SshConnectionState::Connected)
+    }
+
+    pub fn set_ssh_host_state(
+        &mut self,
+        connection_key: &str,
+        state: SshConnectionState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ssh_states.get(connection_key).copied() != Some(state) {
+            self.ssh_states.insert(connection_key.to_string(), state);
+            cx.notify();
+        }
+    }
+
     pub fn reorder_sidebar_entry(
         &mut self,
         source: SidebarTopKey,
@@ -828,6 +914,21 @@ impl WorkspaceModel {
             tab_id,
             target_slot,
         ) {
+            return false;
+        }
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+        true
+    }
+
+    pub fn reorder_ssh_terminal(
+        &mut self,
+        connection_key: &str,
+        tab_id: u32,
+        target_slot: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !reorder_ssh_terminal(&mut self.tabs, connection_key, tab_id, target_slot) {
             return false;
         }
         self.persist_session(&CoreGlobal::read(cx).storage);
@@ -1392,6 +1493,11 @@ impl WorkspaceModel {
                     .map(|t| PersistedTerminalTab {
                         id: t.id,
                         project_id: t.project_id,
+                        ssh: t.ssh.as_ref().map(|s| PersistedSshHost {
+                            connection_key: s.connection_key.clone(),
+                            alias: s.alias.clone(),
+                            endpoint: s.endpoint.clone(),
+                        }),
                         name: t.name.clone(),
                         custom_name: t.custom_name,
                     })
@@ -1402,6 +1508,7 @@ impl WorkspaceModel {
             code: Vec::new(),
             last_half: self.last_half.clone(),
             folded: self.folded_projects.iter().copied().collect(),
+            folded_ssh: self.folded_ssh_hosts.iter().cloned().collect(),
         };
         write_session(storage, &snapshot);
     }

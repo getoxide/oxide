@@ -144,8 +144,11 @@ fn trust_prompt_multiplexing_and_ssh_indicators(cx: &mut TestAppContext) {
             .unwrap()
             .clone()
     });
-    assert_eq!(tab1.name, "prod-ssh");
-    assert!(tab1.ssh.is_some());
+    assert_eq!(tab1.name, "Terminal 2");
+    assert_eq!(
+        tab1.ssh.as_ref().map(|ssh| ssh.alias.as_str()),
+        Some("prod-ssh")
+    );
     assert_eq!(h.server.auth_count(), 1);
 
     // Advance clock so Footer refreshes connected hosts.
@@ -209,4 +212,89 @@ fn host_key_mismatch_aborts_connection_with_warning(cx: &mut TestAppContext) {
     let tabs_after = cx.update(|cx| h.shell.read(cx).model().read(cx).tabs.len());
     assert_eq!(tabs_after, tabs_before);
     assert!(h.core.connected_ssh_hosts().is_empty());
+}
+
+#[gpui_kit::test]
+fn managed_ssh_terminal_uploads_clipboard_image_and_dropped_files_over_sftp(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+    use russh::keys::PublicKeyBase64 as _;
+
+    let h = setup(cx);
+    // Trust host key and connect to the loopback SSH+SFTP server.
+    let host_key = h.server.host_public_key();
+    let key_b64 = host_key.public_key_base64();
+    h.core
+        .trust_ssh_host_key(
+            "127.0.0.1",
+            h.server.port(),
+            host_key.algorithm().as_str(),
+            &key_b64,
+        )
+        .unwrap();
+
+    h.update(cx, |window, cx| window.click("footer-ssh-hosts", cx));
+    h.update(cx, |window, cx| {
+        window.click("footer-ssh-oxide-host-prod-ssh", cx)
+    });
+    h.update(cx, |_, _| {});
+
+    let tv = cx
+        .update(|cx| h.shell.read(cx).active_terminal_view(cx))
+        .expect("active managed SSH terminal view");
+
+    // 1. Paste a clipboard image -> streams over SFTP into 0700 drop dir -> echoes remote path.
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let img = Image::from_bytes(ImageFormat::Png, png_bytes);
+    h.update(cx, |window, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(img)],
+        });
+        tv.update(cx, |v, cx| {
+            assert!(v.paste_from_clipboard(window, cx, false));
+        });
+    });
+
+    // Wait for background SFTP upload and remote echo to settle.
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        let uploading = cx.update(|cx| tv.read(cx).ssh_upload_snapshot().is_some());
+        if !uploading {
+            break;
+        }
+    }
+    cx.run_until_parked();
+
+    assert_eq!(
+        h.server.sftp_permissions("/home/test/.oxide-drops"),
+        Some(0o700)
+    );
+
+    // 2. Drop multiple local files -> streams over SFTP -> echoes POSIX-quoted remote paths.
+    let local_dir = tempfile::tempdir().unwrap();
+    let f1 = local_dir.path().join("alpha.txt");
+    let f2 = local_dir.path().join("beta file.log");
+    std::fs::write(&f1, b"alpha-bytes").unwrap();
+    std::fs::write(&f2, b"beta-bytes").unwrap();
+
+    h.update(cx, |window, cx| {
+        tv.update(cx, |v, cx| {
+            v.insert_dropped_paths(&[f1.clone(), f2.clone()], window, cx);
+        });
+    });
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        let uploading = cx.update(|cx| tv.read(cx).ssh_upload_snapshot().is_some());
+        if !uploading {
+            break;
+        }
+    }
+    cx.run_until_parked();
+    assert!(
+        f1.exists() && f2.exists(),
+        "dropped local files must remain"
+    );
 }

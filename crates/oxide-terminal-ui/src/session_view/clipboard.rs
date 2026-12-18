@@ -200,7 +200,7 @@ pub(super) fn drop_target_style(style: StyleRefinement, cx: &App) -> StyleRefine
 }
 
 impl TerminalSessionView {
-    pub(super) fn paste_from_clipboard(
+    pub fn paste_from_clipboard(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -219,7 +219,7 @@ impl TerminalSessionView {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        if self.model.ssh_session.is_some() {
+        if self.model.ssh.is_some() || self.model.ssh_session.is_some() {
             let items = clipboard_upload_items_from_entries(item.entries());
             if !items.is_empty() {
                 self.start_ssh_upload(items, window, cx);
@@ -298,7 +298,7 @@ impl TerminalSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.model.ssh_session.is_some() {
+        if self.model.ssh.is_some() || self.model.ssh_session.is_some() {
             let items: Vec<SshUploadItem> = paths
                 .iter()
                 .cloned()

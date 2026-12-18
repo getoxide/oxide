@@ -27,6 +27,27 @@ pub enum SshHostTarget {
     Config(String),
 }
 
+impl SshHostTarget {
+    /// Returns the canonical connection key for this host target (`oxide:<alias>` or `config:<alias>`).
+    pub fn connection_key(&self) -> String {
+        match self {
+            Self::Oxide(alias) => format!("oxide:{alias}"),
+            Self::Config(alias) => format!("config:{alias}"),
+        }
+    }
+
+    /// Parses a canonical connection key back into an [`SshHostTarget`].
+    pub fn from_connection_key(key: &str) -> Option<Self> {
+        if let Some(alias) = key.strip_prefix("oxide:") {
+            return (!alias.is_empty()).then(|| Self::Oxide(alias.to_owned()));
+        }
+        if let Some(alias) = key.strip_prefix("config:") {
+            return (!alias.is_empty()).then(|| Self::Config(alias.to_owned()));
+        }
+        None
+    }
+}
+
 /// A host key explicitly approved by the user to persist in Oxide's private `known_hosts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshTrustedHostKey {
@@ -538,6 +559,61 @@ impl Core {
         })
     }
 
+    /// Runs a bounded non-interactive command over an existing multiplexed SSH connection's exec
+    /// channel, returning stdout capped at `max_bytes` within `timeout`.
+    pub(crate) fn exec_ssh_command_bounded(
+        &self,
+        connection_key: &str,
+        command: &str,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        let conn = self
+            .ssh
+            .connections
+            .lock_recover()
+            .get(connection_key)
+            .cloned()
+            .ok_or_else(|| {
+                Error::SshHost(format!("SSH host '{connection_key}' is not connected."))
+            })?;
+        self.ssh.runtime.block_on(async {
+            tokio::time::timeout(timeout, async {
+                let mut channel = conn
+                    .handle
+                    .channel_open_session()
+                    .await
+                    .map_err(|err| Error::SshHost(format!("Open SSH exec channel: {err}")))?;
+                channel
+                    .exec(true, command)
+                    .await
+                    .map_err(|err| Error::SshHost(format!("Exec SSH command: {err}")))?;
+                let mut stdout = Vec::new();
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        russh::ChannelMsg::Data { data } => {
+                            let remaining = max_bytes.saturating_sub(stdout.len());
+                            if remaining == 0 {
+                                break;
+                            }
+                            let take = data.len().min(remaining);
+                            stdout.extend_from_slice(&data[..take]);
+                            if stdout.len() >= max_bytes {
+                                break;
+                            }
+                        }
+                        russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+                diag::best_effort("ssh exec channel close", channel.close().await);
+                Ok::<_, Error>(String::from_utf8_lossy(&stdout).into_owned())
+            })
+            .await
+            .map_err(|_| Error::SshHost("SSH exec command timed out.".into()))?
+        })
+    }
+
     /// Disconnects a connected SSH host and removes it from the active pool.
     pub fn disconnect_ssh_host(&self, connection_key: &str) -> Result<()> {
         let Some(conn) = self.ssh.connections.lock_recover().remove(connection_key) else {
@@ -585,6 +661,13 @@ impl Core {
         guard.values().map(|conn| conn.info.clone()).collect()
     }
 
+    /// Returns whether `connection_key` currently has an open multiplexed SSH connection.
+    pub fn is_ssh_host_connected(&self, connection_key: &str) -> bool {
+        let mut guard = self.ssh.connections.lock_recover();
+        guard.retain(|_, conn| !conn.handle.is_closed());
+        guard.contains_key(connection_key)
+    }
+
     fn resolve_ssh_target(&self, target: &SshHostTarget) -> Result<ResolvedHostSpec> {
         match target {
             SshHostTarget::Oxide(alias) => {
@@ -594,7 +677,7 @@ impl Core {
                     .find(|h| h.alias == *alias)
                     .ok_or_else(|| Error::SshHost(format!("Unknown SSH host '{alias}'.")))?;
                 Ok(ResolvedHostSpec {
-                    connection_key: format!("oxide:{}", host.alias),
+                    connection_key: target.connection_key(),
                     alias: host.alias,
                     host: host.address,
                     port: host.port,
@@ -617,7 +700,7 @@ impl Core {
                     SshAuthMode::Agent
                 };
                 Ok(ResolvedHostSpec {
-                    connection_key: format!("config:{}", host.alias),
+                    connection_key: target.connection_key(),
                     alias: host.alias.clone(),
                     host: host.hostname.unwrap_or(host.alias),
                     port: host.port.unwrap_or(22),
