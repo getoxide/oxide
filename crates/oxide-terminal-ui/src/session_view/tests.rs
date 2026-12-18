@@ -4250,6 +4250,54 @@ async fn inline_scroll_up_pauses_auto_follow_and_scrolling_to_bottom_resumes(
 }
 
 #[gpui_kit::test]
+async fn dropping_remote_sidebar_file_quotes_path_on_same_ssh_host_only(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+
+    let remote_drag = oxide_ui::drag::DraggedFilePath {
+        full_path: PathBuf::from("/home/test/my file.txt"),
+        label: "my file.txt".into(),
+        is_dir: false,
+        ssh_connection_key: Some("oxide:prod".to_owned()),
+    };
+
+    // Local terminal: dropping a remote SSH file does not insert its remote path.
+    view.update_in(window, |v, window, cx| {
+        v.on_drop_sidebar_file(&remote_drag, window, cx);
+    });
+    window.run_until_parked();
+    assert!(writes.lock_recover().is_empty());
+
+    // Different SSH host: dropping does not insert.
+    view.update_in(window, |v, window, cx| {
+        v.model.ssh = Some(oxide_core::TerminalSshHost {
+            connection_key: "oxide:staging".to_owned(),
+            alias: "staging".to_owned(),
+            endpoint: "alice@staging".to_owned(),
+        });
+        v.on_drop_sidebar_file(&remote_drag, window, cx);
+    });
+    window.run_until_parked();
+    assert!(writes.lock_recover().is_empty());
+
+    // Same SSH host: inserts POSIX-quoted remote path directly into composer without uploading.
+    view.update_in(window, |v, window, cx| {
+        v.model.ssh = Some(oxide_core::TerminalSshHost {
+            connection_key: "oxide:prod".to_owned(),
+            alias: "prod".to_owned(),
+            endpoint: "alice@prod".to_owned(),
+        });
+        v.on_drop_sidebar_file(&remote_drag, window, cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "'/home/test/my file.txt' ");
+    });
+}
+
+#[gpui_kit::test]
 async fn managed_ssh_terminal_routes_clipboard_image_and_drops_to_sftp_upload_and_handles_osc52(
     cx: &mut gpui_kit::TestAppContext,
 ) {
@@ -4359,4 +4407,227 @@ async fn managed_ssh_terminal_routes_clipboard_image_and_drops_to_sftp_upload_an
             .expect("OSC 52 clipboard text");
         assert_eq!(text, "remote-copy");
     });
+}
+
+#[gpui_kit::test]
+async fn managed_ssh_terminal_tracks_command_blocks_alt_screen_and_exit_status(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let statuses = Rc::new(RefCell::new(Vec::<Option<TerminalStatus>>::new()));
+    let statuses_sub = Rc::clone(&statuses);
+    window.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &TerminalStatusChanged, _| {
+            statuses_sub.borrow_mut().push(event.0);
+        })
+        .detach();
+    });
+
+    view.update(window, |v, cx| {
+        v.set_ssh(
+            Some(oxide_core::TerminalSshHost {
+                connection_key: "prod-ssh".into(),
+                alias: "prod".into(),
+                endpoint: "alice@prod.example".into(),
+            }),
+            cx,
+        );
+    });
+    window.run_until_parked();
+
+    // Idle remote prompt: blocks/composer visible, no working mark.
+    view.read_with(window, |v, _| {
+        assert!(!v.model.is_fullscreen_viewport());
+        assert_eq!(statuses.borrow().last().copied().flatten(), None);
+    });
+
+    // Running a normal remote command shows Working, and alt-screen hides Working.
+    let token = view.update(window, |v, cx| {
+        let token = v.model.begin_block("cargo test".into());
+        v.apply_effects(cx);
+        v.process_pty_bytes(format!("\x1b]633;Oxide;{token};start\x07").as_bytes(), cx);
+        v.model.show_running_command();
+        v.apply_effects(cx);
+        token
+    });
+    window.run_until_parked();
+    assert_eq!(
+        statuses.borrow().last().copied().flatten(),
+        Some(TerminalStatus::Working)
+    );
+
+    // Entering alternate screen (vim/less/htop) without OSC 7501 clears Working.
+    feed(&view, window, "\x1b[?1049h");
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.is_fullscreen_viewport());
+    });
+    assert_eq!(statuses.borrow().last().copied().flatten(), None);
+
+    // Leaving alternate screen while still running restores Working.
+    feed(&view, window, "\x1b[?1049l");
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(!v.model.is_fullscreen_viewport());
+    });
+    assert_eq!(
+        statuses.borrow().last().copied().flatten(),
+        Some(TerminalStatus::Working)
+    );
+
+    // Ending with exit 0 sets Done and updates remote cwd.
+    feed(
+        &view,
+        window,
+        &format!("\x1b]633;Oxide;{token};end;0;/var/www/app\x07"),
+    );
+    window.run_until_parked();
+    assert_eq!(
+        statuses.borrow().last().copied().flatten(),
+        Some(TerminalStatus::Done)
+    );
+    view.read_with(window, |v, _| {
+        assert_eq!(v.model.shell_cwd.as_deref(), Some("/var/www/app"));
+    });
+
+    // Exit 1 -> Failed, Exit 130 (Ctrl+C) -> None.
+    for (code, expected) in [(1, Some(TerminalStatus::Failed)), (130, None)] {
+        let tok = view.update(window, |v, cx| {
+            let tok = v.model.begin_block("false".into());
+            v.apply_effects(cx);
+            v.process_pty_bytes(format!("\x1b]633;Oxide;{tok};start\x07").as_bytes(), cx);
+            v.model.show_running_command();
+            v.apply_effects(cx);
+            tok
+        });
+        feed(
+            &view,
+            window,
+            &format!("\x1b]633;Oxide;{tok};end;{code};/var/www/app\x07"),
+        );
+        window.run_until_parked();
+        assert_eq!(statuses.borrow().last().copied().flatten(), expected);
+    }
+}
+
+#[gpui_kit::test]
+async fn managed_ssh_terminal_recognizes_agent_clis_and_osc_7501_status(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let statuses = Rc::new(RefCell::new(Vec::<Option<TerminalStatus>>::new()));
+    let statuses_sub = Rc::clone(&statuses);
+    let written = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let written_sink = Arc::clone(&written);
+    window.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &TerminalStatusChanged, _| {
+            statuses_sub.borrow_mut().push(event.0);
+        })
+        .detach();
+    });
+
+    view.update(window, |v, cx| {
+        v.set_ssh(
+            Some(oxide_core::TerminalSshHost {
+                connection_key: "prod-ssh".into(),
+                alias: "prod".into(),
+                endpoint: "alice@prod.example".into(),
+            }),
+            cx,
+        );
+        v.set_pty_write_sink(move |bytes| {
+            written_sink.lock_recover().extend_from_slice(bytes);
+        });
+    });
+
+    // Alias `cc` recognized via remote foreground process probe (`claude`), with sanitized title.
+    let token = view.update(window, |v, cx| {
+        let token = v.model.begin_block("cc".into());
+        v.apply_effects(cx);
+        v.process_pty_bytes(format!("\x1b]633;Oxide;{token};start\x07").as_bytes(), cx);
+        v.model.show_running_command();
+        v.apply_effects(cx);
+        v.learn_foreground_programs(&token, &["claude".to_string()], cx);
+        token
+    });
+    window.run_until_parked();
+
+    // Agent CLI without OSC 7501 does not show Working just for being open.
+    assert_eq!(statuses.borrow().last().copied().flatten(), None);
+
+    // Window title sets sanitized session name; OSC 7501;? gets QUERY_REPLY; OSC 7501 states drive mark.
+    feed(
+        &view,
+        window,
+        "\x1b]0;\u{200b}✳ Fix\x07\x1b]7501;?\x07\x1b]7501;state=working\x07",
+    );
+    window.run_until_parked();
+
+    assert_eq!(
+        written.lock_recover().as_slice(),
+        crate::status::QUERY_REPLY
+    );
+    view.read_with(window, |v, _| {
+        let running = v.model.running_program().expect("running agent");
+        assert_eq!(running.agent.map(|a| a.id), Some("claude"));
+        assert_eq!(running.session.as_deref(), Some("Fix"));
+    });
+    assert_eq!(
+        statuses.borrow().last().copied().flatten(),
+        Some(TerminalStatus::Working)
+    );
+
+    feed(&view, window, "\x1b]7501;state=blocked\x07");
+    window.run_until_parked();
+    assert_eq!(
+        statuses.borrow().last().copied().flatten(),
+        Some(TerminalStatus::NeedsInput)
+    );
+
+    feed(&view, window, "\x1b]7501;state=idle\x07");
+    window.run_until_parked();
+    assert_eq!(
+        statuses.borrow().last().copied().flatten(),
+        Some(TerminalStatus::Done)
+    );
+
+    feed(&view, window, "\x1b]7501;state=error\x07");
+    window.run_until_parked();
+    assert_eq!(
+        statuses.borrow().last().copied().flatten(),
+        Some(TerminalStatus::Failed)
+    );
+
+    feed(
+        &view,
+        window,
+        &format!("\x1b]633;Oxide;{token};end;0;/home/alice\x07"),
+    );
+    window.run_until_parked();
+
+    // Command line & output fallback recognize Antigravity, Codex, OpenCode.
+    for (cmd, expected_id) in [
+        ("agy", "antigravity"),
+        ("npx @openai/codex", "codex"),
+        ("opencode", "opencode"),
+    ] {
+        let tok = view.update(window, |v, cx| {
+            let tok = v.model.begin_block(cmd.into());
+            v.apply_effects(cx);
+            v.process_pty_bytes(format!("\x1b]633;Oxide;{tok};start\x07").as_bytes(), cx);
+            v.model.show_running_command();
+            v.apply_effects(cx);
+            tok
+        });
+        view.read_with(window, |v, _| {
+            let running = v.model.running_program().expect("running agent");
+            assert_eq!(running.agent.map(|a| a.id), Some(expected_id));
+        });
+        feed(
+            &view,
+            window,
+            &format!("\x1b]633;Oxide;{tok};end;0;/home/alice\x07"),
+        );
+        window.run_until_parked();
+    }
 }

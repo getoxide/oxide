@@ -552,7 +552,14 @@ impl Core {
                 .map_err(|err| Error::SshHost(format!("Request SSH shell: {err}")))?;
             Ok::<_, Error>(channel)
         })?;
-        Ok(self.register_ssh_terminal(ssh_host, "", channel, self.ssh.runtime.handle()))
+        let initial_cwd = self
+            .with_ssh_sftp(&conn.info.connection_key, |sftp| async move {
+                sftp.canonicalize(".")
+                    .await
+                    .map_err(|e| Error::SshHost(format!("resolve initial remote cwd: {e}")))
+            })
+            .unwrap_or_default();
+        Ok(self.register_ssh_terminal(ssh_host, &initial_cwd, channel, self.ssh.runtime.handle()))
     }
 
     /// Lists live persistent PTY sessions on a connected host backed by `oxide-remote`.
@@ -646,6 +653,61 @@ impl Core {
                 .await
                 .map_err(|err| Error::SshHost(format!("Initialize SFTP session: {err}")))?;
             f(sftp).await
+        })
+    }
+
+    /// Runs a bounded non-interactive command over an existing multiplexed SSH connection's exec
+    /// channel, returning stdout capped at `max_bytes` within `timeout`.
+    pub(crate) fn exec_ssh_command_bounded(
+        &self,
+        connection_key: &str,
+        command: &str,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        let conn = self
+            .ssh
+            .connections
+            .lock_recover()
+            .get(connection_key)
+            .cloned()
+            .ok_or_else(|| {
+                Error::SshHost(format!("SSH host '{connection_key}' is not connected."))
+            })?;
+        self.ssh.runtime.block_on(async {
+            tokio::time::timeout(timeout, async {
+                let mut channel = conn
+                    .handle
+                    .channel_open_session()
+                    .await
+                    .map_err(|err| Error::SshHost(format!("Open SSH exec channel: {err}")))?;
+                channel
+                    .exec(true, command)
+                    .await
+                    .map_err(|err| Error::SshHost(format!("Exec SSH command: {err}")))?;
+                let mut stdout = Vec::new();
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        russh::ChannelMsg::Data { data } => {
+                            let remaining = max_bytes.saturating_sub(stdout.len());
+                            if remaining == 0 {
+                                break;
+                            }
+                            let take = data.len().min(remaining);
+                            stdout.extend_from_slice(&data[..take]);
+                            if stdout.len() >= max_bytes {
+                                break;
+                            }
+                        }
+                        russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+                diag::best_effort("ssh exec channel close", channel.close().await);
+                Ok::<_, Error>(String::from_utf8_lossy(&stdout).into_owned())
+            })
+            .await
+            .map_err(|_| Error::SshHost("SSH exec command timed out.".into()))?
         })
     }
 

@@ -109,6 +109,8 @@ pub struct WorkspaceModel {
     pub last_half: BTreeMap<u32, Half>,
     pub folder_layouts: BTreeMap<String, ProjectLayout>,
     pub folder_last_half: BTreeMap<String, Half>,
+    pub ssh_layouts: BTreeMap<String, ProjectLayout>,
+    pub ssh_last_half: BTreeMap<String, Half>,
     pub open_error: Option<String>,
     /// Whether Oxide's window is in front; in the background no Terminal is being looked at.
     window_active: bool,
@@ -230,6 +232,8 @@ impl WorkspaceModel {
             last_half,
             folder_layouts: BTreeMap::new(),
             folder_last_half: BTreeMap::new(),
+            ssh_layouts: BTreeMap::new(),
+            ssh_last_half: BTreeMap::new(),
             open_error: None,
             window_active: true,
             drawn_terminal: None,
@@ -1238,8 +1242,12 @@ impl WorkspaceModel {
         if let Some(project) = self.selected_project() {
             return Some(CodeTarget::Project(project.id));
         }
-        self.selected_tab()
-            .and_then(|t| t.folder.as_ref())
+        let tab = self.selected_tab()?;
+        if let Some(ssh) = &tab.ssh {
+            return Some(CodeTarget::SshHost(ssh.connection_key.clone()));
+        }
+        tab.folder
+            .as_ref()
             .map(|folder| CodeTarget::Folder(folder.clone()))
     }
 
@@ -1249,6 +1257,7 @@ impl WorkspaceModel {
             CodeTarget::Folder(folder) => {
                 self.folder_layouts.get(folder).copied().unwrap_or_default()
             }
+            CodeTarget::SshHost(key) => self.ssh_layouts.get(key).copied().unwrap_or_default(),
         }
     }
 
@@ -1258,6 +1267,11 @@ impl WorkspaceModel {
             CodeTarget::Folder(folder) => self
                 .folder_last_half
                 .get(folder)
+                .copied()
+                .unwrap_or(Half::Terminal),
+            CodeTarget::SshHost(key) => self
+                .ssh_last_half
+                .get(key)
                 .copied()
                 .unwrap_or(Half::Terminal),
         }
@@ -1281,6 +1295,7 @@ impl WorkspaceModel {
         let entry = match target {
             CodeTarget::Project(pid) => self.layouts.entry(*pid).or_default(),
             CodeTarget::Folder(folder) => self.folder_layouts.entry(folder.clone()).or_default(),
+            CodeTarget::SshHost(key) => self.ssh_layouts.entry(key.clone()).or_default(),
         };
         if entry.divider == divider {
             return;
@@ -1358,6 +1373,15 @@ impl WorkspaceModel {
                 };
                 self.folder_last_half.insert(folder.clone(), half);
             }
+            CodeTarget::SshHost(key) => {
+                let entry = self.ssh_layouts.entry(key.clone()).or_default();
+                entry.maximized = if entry.maximized == Some(half) {
+                    None
+                } else {
+                    Some(half)
+                };
+                self.ssh_last_half.insert(key.clone(), half);
+            }
         }
         cx.notify();
     }
@@ -1373,6 +1397,9 @@ impl WorkspaceModel {
             }
             CodeTarget::Folder(folder) => {
                 self.folder_last_half.insert(folder, half);
+            }
+            CodeTarget::SshHost(key) => {
+                self.ssh_last_half.insert(key, half);
             }
         }
         cx.notify();
@@ -1403,6 +1430,14 @@ impl WorkspaceModel {
                 }
                 self.folder_last_half.insert(folder, Half::Code);
             }
+            CodeTarget::SshHost(key) => {
+                if let Some(entry) = self.ssh_layouts.get_mut(&key)
+                    && entry.maximized == Some(Half::Terminal)
+                {
+                    entry.maximized = None;
+                }
+                self.ssh_last_half.insert(key, Half::Code);
+            }
         }
         cx.notify();
     }
@@ -1431,6 +1466,14 @@ impl WorkspaceModel {
                     entry.maximized = None;
                 }
                 self.folder_last_half.insert(folder, Half::Terminal);
+            }
+            CodeTarget::SshHost(key) => {
+                if let Some(entry) = self.ssh_layouts.get_mut(&key)
+                    && entry.maximized == Some(Half::Code)
+                {
+                    entry.maximized = None;
+                }
+                self.ssh_last_half.insert(key, Half::Terminal);
             }
         }
         cx.notify();

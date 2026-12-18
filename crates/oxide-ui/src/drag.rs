@@ -11,6 +11,8 @@ pub struct DraggedFilePath {
     pub full_path: PathBuf,
     pub label: SharedString,
     pub is_dir: bool,
+    /// Present when dragged from a remote SSH Files view; identifies the SSH connection.
+    pub ssh_connection_key: Option<String>,
 }
 
 /// Drag payload of an issue or pull request row.
