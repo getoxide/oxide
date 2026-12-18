@@ -144,8 +144,11 @@ fn trust_prompt_multiplexing_and_ssh_indicators(cx: &mut TestAppContext) {
             .unwrap()
             .clone()
     });
-    assert_eq!(tab1.name, "prod-ssh");
-    assert!(tab1.ssh.is_some());
+    assert_eq!(tab1.name, "Terminal 2");
+    assert_eq!(
+        tab1.ssh.as_ref().map(|ssh| ssh.alias.as_str()),
+        Some("prod-ssh")
+    );
     assert_eq!(h.server.auth_count(), 1);
 
     // Advance clock so Footer refreshes connected hosts.
