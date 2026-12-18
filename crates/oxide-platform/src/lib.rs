@@ -31,6 +31,7 @@ pub mod fs;
 pub mod process;
 pub mod registry;
 pub mod secrets;
+pub mod ssh;
 pub mod sync;
 pub mod system;
 pub mod terminal;

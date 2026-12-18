@@ -1,5 +1,7 @@
 //! A Terminal's tab, as the sidebar lists it, and the program running in it.
 
+use oxide_core::TerminalSshHost;
+
 use crate::agent_icons::CliAgent;
 use crate::status::TerminalStatus;
 
@@ -10,6 +12,7 @@ pub struct TerminalTab {
     pub project_id: Option<u32>,
     pub folder: Option<String>,
     pub repository: Option<String>,
+    pub ssh: Option<TerminalSshHost>,
     pub name: String,
     pub custom_name: bool,
     pub running: Option<RunningProgram>,

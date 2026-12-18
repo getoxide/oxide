@@ -641,9 +641,11 @@ impl WorkspaceShell {
         let model_running = self.model.clone();
         let model_shell = self.model.clone();
 
-        let auto_start = self.auto_start_terminals;
+        let auto_start = self.auto_start_terminals && tab.ssh.is_none();
+        let tab_ssh = tab.ssh.clone();
+        let shell_for_ssh_click = cx.entity().downgrade();
         let entity = cx.new(|cx| {
-            TerminalSessionView::new(
+            let mut view = TerminalSessionView::new(
                 tab_id,
                 project_id,
                 root_path.as_deref(),
@@ -660,7 +662,18 @@ impl WorkspaceShell {
                 }),
                 window,
                 cx,
-            )
+            );
+            if tab_ssh.is_some() {
+                view.set_ssh(tab_ssh, cx);
+            }
+            view.set_on_ssh_host_click(move |_, window, cx| {
+                let _ = shell_for_ssh_click
+                    .update(cx, |shell, cx| {
+                        shell.open_ssh_hosts(window, cx);
+                    })
+                    .ok();
+            });
+            view
         });
         cx.subscribe(
             &entity,

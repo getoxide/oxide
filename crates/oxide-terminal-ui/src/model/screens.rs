@@ -51,11 +51,14 @@ impl Rewrap {
 
 impl TerminalModel {
     pub(crate) fn fullscreen_parser_active(&self) -> bool {
-        self.fullscreen_parser.screen().alternate_screen() || self.ssh_session.is_some()
+        self.ssh.is_some()
+            || self.fullscreen_parser.screen().alternate_screen()
+            || self.ssh_session.is_some()
     }
 
     pub(crate) fn is_fullscreen_viewport(&self) -> bool {
-        self.fullscreen_parser.screen().alternate_screen()
+        self.ssh.is_some()
+            || self.fullscreen_parser.screen().alternate_screen()
             || (self.ssh_session.is_some() && !self.ssh_peek_blocks)
     }
 

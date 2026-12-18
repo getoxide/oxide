@@ -41,6 +41,8 @@ mod projects;
 mod redact;
 mod ssh_config;
 mod ssh_hosts;
+mod ssh_known_hosts;
+mod ssh_transport;
 mod ssh_upload;
 mod system;
 mod terminal;
@@ -90,6 +92,10 @@ pub use ssh_config::SshConfigHost;
 pub use ssh_hosts::{
     SSH_SECRET_SERVICE, SshAuthMode, SshHost, SshHostDraft, SshHostValidation, SshKeyFile,
 };
+pub use ssh_known_hosts::HostKeyVerification;
+pub use ssh_transport::{
+    SshConnectOptions, SshConnectOutcome, SshConnectionInfo, SshHostTarget, SshTrustedHostKey,
+};
 pub use ssh_upload::{
     SSH_VALUE_FLAGS, SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress,
     SshUploadTarget, normalize_command_token, parse_ssh_upload_target, remote_upload_command,
@@ -98,8 +104,8 @@ pub use ssh_upload::{
 pub use system::{SleepAssertion, System, system_fonts};
 pub use terminal::{
     AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, DEFAULT_SSH_UPLOAD_MAX_MB,
-    MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, TerminalSettings, TerminalSummary,
-    normalize_vt_sequences, validate_terminal_url,
+    MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, TerminalSettings, TerminalSshHost,
+    TerminalSummary, normalize_vt_sequences, validate_terminal_url,
 };
 pub use updates::{
     AvailableUpdate, CHECK_INTERVAL, InstallChannel, InstallLocation, LastCheck, UpdateError,
@@ -141,6 +147,8 @@ pub struct Core {
     system: Mutex<Arc<dyn System>>,
     real_ssh_transfer_runner: Arc<ssh_upload::RealSshTransferRunner>,
     ssh_transfer_runner: Mutex<Arc<dyn SshTransferRunner>>,
+    known_hosts_lock: Mutex<()>,
+    ssh: ssh_transport::SshManager,
     updates: updates::UpdateTracker,
 }
 
@@ -218,6 +226,8 @@ impl Core {
             system: Mutex::new(Arc::new(NoSystem)),
             real_ssh_transfer_runner,
             ssh_transfer_runner: Mutex::new(ssh_transfer_runner),
+            known_hosts_lock: Mutex::new(()),
+            ssh: ssh_transport::SshManager::new()?,
             updates: updates::UpdateTracker::new(),
         })
     }
@@ -227,6 +237,7 @@ impl Core {
     pub fn shutdown(&self) {
         self.language_servers.shutdown();
         self.close_all_terminals();
+        self.disconnect_all_ssh_hosts();
         let closing: Vec<_> = self.closing_terminals.lock_recover().drain(..).collect();
         for handle in closing {
             diag::best_effort(

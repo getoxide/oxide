@@ -12,6 +12,8 @@
 
 use std::path::Path;
 
+pub mod ssh_server;
+
 /// Creates the symbolic link `link` pointing at `target`, which may be missing (a dangling link).
 /// On Windows it needs Developer Mode or the privilege to create symbolic links.
 pub fn symlink(target: &Path, link: &Path) {

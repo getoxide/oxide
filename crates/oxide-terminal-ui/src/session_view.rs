@@ -84,12 +84,14 @@ pub fn format_ssh_upload_bytes(bytes: u64) -> String {
 
 /// Opens a local file a link in the output names.
 pub type OpenLocalFileCallback = Rc<dyn Fn(PathBuf, &mut Window, &mut App) + 'static>;
+pub type SshHostClickCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 
 /// Retained terminal view for one sidebar Terminal tab.
 pub struct TerminalSessionView {
     model: TerminalModel,
     pty_resize_sink: Option<PtyResizeSink>,
     on_open_file: Option<OpenLocalFileCallback>,
+    on_ssh_host_click: Option<SshHostClickCallback>,
     /// The command line is being set from the history, which is not typing.
     navigating_history: bool,
     history_modal: Option<Entity<TerminalHistoryModal>>,
@@ -258,6 +260,7 @@ impl TerminalSessionView {
             model,
             pty_resize_sink: None,
             on_open_file: None,
+            on_ssh_host_click: None,
             navigating_history: false,
             history_modal: None,
             refocus_composer: false,
@@ -350,6 +353,78 @@ impl TerminalSessionView {
         self.model.shell_id = Some(shell_id);
         self.model.branch = Some(branch);
         cx.notify();
+    }
+
+    pub fn set_on_ssh_host_click(
+        &mut self,
+        callback: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_ssh_host_click = Some(Rc::new(callback));
+    }
+
+    pub fn set_ssh(&mut self, ssh: Option<oxide_core::TerminalSshHost>, cx: &mut Context<Self>) {
+        self.model.ssh = ssh;
+        cx.notify();
+    }
+
+    pub fn start_ssh_shell(&mut self, connection_key: String, cx: &mut Context<Self>) {
+        if let Some(old_id) = self.forget_shell(cx) {
+            let core = Arc::clone(&CoreGlobal::read(cx).core);
+            cx.background_executor()
+                .spawn(async move {
+                    diag::best_effort("close old terminal", core.close_terminal(old_id));
+                })
+                .detach();
+        }
+
+        let cols = self.model.pty_cols.max(1);
+        let rows = self.model.pty_rows.max(1);
+        run_core(
+            cx,
+            move |core| {
+                let summary = core.open_ssh_terminal(&connection_key, cols, rows)?;
+                let out_rx = core.subscribe_terminal(summary.id)?;
+                let place_rx = core.subscribe_terminal_place(summary.id)?;
+                let branch_rx = core.subscribe_terminal_branch(summary.id)?;
+                Ok::<_, oxide_core::Error>((summary, out_rx, place_rx, branch_rx))
+            },
+            |this, result, cx| match result {
+                Ok((summary, out_rx, place_rx, branch_rx)) => {
+                    this.model.ssh = summary.ssh.clone();
+                    this.shell_started(summary.id, cx);
+
+                    let out_task = bridge_byte_channel_until_end(
+                        out_rx,
+                        cx,
+                        |this, chunk, cx| {
+                            this.process_pty_bytes(chunk, cx);
+                        },
+                        move |this, cx| this.output_channel_ended(summary.id, cx),
+                    );
+                    let place_task = bridge_channel(place_rx, cx, |this, places, cx| {
+                        if let Some(place) = places.into_iter().last() {
+                            this.model.enter_place(&place);
+                            (this.on_place_change)(place, cx);
+                            cx.notify();
+                        }
+                    });
+                    let branch_task = bridge_channel(branch_rx, cx, |this, branches, cx| {
+                        if let Some(branch) = branches.into_iter().last() {
+                            this.model.branch = branch;
+                            cx.notify();
+                        }
+                    });
+                    this._bridge_tasks = vec![out_task, place_task, branch_task];
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.model.shell_failed_to_start(err.to_string());
+                    this.apply_effects(cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
     }
 
     pub fn start_shell(&mut self, cx: &mut Context<Self>) {

@@ -136,6 +136,7 @@ impl WorkspaceModel {
                         project_id: t.project_id,
                         folder: read_terminal_cwd(&storage, t.id),
                         repository: None,
+                        ssh: None,
                         name: t.name,
                         custom_name: t.custom_name,
                         running: None,
@@ -156,6 +157,7 @@ impl WorkspaceModel {
                     project_id: None,
                     folder: None,
                     repository: None,
+                    ssh: None,
                     name: "Terminal 1".to_string(),
                     custom_name: false,
                     running: None,
@@ -584,6 +586,7 @@ impl WorkspaceModel {
             project_id,
             folder,
             repository: None,
+            ssh: None,
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,
@@ -598,6 +601,33 @@ impl WorkspaceModel {
         }
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
+    }
+
+    pub fn open_ssh_terminal(
+        &mut self,
+        ssh: oxide_core::TerminalSshHost,
+        cx: &mut Context<Self>,
+    ) -> TerminalTab {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let tab = TerminalTab {
+            id,
+            shell_id: None,
+            project_id: None,
+            folder: None,
+            repository: None,
+            name: ssh.alias.clone(),
+            ssh: Some(ssh),
+            custom_name: true,
+            running: None,
+            status: None,
+        };
+        self.tabs.push(tab.clone());
+        self.selected_tab_id = Some(id);
+        self.show_settings = false;
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+        tab
     }
 
     pub fn select_terminal(&mut self, tab_id: u32, cx: &mut Context<Self>) {
@@ -925,7 +955,11 @@ impl WorkspaceModel {
             } else {
                 None
             };
-            tab.folder = Some(place.folder);
+            if tab.ssh.is_some() || place.folder.is_empty() {
+                tab.folder = None;
+            } else {
+                tab.folder = Some(place.folder);
+            }
             tab.project_id = place.project_id;
             tab.repository = place.repository;
             if changed_pid && let Some(pid) = place.project_id {

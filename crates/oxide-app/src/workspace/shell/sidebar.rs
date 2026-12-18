@@ -969,6 +969,16 @@ impl WorkspaceShell {
                     .size(px(16.0))
                     .flex_shrink_0()
                     .into_any_element()
+            } else if tab.ssh.is_some() {
+                Icon::new(LucideIcon::Server)
+                    .size(px(16.0))
+                    .flex_shrink_0()
+                    .text_color(if is_selected {
+                        palette.accent
+                    } else {
+                        palette.text_accent
+                    })
+                    .into_any_element()
             } else {
                 Icon::new(IconName::SquareTerminal)
                     .size(px(16.0))
@@ -1037,6 +1047,33 @@ impl WorkspaceShell {
                     })
                     .child(title)
                     .into_any_element()
+            })
+            .when_some(tab.ssh.as_ref(), |row, ssh| {
+                let shell_click = cx.entity().downgrade();
+                let alias = ssh.alias.clone();
+                row.child(
+                    div()
+                        .id(("sidebar-ssh-host-chip", tab_id))
+                        .test_support()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(palette.accent.opacity(0.15))
+                        .text_size(px(10.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.accent)
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = shell_click
+                                .update(cx, |shell, cx| {
+                                    shell.open_ssh_hosts(window, cx);
+                                })
+                                .ok();
+                        })
+                        .child(format!("SSH · {alias}")),
+                )
             })
             .child(
                 // The close button takes room only under the pointer, so the status mark sits at
