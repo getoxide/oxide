@@ -494,6 +494,13 @@ pub enum TerminalFileTarget {
     Project { project_id: u32, path: String },
     /// Outside every registered Project, rooted at the Terminal's folder.
     Folder { root: String, path: String },
+    /// On a connected SSH host over SFTP, rooted at the Terminal's remote folder.
+    Ssh {
+        connection_key: String,
+        alias: String,
+        root: String,
+        path: String,
+    },
 }
 
 impl Core {
@@ -507,7 +514,17 @@ impl Core {
     /// without `.git`; gitignored entries are listed. `path` is resolved inside the folder and
     /// may not leave it.
     pub fn list_terminal_dir(&self, terminal_id: u32, path: &str) -> Result<FolderListing> {
-        let folder = self.terminal(terminal_id)?.live_cwd();
+        let session = self.terminal(terminal_id)?;
+        if let Some(ssh) = &session.summary.ssh {
+            let live_cwd = session.live_cwd();
+            let path_owned = path.to_owned();
+            return self.with_ssh_sftp(&ssh.connection_key, |sftp| async move {
+                let (folder, entries) =
+                    crate::sftp_files::list_sftp_dir(&sftp, &live_cwd, &path_owned).await?;
+                Ok(FolderListing { folder, entries })
+            });
+        }
+        let folder = session.live_cwd();
         let entries = list_dir(Path::new(&folder), path)?;
         Ok(FolderListing { folder, entries })
     }
@@ -522,7 +539,14 @@ impl Core {
         expected_folder: &str,
         path: &str,
     ) -> Result<()> {
+        let session = self.terminal(terminal_id)?;
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        if let Some(ssh) = &session.summary.ssh {
+            let path_owned = path.to_owned();
+            return self.with_ssh_sftp(&ssh.connection_key, |sftp| async move {
+                crate::sftp_files::create_sftp_file(&sftp, &folder, &path_owned).await
+            });
+        }
         create_file(Path::new(&folder), path)
     }
 
@@ -533,7 +557,14 @@ impl Core {
         expected_folder: &str,
         path: &str,
     ) -> Result<()> {
+        let session = self.terminal(terminal_id)?;
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        if let Some(ssh) = &session.summary.ssh {
+            let path_owned = path.to_owned();
+            return self.with_ssh_sftp(&ssh.connection_key, |sftp| async move {
+                crate::sftp_files::create_sftp_dir(&sftp, &folder, &path_owned).await
+            });
+        }
         create_dir(Path::new(&folder), path)
     }
 
@@ -545,7 +576,15 @@ impl Core {
         from: &str,
         to: &str,
     ) -> Result<()> {
+        let session = self.terminal(terminal_id)?;
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        if let Some(ssh) = &session.summary.ssh {
+            let from_owned = from.to_owned();
+            let to_owned = to.to_owned();
+            return self.with_ssh_sftp(&ssh.connection_key, |sftp| async move {
+                crate::sftp_files::rename_sftp_entry(&sftp, &folder, &from_owned, &to_owned).await
+            });
+        }
         rename_entry(Path::new(&folder), from, to)
     }
 
@@ -556,7 +595,14 @@ impl Core {
         expected_folder: &str,
         path: &str,
     ) -> Result<()> {
+        let session = self.terminal(terminal_id)?;
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        if let Some(ssh) = &session.summary.ssh {
+            let path_owned = path.to_owned();
+            return self.with_ssh_sftp(&ssh.connection_key, |sftp| async move {
+                crate::sftp_files::delete_sftp_entry(&sftp, &folder, &path_owned).await
+            });
+        }
         delete_entry(Path::new(&folder), path)
     }
 
@@ -569,7 +615,11 @@ impl Core {
         expected_folder: &str,
         dirs: &[String],
     ) -> Result<Option<FolderWatcher>> {
+        let session = self.terminal(terminal_id)?;
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        if session.summary.ssh.is_some() {
+            return Ok(None);
+        }
         Ok(watch_folders(Path::new(&folder), dirs))
     }
 
@@ -604,7 +654,22 @@ impl Core {
         expected_folder: &str,
         path: &str,
     ) -> Result<TerminalFileTarget> {
+        let session = self.terminal(terminal_id)?;
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        if let Some(ssh) = &session.summary.ssh {
+            let path_owned = path.to_owned();
+            let (root, rel) = self.with_ssh_sftp(&ssh.connection_key, |sftp| async move {
+                let (root, _target, rel) =
+                    crate::sftp_files::resolve_sftp_path(&sftp, &folder, &path_owned).await?;
+                Ok((root, rel))
+            })?;
+            return Ok(TerminalFileTarget::Ssh {
+                connection_key: ssh.connection_key.clone(),
+                alias: ssh.alias.clone(),
+                root,
+                path: rel,
+            });
+        }
         let folder_path = Path::new(&folder);
         let full = resolve(folder_path, path)?;
         if let Some((project_id, rel)) = self.project_for_resolved_path(&full) {
@@ -640,13 +705,19 @@ impl Core {
 
     /// Shows the Terminal's folder in the OS file manager. Opens something outside the app.
     pub fn reveal_terminal_folder(&self, terminal_id: u32) -> Result<()> {
-        let folder = self.terminal(terminal_id)?.live_cwd();
+        let session = self.terminal(terminal_id)?;
+        if session.summary.ssh.is_some() {
+            return Err(Error::InvalidPath(
+                "Cannot reveal remote SSH folder in local file manager.".into(),
+            ));
+        }
+        let folder = session.live_cwd();
         self.system()
             .reveal_in_finder(dunce::simplified(Path::new(&folder)));
         Ok(())
     }
 
-    /// Shows one entry of the Terminal's folder, selected, in the OS file manager. Opens something
+    /// Shows one entry of the Terminal's folder, selected, in the file manager. Opens something
     /// outside the app. `path` is resolved inside the folder and may not leave it;
     /// `expected_folder` is the folder the caller showed, like `create_terminal_file`.
     pub fn reveal_terminal_entry(
@@ -655,6 +726,12 @@ impl Core {
         expected_folder: &str,
         path: &str,
     ) -> Result<()> {
+        let session = self.terminal(terminal_id)?;
+        if session.summary.ssh.is_some() {
+            return Err(Error::InvalidPath(
+                "Cannot reveal remote SSH entry in local file manager.".into(),
+            ));
+        }
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
         let full = resolve(Path::new(&folder), path)?;
         // `resolve` canonicalizes; on Windows that is a `\\?\` path Explorer's `/select` ignores.
@@ -745,6 +822,80 @@ impl Core {
     pub fn list_folder_files(&self, folder: &str, limit: usize) -> Result<(Vec<String>, bool)> {
         let root = resolve_folder_root(folder)?;
         Ok(list_files_bounded(&root, limit))
+    }
+
+    /// Reads up to [`MAX_FILE_BYTES`] of a remote text file over SFTP.
+    pub fn read_ssh_file(
+        &self,
+        connection_key: &str,
+        folder: &str,
+        path: &str,
+    ) -> Result<FileContent> {
+        let folder = folder.to_owned();
+        let path = path.to_owned();
+        self.with_ssh_sftp(connection_key, |sftp| async move {
+            crate::sftp_files::read_sftp_file(&sftp, &folder, &path).await
+        })
+    }
+
+    /// Reads a complete remote binary file over SFTP, capped at [`MAX_MEDIA_BYTES`].
+    pub fn read_ssh_binary_file(
+        &self,
+        connection_key: &str,
+        folder: &str,
+        path: &str,
+    ) -> Result<BinaryFileRead> {
+        let folder = folder.to_owned();
+        let path = path.to_owned();
+        self.with_ssh_sftp(connection_key, |sftp| async move {
+            crate::sftp_files::read_sftp_binary_file(&sftp, &folder, &path).await
+        })
+    }
+
+    /// Atomically saves a remote UTF-8 file over SFTP, preserving permissions and rejecting stale
+    /// buffers or path escapes.
+    pub fn write_ssh_file(
+        &self,
+        connection_key: &str,
+        folder: &str,
+        path: &str,
+        expected: &str,
+        content: &str,
+    ) -> Result<()> {
+        let folder = folder.to_owned();
+        let path = path.to_owned();
+        let expected = expected.to_owned();
+        let content = content.to_owned();
+        self.with_ssh_sftp(connection_key, |sftp| async move {
+            crate::sftp_files::write_sftp_file(&sftp, &folder, &path, &expected, &content).await
+        })
+    }
+
+    /// Lists up to `limit` files under a remote SSH folder over SFTP for Quick Open.
+    pub fn list_ssh_files(
+        &self,
+        connection_key: &str,
+        folder: &str,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool)> {
+        let folder = folder.to_owned();
+        self.with_ssh_sftp(connection_key, |sftp| async move {
+            crate::sftp_files::list_sftp_files_bounded(&sftp, &folder, limit).await
+        })
+    }
+
+    /// Searches files under a remote SSH folder over SFTP matching `query`.
+    pub fn find_ssh_files(
+        &self,
+        connection_key: &str,
+        folder: &str,
+        query: &str,
+    ) -> Result<Vec<String>> {
+        let folder = folder.to_owned();
+        let query = query.to_owned();
+        self.with_ssh_sftp(connection_key, |sftp| async move {
+            crate::sftp_files::find_sftp_files(&sftp, &folder, &query).await
+        })
     }
 
     pub fn set_editor_dirty(&self, id: String, dirty: bool) {

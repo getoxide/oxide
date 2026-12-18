@@ -24,6 +24,8 @@ pub struct PersistedTerminalTab {
     pub project_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<PersistedSshHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_session_id: Option<String>,
     pub name: String,
     pub custom_name: bool,
 }
@@ -98,6 +100,7 @@ mod tests {
                     id: 1,
                     project_id: None,
                     ssh: None,
+                    remote_session_id: None,
                     name: "Terminal 1".into(),
                     custom_name: false,
                 }],
@@ -142,6 +145,7 @@ mod tests {
                             alias: "prod".into(),
                             endpoint: "alice@10.0.0.1".into(),
                         }),
+                        remote_session_id: Some("oxide-pty-1".into()),
                         name: "API logs".into(),
                         custom_name: true,
                     },
@@ -153,6 +157,7 @@ mod tests {
                             alias: "prod".into(),
                             endpoint: "alice@10.0.0.1".into(),
                         }),
+                        remote_session_id: None,
                         name: "Terminal 2".into(),
                         custom_name: false,
                     },

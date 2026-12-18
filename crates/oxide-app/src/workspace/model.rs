@@ -89,6 +89,7 @@ pub struct WorkspaceModel {
     pub folded_projects: BTreeSet<u32>,
     pub folded_ssh_hosts: BTreeSet<String>,
     pub ssh_states: BTreeMap<String, SshConnectionState>,
+    pub ssh_transport_modes: BTreeMap<String, oxide_core::SshTransportMode>,
     pub show_sidebar: bool,
     /// Each Terminal's own right dock, by tab id; one never touched is closed, on Issues.
     docks: BTreeMap<Option<u32>, Dock>,
@@ -108,6 +109,8 @@ pub struct WorkspaceModel {
     pub last_half: BTreeMap<u32, Half>,
     pub folder_layouts: BTreeMap<String, ProjectLayout>,
     pub folder_last_half: BTreeMap<String, Half>,
+    pub ssh_layouts: BTreeMap<String, ProjectLayout>,
+    pub ssh_last_half: BTreeMap<String, Half>,
     pub open_error: Option<String>,
     /// Whether Oxide's window is in front; in the background no Terminal is being looked at.
     window_active: bool,
@@ -159,6 +162,7 @@ impl WorkspaceModel {
                         folder: read_terminal_cwd(&storage, t.id),
                         repository: None,
                         ssh,
+                        remote_session_id: t.remote_session_id,
                         name: t.name,
                         custom_name: t.custom_name,
                         running: None,
@@ -183,6 +187,7 @@ impl WorkspaceModel {
                 folder: None,
                 repository: None,
                 ssh: None,
+                remote_session_id: None,
                 name: "Terminal 1".to_string(),
                 custom_name: false,
                 running: None,
@@ -212,6 +217,7 @@ impl WorkspaceModel {
             folded_projects,
             folded_ssh_hosts,
             ssh_states,
+            ssh_transport_modes: BTreeMap::new(),
             show_sidebar: true,
             docks: BTreeMap::new(),
             shown_pull_requests: HashSet::new(),
@@ -226,6 +232,8 @@ impl WorkspaceModel {
             last_half,
             folder_layouts: BTreeMap::new(),
             folder_last_half: BTreeMap::new(),
+            ssh_layouts: BTreeMap::new(),
+            ssh_last_half: BTreeMap::new(),
             open_error: None,
             window_active: true,
             drawn_terminal: None,
@@ -616,6 +624,7 @@ impl WorkspaceModel {
             folder,
             repository: None,
             ssh: None,
+            remote_session_id: None,
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,
@@ -648,6 +657,7 @@ impl WorkspaceModel {
             repository: None,
             name: format!("Terminal {id}"),
             ssh: Some(ssh),
+            remote_session_id: None,
             custom_name: false,
             running: None,
             status: None,
@@ -796,13 +806,24 @@ impl WorkspaceModel {
             return;
         }
         let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let ssh_running_programs: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| tab_ids.contains(&t.id) && t.ssh.is_some() && t.shell_id.is_some())
+            .filter_map(|t| t.running.as_ref().map(|r| r.command.clone()))
+            .collect();
         let count = tab_ids.len();
         self.closing_tabs.extend(tab_ids.iter().copied());
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
-            let programs = cx
+            let mut programs = cx
                 .background_executor()
                 .spawn(async move { core.terminal_running_programs(&shells) })
                 .await;
+            for cmd in ssh_running_programs {
+                if !programs.contains(&cmd) {
+                    programs.push(cmd);
+                }
+            }
             if !programs.is_empty() {
                 let message = if count == 1 {
                     "Close this terminal?".to_string()
@@ -878,6 +899,39 @@ impl WorkspaceModel {
     ) {
         if self.ssh_states.get(connection_key).copied() != Some(state) {
             self.ssh_states.insert(connection_key.to_string(), state);
+            cx.notify();
+        }
+    }
+
+    pub fn ssh_transport_mode(
+        &self,
+        connection_key: &str,
+    ) -> Option<&oxide_core::SshTransportMode> {
+        self.ssh_transport_modes.get(connection_key)
+    }
+
+    pub fn set_ssh_transport_mode(
+        &mut self,
+        connection_key: &str,
+        mode: oxide_core::SshTransportMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.ssh_transport_modes
+            .insert(connection_key.to_string(), mode);
+        cx.notify();
+    }
+
+    pub fn set_tab_remote_session_id(
+        &mut self,
+        tab_id: u32,
+        remote_session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && tab.remote_session_id != remote_session_id
+        {
+            tab.remote_session_id = remote_session_id;
+            self.persist_session(&CoreGlobal::read(cx).storage);
             cx.notify();
         }
     }
@@ -1188,8 +1242,12 @@ impl WorkspaceModel {
         if let Some(project) = self.selected_project() {
             return Some(CodeTarget::Project(project.id));
         }
-        self.selected_tab()
-            .and_then(|t| t.folder.as_ref())
+        let tab = self.selected_tab()?;
+        if let Some(ssh) = &tab.ssh {
+            return Some(CodeTarget::SshHost(ssh.connection_key.clone()));
+        }
+        tab.folder
+            .as_ref()
             .map(|folder| CodeTarget::Folder(folder.clone()))
     }
 
@@ -1199,6 +1257,7 @@ impl WorkspaceModel {
             CodeTarget::Folder(folder) => {
                 self.folder_layouts.get(folder).copied().unwrap_or_default()
             }
+            CodeTarget::SshHost(key) => self.ssh_layouts.get(key).copied().unwrap_or_default(),
         }
     }
 
@@ -1208,6 +1267,11 @@ impl WorkspaceModel {
             CodeTarget::Folder(folder) => self
                 .folder_last_half
                 .get(folder)
+                .copied()
+                .unwrap_or(Half::Terminal),
+            CodeTarget::SshHost(key) => self
+                .ssh_last_half
+                .get(key)
                 .copied()
                 .unwrap_or(Half::Terminal),
         }
@@ -1231,6 +1295,7 @@ impl WorkspaceModel {
         let entry = match target {
             CodeTarget::Project(pid) => self.layouts.entry(*pid).or_default(),
             CodeTarget::Folder(folder) => self.folder_layouts.entry(folder.clone()).or_default(),
+            CodeTarget::SshHost(key) => self.ssh_layouts.entry(key.clone()).or_default(),
         };
         if entry.divider == divider {
             return;
@@ -1308,6 +1373,15 @@ impl WorkspaceModel {
                 };
                 self.folder_last_half.insert(folder.clone(), half);
             }
+            CodeTarget::SshHost(key) => {
+                let entry = self.ssh_layouts.entry(key.clone()).or_default();
+                entry.maximized = if entry.maximized == Some(half) {
+                    None
+                } else {
+                    Some(half)
+                };
+                self.ssh_last_half.insert(key.clone(), half);
+            }
         }
         cx.notify();
     }
@@ -1323,6 +1397,9 @@ impl WorkspaceModel {
             }
             CodeTarget::Folder(folder) => {
                 self.folder_last_half.insert(folder, half);
+            }
+            CodeTarget::SshHost(key) => {
+                self.ssh_last_half.insert(key, half);
             }
         }
         cx.notify();
@@ -1353,6 +1430,14 @@ impl WorkspaceModel {
                 }
                 self.folder_last_half.insert(folder, Half::Code);
             }
+            CodeTarget::SshHost(key) => {
+                if let Some(entry) = self.ssh_layouts.get_mut(&key)
+                    && entry.maximized == Some(Half::Terminal)
+                {
+                    entry.maximized = None;
+                }
+                self.ssh_last_half.insert(key, Half::Code);
+            }
         }
         cx.notify();
     }
@@ -1381,6 +1466,14 @@ impl WorkspaceModel {
                     entry.maximized = None;
                 }
                 self.folder_last_half.insert(folder, Half::Terminal);
+            }
+            CodeTarget::SshHost(key) => {
+                if let Some(entry) = self.ssh_layouts.get_mut(&key)
+                    && entry.maximized == Some(Half::Code)
+                {
+                    entry.maximized = None;
+                }
+                self.ssh_last_half.insert(key, Half::Terminal);
             }
         }
         cx.notify();
@@ -1455,6 +1548,7 @@ impl WorkspaceModel {
                             alias: s.alias.clone(),
                             endpoint: s.endpoint.clone(),
                         }),
+                        remote_session_id: t.remote_session_id.clone(),
                         name: t.name.clone(),
                         custom_name: t.custom_name,
                     })

@@ -351,6 +351,22 @@ impl TerminalSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(conn_key) = dragged.ssh_connection_key.as_deref() {
+            let same_host = self
+                .model
+                .ssh
+                .as_ref()
+                .is_some_and(|ssh| ssh.connection_key == conn_key);
+            if !same_host {
+                return;
+            }
+            if let Some(text) =
+                format_dropped_paths_text(std::slice::from_ref(&dragged.full_path), false)
+            {
+                self.insert_dropped_text(&text, window, cx);
+            }
+            return;
+        }
         self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
     }
 

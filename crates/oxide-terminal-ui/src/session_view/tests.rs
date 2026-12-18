@@ -4250,6 +4250,54 @@ async fn inline_scroll_up_pauses_auto_follow_and_scrolling_to_bottom_resumes(
 }
 
 #[gpui_kit::test]
+async fn dropping_remote_sidebar_file_quotes_path_on_same_ssh_host_only(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+
+    let remote_drag = oxide_ui::drag::DraggedFilePath {
+        full_path: PathBuf::from("/home/test/my file.txt"),
+        label: "my file.txt".into(),
+        is_dir: false,
+        ssh_connection_key: Some("oxide:prod".to_owned()),
+    };
+
+    // Local terminal: dropping a remote SSH file does not insert its remote path.
+    view.update_in(window, |v, window, cx| {
+        v.on_drop_sidebar_file(&remote_drag, window, cx);
+    });
+    window.run_until_parked();
+    assert!(writes.lock_recover().is_empty());
+
+    // Different SSH host: dropping does not insert.
+    view.update_in(window, |v, window, cx| {
+        v.model.ssh = Some(oxide_core::TerminalSshHost {
+            connection_key: "oxide:staging".to_owned(),
+            alias: "staging".to_owned(),
+            endpoint: "alice@staging".to_owned(),
+        });
+        v.on_drop_sidebar_file(&remote_drag, window, cx);
+    });
+    window.run_until_parked();
+    assert!(writes.lock_recover().is_empty());
+
+    // Same SSH host: inserts POSIX-quoted remote path directly into composer without uploading.
+    view.update_in(window, |v, window, cx| {
+        v.model.ssh = Some(oxide_core::TerminalSshHost {
+            connection_key: "oxide:prod".to_owned(),
+            alias: "prod".to_owned(),
+            endpoint: "alice@prod".to_owned(),
+        });
+        v.on_drop_sidebar_file(&remote_drag, window, cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "'/home/test/my file.txt' ");
+    });
+}
+
+#[gpui_kit::test]
 async fn managed_ssh_terminal_routes_clipboard_image_and_drops_to_sftp_upload_and_handles_osc52(
     cx: &mut gpui_kit::TestAppContext,
 ) {

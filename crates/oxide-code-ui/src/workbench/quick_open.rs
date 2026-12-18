@@ -28,8 +28,7 @@ fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) ->
 }
 
 struct QuickOpenModal {
-    project_id: Option<u32>,
-    root_path: String,
+    source: WorkbenchSource,
     active_path: Option<String>,
     input: Entity<InputState>,
     results: Vec<String>,
@@ -46,8 +45,7 @@ struct QuickOpenModal {
 
 impl QuickOpenModal {
     fn new(
-        project_id: Option<u32>,
-        root_path: String,
+        source: WorkbenchSource,
         active_path: Option<String>,
         on_pick: QuickOpenPickCallback,
         on_goto_line: Option<GoToLineCallback>,
@@ -86,8 +84,7 @@ impl QuickOpenModal {
             },
         );
         let mut modal = Self {
-            project_id,
-            root_path,
+            source,
             active_path,
             input,
             results: Vec::new(),
@@ -106,18 +103,14 @@ impl QuickOpenModal {
     }
 
     fn start_initial_index(&mut self, cx: &mut Context<Self>) {
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source.clone();
         let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
         self._index_task = Some(cx.spawn(async move |this, cx| {
             let indexed = cx
                 .background_executor()
                 .spawn(async move {
-                    let (paths, complete) = match project_id {
-                        Some(pid) => core.list_project_files(pid, QUICK_OPEN_INDEX_LIMIT),
-                        None => core.list_folder_files(&root_path, QUICK_OPEN_INDEX_LIMIT),
-                    }
-                    .ok()?;
+                    let (paths, complete) =
+                        source.list_files(&core, QUICK_OPEN_INDEX_LIMIT).ok()?;
                     if complete {
                         let pairs: Vec<(String, String)> = paths
                             .into_iter()
@@ -181,8 +174,7 @@ impl QuickOpenModal {
             return;
         }
 
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source.clone();
         let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
         self._search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -190,13 +182,7 @@ impl QuickOpenModal {
                 .await;
             let found = cx
                 .background_executor()
-                .spawn(async move {
-                    match project_id {
-                        Some(pid) => core.find_files(pid, &query),
-                        None => core.find_folder_files(&root_path, &query),
-                    }
-                    .unwrap_or_default()
-                })
+                .spawn(async move { source.find_files(&core, &query).unwrap_or_default() })
                 .await;
             let _updated = this.update(cx, |this, cx| {
                 if this.apply_search_results(generation, found) {
@@ -366,10 +352,10 @@ impl CodeWorkbenchView {
         let weak_goto = cx.entity().downgrade();
         let weak_close = cx.entity().downgrade();
         let active_path = self.model.active_path().map(str::to_string);
+        let source = self.source();
         let modal = cx.new(|cx| {
             QuickOpenModal::new(
-                self.project_id,
-                self.root_path.clone(),
+                source,
                 active_path,
                 Rc::new(move |path, window, cx| {
                     let _updated = weak_pick.update(cx, |this, cx| {
@@ -465,8 +451,7 @@ mod tests {
 
         let (modal, window) = cx.add_window_view(|window, cx| {
             QuickOpenModal::new(
-                Some(project.id),
-                project.path.clone(),
+                WorkbenchSource::Project(project.id),
                 None,
                 Rc::new(|_, _, _| {}),
                 None,

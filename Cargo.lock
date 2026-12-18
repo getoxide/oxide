@@ -5877,6 +5877,7 @@ dependencies = [
  "minisign-verify",
  "notify",
  "oxide-platform",
+ "oxide-remote",
  "portable-pty",
  "rand 0.10.3",
  "rayon",
@@ -5939,6 +5940,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxide-remote"
+version = "1.0.6"
+dependencies = [
+ "crossbeam-channel",
+ "oxide-platform",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "oxide-settings-ui"
 version = "1.0.6"
 dependencies = [
@@ -5954,6 +5967,7 @@ name = "oxide-terminal-ui"
 version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
+ "crossbeam-channel",
  "dunce",
  "gpui-kit",
  "oxide-core",

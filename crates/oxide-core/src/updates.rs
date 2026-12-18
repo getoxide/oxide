@@ -4,7 +4,7 @@
 //! releases API. The App shell only decides when a check or an install runs.
 
 mod package;
-mod signature;
+pub(crate) mod signature;
 
 use crate::{Core, redact};
 use oxide_platform::sync::LockExt as _;

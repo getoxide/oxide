@@ -1115,7 +1115,7 @@ impl WorkspaceShell {
                         let conn_action_label = if ssh_state == SshConnectionState::Disconnected {
                             "Reconnect"
                         } else {
-                            "Disconnect"
+                            "Disconnect (keep running)"
                         };
                         m2.item(context_menu_item(
                             ("ctx-term-ssh-conn", tab_id),
@@ -1320,7 +1320,14 @@ impl WorkspaceShell {
                 let shell_click = cx.entity().downgrade();
                 let key = ssh.connection_key.clone();
                 let alias = ssh.alias.clone();
+                let is_fallback = matches!(
+                    self.model.read(cx).ssh_transport_mode(&key),
+                    Some(oxide_core::SshTransportMode::DirectFallback { .. })
+                );
                 let (chip_label, chip_color) = match ssh_state {
+                    SshConnectionState::Connected if is_fallback => {
+                        (format!("SSHv2 · {alias}"), palette.accent)
+                    }
                     SshConnectionState::Connected => (format!("SSH · {alias}"), palette.accent),
                     SshConnectionState::Reconnecting => {
                         ("Reconnecting…".to_string(), palette.text_muted)
@@ -2049,7 +2056,7 @@ impl WorkspaceShell {
                                                 if ssh_state == SshConnectionState::Disconnected {
                                                     "Reconnect"
                                                 } else {
-                                                    "Disconnect"
+                                                    "Disconnect (keep running)"
                                                 };
                                             menu.item(context_menu_item(
                                                 ("ctx-ssh-new", host_key),
@@ -2160,14 +2167,53 @@ impl WorkspaceShell {
                                                         .child(ssh.alias),
                                                 )
                                                 .child(match ssh_state {
-                                                    SshConnectionState::Connected => div()
-                                                        .id(("ssh-state-connected", host_key))
-                                                        .test_support()
-                                                        .size(px(6.0))
-                                                        .flex_shrink_0()
-                                                        .rounded_full()
-                                                        .bg(palette.success)
-                                                        .into_any_element(),
+                                                    SshConnectionState::Connected => {
+                                                        let is_fallback = matches!(
+                                                            self.model
+                                                                .read(cx)
+                                                                .ssh_transport_mode(&key_reconn),
+                                                            Some(oxide_core::SshTransportMode::DirectFallback { .. })
+                                                        );
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .id((
+                                                                        "ssh-state-connected",
+                                                                        host_key,
+                                                                    ))
+                                                                    .test_support()
+                                                                    .size(px(6.0))
+                                                                    .flex_shrink_0()
+                                                                    .rounded_full()
+                                                                    .bg(palette.success),
+                                                            )
+                                                            .when(is_fallback, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .id((
+                                                                            "ssh-state-fallback",
+                                                                            host_key,
+                                                                        ))
+                                                                        .test_support()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(4.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(palette.tint(
+                                                                            palette.text_muted,
+                                                                            0.14,
+                                                                        ))
+                                                                        .text_size(px(9.0))
+                                                                        .text_color(
+                                                                            palette.text_muted,
+                                                                        )
+                                                                        .child("SSHv2"),
+                                                                )
+                                                            })
+                                                            .into_any_element()
+                                                    }
                                                     SshConnectionState::Reconnecting => div()
                                                         .id(("ssh-state-reconnecting", host_key))
                                                         .test_support()

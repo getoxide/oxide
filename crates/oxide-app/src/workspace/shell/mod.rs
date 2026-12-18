@@ -44,8 +44,8 @@ use oxide_terminal_ui::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use oxide_terminal_ui::picker_search::PickerSshHost;
 use oxide_terminal_ui::picker_search::empty_state_projects;
 use oxide_terminal_ui::session_view::{
-    GhPrCommandFinished, PullRequestSighting, SshUploadChanged, SshUploadStatusSnapshot,
-    TerminalSessionView, TerminalStatusChanged,
+    GhPrCommandFinished, PullRequestSighting, SshRemoteSessionAttached, SshShellEnded,
+    SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView, TerminalStatusChanged,
 };
 use oxide_terminal_ui::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
 use oxide_terminal_ui::sidebar_entries::{
@@ -216,6 +216,33 @@ impl WorkspaceShell {
                             }
                             oxide_core::TerminalFileTarget::Folder { root, path } => {
                                 shell.open_file_in_folder(root, path, pin, window, cx);
+                            }
+                            oxide_core::TerminalFileTarget::Ssh {
+                                connection_key,
+                                alias,
+                                root,
+                                path,
+                            } => {
+                                let endpoint = shell
+                                    .model
+                                    .read(cx)
+                                    .selected_tab()
+                                    .and_then(|t| t.ssh.as_ref())
+                                    .filter(|s| s.connection_key == connection_key)
+                                    .map(|s| s.endpoint.clone())
+                                    .unwrap_or_else(|| alias.clone());
+                                shell.open_file_in_ssh(
+                                    oxide_core::TerminalSshHost {
+                                        connection_key,
+                                        alias,
+                                        endpoint,
+                                    },
+                                    root,
+                                    path,
+                                    pin,
+                                    window,
+                                    cx,
+                                );
                             }
                         }
                         if pin {
@@ -557,6 +584,23 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    pub fn open_file_in_ssh(
+        &mut self,
+        ssh_host: oxide_core::TerminalSshHost,
+        root: String,
+        path: String,
+        pin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let code = self.ensure_ssh_code_view(ssh_host, root, cx);
+        code.update(cx, |view, cx| {
+            view.open_file(path, pin, window, cx);
+        });
+        self.model.update(cx, |m, cx| m.reveal_code_half(cx));
+        cx.notify();
+    }
+
     fn ensure_code_view(
         &mut self,
         project_id: u32,
@@ -615,6 +659,43 @@ impl WorkspaceShell {
             .with_window_handle(window_handle)
             .with_external_link_handler(Rc::new(|url, window, cx| {
                 open_external_link(&url, window, cx);
+            }))
+        });
+        self._subscriptions
+            .push(cx.observe(&entity, |_, _, cx| cx.notify()));
+        self.code_views.insert(key, entity.clone());
+        entity
+    }
+
+    fn ensure_ssh_code_view(
+        &mut self,
+        ssh_host: oxide_core::TerminalSshHost,
+        root_path: String,
+        cx: &mut Context<Self>,
+    ) -> Entity<CodeWorkbenchView> {
+        let key = CodeTarget::SshHost(ssh_host.connection_key.clone());
+        if let Some(existing) = self.code_views.get(&key) {
+            existing.update(cx, |v, cx| v.set_root_path(root_path, cx));
+            return existing.clone();
+        }
+        let model = self.model.clone();
+        let reveal_model = self.model.clone();
+        let window_handle = self.window_handle;
+        let entity = cx.new(|cx| {
+            CodeWorkbenchView::new_ssh(
+                ssh_host,
+                root_path,
+                Rc::new(move |_, cx| {
+                    model.update(cx, |m, cx| m.toggle_maximize_half(Half::Code, cx));
+                }),
+                cx,
+            )
+            .with_window_handle(window_handle)
+            .with_external_link_handler(Rc::new(|url, window, cx| {
+                open_external_link(&url, window, cx);
+            }))
+            .with_reveal_code_half_handler(Rc::new(move |cx| {
+                reveal_model.update(cx, |m, cx| m.reveal_code_half(cx));
             }))
         });
         self._subscriptions
@@ -701,6 +782,24 @@ impl WorkspaceShell {
             });
         })
         .detach();
+        cx.subscribe(
+            &entity,
+            move |this, _, event: &SshRemoteSessionAttached, cx| {
+                let remote_session_id = event.remote_session_id.clone();
+                this.model.update(cx, |m, cx| {
+                    m.set_tab_remote_session_id(tab_id, remote_session_id, cx);
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &entity,
+            window,
+            move |this, _, event: &SshShellEnded, window, cx| {
+                this.handle_unexpected_ssh_drop(&event.connection_key, window, cx);
+            },
+        )
+        .detach();
         cx.subscribe(&entity, move |this, _, _: &SshUploadChanged, cx| {
             if this.active_ssh_uploads(cx).is_empty() {
                 this.ssh_upload_popover_open = false;
@@ -744,16 +843,17 @@ impl WorkspaceShell {
     /// Points the Files view at the selected Terminal's folder. Cheap when nothing changed, so it
     /// runs on every model change: a command ending is what reloads the listing.
     fn sync_files_view(&mut self, cx: &mut Context<Self>) {
-        let (terminal_id, folder, busy) = match self.model.read(cx).selected_tab() {
+        let (terminal_id, folder, ssh_host, busy) = match self.model.read(cx).selected_tab() {
             Some(tab) => (
                 tab.shell_id,
                 tab.shell_id.and(tab.folder.clone()),
+                tab.ssh.clone(),
                 tab.running.is_some(),
             ),
-            None => (None, None, false),
+            None => (None, None, None, false),
         };
         self.files_view.update(cx, |fv, cx| {
-            fv.set_terminal(terminal_id, folder, busy, cx);
+            fv.set_terminal(terminal_id, folder, ssh_host, busy, cx);
         });
     }
 
@@ -840,9 +940,7 @@ impl WorkspaceShell {
             self.prs_view
                 .update(cx, |pv, cx| pv.set_context(terminal_id, Some(pid), cx));
         } else {
-            if let Some(CodeTarget::Folder(folder)) = active_target
-                && let Some(cv) = self.code_views.get(&CodeTarget::Folder(folder))
-            {
+            if let Some(cv) = active_target.as_ref().and_then(|t| self.code_views.get(t)) {
                 cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
             }
             self.issues_view
