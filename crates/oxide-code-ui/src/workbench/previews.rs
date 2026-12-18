@@ -421,16 +421,12 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         let markdown_path = markdown_path.to_string();
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source();
         let path_for_work = path.clone();
         run_core(
             cx,
             move |core| {
-                let read = match project_id {
-                    Some(pid) => core.read_binary_file(pid, &path_for_work),
-                    None => core.read_folder_binary_file(&root_path, &path_for_work),
-                };
+                let read = source.read_binary_file(&core, &path_for_work);
                 match read {
                     Ok(BinaryFileRead::Loaded(content)) => {
                         decode_local_markdown_image(format, content.into_bytes())

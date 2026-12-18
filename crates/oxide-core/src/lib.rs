@@ -39,6 +39,7 @@ mod private;
 mod project_setup;
 mod projects;
 mod redact;
+mod sftp_files;
 mod ssh_config;
 mod ssh_hosts;
 mod ssh_known_hosts;
@@ -64,7 +65,7 @@ pub use db::MIGRATIONS;
 pub use error::{Error, Result};
 pub use files::{
     BinaryFileContent, BinaryFileRead, FileContent, FileEntry, FolderListing, FolderWatcher,
-    MAX_MEDIA_BYTES, TerminalFileTarget,
+    MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget,
 };
 pub use git::FETCH_INTERVAL;
 pub use github::{
