@@ -36,11 +36,14 @@ use crate::theme::{OxideTheme, mix_hsla};
 #[derive(Clone)]
 pub struct MarkdownContext<'a> {
     pub project_id: Option<u32>,
+    pub repo_slug: Option<&'a str>,
     pub signed_images: &'a [SignedImage],
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
+    pub on_link_click: Option<MarkdownLinkHandler>,
 }
 
 pub type ExternalLinkHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type MarkdownLinkHandler = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 
 /// Image-loading and opening policy shared by GitHub Surfaces and local Code workspace previews.
 pub struct MarkdownImageContext<'a> {
@@ -515,6 +518,254 @@ fn linkify_mentions_in_line(line: &str) -> String {
     out
 }
 
+/// Extracts `owner/repo` from a GitHub URL such as `https://github.com/owner/repo/pull/12`.
+pub fn github_repo_slug_from_url(url: &str) -> Option<&str> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.trim().strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    let slug_len = owner.len() + 1 + repo.len();
+    Some(&rest[..slug_len])
+}
+
+/// Parses `https://github.com/<owner>/<repo>/issues/<n>` or `/pull/<n>` into
+/// `(repo_slug, number, is_pr)`.
+pub fn parse_github_issue_or_pr_url(url: &str) -> Option<(&str, u32, bool)> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.trim().strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    let kind = parts.next()?;
+    let is_pr = match kind {
+        "issues" => false,
+        "pull" => true,
+        _ => return None,
+    };
+    let raw_num = parts.next()?;
+    let digits = raw_num.split(['#', '?']).next().filter(|s| !s.is_empty())?;
+    let number = digits.parse::<u32>().ok()?;
+    let slug_len = owner.len() + 1 + repo.len();
+    Some((&rest[..slug_len], number, is_pr))
+}
+
+fn is_valid_github_owner_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+fn is_valid_github_repo_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+fn linkify_github_references_in_line(line: &str, repo_slug: Option<&str>) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_code = false;
+    let mut in_link_bracket = 0usize;
+    let mut in_link_paren = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_code {
+            match bytes[i] {
+                b'[' => in_link_bracket += 1,
+                b']' if in_link_bracket > 0 => in_link_bracket -= 1,
+                b'(' if in_link_paren > 0 || (i > 0 && bytes[i - 1] == b']') => {
+                    in_link_paren += 1;
+                }
+                b')' if in_link_paren > 0 => in_link_paren -= 1,
+                _ => {}
+            }
+        }
+
+        if !in_code && in_link_bracket == 0 && in_link_paren == 0 {
+            // Skip bare URLs so `#fragment` inside `https://...#123` is untouched.
+            if line[i..].starts_with("https://") || line[i..].starts_with("http://") {
+                let mut end = i;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(bytes[end], b')' | b'>' | b'"' | b'\'')
+                {
+                    end += 1;
+                }
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+
+            // Cross-repo reference: `owner/repo#123`.
+            let owner_prev_ok = i == 0
+                || !matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'/'
+                );
+            if owner_prev_ok && is_valid_github_owner_byte(bytes[i]) {
+                let mut o_end = i;
+                while o_end < bytes.len()
+                    && o_end - i < 39
+                    && is_valid_github_owner_byte(bytes[o_end])
+                {
+                    o_end += 1;
+                }
+                if o_end > i
+                    && bytes.get(o_end) == Some(&b'/')
+                    && bytes
+                        .get(o_end + 1)
+                        .is_some_and(|&b| is_valid_github_repo_byte(b))
+                {
+                    let mut r_end = o_end + 1;
+                    while r_end < bytes.len()
+                        && r_end - (o_end + 1) < 100
+                        && is_valid_github_repo_byte(bytes[r_end])
+                    {
+                        r_end += 1;
+                    }
+                    if bytes.get(r_end) == Some(&b'#')
+                        && bytes.get(r_end + 1).is_some_and(u8::is_ascii_digit)
+                    {
+                        let mut n_end = r_end + 1;
+                        while n_end < bytes.len()
+                            && n_end - (r_end + 1) < 10
+                            && bytes[n_end].is_ascii_digit()
+                        {
+                            n_end += 1;
+                        }
+                        let next_ok = n_end == bytes.len()
+                            || !matches!(
+                                bytes[n_end],
+                                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'
+                            );
+                        if next_ok {
+                            let target_slug = &line[i..r_end];
+                            let num = &line[r_end + 1..n_end];
+                            out.push_str(&format!(
+                                "[{target_slug}#{num}](https://github.com/{target_slug}/issues/{num})"
+                            ));
+                            i = n_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Same-repo reference: `#123`.
+            if bytes[i] == b'#'
+                && let Some(slug) = repo_slug
+            {
+                let prev_ok = i == 0
+                    || !matches!(
+                        bytes[i - 1],
+                        b'a'..=b'z'
+                            | b'A'..=b'Z'
+                            | b'0'..=b'9'
+                            | b'_'
+                            | b'&'
+                            | b'#'
+                            | b'/'
+                    );
+                if prev_ok && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    let mut n_end = i + 1;
+                    while n_end < bytes.len()
+                        && n_end - (i + 1) < 10
+                        && bytes[n_end].is_ascii_digit()
+                    {
+                        n_end += 1;
+                    }
+                    let next_ok = n_end == bytes.len()
+                        || !matches!(
+                            bytes[n_end],
+                            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'
+                        );
+                    if next_ok {
+                        let num = &line[i + 1..n_end];
+                        out.push_str(&format!("[#{num}](https://github.com/{slug}/issues/{num})"));
+                        i = n_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_html_block_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('<')
+        && trimmed
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
+}
+
+/// Converts single newlines within prose paragraphs, blockquotes, and list items into
+/// CommonMark hard line breaks (`  \n`), matching GitHub's issue/PR comment rendering.
+fn apply_github_hard_breaks(src: &str) -> String {
+    let lines: Vec<&str> = src.split('\n').collect();
+    let mut out = String::with_capacity(src.len() + lines.len() * 2);
+    let mut in_fence: Option<(u8, usize)> = None;
+
+    for (i, &line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+
+        if let Some((fch, flen)) = in_fence {
+            if is_fence_close(line, fch, flen) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_fence_open(line) {
+            in_fence = Some(fence);
+            continue;
+        }
+
+        let Some(&next) = lines.get(i + 1) else {
+            continue;
+        };
+        if line.trim().is_empty()
+            || next.trim().is_empty()
+            || line.ends_with("  ")
+            || line.ends_with('\\')
+            || is_atx_heading(line)
+            || is_thematic_break(line)
+            || is_table_line(line)
+            || is_ref_link_definition(line)
+            || is_html_block_line(line)
+            || is_setext_underline(next)
+            || is_atx_heading(next)
+            || is_thematic_break(next)
+            || is_table_line(next)
+            || is_html_block_line(next)
+            || parse_fence_open(next).is_some()
+            || parse_top_list_marker(next.trim_start()).is_some()
+            || is_blockquote_line(next) != is_blockquote_line(line)
+        {
+            continue;
+        }
+
+        out.push_str("  ");
+    }
+    out
+}
+
 fn parse_markdown_image_with_link_at(
     text: &str,
     allow_local_images: bool,
@@ -572,8 +823,14 @@ fn split_markdown_segments_with_policy(
     src: &str,
     allow_local_images: bool,
     allow_mermaid: bool,
+    repo_slug: Option<&str>,
 ) -> Vec<MarkdownSegment> {
     let cleaned = clean_markdown_source(src, allow_local_images);
+    let cleaned = if !allow_local_images {
+        apply_github_hard_breaks(&cleaned)
+    } else {
+        cleaned
+    };
     let mut segments: Vec<MarkdownSegment> = Vec::new();
     let mut text_buf = String::new();
     let mut in_fence = false;
@@ -625,19 +882,24 @@ fn split_markdown_segments_with_policy(
         }
 
         let line_with_mentions = linkify_mentions_in_line(line);
+        let line_with_refs = if !allow_local_images {
+            linkify_github_references_in_line(&line_with_mentions, repo_slug)
+        } else {
+            line_with_mentions
+        };
         let mut idx = 0;
-        let bytes = line_with_mentions.as_bytes();
+        let bytes = line_with_refs.as_bytes();
         while idx < bytes.len() {
-            if (bytes[idx] == b'!' || line_with_mentions[idx..].starts_with("[!["))
+            if (bytes[idx] == b'!' || line_with_refs[idx..].starts_with("[!["))
                 && let Some((alt, url, consumed)) =
-                    parse_markdown_image_at(&line_with_mentions[idx..], allow_local_images)
+                    parse_markdown_image_at(&line_with_refs[idx..], allow_local_images)
             {
                 flush_text(&mut text_buf, &mut segments);
                 segments.push(MarkdownSegment::Image { alt, url });
                 idx += consumed;
                 continue;
             }
-            let ch = line_with_mentions[idx..].chars().next().unwrap_or(' ');
+            let ch = line_with_refs[idx..].chars().next().unwrap_or(' ');
             text_buf.push(ch);
             idx += ch.len_utf8();
         }
@@ -655,13 +917,21 @@ fn split_markdown_segments_with_policy(
 /// Cleans GitHub Markdown and splits out embedded HTTPS images as separate segments so they
 /// can be fetched through Core and clicked to open in the Image Lightbox.
 pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
-    split_markdown_segments_with_policy(src, false, false)
+    split_markdown_segments_with_policy(src, false, false, None)
+}
+
+/// Like [`split_markdown_segments`], also linkifying `#123` references against `repo_slug`.
+pub fn split_markdown_segments_for_repo(
+    src: &str,
+    repo_slug: Option<&str>,
+) -> Vec<MarkdownSegment> {
+    split_markdown_segments_with_policy(src, false, false, repo_slug)
 }
 
 /// Splits Code workspace Markdown into prose, image, and Mermaid segments, including local
 /// references. Callers must resolve local paths through Core before reading them.
 pub fn split_local_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
-    split_markdown_segments_with_policy(src, true, true)
+    split_markdown_segments_with_policy(src, true, true, None)
 }
 
 fn parse_html_dimension(attrs: &str, name: &str) -> Option<u32> {
@@ -1129,17 +1399,28 @@ fn cached_segments_with(
     segments
 }
 
-fn cached_markdown_segments(trimmed: &str) -> Arc<[MarkdownSegment]> {
+fn markdown_cache_key(trimmed: &str, repo_slug: Option<&str>) -> String {
+    match repo_slug {
+        Some(slug) => format!("{slug}\0{trimmed}"),
+        None => trimmed.to_string(),
+    }
+}
+
+fn cached_markdown_segments(trimmed: &str, repo_slug: Option<&str>) -> Arc<[MarkdownSegment]> {
     // `<relative-time>` renders relative to wall-clock `now`, so bypass the static segment cache.
     if contains_ascii_ignore_case(trimmed, "<relative-time") {
-        return Arc::from(split_markdown_segments(trimmed));
+        return Arc::from(split_markdown_segments_for_repo(trimmed, repo_slug));
     }
     static CACHE: OnceLock<Mutex<MarkdownSegmentCache>> = OnceLock::new();
-    cached_segments_with(
-        CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new())),
-        trimmed,
-        split_markdown_segments,
-    )
+    let cache = CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new()));
+    let key = markdown_cache_key(trimmed, repo_slug);
+    if let Some(hit) = cache.lock_recover().get(&key) {
+        return hit;
+    }
+    let segments: Arc<[MarkdownSegment]> =
+        Arc::from(split_markdown_segments_for_repo(trimmed, repo_slug));
+    cache.lock_recover().insert(key, Arc::clone(&segments));
+    segments
 }
 
 /// Returns cached Code workspace segments; local paths remain unresolved until Core reads them.
@@ -1605,7 +1886,12 @@ fn split_text_chunk_into_blocks(
 
 /// Cleans GitHub Markdown and splits it into virtualizable top-level blocks and images.
 pub fn split_markdown_blocks(src: &str) -> Vec<MarkdownBlock> {
-    let segments = split_markdown_segments(src);
+    split_markdown_blocks_for_repo(src, None)
+}
+
+/// Like [`split_markdown_blocks`], also linkifying `#123` references against `repo_slug`.
+pub fn split_markdown_blocks_for_repo(src: &str, repo_slug: Option<&str>) -> Vec<MarkdownBlock> {
+    let segments = split_markdown_segments_for_repo(src, repo_slug);
     let mut ref_defs = Vec::new();
     let stripped: Vec<MarkdownSegment> = segments
         .into_iter()
@@ -1680,22 +1966,30 @@ impl MarkdownBlockCache {
 
 /// Returns cached virtualizable Markdown blocks for `body`.
 pub fn cached_markdown_blocks(body: &str) -> Arc<[MarkdownBlock]> {
+    cached_markdown_blocks_for_repo(body, None)
+}
+
+/// Returns cached virtualizable Markdown blocks for `body`, linkifying `#123` against `repo_slug`.
+pub fn cached_markdown_blocks_for_repo(
+    body: &str,
+    repo_slug: Option<&str>,
+) -> Arc<[MarkdownBlock]> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Arc::from([]);
     }
     if contains_ascii_ignore_case(trimmed, "<relative-time") {
-        return Arc::from(split_markdown_blocks(trimmed));
+        return Arc::from(split_markdown_blocks_for_repo(trimmed, repo_slug));
     }
     static CACHE: OnceLock<Mutex<MarkdownBlockCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(MarkdownBlockCache::new()));
-    if let Some(hit) = cache.lock_recover().get(trimmed) {
+    let key = markdown_cache_key(trimmed, repo_slug);
+    if let Some(hit) = cache.lock_recover().get(&key) {
         return hit;
     }
-    let blocks: Arc<[MarkdownBlock]> = Arc::from(split_markdown_blocks(trimmed));
-    cache
-        .lock_recover()
-        .insert(trimmed.to_string(), Arc::clone(&blocks));
+    let blocks: Arc<[MarkdownBlock]> =
+        Arc::from(split_markdown_blocks_for_repo(trimmed, repo_slug));
+    cache.lock_recover().insert(key, Arc::clone(&blocks));
     blocks
 }
 
@@ -1733,7 +2027,7 @@ fn themed_text_view_style(cx: &App) -> BaseTextViewStyle {
 
 /// Sizes a heading and, like GitHub, draws a rule under levels 1 and 2.
 fn heading_style(level: u8, size: Pixels, rule: Hsla) -> StyleRefinement {
-    let heading = StyleRefinement::default().text_size(size);
+    let heading = StyleRefinement::default().text_size(size).font_semibold();
     if level > 2 {
         return heading;
     }
@@ -1753,14 +2047,17 @@ fn github_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
         .with_paragraph_gap(rems(0.45))
         .with_heading(move |level| {
             let scale = match level {
-                1 => 1.2,
-                2 => 1.12,
-                _ => 1.04,
+                1 => 1.5,
+                2 => 1.3,
+                3 => 1.15,
+                4 => 1.0,
+                5 => 0.9,
+                _ => 0.85,
             };
             let heading = heading_style(level, base_font * scale, rule);
             // Each top-level block renders on its own here, so headings need their own top room.
             if level > 2 {
-                heading
+                heading.mt(px(4.0))
             } else {
                 heading.mt(px(8.0))
             }
@@ -2241,6 +2538,9 @@ fn render_markdown_text_chunk(
     cx: &mut App,
 ) -> AnyElement {
     let fg = cx.theme().foreground;
+    let on_link_click = md.on_link_click.clone();
+    let blockquote_style = obsidian_blockquote_style(cx);
+    let extensions = obsidian_markdown_extensions();
     let tv = if let Some(cache) = &md.text_views {
         let state = cache.borrow_mut().get_or_create(seg_id, chunk, cx);
         BaseTextView::new(&state)
@@ -2248,9 +2548,15 @@ fn render_markdown_text_chunk(
         BaseTextView::markdown(seg_id, chunk.clone())
     }
     .style(md_style)
+    .blockquote_style(blockquote_style)
+    .markdown_extensions(extensions)
     .selectable(true)
-    .on_link_click(|url: &SharedString, _, window, cx| {
-        open_external_link(url.as_ref(), window, cx);
+    .on_link_click(move |url: &SharedString, _, window, cx| {
+        if let Some(handler) = &on_link_click {
+            handler(url.to_string(), window, cx);
+        } else {
+            open_external_link(url.as_ref(), window, cx);
+        }
     });
 
     div()
@@ -2499,7 +2805,7 @@ pub fn render_markdown(
     }
 
     let base_id: ElementId = id.into();
-    let segments = cached_markdown_segments(trimmed);
+    let segments = cached_markdown_segments(trimmed, md.repo_slug);
     if segments.is_empty() {
         return div()
             .text_xs()
@@ -3129,7 +3435,61 @@ First paragraph with [ref][r1].
         };
         assert_eq!(
             markdown.as_ref(),
-            "Line 1\nLine 2\nLine 3\n\tindentedbellbsvtffescdel"
+            "Line 1  \nLine 2  \nLine 3  \n\tindentedbellbsvtffescdel"
+        );
+    }
+
+    #[test]
+    fn github_hard_breaks_preserve_single_newlines_and_skip_code_and_tables() {
+        let raw = "Closes #915\nCloses #916\n\n```rust\nlet a = 1;\nlet b = 2;\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |";
+        let blocks = split_markdown_blocks_for_repo(raw, Some("getoxide/oxide"));
+        assert_eq!(blocks.len(), 3);
+        let MarkdownBlock::Text { markdown: p, .. } = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            p.as_ref(),
+            "Closes [#915](https://github.com/getoxide/oxide/issues/915)  \nCloses [#916](https://github.com/getoxide/oxide/issues/916)"
+        );
+        let MarkdownBlock::Text { markdown: code, .. } = &blocks[1] else {
+            panic!("expected code block");
+        };
+        assert_eq!(code.as_ref(), "```rust\nlet a = 1;\nlet b = 2;\n```");
+        let MarkdownBlock::Text { markdown: tbl, .. } = &blocks[2] else {
+            panic!("expected table");
+        };
+        assert_eq!(tbl.as_ref(), "| A | B |\n| - | - |\n| 1 | 2 |");
+    }
+
+    #[test]
+    fn linkifies_same_repo_and_cross_repo_references_only_in_prose() {
+        let line = "See #42, org/other#99, `#10`, [link #11](https://example.com/#12) and https://github.com/a/b/issues/13#issuecomment-1";
+        let linked = linkify_github_references_in_line(line, Some("getoxide/oxide"));
+        assert_eq!(
+            linked,
+            "See [#42](https://github.com/getoxide/oxide/issues/42), [org/other#99](https://github.com/org/other/issues/99), `#10`, [link #11](https://example.com/#12) and https://github.com/a/b/issues/13#issuecomment-1"
+        );
+    }
+
+    #[test]
+    fn parses_github_repo_slug_and_issue_or_pr_urls() {
+        assert_eq!(
+            github_repo_slug_from_url("https://github.com/getoxide/oxide/pull/915"),
+            Some("getoxide/oxide")
+        );
+        assert_eq!(
+            parse_github_issue_or_pr_url("https://github.com/getoxide/oxide/issues/916"),
+            Some(("getoxide/oxide", 916, false))
+        );
+        assert_eq!(
+            parse_github_issue_or_pr_url(
+                "https://github.com/getoxide/oxide/pull/915#discussion_r1"
+            ),
+            Some(("getoxide/oxide", 915, true))
+        );
+        assert_eq!(
+            parse_github_issue_or_pr_url("https://example.com/getoxide/oxide/issues/1"),
+            None
         );
     }
 }

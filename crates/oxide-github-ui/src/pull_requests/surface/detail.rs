@@ -171,6 +171,12 @@ impl PullRequestsSurface {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window)
+            || (self.model.editing_body
+                && self
+                    .edit_body_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
             || self
                 .editing_comment
                 .as_ref()
@@ -347,6 +353,31 @@ impl PullRequestsSurface {
             move |this, result, cx| {
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
+                    this.refetch_if_open(pid, number, cx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn save_body_edit(&mut self, number: u32, cx: &mut Context<Self>) {
+        let Some(pid) = self.model.project_id else {
+            return;
+        };
+        let next = self.edit_body_input.read(cx).value().to_string();
+        self.model.submitting = true;
+        cx.notify();
+        run_core(
+            cx,
+            move |core| core.edit_pull_request_body(pid, number, &next),
+            move |this, result, cx| {
+                this.model.submitting = false;
+                this.model.editing_body = false;
+                if let Err(err) = result {
+                    this.model.error = Some(err.to_string());
+                    this.sync_detail_slots();
+                    cx.notify();
+                } else {
                     this.refetch_if_open(pid, number, cx);
                 }
             },
@@ -598,7 +629,7 @@ impl PullRequestsSurface {
             }),
             on_open_reference: Arc::new(move |num, is_pr, cx| {
                 let _updated = weak_ref.update(cx, |this, cx| {
-                    if is_pr {
+                    if is_pr || this.model.prs.iter().any(|pr| pr.number == num) {
                         this.open_detail(num, cx);
                     } else if let Some(cb) = &this.on_open_issue {
                         cb(num, cx);

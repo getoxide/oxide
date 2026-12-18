@@ -2809,6 +2809,14 @@ pub fn edit_issue(gh: &Gh, cwd: &Path, number: u32, edit: &IssueEdit) -> Result<
     Ok(())
 }
 
+/// Updates a pull request's description body via `gh pr edit`.
+pub fn edit_pull_request_body(gh: &Gh, cwd: &Path, number: u32, body: &str) -> Result<()> {
+    gh.require_ready(cwd)?;
+    let n = number.to_string();
+    gh.run(cwd, &["pr", "edit", &n, "--body", body])?;
+    Ok(())
+}
+
 /// Extracts `(username, host)` from `gh auth status` output.
 pub fn parse_auth_status_output(output: &str) -> (Option<String>, Option<String>) {
     for line in output.lines() {

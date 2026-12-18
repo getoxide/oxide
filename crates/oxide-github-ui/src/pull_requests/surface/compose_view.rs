@@ -11,8 +11,10 @@ impl PullRequestsSurface {
         let bases = self.model.base_branches.clone();
         let md_ctx = MarkdownContext {
             project_id: self.model.project_id,
+            repo_slug: None,
             signed_images: &[],
             text_views: None,
+            on_link_click: None,
         };
         let same_branch =
             !self.model.create_head.is_empty() && self.model.create_head == self.model.create_base;

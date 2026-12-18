@@ -29,8 +29,28 @@ use oxide_ui::links::open_external_link;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::loading::ButtonLoadingExt as _;
 use oxide_ui::widgets::markdown::{
-    MarkdownContext, MarkdownViewCache, format_relative_iso, render_label_badge, render_markdown,
+    MarkdownContext, MarkdownLinkHandler, MarkdownViewCache, format_relative_iso,
+    github_repo_slug_from_url, parse_github_issue_or_pr_url, render_label_badge, render_markdown,
 };
+
+/// Builds a Markdown link handler that navigates same-repo issue/PR references in-app
+/// and opens all other links externally.
+pub fn github_markdown_link_handler(
+    repo_slug: Option<&str>,
+    on_open_reference: ReferenceCallback,
+) -> MarkdownLinkHandler {
+    let expected_slug = repo_slug.map(str::to_string);
+    Arc::new(move |url: String, window: &mut Window, cx: &mut App| {
+        if let Some(expected) = expected_slug.as_deref()
+            && let Some((slug, number, is_pr)) = parse_github_issue_or_pr_url(&url)
+            && slug.eq_ignore_ascii_case(expected)
+        {
+            on_open_reference(number, is_pr, cx);
+            return;
+        }
+        open_external_link(&url, window, cx);
+    })
+}
 
 pub type CommentIdCallback = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 pub type CommentToggleCollapseCallback = Arc<dyn Fn(String, usize, &mut App) + Send + Sync>;
@@ -92,6 +112,7 @@ fn close_reason_suffix(reason: &str) -> &'static str {
 pub struct TimelineItemProps<'a> {
     pub id_prefix: &'a str,
     pub project_id: Option<u32>,
+    pub repo_slug: Option<&'a str>,
     pub root_author: &'a str,
     pub viewer: &'a str,
     pub signed_images: &'a [SignedImage],
@@ -178,8 +199,13 @@ pub fn render_timeline_item(
     let pid = props.project_id;
     let md_ctx = MarkdownContext {
         project_id: pid,
+        repo_slug: props.repo_slug,
         signed_images: props.signed_images,
         text_views: props.text_views.clone(),
+        on_link_click: Some(github_markdown_link_handler(
+            props.repo_slug,
+            Arc::clone(&props.callbacks.on_open_reference),
+        )),
     };
 
     let row = match item {
@@ -1022,6 +1048,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
     let item_props = TimelineItemProps {
         id_prefix: props.id_prefix,
         project_id: props.project_id,
+        repo_slug: github_repo_slug_from_url(props.root_url),
         root_author: props.root_author,
         viewer: props.viewer,
         signed_images: props.signed_images,
@@ -1206,4 +1233,40 @@ fn activity_actor_row(
             .into_any_element(),
         cx,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxide_core::LockExt as _;
+    use std::sync::Mutex;
+
+    #[gpui_kit::test]
+    fn github_markdown_link_handler_routes_same_repo_links_in_app(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let opened: Arc<Mutex<Vec<(u32, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_cb = Arc::clone(&opened);
+        let handler = github_markdown_link_handler(
+            Some("getoxide/oxide"),
+            Arc::new(move |num, is_pr, _| {
+                opened_cb.lock_recover().push((num, is_pr));
+            }),
+        );
+        let (_, window) = cx.add_window_view(|_, _| gpui_kit::Empty);
+        window.update(|window, cx| {
+            handler(
+                "https://github.com/getoxide/oxide/issues/916".to_string(),
+                window,
+                cx,
+            );
+            handler(
+                "https://github.com/getoxide/oxide/pull/915".to_string(),
+                window,
+                cx,
+            );
+        });
+        assert_eq!(*opened.lock_recover(), vec![(916, false), (915, true)]);
+    }
 }
