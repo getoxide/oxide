@@ -386,7 +386,11 @@ impl Core {
     }
 
     /// An image embedded in an issue or pull request of `target`.
-    pub fn fetch_github_image_for_target(&self, target: &GithubTarget, url: &str) -> Result<String> {
+    pub fn fetch_github_image_for_target(
+        &self,
+        target: &GithubTarget,
+        url: &str,
+    ) -> Result<String> {
         let loc = self.resolve_github_location(target)?;
         github::fetch_github_image(&self.gh, loc.as_loc().cwd(), url)
     }
@@ -540,11 +544,7 @@ impl Core {
         head: &str,
         base: &str,
     ) -> Result<Option<u32>> {
-        self.pull_request_commits_beyond_for_target(
-            &GithubTarget::Project(project_id),
-            head,
-            base,
-        )
+        self.pull_request_commits_beyond_for_target(&GithubTarget::Project(project_id), head, base)
     }
 
     /// How many commits `head` has beyond `base` for `target`.
@@ -555,11 +555,9 @@ impl Core {
         base: &str,
     ) -> Result<Option<u32>> {
         match target {
-            GithubTarget::Project(project_id) => github::pull_request_commits_beyond(
-                &self.main_checkout(*project_id)?,
-                head,
-                base,
-            ),
+            GithubTarget::Project(project_id) => {
+                github::pull_request_commits_beyond(&self.main_checkout(*project_id)?, head, base)
+            }
             GithubTarget::RemoteRepo(_) => Ok(None),
         }
     }
@@ -624,11 +622,23 @@ impl Core {
         let loc = self.resolve_github_location(target)?;
         match &loc {
             OwnedRepoLocation::Local(cwd) => self.git.mutate(cwd, || {
-                github::merge_pull_request(&self.gh, loc.as_loc(), number, method, delete_branch, auto)
+                github::merge_pull_request(
+                    &self.gh,
+                    loc.as_loc(),
+                    number,
+                    method,
+                    delete_branch,
+                    auto,
+                )
             }),
-            OwnedRepoLocation::Remote { .. } => {
-                github::merge_pull_request(&self.gh, loc.as_loc(), number, method, delete_branch, auto)
-            }
+            OwnedRepoLocation::Remote { .. } => github::merge_pull_request(
+                &self.gh,
+                loc.as_loc(),
+                number,
+                method,
+                delete_branch,
+                auto,
+            ),
         }
     }
 
@@ -735,11 +745,7 @@ impl Core {
     }
 
     /// Closes a pull request on `target` without merging it.
-    pub fn close_pull_request_for_target(
-        &self,
-        target: &GithubTarget,
-        number: u32,
-    ) -> Result<()> {
+    pub fn close_pull_request_for_target(&self, target: &GithubTarget, number: u32) -> Result<()> {
         let loc = self.resolve_github_location(target)?;
         github::close_pull_request(&self.gh, loc.as_loc(), number)
     }

@@ -4631,3 +4631,55 @@ async fn managed_ssh_terminal_recognizes_agent_clis_and_osc_7501_status(
         window.run_until_parked();
     }
 }
+
+#[gpui_kit::test]
+fn ssh_terminal_displays_remote_branch_chip_and_hides_outside_git(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    let (view, window, _) = view_reporting_running(cx);
+    view.update(window, |v, cx| {
+        v.set_ssh(
+            Some(oxide_core::TerminalSshHost {
+                connection_key: "oxide:prod-ssh".into(),
+                alias: "prod-ssh".into(),
+                endpoint: "alice@prod.example".into(),
+            }),
+            cx,
+        );
+        v.model.cwd = "/home/alice/repo".to_string();
+        v.model.branch = Some(TerminalBranch {
+            name: Some("feat/remote".to_string()),
+            commit: Some("abc1234".to_string()),
+            upstream: Some("origin/feat/remote".to_string()),
+            upstream_gone: false,
+            default_branch: Some("main".to_string()),
+            ahead: 2,
+            behind: 1,
+            behind_default: 0,
+            dirty: true,
+            added: 10,
+            removed: 3,
+            operation: None,
+        });
+        cx.notify();
+    });
+    window.run_until_parked();
+    let found = window.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find("terminal-branch-chip").is_some()
+    });
+    assert!(found);
+
+    view.update(window, |v, cx| {
+        v.model.cwd = "/tmp".to_string();
+        v.model.branch = None;
+        cx.notify();
+    });
+    window.run_until_parked();
+    let found_after = window.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find("terminal-branch-chip").is_some()
+    });
+    assert!(!found_after);
+}

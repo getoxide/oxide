@@ -246,9 +246,7 @@ impl IssuesSurface {
                 match result {
                     Ok(summary) => {
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| {
-                                c.invalidate_issues_lists_for_target(&target)
-                            });
+                            cache.update(cx, |c, _| c.invalidate_issues_lists_for_target(&target));
                         }
                         // A form set aside while it was being sent is done with.
                         this.parked_create.remove(&(terminal_id, target.clone()));

@@ -45,7 +45,7 @@ const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 60;
 
 struct IssueHeaderProps<'a> {
-    pid: Option<u32>,
+    pid: Option<&'a oxide_core::GithubTarget>,
     number: u32,
     phase: IssuePhase,
     title: &'a str,
@@ -452,7 +452,7 @@ impl IssuesSurface {
             Some(pid) => crate::GithubContext::Project(pid),
             None => crate::GithubContext::None,
         };
-        self.set_github_context(terminal_id, context, cx);
+        self.set_github_context(terminal_id, &context, cx);
     }
 
     /// Shows what `terminal_id`'s dock had open in `context` (local Project, remote GitHub
@@ -460,7 +460,7 @@ impl IssuesSurface {
     pub fn set_github_context(
         &mut self,
         terminal_id: Option<u32>,
-        context: crate::GithubContext,
+        context: &crate::GithubContext,
         cx: &mut Context<Self>,
     ) {
         let next_target = context.target();
@@ -475,7 +475,7 @@ impl IssuesSurface {
                 IssuesMode::List => {}
             }
         }
-        let reopen = match self.model.switch_github_context(terminal_id, &context) {
+        let reopen = match self.model.switch_github_context(terminal_id, context) {
             ContextSwitch::Unchanged => return,
             ContextSwitch::SameProject { reopen } => {
                 match reopen {
@@ -531,11 +531,7 @@ impl IssuesSurface {
                         if let Ok(list) = result {
                             if let Some(cache) = GithubProjectCache::try_entity(cx) {
                                 cache.update(cx, |c, _| {
-                                    c.put_issues_list_for_target(
-                                        target.clone(),
-                                        key,
-                                        list.clone(),
-                                    );
+                                    c.put_issues_list_for_target(target.clone(), key, list.clone());
                                 });
                             }
                             if this.model.target.as_ref() == Some(&target)

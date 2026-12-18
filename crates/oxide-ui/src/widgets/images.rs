@@ -236,12 +236,12 @@ impl GithubImageCache {
                     .background_executor()
                     .spawn(async move {
                         let data_url = match &source {
-                            FetchSource::ImageUrl(fetch_url) => {
-                                core.fetch_github_image_for_target(&target, fetch_url).ok()?
-                            }
-                            FetchSource::Avatar { login, size_px } => {
-                                core.fetch_github_avatar_for_target(&target, login, *size_px).ok()?
-                            }
+                            FetchSource::ImageUrl(fetch_url) => core
+                                .fetch_github_image_for_target(&target, fetch_url)
+                                .ok()?,
+                            FetchSource::Avatar { login, size_px } => core
+                                .fetch_github_avatar_for_target(&target, login, *size_px)
+                                .ok()?,
                         };
                         decode_data_url_image_with_meta(&data_url)
                     })
@@ -366,7 +366,9 @@ pub fn request_cached_image_for_target(
     cx: &mut App,
 ) {
     if let Some(cache) = GithubImageCache::try_entity(cx) {
-        cache.update(cx, |c, cx| c.request_for_target(target, cache_key, fetch_url, cx));
+        cache.update(cx, |c, cx| {
+            c.request_for_target(target, cache_key, fetch_url, cx)
+        });
     }
 }
 
@@ -388,7 +390,9 @@ pub fn retry_cached_image_for_target(
     cx: &mut App,
 ) {
     if let Some(cache) = GithubImageCache::try_entity(cx) {
-        cache.update(cx, |c, cx| c.retry_for_target(target, cache_key, fetch_url, cx));
+        cache.update(cx, |c, cx| {
+            c.retry_for_target(target, cache_key, fetch_url, cx)
+        });
     }
 }
 

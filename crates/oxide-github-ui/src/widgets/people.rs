@@ -497,7 +497,12 @@ fn render_user_picker_popover(
                                     )
                                 }),
                         )
-                        .child(render_avatar_for_target(&user, 18.0, project_id.as_ref(), cx))
+                        .child(render_avatar_for_target(
+                            &user,
+                            18.0,
+                            project_id.as_ref(),
+                            cx,
+                        ))
                         .child(
                             div()
                                 .flex_1()

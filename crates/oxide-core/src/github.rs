@@ -108,9 +108,7 @@ pub(crate) fn parse_github_owner_repo(url: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("git://"))
     {
         let (authority, path) = rest.split_once('/')?;
-        let host_port = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, hp)| hp);
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
         let host = host_port.split(':').next()?;
         if !host.eq_ignore_ascii_case("github.com") {
             return None;
@@ -635,7 +633,11 @@ impl Gh {
         self.run_with_input(cwd, args, None)
     }
 
-    fn run_loc(&self, loc: RepoLocation<'_>, args: &[&str]) -> std::result::Result<String, GhError> {
+    fn run_loc(
+        &self,
+        loc: RepoLocation<'_>,
+        args: &[&str],
+    ) -> std::result::Result<String, GhError> {
         self.run_loc_with_input(loc, args, None)
     }
 
@@ -649,7 +651,9 @@ impl Gh {
             RepoLocation::Local(cwd) => self.run_with_input(cwd, args, input),
             RepoLocation::Remote { cwd, slug } => {
                 let Some((owner, repo)) = slug.split_once('/') else {
-                    return Err(GhError::Failed(format!("Invalid GitHub repository '{slug}'.")));
+                    return Err(GhError::Failed(format!(
+                        "Invalid GitHub repository '{slug}'."
+                    )));
                 };
                 if args.first() == Some(&"api") {
                     let rewritten: Vec<String> = args
@@ -872,7 +876,8 @@ impl Gh {
 
     fn default_branch(&self, loc: RepoLocation<'_>) -> Result<String> {
         self.default_branches.get_or(&loc.cache_key(), || {
-            let json = self.run_loc(loc, &["repo", "view", "--json", REPO_DEFAULT_BRANCH_FIELDS])?;
+            let json =
+                self.run_loc(loc, &["repo", "view", "--json", REPO_DEFAULT_BRANCH_FIELDS])?;
             let value: serde_json::Value = parse(&json)?;
             value["defaultBranchRef"]["name"]
                 .as_str()
@@ -2535,11 +2540,7 @@ pub(crate) fn list_issues(
 /// Best-effort GraphQL enrichment of `parent`, `subIssuesSummary`, open `blockedBy` count and
 /// status for the listed issues in a single round trip; leaves fields empty/zero if unavailable.
 /// A host without issue statuses refuses the whole query, which is then asked without them.
-fn enrich_issue_list_relationships(
-    gh: &Gh,
-    loc: RepoLocation<'_>,
-    summaries: &mut [IssueSummary],
-) {
+fn enrich_issue_list_relationships(gh: &Gh, loc: RepoLocation<'_>, summaries: &mut [IssueSummary]) {
     if summaries.is_empty() {
         return;
     }
@@ -2896,12 +2897,7 @@ pub(crate) fn create_issue(
     })
 }
 
-pub(crate) fn comment_issue(
-    gh: &Gh,
-    loc: RepoLocation<'_>,
-    number: u32,
-    body: &str,
-) -> Result<()> {
+pub(crate) fn comment_issue(gh: &Gh, loc: RepoLocation<'_>, number: u32, body: &str) -> Result<()> {
     let body = body.trim();
     if body.is_empty() {
         return Err(Error::Github("Write a comment first.".into()));

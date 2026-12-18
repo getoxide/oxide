@@ -330,8 +330,7 @@ impl GithubProjectCache {
         target: GithubTarget,
         candidates: PullRequestCandidates,
     ) {
-        self.projects.entry(target).or_default().candidates =
-            Some((candidates, Instant::now()));
+        self.projects.entry(target).or_default().candidates = Some((candidates, Instant::now()));
     }
 
     pub fn invalidate_issues_lists(&mut self, project_id: u32) {
@@ -474,13 +473,14 @@ mod tests {
     #[test]
     fn stores_retrieves_and_invalidates_project_entries() {
         let mut cache = GithubProjectCache::new();
+        let p1 = GithubTarget::Project(1);
         assert!(cache.get_state(1).is_none());
-        assert!(!cache.has_fresh_defaults(1));
+        assert!(!cache.has_fresh_defaults(&p1));
 
         cache.put_state(1, ready_state());
         cache.put_issues_list(1, (false, false, String::new()), Vec::new());
         cache.put_prs_list(1, (false, String::new()), Vec::new());
-        assert!(cache.has_fresh_defaults(1));
+        assert!(cache.has_fresh_defaults(&p1));
         assert_eq!(
             cache.get_state(1).map(|(s, _)| s.availability),
             Some(GithubAvailability::Ready)
@@ -498,7 +498,7 @@ mod tests {
                 .get_issues_list(1, &(false, false, String::new()))
                 .is_none()
         );
-        assert!(!cache.has_fresh_defaults(1));
+        assert!(!cache.has_fresh_defaults(&p1));
         assert!(cache.get_prs_list(1, &(false, String::new())).is_some());
     }
 
@@ -513,10 +513,11 @@ mod tests {
     #[test]
     fn tracks_in_flight_prefetch_deduplication() {
         let mut cache = GithubProjectCache::new();
+        let p42 = GithubTarget::Project(42);
         assert!(!cache.is_prefetching(42));
-        cache.in_flight_prefetch.insert(42);
+        cache.in_flight_prefetch.insert(p42.clone());
         assert!(cache.is_prefetching(42));
-        cache.in_flight_prefetch.remove(&42);
+        cache.in_flight_prefetch.remove(&p42);
         assert!(!cache.is_prefetching(42));
     }
 
@@ -609,8 +610,9 @@ mod tests {
         let total_pr_details: usize = cache.projects.values().map(|p| p.pr_details.len()).sum();
         assert!(total_issue_details <= MAX_CACHED_ISSUE_DETAILS);
         assert!(total_pr_details <= MAX_CACHED_PR_DETAILS);
-        assert!(cache.projects[&1].issues_lists.len() <= MAX_CACHED_LIST_KEYS_PER_PROJECT);
-        assert!(cache.projects[&1].prs_lists.len() <= MAX_CACHED_LIST_KEYS_PER_PROJECT);
+        let p1 = GithubTarget::Project(1);
+        assert!(cache.projects[&p1].issues_lists.len() <= MAX_CACHED_LIST_KEYS_PER_PROJECT);
+        assert!(cache.projects[&p1].prs_lists.len() <= MAX_CACHED_LIST_KEYS_PER_PROJECT);
 
         // Oldest entries were evicted; newest entries remain.
         assert!(cache.get_issue_detail(1, 0).is_none());

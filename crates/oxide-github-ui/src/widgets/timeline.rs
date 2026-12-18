@@ -906,12 +906,13 @@ pub fn render_timeline_item(
                             .gap_1()
                             .items_center()
                             .when(!xref.actor.is_empty(), |row| {
-                                row.child(render_avatar_for_target(&xref.actor, 16.0, pid, cx)).child(
-                                    div()
-                                        .font_semibold()
-                                        .text_color(palette.text_bright)
-                                        .child(xref.actor.clone()),
-                                )
+                                row.child(render_avatar_for_target(&xref.actor, 16.0, pid, cx))
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_color(palette.text_bright)
+                                            .child(xref.actor.clone()),
+                                    )
                             })
                             .child("mentioned this")
                             .child(
@@ -1191,12 +1192,13 @@ fn activity_actor_row(
             .gap_1()
             .items_center()
             .when(!actor.is_empty(), |row| {
-                row.child(render_avatar_for_target(actor, 16.0, project_id, cx)).child(
-                    div()
-                        .font_semibold()
-                        .text_color(palette.text_bright)
-                        .child(actor.to_string()),
-                )
+                row.child(render_avatar_for_target(actor, 16.0, project_id, cx))
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child(actor.to_string()),
+                    )
             })
             .child(detail)
             .when(!created_at.is_empty(), |row| {

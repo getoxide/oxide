@@ -12,8 +12,8 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use oxide_core::{GithubTarget, PullRequestCandidates};
 use crate::GithubContext;
+use oxide_core::{GithubTarget, PullRequestCandidates};
 
 use self::compose::Compose;
 use self::detail::OpenIssue;
@@ -97,6 +97,7 @@ pub(super) struct IssuesModel {
 impl IssuesModel {
     /// Shows the dock of `terminal_id` in `project_id`, remembering what was open in the one
     /// left. The view parks what was typed first.
+    #[cfg(test)]
     pub(super) fn switch_context(
         &mut self,
         terminal_id: Option<u32>,

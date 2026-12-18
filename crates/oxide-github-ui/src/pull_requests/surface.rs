@@ -455,7 +455,7 @@ impl PullRequestsSurface {
             Some(pid) => crate::GithubContext::Project(pid),
             None => crate::GithubContext::None,
         };
-        self.set_github_context(terminal_id, context, cx);
+        self.set_github_context(terminal_id, &context, cx);
     }
 
     /// Shows what `terminal_id`'s dock had open in `context` (local Project, remote GitHub
@@ -463,14 +463,14 @@ impl PullRequestsSurface {
     pub fn set_github_context(
         &mut self,
         terminal_id: Option<u32>,
-        context: crate::GithubContext,
+        context: &crate::GithubContext,
         cx: &mut Context<Self>,
     ) {
         let typed = self.typed_create(cx);
         let next_target = context.target();
         let number = match self
             .model
-            .switch_github_context(terminal_id, &context, typed)
+            .switch_github_context(terminal_id, context, typed)
         {
             ContextSwitch::Unchanged => return,
             ContextSwitch::SameProject(number) => {

@@ -32,7 +32,8 @@ impl PullRequestsModel {
     /// Sets a half-filled new pull request form aside, to be there when it is opened again.
     pub(in crate::pull_requests) fn park_create(&mut self, parked: ParkedCreate) {
         if let Some(target) = self.target.clone() {
-            self.parked_create.insert((self.terminal_id, target), parked);
+            self.parked_create
+                .insert((self.terminal_id, target), parked);
         }
     }
 

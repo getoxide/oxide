@@ -7,13 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::GithubContext;
 use gpui_kit::Task;
 use oxide_core::{
     CheckState, GithubTarget, IssuesState, MergeMethod, MergeState, PullRequest,
     PullRequestCandidates, PullRequestCheck, PullRequestDetail, PullRequestDraft, PullRequestInput,
     PullRequestPhase, ReactionContent, TimelineItem,
 };
-use crate::GithubContext;
 
 use super::logic::{
     MergeBox, any_pull_request_left, conflicts_recomputing, dedupe_checks, default_merge_method,
@@ -146,6 +146,7 @@ impl PullRequestsModel {
 
     /// Moves to another Terminal or Project, remembering what this one had open; `typed` is the
     /// new pull request form, if it is shown.
+    #[cfg(test)]
     pub(super) fn switch_context(
         &mut self,
         terminal_id: Option<u32>,

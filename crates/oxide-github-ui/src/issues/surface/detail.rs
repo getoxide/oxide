@@ -235,8 +235,11 @@ impl IssuesSurface {
         }
         let req_id = request.id;
 
-        let cached_detail = GithubProjectCache::try_entity(cx)
-            .and_then(|c| c.read(cx).get_issue_detail_for_target(&target, number).cloned());
+        let cached_detail = GithubProjectCache::try_entity(cx).and_then(|c| {
+            c.read(cx)
+                .get_issue_detail_for_target(&target, number)
+                .cloned()
+        });
         if let Some((detail, _)) = cached_detail {
             self.set_detail(detail);
             self.model.open.loading = false;

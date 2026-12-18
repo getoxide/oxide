@@ -316,7 +316,7 @@ fn people_picker_popover_keyboard_arrow_and_enter_activation(cx: &mut TestAppCon
                 .child(render_people_card(
                     PeopleCardProps {
                         id_prefix: "test",
-                        project_id: None,
+                        target: None,
                         editable: true,
                         busy: false,
                         viewer: "alice",

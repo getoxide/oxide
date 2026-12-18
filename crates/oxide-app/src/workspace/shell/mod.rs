@@ -36,7 +36,10 @@ use super::split_layout::{
 };
 use crate::platform_ui::{TitlebarProps, render_titlebar};
 use navigation::FocusLandmark;
+use oxide_core::GithubTarget;
 use oxide_footer_ui::{FooterTerminal, FooterView};
+use oxide_github_ui::GithubContext;
+use oxide_github_ui::github_cache::GithubProjectCache;
 use oxide_github_ui::issues::surface::IssuesSurface;
 use oxide_github_ui::pull_requests::surface::PullRequestsSurface;
 use oxide_settings_ui::view::{SettingsSectionId, SettingsView};
@@ -54,6 +57,7 @@ use oxide_terminal_ui::sidebar_entries::{
 use oxide_terminal_ui::status::TerminalStatus;
 use oxide_terminal_ui::tab::TerminalTab;
 use oxide_ui::assets::LucideIcon;
+use oxide_ui::bridge::run_core;
 use oxide_ui::links::open_external_link;
 use oxide_ui::paths::readable_path;
 use oxide_ui::preferences::{FooterShown, footer_shown};
@@ -102,12 +106,17 @@ impl Render for DragCentreSplit {
 struct LastSyncedChildren {
     tab_ids: Vec<u32>,
     selected_tab_id: Option<u32>,
+    selected_shell_id: Option<u32>,
+    selected_is_ssh: bool,
+    selected_running: bool,
+    selected_remote_folder: Option<String>,
     selected_project_id: Option<u32>,
     selected_project_name: String,
     selected_project_path: String,
     tools_visible: bool,
     active_tool: Option<RightTool>,
     is_max_code: bool,
+    github_context: GithubContext,
 }
 
 /// What the Footer shows of each Terminal.
@@ -160,6 +169,9 @@ pub struct WorkspaceShell {
     sidebar_drop_flash: Option<SidebarDropFlash>,
     sidebar_drop_flash_gen: u64,
     ssh_upload_popover_open: bool,
+    remote_github_contexts: HashMap<u32, GithubContext>,
+    remote_github_query_key: Option<(u32, String, bool)>,
+    remote_github_task: Option<gpui_kit::Task<()>>,
     last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
@@ -433,6 +445,9 @@ impl WorkspaceShell {
             sidebar_drop_flash: None,
             sidebar_drop_flash_gen: 0,
             ssh_upload_popover_open: false,
+            remote_github_contexts: HashMap::new(),
+            remote_github_query_key: None,
+            remote_github_task: None,
             last_synced: None,
             auto_start_terminals,
             focus_handle,
@@ -864,6 +879,7 @@ impl WorkspaceShell {
         let (
             tab_ids,
             selected_tab,
+            selected_remote_folder,
             selected_project,
             active_target,
             show_tools,
@@ -873,6 +889,10 @@ impl WorkspaceShell {
         ) = {
             let m = self.model.read(cx);
             let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+            let sel_tab = m.selected_tab().cloned();
+            let remote_folder = sel_tab
+                .as_ref()
+                .and_then(|t| m.remote_folder(t.id).map(str::to_owned));
             let proj = m.selected_project().cloned();
             let target = m.active_code_target();
             let max_code = target
@@ -880,7 +900,8 @@ impl WorkspaceShell {
                 .is_some_and(|t| m.layout_for_target(t).maximized == Some(Half::Code));
             (
                 ids,
-                m.selected_tab().cloned(),
+                sel_tab,
+                remote_folder,
                 proj,
                 target,
                 m.show_tools(),
@@ -889,10 +910,46 @@ impl WorkspaceShell {
                 max_code,
             )
         };
+        let selected_shell_id = selected_tab.as_ref().and_then(|t| t.shell_id);
+        let selected_is_ssh = selected_tab.as_ref().is_some_and(|t| t.ssh.is_some());
+        let selected_running = selected_tab.as_ref().is_some_and(|t| t.running.is_some());
+        let github_context = if let Some(project) = selected_project.as_ref() {
+            self.remote_github_query_key = None;
+            self.remote_github_task = None;
+            GithubContext::Project(project.id)
+        } else if selected_is_ssh {
+            if let Some(shell_id) = selected_shell_id {
+                let query_key = (
+                    shell_id,
+                    selected_remote_folder.clone().unwrap_or_default(),
+                    selected_running,
+                );
+                if self.remote_github_query_key.as_ref() != Some(&query_key) {
+                    self.remote_github_query_key = Some(query_key);
+                    self.resolve_remote_github_context(shell_id, cx);
+                }
+                self.remote_github_contexts
+                    .get(&shell_id)
+                    .cloned()
+                    .unwrap_or(GithubContext::RemoteUnlinked)
+            } else {
+                self.remote_github_query_key = None;
+                self.remote_github_task = None;
+                GithubContext::RemoteUnlinked
+            }
+        } else {
+            self.remote_github_query_key = None;
+            self.remote_github_task = None;
+            GithubContext::None
+        };
         let tools_visible = show_tools && !show_settings;
         let snapshot = LastSyncedChildren {
             tab_ids: tab_ids.clone(),
             selected_tab_id: selected_tab.as_ref().map(|t| t.id),
+            selected_shell_id,
+            selected_is_ssh,
+            selected_running,
+            selected_remote_folder,
             selected_project_id: selected_project.as_ref().map(|p| p.id),
             selected_project_name: selected_project
                 .as_ref()
@@ -905,6 +962,7 @@ impl WorkspaceShell {
             tools_visible,
             active_tool: Some(active_tool),
             is_max_code,
+            github_context: github_context.clone(),
         };
         if self.last_synced.as_ref() == Some(&snapshot) {
             return;
@@ -935,19 +993,57 @@ impl WorkspaceShell {
             let pid = project.id;
             let cv = self.ensure_code_view(pid, project.path, cx);
             cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
-            self.issues_view
-                .update(cx, |iv, cx| iv.set_context(terminal_id, Some(pid), cx));
-            self.prs_view
-                .update(cx, |pv, cx| pv.set_context(terminal_id, Some(pid), cx));
-        } else {
-            if let Some(cv) = active_target.as_ref().and_then(|t| self.code_views.get(t)) {
-                cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
-            }
-            self.issues_view
-                .update(cx, |iv, cx| iv.set_context(terminal_id, None, cx));
-            self.prs_view
-                .update(cx, |pv, cx| pv.set_context(terminal_id, None, cx));
+        } else if let Some(cv) = active_target.as_ref().and_then(|t| self.code_views.get(t)) {
+            cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
         }
+        self.issues_view.update(cx, |iv, cx| {
+            iv.set_github_context(terminal_id, &github_context, cx);
+        });
+        self.prs_view.update(cx, |pv, cx| {
+            pv.set_github_context(terminal_id, &github_context, cx);
+        });
+    }
+
+    fn resolve_remote_github_context(&mut self, shell_id: u32, cx: &mut Context<Self>) {
+        if !cx.has_global::<oxide_ui::bridge::CoreGlobal>() {
+            return;
+        }
+        self.remote_github_task = Some(run_core(
+            cx,
+            move |core| core.terminal_github_repo(shell_id),
+            move |this, result, cx| {
+                this.remote_github_task = None;
+                let next_ctx = match result {
+                    Ok(Some(slug)) => {
+                        GithubProjectCache::prefetch_for_target(
+                            GithubTarget::RemoteRepo(slug.clone()),
+                            cx,
+                        );
+                        GithubContext::RemoteRepo(slug)
+                    }
+                    Ok(None) | Err(_) => GithubContext::RemoteUnlinked,
+                };
+                if this.remote_github_contexts.get(&shell_id) == Some(&next_ctx) {
+                    return;
+                }
+                this.remote_github_contexts
+                    .insert(shell_id, next_ctx.clone());
+                let active_tab = this.model.read(cx).selected_tab().cloned();
+                if let Some(tab) = active_tab
+                    && tab.ssh.is_some()
+                    && tab.shell_id == Some(shell_id)
+                {
+                    let tab_id = Some(tab.id);
+                    this.issues_view.update(cx, |iv, cx| {
+                        iv.set_github_context(tab_id, &next_ctx, cx);
+                    });
+                    this.prs_view.update(cx, |pv, cx| {
+                        pv.set_github_context(tab_id, &next_ctx, cx);
+                    });
+                }
+                cx.notify();
+            },
+        ));
     }
 
     fn restore_terminal_focus_callback(&self, cx: &Context<Self>) -> FocusCallback {

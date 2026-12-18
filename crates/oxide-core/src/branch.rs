@@ -95,7 +95,9 @@ fn git_dirs(folder: &Path) -> Option<GitDirs> {
 /// Quotes a single argument for a remote POSIX shell, rejecting NUL bytes.
 pub(crate) fn posix_shell_quote(arg: &str) -> crate::Result<String> {
     if arg.contains('\0') {
-        return Err(crate::Error::Git("Invalid NUL byte in remote argument.".into()));
+        return Err(crate::Error::Git(
+            "Invalid NUL byte in remote argument.".into(),
+        ));
     }
     Ok(format!("'{}'", arg.replace('\'', r"'\''")))
 }
@@ -160,8 +162,14 @@ fn parse_numstat_totals(numstat: &str) -> (u32, u32) {
     let (mut added, mut removed) = (0u32, 0u32);
     for line in numstat.lines() {
         let mut fields = line.split('\t');
-        let a = fields.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let r = fields.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let a = fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let r = fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
         added = added.saturating_add(a);
         removed = removed.saturating_add(r);
     }
@@ -432,8 +440,7 @@ fn build_switchable_choices(
                 .next()
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(0);
-            let checked_out_at =
-                (!at.is_empty() && !same_checkout(at)).then(|| at.to_string());
+            let checked_out_at = (!at.is_empty() && !same_checkout(at)).then(|| at.to_string());
             (!name.is_empty()).then(|| BranchEntry {
                 choice: BranchChoice {
                     checked_out_at,

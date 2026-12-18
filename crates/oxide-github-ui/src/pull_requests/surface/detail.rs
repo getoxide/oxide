@@ -64,8 +64,7 @@ impl PullRequestsSurface {
         number: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.model.target.as_ref() == Some(target) && self.model.mode == PrMode::Detail(number)
-        {
+        if self.model.target.as_ref() == Some(target) && self.model.mode == PrMode::Detail(number) {
             self.fetch_detail(number, cx);
         }
     }

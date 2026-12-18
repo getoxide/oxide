@@ -239,7 +239,7 @@ fn closing_the_detail_forgets_it_and_outdates_its_fetch() {
     assert_eq!(model.mode, PrMode::List);
     assert!(model.detail.is_none());
     assert!(!model.detail_refreshing);
-    assert!(!model.is_current_fetch(fetch.request_id, 1, 1));
+    assert!(!model.is_current_fetch(fetch.request_id, &GithubTarget::Project(1), 1));
 }
 
 fn parked(title: &str) -> ParkedCreate {
@@ -315,8 +315,9 @@ fn another_project_starts_from_an_empty_list() {
 fn a_pull_request_shown_in_another_terminal_waits_for_it() {
     let mut model = in_terminal();
 
-    assert!(model.show_pull_request(1, 1, 3));
-    assert!(!model.show_pull_request(2, 1, 9));
+    let p1 = GithubTarget::Project(1);
+    assert!(model.show_pull_request(1, p1.clone(), 3));
+    assert!(!model.show_pull_request(2, p1, 9));
 
     assert_eq!(
         model.switch_context(Some(2), Some(1), None),
@@ -389,10 +390,11 @@ fn a_blank_title_is_refused_before_anything_is_sent() {
 fn a_created_pull_request_opens_only_where_it_was_sent_from() {
     let mut model = in_terminal();
     model.begin_create();
-    assert!(model.settle_created(Some(1), 1, 4));
+    let p1 = GithubTarget::Project(1);
+    assert!(model.settle_created(Some(1), p1.clone(), 4));
 
     model.switch_context(Some(2), Some(1), None);
-    assert!(!model.settle_created(Some(1), 1, 5));
+    assert!(!model.settle_created(Some(1), p1, 5));
     assert_eq!(
         model.switch_context(Some(1), Some(1), None),
         ContextSwitch::SameProject(Some(5))
@@ -400,7 +402,7 @@ fn a_created_pull_request_opens_only_where_it_was_sent_from() {
 }
 
 fn key() -> ListKey {
-    (Some(1), false, String::new())
+    (Some(GithubTarget::Project(1)), false, String::new())
 }
 
 fn model_with(prs: Vec<PullRequest>) -> PullRequestsModel {
@@ -497,7 +499,11 @@ fn a_list_of_another_filter_does_not_count_as_a_change() {
     let mut model = model_with(vec![pr(1), pr(2)]);
     let generation = model.pr_list_generation;
 
-    model.replace_list(vec![pr(1)], (Some(1), true, String::new()), Instant::now());
+    model.replace_list(
+        vec![pr(1)],
+        (Some(GithubTarget::Project(1)), true, String::new()),
+        Instant::now(),
+    );
 
     assert_eq!(model.list_refresh_pulse_gen, 0);
     assert_eq!(model.pr_list_generation, generation + 1);

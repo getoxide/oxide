@@ -84,6 +84,27 @@ enum SessionCommand {
     Close(Sender<()>),
 }
 
+fn remote_branch_tracker(
+    cwd: &str,
+    connection_key: &str,
+    ssh_manager: Arc<crate::ssh_transport::SshManager>,
+) -> Arc<BranchTracker> {
+    let branch_key = connection_key.to_owned();
+    Arc::new(BranchTracker::new_remote(
+        cwd,
+        Arc::new(move |folder| {
+            crate::branch::read_remote_with_dirs(folder, &|cmd| {
+                ssh_manager.exec_command_bounded(
+                    &branch_key,
+                    cmd,
+                    256 * 1024,
+                    Duration::from_secs(3),
+                )
+            })
+        }),
+    ))
+}
+
 impl TerminalSession {
     pub fn run_block(&self, command: &str, token: &str) -> Result<()> {
         if token.is_empty()
@@ -373,20 +394,7 @@ impl TerminalSession {
         let block_token = Arc::new(Mutex::new(None::<String>));
         let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
         let place = Arc::new(PlaceTracker::new_remote(cwd, projects));
-        let branch_key = ssh.connection_key.clone();
-        let branch = Arc::new(BranchTracker::new_remote(
-            cwd,
-            Arc::new(move |folder| {
-                crate::branch::read_remote_with_dirs(folder, &|cmd| {
-                    ssh_manager.exec_command_bounded(
-                        &branch_key,
-                        cmd,
-                        256 * 1024,
-                        Duration::from_secs(3),
-                    )
-                })
-            }),
-        ));
+        let branch = remote_branch_tracker(cwd, &ssh.connection_key, ssh_manager);
         let output = OutputState {
             subscribers: Arc::clone(&output_subscribers),
             cwd: Arc::clone(&live_cwd),
@@ -575,6 +583,7 @@ impl TerminalSession {
         mut sink_rx: tokio::sync::mpsc::UnboundedReceiver<crate::remote_daemon::SessionSinkEvent>,
         replay_bytes: Vec<u8>,
         runtime: &tokio::runtime::Handle,
+        ssh_manager: Arc<crate::ssh_transport::SshManager>,
     ) -> Self {
         let subscribers = Arc::new(Mutex::new(Subscribers {
             senders: Vec::new(),
@@ -586,7 +595,16 @@ impl TerminalSession {
         let block_token = Arc::new(Mutex::new(None::<String>));
         let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
         let place = Arc::new(PlaceTracker::new_remote(cwd, projects));
-        let branch = Arc::new(BranchTracker::new(cwd));
+        let branch = remote_branch_tracker(cwd, &ssh.connection_key, ssh_manager);
+        let output = OutputState {
+            subscribers: Arc::clone(&output_subscribers),
+            cwd: Arc::clone(&live_cwd),
+            block_token: Arc::clone(&block_token),
+            is_ssh: true,
+            remote_info: Arc::clone(&remote_info),
+            place: Arc::clone(&place),
+            branch: Arc::clone(&branch),
+        };
         let (commands, receiver) = unbounded::<SessionCommand>();
         let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<SessionCommand>();
         let session_id = remote_session_id.clone();
@@ -600,6 +618,7 @@ impl TerminalSession {
         });
 
         runtime.spawn(async move {
+            let mut markers = ShellMarkers::default();
             loop {
                 tokio::select! {
                     cmd = async_rx.recv() => {
@@ -640,6 +659,9 @@ impl TerminalSession {
                     event = sink_rx.recv() => {
                         match event {
                             Some(crate::remote_daemon::SessionSinkEvent::Output(data)) => {
+                                for marker in markers.push(&data) {
+                                    follow(&output, marker);
+                                }
                                 deliver(&output_subscribers, &data);
                             }
                             Some(crate::remote_daemon::SessionSinkEvent::Exited) | None => {
@@ -1386,6 +1408,7 @@ impl Core {
         sink_rx: tokio::sync::mpsc::UnboundedReceiver<crate::remote_daemon::SessionSinkEvent>,
         replay_bytes: Vec<u8>,
         runtime: &tokio::runtime::Handle,
+        ssh_manager: Arc<crate::ssh_transport::SshManager>,
     ) -> TerminalSummary {
         let id = next_id(&self.next_terminal_id);
         let session = Arc::new(TerminalSession::start_ssh_persistent(
@@ -1398,6 +1421,7 @@ impl Core {
             sink_rx,
             replay_bytes,
             runtime,
+            ssh_manager,
         ));
         let summary = session.summary.clone();
         self.terminals.lock_recover().insert(id, session);

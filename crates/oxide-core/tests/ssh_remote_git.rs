@@ -128,7 +128,7 @@ fn ssh_terminal_tracks_remote_git_branch_and_clears_outside_git() {
                         .to_vec();
                 }
                 if cmd.contains("status --porcelain=v2 -z --branch") {
-                    return b"# branch.oid abc1234567890\0# branch.head feat/ssh\0# branch.upstream origin/feat/ssh\0# branch.ab +2 -1\01 .M N... 100644 100644 100644 abc def src/main.rs\0".to_vec();
+                    return b"# branch.oid abc1234567890\0# branch.head feat/ssh\0# branch.upstream origin/feat/ssh\0# branch.ab +2 -1\x001 .M N... 100644 100644 100644 abc def src/main.rs\0".to_vec();
                 }
                 if cmd.contains("for-each-ref") && cmd.contains("refs/remotes/origin/HEAD") {
                     return b"refs/remotes/origin/HEAD\trefs/remotes/origin/main\n".to_vec();
@@ -180,7 +180,9 @@ fn ssh_terminal_tracks_remote_git_branch_and_clears_outside_git() {
 }
 #[test]
 fn ssh_terminal_resolves_github_owner_repo_and_handles_unlinked() {
-    let remote_url = Arc::new(Mutex::new("https://github.com/getoxide/oxide.git".to_string()));
+    let remote_url = Arc::new(Mutex::new(
+        "https://github.com/getoxide/oxide.git".to_string(),
+    ));
     let remote_url_for_server = Arc::clone(&remote_url);
 
     let server = TestSshServer::start(
@@ -303,7 +305,7 @@ fn ssh_terminal_loads_issues_and_prs_via_remote_repo_target() {
     let user_home = tmp.path().join("user");
     std::fs::create_dir_all(&user_home).unwrap();
     let core = Core::open_with_user_home(&home, &user_home).unwrap();
-    core.set_gh_search_path(Some(vec![gh_dir.clone()]));
+    core.set_gh_search_path(Some(vec![gh_dir]));
 
     let target = GithubTarget::RemoteRepo("getoxide/oxide".to_string());
     let st = core.issues_state_for_target(&target).unwrap();
@@ -444,7 +446,6 @@ fn ssh_terminal_lists_and_switches_remote_branches_and_refreshes_on_block_end() 
     core.close_terminal(term.id).unwrap();
     core.disconnect_ssh_host(&key).unwrap();
 }
-
 
 #[test]
 fn ssh_terminal_switch_error_explains_reason_and_redacts_credentials() {

@@ -180,7 +180,7 @@ impl SshManager {
                                 break;
                             }
                         }
-                        russh::ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                        russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
                             let remaining = max_bytes.saturating_sub(stderr.len());
                             let take = data.len().min(remaining);
                             if take > 0 {
@@ -197,7 +197,9 @@ impl SshManager {
                 diag::best_effort("ssh exec channel close", channel.close().await);
                 Ok::<_, Error>(SshExecOutput {
                     stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                    stderr: crate::redact::redact_url_credentials(&String::from_utf8_lossy(&stderr)),
+                    stderr: crate::redact::redact_url_credentials(&String::from_utf8_lossy(
+                        &stderr,
+                    )),
                     exit_status,
                 })
             })
@@ -624,6 +626,7 @@ impl Core {
                 sink_rx,
                 replay,
                 self.ssh.runtime.handle(),
+                Arc::clone(&self.ssh),
             ));
         }
 
@@ -708,6 +711,7 @@ impl Core {
             sink_rx,
             replay,
             self.ssh.runtime.handle(),
+            Arc::clone(&self.ssh),
         ))
     }
 
