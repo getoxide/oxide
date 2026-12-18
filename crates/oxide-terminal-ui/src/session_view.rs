@@ -415,18 +415,26 @@ impl TerminalSessionView {
                 let out_rx = core.subscribe_terminal(summary.id)?;
                 let place_rx = core.subscribe_terminal_place(summary.id)?;
                 let branch_rx = core.subscribe_terminal_branch(summary.id)?;
-                Ok::<_, oxide_core::Error>((summary, out_rx, place_rx, branch_rx))
+                let remote_rx = summary
+                    .remote_session_id
+                    .is_some()
+                    .then(|| core.subscribe_terminal_remote_events(summary.id))
+                    .transpose()?;
+                Ok::<_, oxide_core::Error>((summary, out_rx, place_rx, branch_rx, remote_rx))
             },
             |this, result, cx| match result {
-                Ok((summary, out_rx, place_rx, branch_rx)) => {
+                Ok((summary, out_rx, place_rx, branch_rx, remote_rx)) => {
                     this.model.ssh = summary.ssh.clone();
+                    this.model.is_persistent_ssh = summary.remote_session_id.is_some();
                     if let Some(ssh) = &summary.ssh {
                         cx.emit(SshRemoteSessionAttached {
                             connection_key: ssh.connection_key.clone(),
                             remote_session_id: summary.remote_session_id.clone(),
                         });
                     }
-                    this.attach_shell_streams(summary.id, out_rx, place_rx, branch_rx, cx);
+                    this.attach_shell_streams(
+                        summary.id, out_rx, place_rx, branch_rx, remote_rx, cx,
+                    );
                 }
                 Err(err) => {
                     this.model.shell_failed_to_start(err.to_string());
@@ -460,7 +468,7 @@ impl TerminalSessionView {
             },
             |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx)) => {
-                    this.attach_shell_streams(summary.id, out_rx, place_rx, branch_rx, cx);
+                    this.attach_shell_streams(summary.id, out_rx, place_rx, branch_rx, None, cx);
                 }
                 Err(err) => {
                     this.model.shell_failed_to_start(err.to_string());
@@ -478,6 +486,7 @@ impl TerminalSessionView {
         out_rx: crossbeam_channel::Receiver<Vec<u8>>,
         place_rx: crossbeam_channel::Receiver<TerminalPlace>,
         branch_rx: crossbeam_channel::Receiver<Option<TerminalBranch>>,
+        remote_rx: Option<crossbeam_channel::Receiver<oxide_core::RemoteTerminalEvent>>,
         cx: &mut Context<Self>,
     ) {
         self.shell_started(shell_id, cx);
@@ -502,7 +511,25 @@ impl TerminalSessionView {
                 cx.notify();
             }
         });
-        self._bridge_tasks = vec![out_task, place_task, branch_task];
+        let mut bridge_tasks = vec![out_task, place_task, branch_task];
+        if let Some(remote_rx) = remote_rx {
+            let remote_task = bridge_channel(remote_rx, cx, |this, events, cx| {
+                for event in events {
+                    match event {
+                        oxide_core::RemoteTerminalEvent::ForegroundPrograms(programs) => {
+                            this.model.apply_remote_foreground_programs(&programs);
+                        }
+                        oxide_core::RemoteTerminalEvent::Status(status) => {
+                            this.model.apply_remote_status(status);
+                        }
+                    }
+                }
+                this.apply_effects(cx);
+                cx.notify();
+            });
+            bridge_tasks.push(remote_task);
+        }
+        self._bridge_tasks = bridge_tasks;
         cx.notify();
     }
 
@@ -603,7 +630,10 @@ impl TerminalSessionView {
     }
 
     /// Shows a command as running once it has lasted, and with `probe` looks at its processes.
+    /// Persistent `oxide-remote` sessions receive foreground process trees out-of-band, so they
+    /// skip periodic SSH exec `ps` probes.
     fn follow_running_command(&mut self, probe: bool, cx: &mut Context<Self>) {
+        let should_probe = probe && !self.model.is_persistent_ssh;
         self._indicator_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(RUNNING_INDICATOR_DELAY)
@@ -611,13 +641,13 @@ impl TerminalSessionView {
             let _updated = this.update(cx, |this, cx| {
                 if this.model.show_running_command() {
                     this.apply_effects(cx);
-                    if probe {
+                    if should_probe {
                         this.probe_foreground_programs(cx);
                     }
                     cx.notify();
                 }
             });
-            if probe {
+            if should_probe {
                 cx.background_executor().timer(AGENT_PROCESS_RECHECK).await;
                 let _updated = this.update(cx, |this, cx| this.probe_foreground_programs(cx));
             }

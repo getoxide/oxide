@@ -24,6 +24,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast};
 
 pub type ExecResponder = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
+pub type InProcessRemoteStdio = Arc<dyn Fn(std::net::TcpStream) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct TestSshServerConfig {
@@ -34,6 +35,7 @@ pub struct TestSshServerConfig {
     pub allow_direct_tcpip: bool,
     pub uname_output: Option<String>,
     pub remote_daemon: Option<(PathBuf, PathBuf)>,
+    pub in_process_stdio: Option<InProcessRemoteStdio>,
     pub exec_responder: Option<ExecResponder>,
 }
 
@@ -48,6 +50,7 @@ impl TestSshServerConfig {
             allow_direct_tcpip: false,
             uname_output: None,
             remote_daemon: None,
+            in_process_stdio: None,
             exec_responder: None,
         }
     }
@@ -59,6 +62,11 @@ impl TestSshServerConfig {
 
     pub fn with_remote_daemon(mut self, bin_path: PathBuf, socket_path: PathBuf) -> Self {
         self.remote_daemon = Some((bin_path, socket_path));
+        self
+    }
+
+    pub fn with_in_process_remote_stdio(mut self, handler: InProcessRemoteStdio) -> Self {
+        self.in_process_stdio = Some(handler);
         self
     }
 
@@ -567,6 +575,15 @@ impl Handler for SshTestHandler {
             return Ok(());
         }
         if cmd == ".oxide/remote/oxide-remote version" {
+            if self.config.in_process_stdio.is_some() {
+                let ver = format!("oxide-remote {}\n", env!("CARGO_PKG_VERSION"));
+                session.channel_success(channel_id)?;
+                session.data(channel_id, ver.into_bytes())?;
+                session.exit_status_request(channel_id, 0)?;
+                session.eof(channel_id)?;
+                session.close(channel_id)?;
+                return Ok(());
+            }
             if let Some((bin, _)) = &self.config.remote_daemon
                 && let Ok(output) = std::process::Command::new(bin).arg("version").output()
             {
@@ -585,6 +602,71 @@ impl Handler for SshTestHandler {
             return Ok(());
         }
         if cmd == ".oxide/remote/oxide-remote stdio" {
+            if let Some(handler) = self.config.in_process_stdio.clone()
+                && let Some(channel) = self.channels.remove(&channel_id)
+            {
+                session.channel_success(channel_id)?;
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let client_tcp = std::net::TcpStream::connect(addr).unwrap();
+                let (server_tcp, _) = listener.accept().unwrap();
+                std::thread::spawn(move || {
+                    handler(server_tcp);
+                });
+                let mut client_write = client_tcp.try_clone().unwrap();
+                let mut client_read = client_tcp;
+                let stream = channel.into_stream();
+                tokio::spawn(async move {
+                    let (mut ssh_read, mut ssh_write) = tokio::io::split(stream);
+                    let (tx_out, mut rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    std::thread::spawn(move || {
+                        use std::io::Read as _;
+                        let mut buf = [0u8; 16 * 1024];
+                        while let Ok(n) = client_read.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            if tx_out.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let (tx_in, rx_in) = std::sync::mpsc::channel::<Vec<u8>>();
+                    std::thread::spawn(move || {
+                        use std::io::Write as _;
+                        while let Ok(bytes) = rx_in.recv() {
+                            if client_write.write_all(&bytes).is_err()
+                                || client_write.flush().is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    let write_task = tokio::spawn(async move {
+                        while let Some(bytes) = rx_out.recv().await {
+                            if ssh_write.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                            let _ = ssh_write.flush().await;
+                        }
+                    });
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        use tokio::io::AsyncReadExt as _;
+                        match ssh_read.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tx_in.send(buf[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    drop(tx_in);
+                    let _ = write_task.await;
+                });
+                return Ok(());
+            }
             if let Some((bin, sock)) = self.config.remote_daemon.clone()
                 && let Some(channel) = self.channels.remove(&channel_id)
             {

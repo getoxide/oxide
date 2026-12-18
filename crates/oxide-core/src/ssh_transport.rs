@@ -506,20 +506,22 @@ impl Core {
         let conn = self.active_ssh_connection(connection_key)?;
         let ssh_host = terminal_ssh_host(&conn.info);
         if let Some(client) = &conn.remote_client {
-            let (session_info, sink_rx, replay) = self.ssh.runtime.block_on(async {
+            let (session_info, sink_rx, replay, state) = self.ssh.runtime.block_on(async {
                 let created = client
                     .create_session(cols, rows, conn.default_remote_folder.clone())
                     .await?;
                 let (sink_tx, sink_rx) = tokio::sync::mpsc::unbounded_channel::<SessionSinkEvent>();
-                let (attached, replay) = client
+                let (attached, replay, state) = client
                     .attach_session(&created.session_id, cols, rows, sink_tx)
                     .await?;
-                Ok::<_, Error>((attached, sink_rx, replay))
+                Ok::<_, Error>((attached, sink_rx, replay, state))
             })?;
             return Ok(self.register_ssh_persistent_terminal(
                 ssh_host,
                 session_info.session_id,
                 session_info.cwd.as_deref().unwrap_or(""),
+                session_info.foreground_programs,
+                state.osc_7501_status,
                 Arc::clone(client),
                 sink_rx,
                 replay,
@@ -586,23 +588,39 @@ impl Core {
                 "SSH host '{connection_key}' is not running oxide-remote."
             ))
         })?;
-        let (session_info, sink_rx, replay) = self.ssh.runtime.block_on(async {
+        let (session_info, sink_rx, replay, state) = self.ssh.runtime.block_on(async {
             let (sink_tx, sink_rx) = tokio::sync::mpsc::unbounded_channel::<SessionSinkEvent>();
-            let (attached, replay) = client
+            let (attached, replay, state) = client
                 .attach_session(remote_session_id, cols, rows, sink_tx)
                 .await?;
-            Ok::<_, Error>((attached, sink_rx, replay))
+            Ok::<_, Error>((attached, sink_rx, replay, state))
         })?;
         let ssh_host = terminal_ssh_host(&conn.info);
         Ok(self.register_ssh_persistent_terminal(
             ssh_host,
             session_info.session_id,
             session_info.cwd.as_deref().unwrap_or(""),
+            session_info.foreground_programs,
+            state.osc_7501_status,
             Arc::clone(client),
             sink_rx,
             replay,
             self.ssh.runtime.handle(),
         ))
+    }
+
+    pub(crate) fn watch_ssh_folders_via_daemon(
+        &self,
+        connection_key: &str,
+        root: &str,
+        dirs: &[String],
+    ) -> Result<Option<crate::FolderWatcher>> {
+        let conn = self.active_ssh_connection(connection_key)?;
+        let Some(client) = &conn.remote_client else {
+            return Ok(None);
+        };
+        let (guard, rx) = client.watch_folders(root, dirs)?;
+        Ok(Some(crate::FolderWatcher::from_remote(guard, rx)))
     }
 
     /// Returns the active [`SshTransportMode`] for `connection_key`, if connected.

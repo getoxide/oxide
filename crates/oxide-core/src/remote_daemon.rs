@@ -1,21 +1,22 @@
 //! `oxide-remote` deployment, cryptographic verification, and multiplexed SSH stdio client.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
 use minisign_verify::{PublicKey, Signature};
 use oxide_remote::passive_state::restore_preamble;
 use oxide_remote::protocol::{
-    ClientMessage, DaemonMessage, PROTOCOL_VERSION, RemoteSessionInfo, read_daemon_message,
-    write_client_message,
+    ClientMessage, DaemonMessage, PROTOCOL_VERSION, PassiveTerminalState, RemoteSessionInfo,
+    RemoteTerminalStatus, read_daemon_message, write_client_message,
 };
 use russh::Channel;
 use russh::client::{Handle, Msg};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use sha2::{Digest as _, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
 
@@ -394,10 +395,33 @@ pub(crate) async fn prepare_remote_daemon(
 
 pub(crate) enum SessionSinkEvent {
     Output(Vec<u8>),
+    CwdChanged(String),
+    ForegroundChanged(Vec<String>),
+    StatusChanged(Option<RemoteTerminalStatus>),
     Exited,
 }
 
 type SessionSink = mpsc::UnboundedSender<SessionSinkEvent>;
+type WatchMap = Arc<Mutex<HashMap<String, Sender<()>>>>;
+
+/// Guard that unregisters a remote `oxide-remote` filesystem watch when dropped.
+pub(crate) struct RemoteWatchGuard {
+    watch_id: String,
+    cmd_tx: mpsc::UnboundedSender<ClientMessage>,
+    watches: WatchMap,
+}
+
+impl Drop for RemoteWatchGuard {
+    fn drop(&mut self) {
+        self.watches.lock_recover().remove(&self.watch_id);
+        diag::best_effort(
+            "unwatch remote folders",
+            self.cmd_tx.send(ClientMessage::UnwatchFolders {
+                watch_id: self.watch_id.clone(),
+            }),
+        );
+    }
+}
 
 fn reply_oneshot<T>(tx: oneshot::Sender<T>, value: T) {
     if tx.send(value).is_err() {
@@ -411,15 +435,7 @@ fn reply_oneshot<T>(tx: oneshot::Sender<T>, value: T) {
 enum PendingRpc {
     ListSessions(oneshot::Sender<Result<Vec<RemoteSessionInfo>>>),
     CreateSession(oneshot::Sender<Result<RemoteSessionInfo>>),
-    AttachSession(
-        oneshot::Sender<
-            Result<(
-                RemoteSessionInfo,
-                Vec<u8>,
-                oxide_remote::protocol::PassiveTerminalState,
-            )>,
-        >,
-    ),
+    AttachSession(oneshot::Sender<Result<(RemoteSessionInfo, Vec<u8>, PassiveTerminalState)>>),
 }
 
 /// Active multiplexed connection to the remote `oxide-remote` daemon over an SSH `exec` channel.
@@ -427,6 +443,8 @@ pub(crate) struct RemoteSshClient {
     cmd_tx: mpsc::UnboundedSender<ClientMessage>,
     pending: Arc<Mutex<VecDeque<PendingRpc>>>,
     sinks: Arc<Mutex<HashMap<String, SessionSink>>>,
+    watches: WatchMap,
+    next_watch_id: AtomicU64,
 }
 
 impl RemoteSshClient {
@@ -467,6 +485,7 @@ impl RemoteSshClient {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientMessage>();
         let pending: Arc<Mutex<VecDeque<PendingRpc>>> = Arc::new(Mutex::new(VecDeque::new()));
         let sinks: Arc<Mutex<HashMap<String, SessionSink>>> = Arc::new(Mutex::new(HashMap::new()));
+        let watches: WatchMap = Arc::new(Mutex::new(HashMap::new()));
         let (welcome_tx, welcome_rx) = oneshot::channel::<Result<()>>();
 
         tokio::spawn(async move {
@@ -484,6 +503,7 @@ impl RemoteSshClient {
 
         let pending_reader = Arc::clone(&pending);
         let sinks_reader = Arc::clone(&sinks);
+        let watches_reader = Arc::clone(&watches);
         tokio::spawn(async move {
             let mut welcome_tx = Some(welcome_tx);
             let mut rx_buf = Vec::<u8>::new();
@@ -505,6 +525,7 @@ impl RemoteSshClient {
                                 &mut welcome_tx,
                                 &pending_reader,
                                 &sinks_reader,
+                                &watches_reader,
                             );
                         }
                         Ok(None) => break,
@@ -540,6 +561,7 @@ impl RemoteSshClient {
                     sink.send(SessionSinkEvent::Exited),
                 );
             }
+            watches_reader.lock_recover().clear();
         });
 
         match tokio::time::timeout(RPC_TIMEOUT, welcome_rx).await {
@@ -547,6 +569,8 @@ impl RemoteSshClient {
                 cmd_tx,
                 pending,
                 sinks,
+                watches,
+                next_watch_id: AtomicU64::new(1),
             }),
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err(Error::SshHost(
@@ -563,6 +587,7 @@ impl RemoteSshClient {
         welcome_tx: &mut Option<oneshot::Sender<Result<()>>>,
         pending: &Mutex<VecDeque<PendingRpc>>,
         sinks: &Mutex<HashMap<String, SessionSink>>,
+        watches: &WatchMap,
     ) {
         match msg {
             DaemonMessage::Welcome { .. } => {
@@ -604,6 +629,38 @@ impl RemoteSshClient {
                         "deliver oxide-remote exit",
                         sink.send(SessionSinkEvent::Exited),
                     );
+                }
+            }
+            DaemonMessage::SessionCwdChanged { session_id, cwd } => {
+                if let Some(sink) = sinks.lock_recover().get(&session_id) {
+                    diag::best_effort(
+                        "deliver oxide-remote cwd",
+                        sink.send(SessionSinkEvent::CwdChanged(cwd)),
+                    );
+                }
+            }
+            DaemonMessage::SessionForegroundChanged {
+                session_id,
+                programs,
+            } => {
+                if let Some(sink) = sinks.lock_recover().get(&session_id) {
+                    diag::best_effort(
+                        "deliver oxide-remote foreground",
+                        sink.send(SessionSinkEvent::ForegroundChanged(programs)),
+                    );
+                }
+            }
+            DaemonMessage::SessionStatusChanged { session_id, status } => {
+                if let Some(sink) = sinks.lock_recover().get(&session_id) {
+                    diag::best_effort(
+                        "deliver oxide-remote status",
+                        sink.send(SessionSinkEvent::StatusChanged(status)),
+                    );
+                }
+            }
+            DaemonMessage::WatchChanged { watch_id } => {
+                if let Some(tx) = watches.lock_recover().get(&watch_id) {
+                    diag::best_effort("deliver oxide-remote watch change", tx.send(()));
                 }
             }
             DaemonMessage::Error { message } => {
@@ -668,7 +725,7 @@ impl RemoteSshClient {
         cols: u16,
         rows: u16,
         sink: SessionSink,
-    ) -> Result<(RemoteSessionInfo, Vec<u8>)> {
+    ) -> Result<(RemoteSessionInfo, Vec<u8>, PassiveTerminalState)> {
         self.sinks
             .lock_recover()
             .insert(session_id.to_owned(), sink);
@@ -696,13 +753,44 @@ impl RemoteSshClient {
             Ok((info, scrollback, state)) => {
                 let mut replay = restore_preamble(&state);
                 replay.extend_from_slice(&scrollback);
-                Ok((info, replay))
+                Ok((info, replay, state))
             }
             Err(err) => {
                 self.sinks.lock_recover().remove(session_id);
                 Err(err)
             }
         }
+    }
+
+    pub(crate) fn watch_folders(
+        &self,
+        root: &str,
+        dirs: &[String],
+    ) -> Result<(RemoteWatchGuard, Receiver<()>)> {
+        let id = self.next_watch_id.fetch_add(1, Ordering::Relaxed);
+        let watch_id = format!("watch-{id}");
+        let (tx, rx) = channel();
+        self.watches.lock_recover().insert(watch_id.clone(), tx);
+        if self
+            .cmd_tx
+            .send(ClientMessage::WatchFolders {
+                watch_id: watch_id.clone(),
+                root: root.to_owned(),
+                dirs: dirs.to_vec(),
+            })
+            .is_err()
+        {
+            self.watches.lock_recover().remove(&watch_id);
+            return Err(Error::SshHost("oxide-remote client closed".to_owned()));
+        }
+        Ok((
+            RemoteWatchGuard {
+                watch_id,
+                cmd_tx: self.cmd_tx.clone(),
+                watches: Arc::clone(&self.watches),
+            },
+            rx,
+        ))
     }
 
     pub(crate) fn send_input(&self, session_id: &str, data: Vec<u8>) -> Result<()> {

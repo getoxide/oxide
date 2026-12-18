@@ -172,13 +172,55 @@ impl TerminalModel {
         entered_ssh
     }
 
+    /// Applies out-of-band foreground process names pushed by `oxide-remote`, updating agent CLI
+    /// recognition immediately without periodic SSH exec probes.
+    pub(crate) fn apply_remote_foreground_programs(&mut self, programs: &[String]) {
+        let found: Vec<CliAgent> = programs
+            .iter()
+            .filter_map(|program| detect_cli_agent_process(program))
+            .collect();
+        let detected = found
+            .first()
+            .copied()
+            .filter(|&first| found.iter().all(|&agent| agent == first));
+
+        let before = self.running_program();
+        if let Some(token) = &self.active_token
+            && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
+            && detected.is_some()
+        {
+            block.agent = detected;
+        }
+        self.remote_agent = detected;
+        let now = self.running_program();
+        if now != before {
+            self.emit(Effect::RunningChanged(now));
+            self.publish_status();
+        }
+    }
+
+    /// Applies an out-of-band OSC 7501 status pushed (or replayed on reconnect) by `oxide-remote`.
+    pub(crate) fn apply_remote_status(&mut self, status: Option<oxide_core::RemoteTerminalStatus>) {
+        let mapped = status.map(|s| match s {
+            oxide_core::RemoteTerminalStatus::Working => TerminalStatus::Working,
+            oxide_core::RemoteTerminalStatus::NeedsInput => TerminalStatus::NeedsInput,
+            oxide_core::RemoteTerminalStatus::Done => TerminalStatus::Done,
+            oxide_core::RemoteTerminalStatus::Failed => TerminalStatus::Failed,
+        });
+        self.remote_status = mapped;
+        if !self.running {
+            self.outcome = mapped;
+        }
+        self.publish_status();
+    }
+
     /// What the sidebar row shows while a command runs.
     pub(crate) fn running_program(&self) -> Option<RunningProgram> {
         let block = self
             .active_token
             .as_deref()
             .and_then(|token| self.blocks.iter().find(|b| b.token == token));
-        let agent = block.and_then(|b| b.agent);
+        let agent = block.and_then(|b| b.agent).or(self.remote_agent);
         let session = block
             .and_then(|b| b.window_title.as_deref())
             .zip(agent)
@@ -187,11 +229,23 @@ impl TerminalModel {
             .ssh_session
             .as_ref()
             .map_or_else(|| self.running_command.clone(), |ssh| ssh.target.clone());
-        self.running.then_some(RunningProgram {
-            command,
-            agent,
-            session,
-        })
+        if self.running {
+            Some(RunningProgram {
+                command,
+                agent,
+                session,
+            })
+        } else {
+            agent.map(|agent| RunningProgram {
+                command: if command.is_empty() {
+                    agent.name.to_owned()
+                } else {
+                    command
+                },
+                agent: Some(agent),
+                session,
+            })
+        }
     }
 
     /// Reads one chunk of the shell's output. `true` when what it showed must be drawn at once.
@@ -504,9 +558,11 @@ impl TerminalModel {
     /// CLI that reports nothing is not "working" just because it is open.
     pub(crate) fn publish_status(&mut self) {
         let status = if !self.running {
-            self.outcome
+            self.remote_status.or(self.outcome)
         } else if self.reports.heard() {
             self.reports.status()
+        } else if let Some(remote_status) = self.remote_status {
+            Some(remote_status)
         } else {
             let agent = self.running_program().and_then(|program| program.agent);
             let quiet_ssh = self.ssh_session.is_some();
@@ -535,6 +591,7 @@ impl TerminalModel {
             return;
         }
         self.reports = Reports::default();
+        self.remote_status = None;
         self.command_since = SystemTime::now();
         self.turn_since = None;
         self.links_sighted.clear();

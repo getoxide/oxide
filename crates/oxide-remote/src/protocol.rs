@@ -18,6 +18,15 @@ const KIND_RAW_OUTPUT: u8 = 1;
 const KIND_RAW_INPUT: u8 = 2;
 const KIND_ATTACHED: u8 = 3;
 
+/// Out-of-band terminal status derived from OSC 7501 reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteTerminalStatus {
+    Working,
+    NeedsInput,
+    Done,
+    Failed,
+}
+
 /// Summary of a PTY session managed by `oxide-remote`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSessionInfo {
@@ -27,6 +36,8 @@ pub struct RemoteSessionInfo {
     pub cwd: Option<String>,
     pub alive: bool,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub foreground_programs: Vec<String>,
 }
 
 /// Minimal terminal state passively observed by `oxide-remote` for clean reattach.
@@ -36,6 +47,8 @@ pub struct PassiveTerminalState {
     pub alt_screen: bool,
     pub last_osc_7501: Option<String>,
     pub last_title: Option<String>,
+    #[serde(default)]
+    pub osc_7501_status: Option<RemoteTerminalStatus>,
 }
 
 /// Messages sent from `oxide-core` (or `oxide-remote stdio` client) to the daemon.
@@ -71,6 +84,14 @@ pub enum ClientMessage {
         cols: u16,
         rows: u16,
     },
+    WatchFolders {
+        watch_id: String,
+        root: String,
+        dirs: Vec<String>,
+    },
+    UnwatchFolders {
+        watch_id: String,
+    },
     Ping,
 }
 
@@ -102,6 +123,21 @@ pub enum DaemonMessage {
     },
     SessionClosed {
         session_id: String,
+    },
+    SessionCwdChanged {
+        session_id: String,
+        cwd: String,
+    },
+    SessionForegroundChanged {
+        session_id: String,
+        programs: Vec<String>,
+    },
+    SessionStatusChanged {
+        session_id: String,
+        status: Option<RemoteTerminalStatus>,
+    },
+    WatchChanged {
+        watch_id: String,
     },
     Error {
         message: String,
@@ -356,6 +392,7 @@ mod tests {
                     cwd: Some("/home/alice".to_owned()),
                     alive: true,
                     exit_code: None,
+                    foreground_programs: vec!["claude".to_owned()],
                 },
                 scrollback: b"hello\r\n\x1b[?1049h\x1b[>9u".to_vec(),
                 state: PassiveTerminalState {
@@ -363,7 +400,23 @@ mod tests {
                     alt_screen: true,
                     last_osc_7501: Some("working".to_owned()),
                     last_title: Some("vim".to_owned()),
+                    osc_7501_status: Some(RemoteTerminalStatus::Working),
                 },
+            },
+            DaemonMessage::SessionCwdChanged {
+                session_id: "s-1".to_owned(),
+                cwd: "/home/alice/repo".to_owned(),
+            },
+            DaemonMessage::SessionForegroundChanged {
+                session_id: "s-1".to_owned(),
+                programs: vec!["antigravity".to_owned()],
+            },
+            DaemonMessage::SessionStatusChanged {
+                session_id: "s-1".to_owned(),
+                status: Some(RemoteTerminalStatus::Done),
+            },
+            DaemonMessage::WatchChanged {
+                watch_id: "w-1".to_owned(),
             },
             DaemonMessage::Output {
                 session_id: "s-1".to_owned(),

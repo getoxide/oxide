@@ -439,14 +439,32 @@ pub fn read_file(root: &Path, relative: &str) -> Result<FileContent> {
     })
 }
 
+enum WatcherBackend {
+    Local(#[allow(dead_code, reason = "RAII drop guard keeps watcher alive")] RecommendedWatcher),
+    Remote(
+        #[allow(dead_code, reason = "RAII drop guard keeps remote watch active")]
+        crate::remote_daemon::RemoteWatchGuard,
+    ),
+}
+
 /// Watches some folders, each without its subfolders, so a listing of them can follow the disk.
 /// Dropping it stops the watching.
 pub struct FolderWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: WatcherBackend,
     changes: Receiver<()>,
 }
 
 impl FolderWatcher {
+    pub(crate) fn from_remote(
+        guard: crate::remote_daemon::RemoteWatchGuard,
+        changes: Receiver<()>,
+    ) -> Self {
+        Self {
+            _watcher: WatcherBackend::Remote(guard),
+            changes,
+        }
+    }
+
     /// Whether a watched folder gained, lost, renamed or changed an entry since the last call.
     pub fn take_changed(&self) -> bool {
         let mut changed = false;
@@ -482,7 +500,7 @@ pub fn watch_folders(root: &Path, relative_dirs: &[String]) -> Option<FolderWatc
         }
     }
     Some(FolderWatcher {
-        _watcher: watcher,
+        _watcher: WatcherBackend::Local(watcher),
         changes,
     })
 }
@@ -617,10 +635,24 @@ impl Core {
     ) -> Result<Option<FolderWatcher>> {
         let session = self.terminal(terminal_id)?;
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
-        if session.summary.ssh.is_some() {
+        if let Some(ssh) = &session.summary.ssh {
+            if session.summary.remote_session_id.is_some() {
+                return self.watch_ssh_folders(&ssh.connection_key, &folder, dirs);
+            }
             return Ok(None);
         }
         Ok(watch_folders(Path::new(&folder), dirs))
+    }
+
+    /// Watches `dirs` inside a connected SSH host's remote folder via `oxide-remote` when active;
+    /// returns `Ok(None)` in pure-SSHv2 fallback mode so callers fall back to bounded SFTP refresh.
+    pub fn watch_ssh_folders(
+        &self,
+        connection_key: &str,
+        root: &str,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        self.watch_ssh_folders_via_daemon(connection_key, root, dirs)
     }
 
     /// Watches `dirs` inside Project `project_id` (`""` is the checkout root), each without its
