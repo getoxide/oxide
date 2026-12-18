@@ -11,6 +11,7 @@ use oxide_core::{
     TerminalSshHost,
 };
 use oxide_footer_ui::SshHostRef;
+use oxide_terminal_ui::tab::SshConnectionState;
 use oxide_ui::bridge::run_core_in;
 use zeroize::Zeroizing;
 
@@ -39,6 +40,16 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let connection_key = target.connection_key();
+        self.model.update(cx, |model, cx| {
+            if model.tabs.iter().any(|t| {
+                t.ssh
+                    .as_ref()
+                    .is_some_and(|s| s.connection_key == connection_key)
+            }) {
+                model.set_ssh_host_state(&connection_key, SshConnectionState::Reconnecting, cx);
+            }
+        });
         let retry_target = target.clone();
         run_core_in(
             window,
@@ -46,6 +57,13 @@ impl WorkspaceShell {
             move |core| core.connect_ssh_host(&target, options),
             move |this, outcome, window, cx| match outcome {
                 Ok(SshConnectOutcome::Connected(info)) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(
+                            &info.connection_key,
+                            SshConnectionState::Connected,
+                            cx,
+                        );
+                    });
                     this.open_ssh_terminal_for_connection(info, window, cx);
                 }
                 Ok(SshConnectOutcome::HostKeyUnknown {
@@ -55,6 +73,13 @@ impl WorkspaceShell {
                     fingerprint_sha256,
                     key_base64,
                 }) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(
+                            &connection_key,
+                            SshConnectionState::Disconnected,
+                            cx,
+                        );
+                    });
                     this.prompt_trust_ssh_host_key(
                         retry_target,
                         host,
@@ -73,6 +98,13 @@ impl WorkspaceShell {
                     expected_fingerprint,
                     actual_fingerprint,
                 }) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(
+                            &connection_key,
+                            SshConnectionState::Disconnected,
+                            cx,
+                        );
+                    });
                     this.show_ssh_host_key_mismatch(
                         host,
                         port,
@@ -84,15 +116,202 @@ impl WorkspaceShell {
                     );
                 }
                 Ok(SshConnectOutcome::PassphraseRequired { key_path }) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(
+                            &connection_key,
+                            SshConnectionState::Disconnected,
+                            cx,
+                        );
+                    });
                     this.prompt_ssh_key_passphrase(retry_target, key_path, window, cx);
                 }
                 Err(error) => this.model.update(cx, |model, cx| {
+                    model.set_ssh_host_state(&connection_key, SshConnectionState::Disconnected, cx);
                     model.open_error = Some(error.to_string());
                     cx.notify();
                 }),
             },
         )
         .detach();
+    }
+
+    /// Opens a new remote Terminal on `connection_key`, reusing the active connection if open.
+    pub fn open_ssh_terminal_on_host(
+        &mut self,
+        connection_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = SshHostTarget::from_connection_key(connection_key) else {
+            return;
+        };
+        self.connect_ssh_host_with_options(target, SshConnectOptions::default(), window, cx);
+    }
+
+    /// Reconnects `connection_key` and attaches SSH PTY channels for any disconnected tabs on it.
+    ///
+    /// When `interactive` is `false` (used during Session restore), hosts that require host-key
+    /// approval or a passphrase stay in [`SshConnectionState::Disconnected`] without modal prompts.
+    pub fn reconnect_ssh_host(
+        &mut self,
+        connection_key: &str,
+        interactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = SshHostTarget::from_connection_key(connection_key) else {
+            return;
+        };
+        let key = connection_key.to_string();
+        self.model.update(cx, |model, cx| {
+            model.set_ssh_host_state(&key, SshConnectionState::Reconnecting, cx);
+        });
+        let retry_target = target.clone();
+        let key_cb = key.clone();
+        run_core_in(
+            window,
+            cx,
+            move |core| core.connect_ssh_host(&target, SshConnectOptions::default()),
+            move |this, outcome, window, cx| match outcome {
+                Ok(SshConnectOutcome::Connected(info)) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(
+                            &info.connection_key,
+                            SshConnectionState::Connected,
+                            cx,
+                        );
+                    });
+                    this.attach_ssh_shells_for_host(&info.connection_key, window, cx);
+                }
+                Ok(SshConnectOutcome::HostKeyUnknown {
+                    host,
+                    port,
+                    algorithm,
+                    fingerprint_sha256,
+                    key_base64,
+                }) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
+                    });
+                    if interactive {
+                        this.prompt_trust_ssh_host_key(
+                            retry_target,
+                            host,
+                            port,
+                            algorithm,
+                            fingerprint_sha256,
+                            key_base64,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Ok(SshConnectOutcome::HostKeyMismatch {
+                    host,
+                    port,
+                    algorithm,
+                    expected_fingerprint,
+                    actual_fingerprint,
+                }) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
+                    });
+                    if interactive {
+                        this.show_ssh_host_key_mismatch(
+                            host,
+                            port,
+                            algorithm,
+                            expected_fingerprint,
+                            actual_fingerprint,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Ok(SshConnectOutcome::PassphraseRequired { key_path }) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
+                    });
+                    if interactive {
+                        this.prompt_ssh_key_passphrase(retry_target, key_path, window, cx);
+                    }
+                }
+                Err(error) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
+                        if interactive {
+                            model.open_error = Some(error.to_string());
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Starts SSH PTY channels for restored or disconnected tabs belonging to `connection_key`.
+    fn attach_ssh_shells_for_host(
+        &mut self,
+        connection_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs: Vec<_> = self
+            .model
+            .read(cx)
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.shell_id.is_none()
+                    && t.ssh
+                        .as_ref()
+                        .is_some_and(|s| s.connection_key == connection_key)
+            })
+            .cloned()
+            .collect();
+        for tab in tabs {
+            let view = self.ensure_terminal_view(&tab, window, cx);
+            if self.auto_start_terminals {
+                view.update(cx, |view, cx| {
+                    view.start_ssh_shell(connection_key.to_string(), cx);
+                });
+            }
+        }
+    }
+
+    /// Disconnects the multiplexed SSH connection for `connection_key`, keeping its tabs in
+    /// [`SshConnectionState::Disconnected`] so the user can one-click reconnect later.
+    pub fn disconnect_ssh_host(&mut self, connection_key: &str, cx: &mut Context<Self>) {
+        let key = connection_key.to_string();
+        self.model.update(cx, |model, cx| {
+            model.set_ssh_host_state(&key, SshConnectionState::Disconnected, cx);
+        });
+        let core = std::sync::Arc::clone(&oxide_ui::bridge::CoreGlobal::read(cx).core);
+        cx.background_executor()
+            .spawn(async move {
+                oxide_core::diag::best_effort(
+                    "disconnect SSH host",
+                    core.disconnect_ssh_host(&key),
+                );
+            })
+            .detach();
+    }
+
+    /// Restores SSH connections for tabs loaded from Session restore (non-interactively).
+    pub fn restore_ssh_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut keys = Vec::new();
+        for tab in &self.model.read(cx).tabs {
+            if tab.shell_id.is_none()
+                && let Some(ssh) = &tab.ssh
+                && !keys.contains(&ssh.connection_key)
+            {
+                keys.push(ssh.connection_key.clone());
+            }
+        }
+        for key in keys {
+            self.reconnect_ssh_host(&key, false, window, cx);
+        }
     }
 
     fn open_ssh_terminal_for_connection(
