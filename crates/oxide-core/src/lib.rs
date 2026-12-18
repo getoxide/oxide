@@ -81,11 +81,15 @@ pub use github::{
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
 pub use local_servers::{LocalProgram, LocalServers, TerminalPrograms, local_server_url};
 pub use memory::{MemoryUsage, TerminalMemory};
+pub use oxide_platform::secrets::SecretError;
 pub use oxide_platform::{AvailableShell, ShellKind};
 pub use oxide_platform::{ListeningPort, ProcessRow};
 pub use place::TerminalPlace;
 pub use projects::{ProjectSummary, ProjectTrustState};
-pub use ssh_hosts::{SshHost, SshHostDraft, SshKeyFile};
+pub use ssh_config::SshConfigHost;
+pub use ssh_hosts::{
+    SSH_SECRET_SERVICE, SshAuthMode, SshHost, SshHostDraft, SshHostValidation, SshKeyFile,
+};
 pub use ssh_upload::{
     SSH_VALUE_FLAGS, SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress,
     SshUploadTarget, normalize_command_token, parse_ssh_upload_target, remote_upload_command,

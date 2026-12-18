@@ -16,7 +16,7 @@ use gpui_kit::{
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Task, TestSupportExt as _, Window, div, px,
 };
-use oxide_core::SshHost;
+use oxide_core::{SshAuthMode, SshConfigHost, SshHost};
 
 use super::panel;
 use super::ssh_host_form::{self, FormEvent};
@@ -64,8 +64,8 @@ const COLUMNS: [Column; 3] = [Column::Connect, Column::Edit, Column::Delete];
 
 #[derive(Default, PartialEq, Eq)]
 struct Hosts {
-    /// The aliases of `~/.ssh/config`.
-    config: Vec<String>,
+    /// The parsed entries of `~/.ssh/config`.
+    config: Vec<SshConfigHost>,
     /// The hosts added in Oxide.
     oxide: Vec<SshHost>,
     /// Why the hosts added in Oxide could not be read.
@@ -81,7 +81,7 @@ impl Hosts {
 /// A row of the list of hosts, as the filter lets it through.
 #[derive(Clone)]
 enum Row {
-    Config(String),
+    Config(SshConfigHost),
     Oxide(SshHost),
     /// *Add host…*, always last and never filtered out.
     Add,
@@ -113,6 +113,41 @@ fn host_address(host: &SshHost) -> String {
     }
 }
 
+fn config_host_detail(host: &SshConfigHost) -> String {
+    let mut parts = Vec::new();
+    let endpoint = match (&host.user, &host.hostname, host.port) {
+        (Some(user), Some(hostname), Some(port)) if port != 22 => {
+            format!("{user}@{hostname}:{port}")
+        }
+        (Some(user), Some(hostname), _) => format!("{user}@{hostname}"),
+        (None, Some(hostname), Some(port)) if port != 22 => format!("{hostname}:{port}"),
+        (None, Some(hostname), _) => hostname.clone(),
+        _ => format!("ssh {}", host.alias),
+    };
+    parts.push(endpoint);
+    if let Some(jump) = &host.proxy_jump {
+        parts.push(format!("via {jump}"));
+    }
+    if let Some(key) = &host.identity_file {
+        parts.push(format!("key {key}"));
+    }
+    parts.join(" · ")
+}
+
+fn oxide_host_detail(host: &SshHost) -> String {
+    let mut parts = vec![host_address(host)];
+    let auth = match host.auth_mode {
+        SshAuthMode::Agent => "Agent",
+        SshAuthMode::KeyFile => "Key",
+        SshAuthMode::Password => "Password",
+    };
+    parts.push(auth.to_owned());
+    if let Some(jump) = &host.jump_host {
+        parts.push(format!("via {jump}"));
+    }
+    parts.join(" · ")
+}
+
 impl HostList {
     /// The hosts the filter lets through, config hosts first, then *Add host…*.
     fn rows(&self) -> Vec<Row> {
@@ -122,14 +157,23 @@ impl HostList {
             .hosts
             .config
             .iter()
-            .filter(|alias| matches(alias))
+            .filter(|host| {
+                matches(&host.alias)
+                    || host.hostname.as_deref().is_some_and(&matches)
+                    || host.user.as_deref().is_some_and(&matches)
+                    || host.proxy_jump.as_deref().is_some_and(&matches)
+            })
             .cloned()
             .map(Row::Config);
         let oxide = self
             .hosts
             .oxide
             .iter()
-            .filter(|host| matches(&host.alias) || matches(&host_address(host)))
+            .filter(|host| {
+                matches(&host.alias)
+                    || matches(&host_address(host))
+                    || host.jump_host.as_deref().is_some_and(&matches)
+            })
             .cloned()
             .map(Row::Oxide);
         config.chain(oxide).chain([Row::Add]).collect()
@@ -201,7 +245,7 @@ impl HostList {
     /// Runs what `column` of `row` does.
     fn run(&self, row: &Row, column: usize, window: &mut Window, cx: &mut Context<Self>) {
         let action = match row {
-            Row::Config(alias) => ListAction::Connect(SshHostRef::Config(alias.clone())),
+            Row::Config(host) => ListAction::Connect(SshHostRef::Config(host.alias.clone())),
             Row::Oxide(host) => match COLUMNS.get(column).copied().unwrap_or(Column::Connect) {
                 Column::Connect => ListAction::Connect(SshHostRef::Oxide(host.alias.clone())),
                 Column::Edit => ListAction::Edit(host.clone()),
@@ -345,15 +389,16 @@ impl Render for HostList {
         let mut add = None;
         for (index, row) in rows.iter().enumerate() {
             match row {
-                Row::Config(alias) => {
+                Row::Config(host) => {
                     if index == 0 {
                         lines.push(panel::section(SSH_CONFIG, cx).into_any_element());
                     }
+                    let alias = &host.alias;
                     let id = format!("footer-ssh-host-{alias}");
                     lines.push(
                         self.row(id, format!("{alias}, {SSH_CONFIG}"), row.clone(), index, cx)
                             .test_support()
-                            .children(Self::identity(alias, format!("ssh {alias}"), cx))
+                            .children(Self::identity(alias, config_host_detail(host), cx))
                             .into_any_element(),
                     );
                 }
@@ -368,7 +413,7 @@ impl Render for HostList {
                     lines.push(
                         self.row(id, format!("{alias}, {OXIDE}"), row.clone(), index, cx)
                             .test_support()
-                            .children(Self::identity(alias, host_address(host), cx))
+                            .children(Self::identity(alias, oxide_host_detail(host), cx))
                             .child(h_flex().flex_none().child(edit).child(delete))
                             .into_any_element(),
                     );
@@ -659,7 +704,7 @@ impl SshHostsItem {
             let hosts = cx
                 .background_executor()
                 .spawn(async move {
-                    let config = core.ssh_hosts();
+                    let config = core.ssh_config_hosts();
                     match core.oxide_ssh_hosts() {
                         Ok(oxide) => Hosts {
                             config,
