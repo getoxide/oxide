@@ -8,7 +8,9 @@ use std::sync::Arc;
 use oxide_core::{IssueDetail, ReactionContent, TimelineItem};
 
 use crate::widgets::reactions::toggle_reaction_groups;
-use oxide_ui::widgets::markdown::{MarkdownBlock, cached_markdown_blocks};
+use oxide_ui::widgets::markdown::{
+    MarkdownBlock, cached_markdown_blocks_for_repo, github_repo_slug_from_url,
+};
 
 /// The tabs under the header of the issue detail, in display order.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +60,8 @@ pub(in crate::issues) struct IssueDetailCache {
 
 impl IssueDetailCache {
     pub(in crate::issues) fn from_detail(d: &IssueDetail) -> Self {
-        let description_blocks = cached_markdown_blocks(&d.body);
+        let repo_slug = github_repo_slug_from_url(&d.url);
+        let description_blocks = cached_markdown_blocks_for_repo(&d.body, repo_slug);
         let conversation_count = d
             .timeline
             .iter()

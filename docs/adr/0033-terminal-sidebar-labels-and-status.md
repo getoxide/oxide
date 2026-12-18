@@ -6,7 +6,7 @@ Status: Accepted. Date: 2026-12-16.
 > Amends [ADR-0018](0018-projects-and-plain-terminals.md) (a Terminal's sidebar row cosmetically labels recognised agent CLIs and shows a Terminal status mark, without changing how the plain shell runs).
 >
 > Amended by [ADR-0035](0035-new-pull-requests-open-themselves.md) (a shown pull request link and the end of a reported turn also open the Terminal's dock).
-> Amended by [ADR-0037](0037-native-ssh-transport-and-oxide-remote.md) (`oxide-remote` delivers out-of-band foreground process, cwd, and offline OSC 7501 status replay for persistent remote Terminals).
+> Amended by [ADR-0038](0038-native-ssh-transport-and-oxide-remote.md) (`oxide-remote` delivers out-of-band foreground process, cwd, and offline OSC 7501 status replay for persistent remote Terminals).
 
 While every Terminal remains a plain shell that Oxide does not interpret ([ADR-0018](0018-projects-and-plain-terminals.md)), its sidebar row surfaces two cosmetic cues so users can tell parallel Terminals apart at a glance: **what is running** (program name, or recognised agent CLI icon and session title) and **Terminal status** (from OSC 7501 reports, command exit status, and alternate-screen mode). Neither installs hooks, passes launch flags, reads agent session files, or alters shell behaviour.
 

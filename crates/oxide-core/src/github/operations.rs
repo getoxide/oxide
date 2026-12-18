@@ -375,6 +375,22 @@ impl Core {
         github::edit_issue(&self.gh, loc.as_loc(), number, edit)
     }
 
+    /// Updates a pull request's description body.
+    pub fn edit_pull_request_body(&self, project_id: u32, number: u32, body: &str) -> Result<()> {
+        self.edit_pull_request_body_for_target(&GithubTarget::Project(project_id), number, body)
+    }
+
+    /// Updates a pull request's description body on `target`.
+    pub fn edit_pull_request_body_for_target(
+        &self,
+        target: &GithubTarget,
+        number: u32,
+        body: &str,
+    ) -> Result<()> {
+        let loc = self.resolve_github_location(target)?;
+        github::edit_pull_request_body(&self.gh, loc.as_loc(), number, body)
+    }
+
     /// Opens a GitHub link, such as a check's run, in the system browser.
     pub fn open_link(&self, url: &str) -> Result<()> {
         self.system().open_url(github::checked_url(url)?);

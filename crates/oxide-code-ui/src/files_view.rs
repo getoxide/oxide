@@ -1348,17 +1348,26 @@ impl Render for FilesView {
                 } else {
                     ("This folder is empty", "Files you create here appear right away.")
                 };
+                // Same layout as the Terminals list's empty state, with the Files icon.
+                let empty_icon_color = OxideTheme::read(cx).palette.text_disabled;
                 v_flex()
                     .id("files-empty")
                     .test_support()
                     .flex_1()
-                    .p(px(12.0))
-                    .gap(px(4.0))
+                    .px_5()
+                    .py_6()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        Icon::new(IconName::FolderOpen)
+                            .size_5()
+                            .text_color(empty_icon_color),
+                    )
                     .child(
                         div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(theme.muted_foreground)
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
                             .child(title),
                     )
                     .when(!body.is_empty(), |col| {
@@ -1366,7 +1375,6 @@ impl Render for FilesView {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .opacity(0.8)
                                 .child(body),
                         )
                     })

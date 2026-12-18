@@ -1368,3 +1368,35 @@ fn remote_repo_context_loads_cached_prs_and_unlinked_shows_empty_state(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn pr_description_edit_button_opens_editor_and_cancel_restores_description(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    let d = sample_pr_detail(10, "PR Ten", "Original PR description");
+    cx.update_window(handle, |_, window, cx| {
+        surface.update(cx, |s, cx| {
+            s.model.target = Some(oxide_core::GithubTarget::Project(1));
+            s.model.mode = PrMode::Detail(10);
+            s.model.set_detail(d);
+            s.model.detail_tab = PrDetailTab::Description;
+            s.sync_detail_slots();
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        window.click("pr-body-edit-btn", cx);
+        window.render_frame(cx);
+        assert!(surface.read(cx).model.editing_body);
+        assert_eq!(
+            surface.read(cx).edit_body_input.read(cx).value(),
+            "Original PR description"
+        );
+
+        window.click("pr-body-cancel", cx);
+        window.render_frame(cx);
+        assert!(!surface.read(cx).model.editing_body);
+    })
+    .unwrap();
+}

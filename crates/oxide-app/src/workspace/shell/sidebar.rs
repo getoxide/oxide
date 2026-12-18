@@ -54,6 +54,11 @@ impl Render for DragSidebarFiles {
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
+/// Opacity of black laid over the sidebar surface to tint the Files sheet, and of its upward
+/// shadow, in the dark and light themes.
+const FILES_SHEET_TINT: (f32, f32) = (0.14, 0.035);
+const FILES_SHEET_SHADOW: (f32, f32) = (0.3, 0.08);
+
 impl WorkspaceShell {
     fn begin_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
         self.hovered_terminal = None;
@@ -2591,6 +2596,26 @@ impl WorkspaceShell {
                             .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
                             .border_t_1()
                             .border_color(palette.border)
+                            // The Files view is a sheet resting on the Terminals list: a hair
+                            // darker than the list, with an upward shadow, square corners.
+                            .bg(cx.theme().sidebar.blend(gpui_kit::black().opacity(
+                                if palette.is_dark {
+                                    FILES_SHEET_TINT.0
+                                } else {
+                                    FILES_SHEET_TINT.1
+                                },
+                            )))
+                            .shadow(vec![gpui_kit::BoxShadow {
+                                color: gpui_kit::black().opacity(if palette.is_dark {
+                                    FILES_SHEET_SHADOW.0
+                                } else {
+                                    FILES_SHEET_SHADOW.1
+                                }),
+                                offset: gpui_kit::point(px(0.0), px(-1.0)),
+                                blur_radius: px(6.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }])
                             .child(
                                 self.files_view
                                     .clone()

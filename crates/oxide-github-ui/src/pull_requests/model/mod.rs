@@ -20,7 +20,7 @@ use super::logic::{
     mark_conflicts_recomputing, merge_box_as, restore_conflicts,
 };
 use crate::widgets::reactions::toggle_reaction_groups;
-use oxide_ui::widgets::markdown::{MarkdownBlock, cached_markdown_blocks};
+use oxide_ui::widgets::markdown::MarkdownBlock;
 
 mod compose;
 mod detail;
@@ -87,6 +87,7 @@ pub(super) struct PullRequestsModel {
     /// Bumped when the detail shows another pull request, so it starts at its top.
     pub(super) detail_scroll_generation: u64,
     pub(super) detail_tab: PrDetailTab,
+    pub(super) editing_body: bool,
     pub(super) candidates: Option<Arc<PullRequestCandidates>>,
     pub(super) collapsed_comments: HashSet<String>,
     pub(super) selected_merge_method: Option<MergeMethod>,

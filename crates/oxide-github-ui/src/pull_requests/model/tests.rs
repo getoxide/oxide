@@ -178,8 +178,13 @@ fn each_tab_lists_its_rows() {
         model.detail_slots(),
         Some(vec![
             PrDetailSlot::DescriptionEmpty,
-            PrDetailSlot::DescriptionReactions
+            PrDetailSlot::DescriptionFooter
         ])
+    );
+    model.editing_body = true;
+    assert_eq!(
+        model.detail_slots(),
+        Some(vec![PrDetailSlot::DescriptionEditor])
     );
 }
 

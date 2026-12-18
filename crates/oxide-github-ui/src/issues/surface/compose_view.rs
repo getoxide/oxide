@@ -43,8 +43,10 @@ impl IssuesSurface {
                 oxide_core::GithubTarget::Project(id) => Some(*id),
                 oxide_core::GithubTarget::RemoteRepo(_) => None,
             }),
+            repo_slug: None,
             signed_images: &[],
             text_views: None,
+            on_link_click: None,
         };
 
         let Some(chosen_opt) = &self.model.compose.chosen_template else {

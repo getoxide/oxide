@@ -14,8 +14,10 @@ impl PullRequestsSurface {
                 oxide_core::GithubTarget::Project(id) => Some(*id),
                 oxide_core::GithubTarget::RemoteRepo(_) => None,
             }),
+            repo_slug: None,
             signed_images: &[],
             text_views: None,
+            on_link_click: None,
         };
         let same_branch =
             !self.model.create_head.is_empty() && self.model.create_head == self.model.create_base;

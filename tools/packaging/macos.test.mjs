@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { assembleMacosApp, dmgbuildSettings, macosInfoPlist, packageMacos } from "./macos.mjs";
+import { assembleMacosApp, dmgbuildSettings, macosInfoPlist, notaryOptionsFromEnv, packageMacos } from "./macos.mjs";
 
 describe("macosInfoPlist", () => {
   test("renders 1.0.x bundle identity, workspace version, icon, and minimum macOS 11", () => {
@@ -59,6 +59,56 @@ describe("assembleMacosApp", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("assembleMacosApp with a Developer ID", () => {
+  test("signs with the hardened runtime and a secure timestamp, without --deep", () => {
+    const dir = mkdtempSync(join(tmpdir(), "oxide-macos-devid-"));
+    try {
+      const binaryPath = join(dir, "oxide-app");
+      writeFileSync(binaryPath, "fake-mach-o");
+      const outAppDir = join(dir, "Oxide.app");
+      const calls = [];
+
+      assembleMacosApp({
+        binaryPath,
+        outAppDir,
+        version: "1.0.2",
+        signIdentity: "Developer ID Application: Example (TEAMID1234)",
+        run: (cmd, args) => calls.push({ cmd, args }),
+      });
+
+      assert.deepEqual(calls, [
+        {
+          cmd: "codesign",
+          args: [
+            "--force",
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--sign",
+            "Developer ID Application: Example (TEAMID1234)",
+            outAppDir,
+          ],
+        },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("notaryOptionsFromEnv", () => {
+  test("needs the key file, the key id and the issuer, and is null without any of them", () => {
+    const env = { APPLE_API_KEY_PATH: "/tmp/AuthKey_ABC.p8", APPLE_API_KEY: "ABC", APPLE_API_ISSUER: "issuer-id" };
+    assert.deepEqual(notaryOptionsFromEnv(env), { keyPath: "/tmp/AuthKey_ABC.p8", keyId: "ABC", issuer: "issuer-id" });
+    for (const missing of Object.keys(env)) {
+      const partial = { ...env };
+      delete partial[missing];
+      assert.equal(notaryOptionsFromEnv(partial), null, `without ${missing}`);
+    }
+    assert.equal(notaryOptionsFromEnv({}), null);
   });
 });
 
@@ -123,6 +173,71 @@ describe("packageMacos", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("packageMacos with a Developer ID", () => {
+  const identity = "Developer ID Application: Example (TEAMID1234)";
+  const notary = { keyPath: "/tmp/AuthKey_ABC.p8", keyId: "ABC", issuer: "issuer-id" };
+
+  function packageWith(options) {
+    const dir = mkdtempSync(join(tmpdir(), "oxide-macos-notary-"));
+    try {
+      const binaryPath = join(dir, "oxide-app");
+      writeFileSync(binaryPath, "fake-mach-o");
+      const calls = [];
+      const run = (cmd, args) => {
+        if (cmd === "tar") execFileSync(cmd, args);
+        else calls.push({ cmd, args });
+      };
+      const result = packageMacos({
+        version: "1.0.2",
+        binaryPath,
+        bundleDir: join(dir, "bundle"),
+        dmgbuildBin: "dmgbuild",
+        signIdentity: identity,
+        run,
+        ...options,
+      });
+      return { calls, result };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("notarizes and staples the app before the archive and disk image, then the disk image", () => {
+    const { calls, result } = packageWith({ notary });
+    assert.deepEqual(
+      calls.map(({ cmd, args }) => [cmd, ...(cmd === "xcrun" ? args.slice(0, 2) : [])].join(" ")),
+      [
+        "codesign",
+        "codesign",
+        "ditto",
+        "xcrun notarytool submit",
+        "xcrun stapler staple",
+        "spctl",
+        "dmgbuild",
+        "codesign",
+        "xcrun notarytool submit",
+        "xcrun stapler staple",
+        "spctl",
+      ],
+    );
+
+    const submit = calls[3].args;
+    assert.ok(submit[2].endsWith("Oxide-notarize.zip"), "the app goes up as a zip");
+    assert.deepEqual(submit.slice(3), ["--key", notary.keyPath, "--key-id", "ABC", "--issuer", "issuer-id", "--wait"]);
+    assert.deepEqual(calls[7].args, ["--force", "--timestamp", "--sign", identity, result.dmgPath]);
+    assert.equal(calls[8].args[2], result.dmgPath);
+    assert.deepEqual(calls[9].args, ["stapler", "staple", result.dmgPath]);
+  });
+
+  test("signs without notarizing when the API key is missing", () => {
+    const { calls } = packageWith({ notary: null });
+    assert.deepEqual(
+      calls.map((call) => call.cmd),
+      ["codesign", "codesign", "dmgbuild", "codesign"],
+    );
   });
 });
 

@@ -7,7 +7,6 @@ Read [docs/agents/domain.md](../agents/domain.md) for how ADRs fit the domain do
 | ADR | Area | Decision |
 | --- | --- | --- |
 | [ADR-0008](0008-continuous-delivery-with-human-published-releases.md) | Release | Continuous delivery with human-published releases (`gate`, Release Managers, `policy.mjs`) |
-| [ADR-0013](0013-ship-macos-builds-ad-hoc-signed.md) | Release | Ship macOS builds ad-hoc signed, without Apple notarization |
 | [ADR-0015](0015-code-hygiene.md) | Quality | Workspace Rust/Clippy lints, dependency scoping, and automated guardrails |
 | [ADR-0016](0016-security-boundaries.md) | Security | Core validation, hardened `git`/`gh` builders, private home, `unsafe`, and debug-only overrides |
 | [ADR-0018](0018-projects-and-plain-terminals.md) | Product | Oxide is Projects and plain Terminals (no agent harness, Threads, Providers, or worktrees) |
@@ -20,7 +19,8 @@ Read [docs/agents/domain.md](../agents/domain.md) for how ADRs fit the domain do
 | [ADR-0034](0034-the-footer-reads-the-machine.md) | Footer | Process, port and memory reads, Stop only for Oxide's own programs, idle sleep assertion, SSH hosts without secrets |
 | [ADR-0035](0035-new-pull-requests-open-themselves.md) | GitHub | One right dock per Terminal, which opens on a new pull request the Terminal shows |
 | [ADR-0036](0036-structure-the-workspace-by-capability.md) | Structure | Layered crates by capability, one-way dependencies, logic below the UI line |
-| [ADR-0037](0037-native-ssh-transport-and-oxide-remote.md) | SSH | Native multiplexed SSHv2/SFTP transport (`russh`) and signed `oxide-remote` persistent PTY sessions |
+| [ADR-0037](0037-sign-and-notarize-macos-builds.md) | Release | Sign macOS builds with a Developer ID and notarize them; the identity is a secret, so changing Apple account is replacing secrets |
+| [ADR-0038](0038-native-ssh-transport-and-oxide-remote.md) | SSH | Native multiplexed SSHv2/SFTP transport (`russh`) and signed `oxide-remote` persistent PTY sessions |
 
 ## Superseded ADRs (historical)
 
@@ -33,6 +33,7 @@ Kept untouched as immutable history; do not follow them for new work.
 | [0004](0004-permission-mode-mapping-per-provider.md), [0005](0005-threads-are-deleted-not-archived.md), [0009](0009-thread-centred-window-with-one-surfaces-dock.md), [0010](0010-prioritize-the-path-to-a-confident-merge.md), [0011](0011-checkpoints-can-be-restored-and-chat-threads-use-worktrees.md), [0012](0012-project-services-for-background-processes.md), [0014](0014-remove-the-diff-surface-and-the-verification-dossier.md), [0017](0017-threads-run-the-providers-own-cli-in-an-agent-terminal.md) | [ADR-0018](0018-projects-and-plain-terminals.md) |
 | [0019](0019-platform-layer.md), [0022](0022-platform-contract-and-implementations.md) | [ADR-0031](0031-platform-layer-and-cross-platform-parity.md) |
 | [0020](0020-files-in-the-sidebar-and-a-split-centre.md), [0023](0023-terminals-follow-their-folder-into-projects.md), [0026](0026-files-follow-the-terminal-in-a-split-sidebar.md), [0027](0027-adding-a-project-regroups-a-running-terminal.md) | [ADR-0032](0032-workspace-layout-and-terminal-place.md) |
+| [0013](0013-ship-macos-builds-ad-hoc-signed.md) | [ADR-0037](0037-sign-and-notarize-macos-builds.md) |
 | [0028](0028-agent-clis-name-their-terminal-row.md), [0029](0029-terminal-status-from-program-reports.md), [0030](0030-full-screen-programs-are-not-working.md) | [ADR-0033](0033-terminal-sidebar-labels-and-status.md) |
 
 ## Writing an ADR

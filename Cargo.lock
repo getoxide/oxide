@@ -5804,7 +5804,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-app"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64 0.23.1",
  "embed-resource",
@@ -5833,7 +5833,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-code"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "lsp-types",
  "oxide-core",
@@ -5846,7 +5846,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-code-ui"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64 0.23.1",
  "gpui-kit",
@@ -5867,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-core"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",
@@ -5900,7 +5900,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-footer-ui"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "gpui-kit",
  "oxide-core",
@@ -5910,7 +5910,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-github-ui"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "gpui-kit",
  "oxide-core",
@@ -5920,7 +5920,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-platform"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
@@ -5941,7 +5941,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-remote"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "crossbeam-channel",
  "notify",
@@ -5954,7 +5954,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-settings-ui"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "gpui-kit",
  "oxide-core",
@@ -5965,7 +5965,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-terminal-ui"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",
@@ -5981,7 +5981,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-ui"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",

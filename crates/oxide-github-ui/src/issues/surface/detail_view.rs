@@ -35,14 +35,16 @@ use crate::widgets::reactions::render_reaction_bar;
 use crate::widgets::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::widgets::state_badge::CARD_ROW_HEIGHT;
 use crate::widgets::timeline::{
-    TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
+    TimelineCallbacks, TimelineItemProps, github_markdown_link_handler, render_timeline_item,
+    render_timeline_truncated_row,
 };
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::links::open_external_link;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::loading::{ButtonLoadingExt as _, render_issue_detail_skeleton};
 use oxide_ui::widgets::markdown::{
-    MarkdownBlock, MarkdownContext, format_opened_ago, render_markdown_block,
+    MarkdownBlock, MarkdownContext, format_opened_ago, github_repo_slug_from_url,
+    render_markdown_block,
 };
 
 impl IssueDetailTab {
@@ -1152,13 +1154,19 @@ impl IssuesSurface {
 
         match slot {
             IssueDetailSlot::DescriptionEditor => {
+                let repo_slug = github_repo_slug_from_url(&d.url);
                 let md_ctx = MarkdownContext {
                     project_id: pid.and_then(|t| match t {
                         oxide_core::GithubTarget::Project(id) => Some(*id),
                         oxide_core::GithubTarget::RemoteRepo(_) => None,
                     }),
+                    repo_slug,
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
+                    on_link_click: Some(github_markdown_link_handler(
+                        repo_slug,
+                        Arc::clone(&callbacks.on_open_reference),
+                    )),
                 };
                 let entity_body_preview = cx.entity();
                 let entity_body_save = cx.entity();
@@ -1270,13 +1278,19 @@ impl IssuesSurface {
                 } else {
                     px(8.0)
                 };
+                let repo_slug = github_repo_slug_from_url(&d.url);
                 let md_ctx = MarkdownContext {
                     project_id: pid.and_then(|t| match t {
                         oxide_core::GithubTarget::Project(id) => Some(*id),
                         oxide_core::GithubTarget::RemoteRepo(_) => None,
                     }),
+                    repo_slug,
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
+                    on_link_click: Some(github_markdown_link_handler(
+                        repo_slug,
+                        Arc::clone(&callbacks.on_open_reference),
+                    )),
                 };
                 let block_id = SharedString::from(format!("issue-desc-md-{number}-{block_idx}"));
                 let body = div()
@@ -1455,9 +1469,11 @@ impl IssuesSurface {
                         self.edit_comment_preview,
                     )
                 });
+                let repo_slug = github_repo_slug_from_url(&d.url);
                 let item_props = TimelineItemProps {
                     id_prefix: "issue-tl",
                     target: pid.cloned(),
+                    repo_slug,
                     root_author: &d.author,
                     viewer: &d.viewer,
                     signed_images: &d.signed_images,
@@ -1510,13 +1526,20 @@ impl IssuesSurface {
             return div().into_any_element();
         };
         let pid = self.model.target.as_ref();
+        let repo_slug = github_repo_slug_from_url(&d.url);
+        let callbacks = self.timeline_callbacks(cx);
         let md_ctx = MarkdownContext {
             project_id: pid.and_then(|t| match t {
                 oxide_core::GithubTarget::Project(id) => Some(*id),
                 oxide_core::GithubTarget::RemoteRepo(_) => None,
             }),
+            repo_slug,
             signed_images: &d.signed_images,
             text_views: Some(Rc::clone(&self.markdown_views)),
+            on_link_click: Some(github_markdown_link_handler(
+                repo_slug,
+                Arc::clone(&callbacks.on_open_reference),
+            )),
         };
         let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
         let entity_comment_preview = cx.entity();

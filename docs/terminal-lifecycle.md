@@ -211,7 +211,7 @@ the shell, its blocks and its id stay.
 
 ## Remote SSH Terminals (disconnect and reattach)
 
-A remote SSH Terminal is grouped under its **SSH host** rather than a local Project ([ADR-0037](adr/0037-native-ssh-transport-and-oxide-remote.md)). When connected in **Persistent** mode (`oxide-remote`), the remote PTY lives in the `oxide-remote` daemon on the server rather than inside Oxide's local process, so disconnecting or restarting Oxide does not end the remote shell.
+A remote SSH Terminal is grouped under its **SSH host** rather than a local Project ([ADR-0038](adr/0038-native-ssh-transport-and-oxide-remote.md)). When connected in **Persistent** mode (`oxide-remote`), the remote PTY lives in the `oxide-remote` daemon on the server rather than inside Oxide's local process, so disconnecting or restarting Oxide does not end the remote shell.
 
 ```mermaid
 stateDiagram-v2

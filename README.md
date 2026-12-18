@@ -91,9 +91,9 @@ On Debian, Ubuntu or Fedora, you can also [add the package repository](#linux-pa
 
 ### Opening an unsigned build
 
-Oxide isn't in the Apple Developer Program and its Windows installer has no Authenticode certificate, so the first launch takes one extra step. Each release says whether it is signed on your platform.
+The Windows installer has no Authenticode certificate, and macOS builds before the first notarized release are ad-hoc signed, so on those the first launch takes one extra step. Each release says whether it is signed on your platform.
 
-- **macOS:** builds are ad-hoc signed and not notarized. Open Oxide once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Or from a terminal: `xattr -dr com.apple.quarantine /Applications/Oxide.app`.
+- **macOS:** releases are signed with a Developer ID certificate and notarized by Apple, so Oxide opens after macOS's usual "downloaded from the internet" confirmation. Builds before the first notarized release are ad-hoc signed: open Oxide once, then go to **System Settings → Privacy & Security** and click **Open Anyway**, or from a terminal run `xattr -dr com.apple.quarantine /Applications/Oxide.app`. If a release's notes say the build is not notarized, the same steps apply.
 - **Windows:** SmartScreen may warn on the first run. Choose **More info → Run anyway**.
 - **Linux:** `chmod +x Oxide-x64.AppImage` and run it, or install the package with `sudo apt install ./Oxide-x64.deb` or `sudo dnf install ./Oxide-x64.rpm`. The `.rpm` is signed and the `.deb` is covered by the signed APT repository; the AppImage isn't signed, so check it against the release's checksums. Oxide needs Wayland or X11, Vulkan, `libxkbcommon` and `fontconfig`, which any modern desktop distribution ships; the packages are built on Ubuntu 22.04.
 

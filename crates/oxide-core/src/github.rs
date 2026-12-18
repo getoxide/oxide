@@ -2991,6 +2991,19 @@ pub(crate) fn edit_issue(
     Ok(())
 }
 
+/// Updates a pull request's description body via `gh pr edit`.
+pub fn edit_pull_request_body(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+    body: &str,
+) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
+    let n = number.to_string();
+    gh.run_loc(loc, &["pr", "edit", &n, "--body", body])?;
+    Ok(())
+}
+
 /// Extracts `(username, host)` from `gh auth status` output.
 pub fn parse_auth_status_output(output: &str) -> (Option<String>, Option<String>) {
     for line in output.lines() {

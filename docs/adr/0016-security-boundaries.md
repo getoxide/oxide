@@ -4,7 +4,7 @@
 
 > Amended by [ADR-0034](0034-the-footer-reads-the-machine.md) (the Footer reads the process, port and memory tables, Stop, Oxygen and SSH host connections, with optional SSH passwords stored exclusively in the OS-native credential store).
 
-> Amended by [ADR-0037](0037-native-ssh-transport-and-oxide-remote.md) (native `russh`/`russh-sftp` SSH transport, `known_hosts` enforcement, `Match exec` refusal, and minisign + SHA-256 verification of `oxide-remote` before SFTP upload).
+> Amended by [ADR-0038](0038-native-ssh-transport-and-oxide-remote.md) (native `russh`/`russh-sftp` SSH transport, `known_hosts` enforcement, `Match exec` refusal, and minisign + SHA-256 verification of `oxide-remote` before SFTP upload).
 
 Oxide is a desktop app whose webview can call Rust commands that start processes, read and write files and talk to the network, on behalf of the user, and it runs whatever the user types into a terminal. The security review behind #479 found that every weakness was one of a few recurring classes. This ADR records the rules that close them, so review has something to check against and CI fails a change that reintroduces the ones a machine can see. Changing a rule below needs a line in this ADR.
 
