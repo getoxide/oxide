@@ -362,6 +362,7 @@ impl TerminalSession {
         projects: KnownProjects,
         mut channel: russh::Channel<russh::client::Msg>,
         runtime: &tokio::runtime::Handle,
+        ssh_manager: Arc<crate::ssh_transport::SshManager>,
     ) -> Self {
         let subscribers = Arc::new(Mutex::new(Subscribers::default()));
         let output_subscribers = Arc::clone(&subscribers);
@@ -369,7 +370,20 @@ impl TerminalSession {
         let block_token = Arc::new(Mutex::new(None::<String>));
         let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
         let place = Arc::new(PlaceTracker::new_remote(cwd, projects));
-        let branch = Arc::new(BranchTracker::new(cwd));
+        let branch_key = ssh.connection_key.clone();
+        let branch = Arc::new(BranchTracker::new_remote(
+            cwd,
+            Arc::new(move |folder| {
+                crate::branch::read_remote_with_dirs(folder, &|cmd| {
+                    ssh_manager.exec_command_bounded(
+                        &branch_key,
+                        cmd,
+                        256 * 1024,
+                        Duration::from_secs(3),
+                    )
+                })
+            }),
+        ));
         let output = OutputState {
             subscribers: Arc::clone(&output_subscribers),
             cwd: Arc::clone(&live_cwd),
@@ -928,9 +942,7 @@ fn follow(state: &OutputState, marker: ShellMarker) {
         *state.cwd.lock_recover() = folder.clone();
         state.place.moved_to(&folder);
         // Also in the same folder: the command may have committed, switched branch or edited.
-        if !state.is_ssh {
-            state.branch.look(&folder);
-        }
+        state.branch.look(&folder);
     }
 }
 
@@ -1230,6 +1242,7 @@ impl Core {
         cwd: &str,
         channel: russh::Channel<russh::client::Msg>,
         runtime: &tokio::runtime::Handle,
+        ssh_manager: Arc<crate::ssh_transport::SshManager>,
     ) -> TerminalSummary {
         let id = next_id(&self.next_terminal_id);
         let session = Arc::new(TerminalSession::start_ssh(
@@ -1239,6 +1252,7 @@ impl Core {
             Arc::clone(&self.known_projects),
             channel,
             runtime,
+            ssh_manager,
         ));
         let summary = session.summary.clone();
         self.terminals.lock_recover().insert(id, session);

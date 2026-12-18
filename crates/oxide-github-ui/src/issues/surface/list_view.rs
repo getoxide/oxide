@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use super::IssuesSurface;
 use super::look::{issue_phase, render_blocked_badge, render_issue_state_badge, render_labels_row};
-use crate::widgets::avatar::render_avatar;
+use crate::widgets::avatar::render_avatar_for_target;
 use crate::widgets::github_link_drag::GithubLinkDragExt as _;
 use crate::widgets::search_field::render_search_field;
 use crate::widgets::state_badge::CARD_ROW_HEIGHT;
@@ -382,7 +382,7 @@ impl IssuesSurface {
         let palette = OxideTheme::read(cx).palette;
         let radius = cx.theme().radius;
         let mono_font = cx.theme().mono_font_family.clone();
-        let pid = self.model.project_id;
+        let target = self.model.target.as_ref();
         let number = issue.number;
         let is_highlighted = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && list_active
@@ -428,7 +428,7 @@ impl IssuesSurface {
                             .overflow_hidden()
                             .gap_1p5()
                             .items_center()
-                            .child(render_avatar(&issue.author, 16.0, pid, cx))
+                            .child(render_avatar_for_target(&issue.author, 16.0, target, cx))
                             .child(
                                 div()
                                     .min_w_0()
@@ -463,7 +463,7 @@ impl IssuesSurface {
                                     .assignees
                                     .iter()
                                     .take(3)
-                                    .map(|login| render_avatar(login, 18.0, pid, cx)),
+                                    .map(|login| render_avatar_for_target(login, 18.0, target, cx)),
                             ),
                         )
                     }),
@@ -484,7 +484,7 @@ impl IssuesSurface {
                 h_flex()
                     // Per Project, so one never inherits another's sideways scroll.
                     .id(SharedString::from(format!(
-                        "issue-row-{number}-labels-{pid:?}"
+                        "issue-row-{number}-labels-{target:?}"
                     )))
                     .w_full()
                     .min_w_0()

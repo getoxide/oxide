@@ -24,6 +24,15 @@ use tokio::sync::{Mutex, broadcast};
 
 pub type ExecResponder = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
 
+#[derive(Clone, Debug, Default)]
+pub struct ExecStatusResponse {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_status: u32,
+}
+
+pub type ExecStatusResponder = Arc<dyn Fn(&str) -> ExecStatusResponse + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TestSshServerConfig {
     pub host_key: PrivateKey,
@@ -32,6 +41,7 @@ pub struct TestSshServerConfig {
     pub accepted_pubkeys: Vec<PublicKey>,
     pub allow_direct_tcpip: bool,
     pub exec_responder: Option<ExecResponder>,
+    pub exec_status_responder: Option<ExecStatusResponder>,
 }
 
 impl TestSshServerConfig {
@@ -44,6 +54,7 @@ impl TestSshServerConfig {
             accepted_pubkeys: Vec::new(),
             allow_direct_tcpip: false,
             exec_responder: None,
+            exec_status_responder: None,
         }
     }
 
@@ -67,6 +78,14 @@ impl TestSshServerConfig {
         responder: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
     ) -> Self {
         self.exec_responder = Some(Arc::new(responder));
+        self
+    }
+
+    pub fn with_exec_status_responder(
+        mut self,
+        responder: impl Fn(&str) -> ExecStatusResponse + Send + Sync + 'static,
+    ) -> Self {
+        self.exec_status_responder = Some(Arc::new(responder));
         self
     }
 }
@@ -459,7 +478,16 @@ impl Handler for SshTestHandler {
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data);
         session.channel_success(channel)?;
-        if let Some(responder) = &self.config.exec_responder {
+        if let Some(responder) = &self.config.exec_status_responder {
+            let res = responder(&cmd);
+            if !res.stdout.is_empty() {
+                session.data(channel, res.stdout)?;
+            }
+            if !res.stderr.is_empty() {
+                session.extended_data(channel, 1, res.stderr)?;
+            }
+            session.exit_status_request(channel, res.exit_status)?;
+        } else if let Some(responder) = &self.config.exec_responder {
             let out = responder(&cmd);
             if !out.is_empty() {
                 session.data(channel, out)?;

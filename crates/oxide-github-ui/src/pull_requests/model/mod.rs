@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::Task;
 use oxide_core::{
-    CheckState, IssuesState, MergeMethod, MergeState, PullRequest, PullRequestCandidates,
-    PullRequestCheck, PullRequestDetail, PullRequestDraft, PullRequestInput, PullRequestPhase,
-    ReactionContent, TimelineItem,
+    CheckState, GithubTarget, IssuesState, MergeMethod, MergeState, PullRequest,
+    PullRequestCandidates, PullRequestCheck, PullRequestDetail, PullRequestDraft, PullRequestInput,
+    PullRequestPhase, ReactionContent, TimelineItem,
 };
+use crate::GithubContext;
 
 use super::logic::{
     MergeBox, any_pull_request_left, conflicts_recomputing, dedupe_checks, default_merge_method,
@@ -57,10 +58,11 @@ pub(super) enum ContextSwitch {
 pub(super) struct PullRequestsModel {
     /// The Terminal whose dock the surface shows.
     pub(super) terminal_id: Option<u32>,
-    pub(super) project_id: Option<u32>,
-    /// The pull request each Terminal has open, per Project.
-    open_pr: HashMap<(Option<u32>, u32), u32>,
-    parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
+    pub(super) target: Option<GithubTarget>,
+    pub(super) remote_unlinked: bool,
+    /// The pull request each Terminal has open, per repository target.
+    open_pr: HashMap<(Option<u32>, GithubTarget), u32>,
+    parked_create: HashMap<(Option<u32>, GithubTarget), ParkedCreate>,
     /// Whether GitHub can be asked about the project.
     pub(super) state: Option<IssuesState>,
     pub(super) draft: Option<PullRequestDraft>,
@@ -94,8 +96,8 @@ pub(super) struct PullRequestsModel {
     pub(super) merge_in_flight: Option<MergeActionInFlight>,
     unknown_merge_polls: u32,
     /// The pull request the comment inputs hold text for, and the text set aside for others.
-    inputs_for: Option<(u32, u32)>,
-    unsent: HashMap<(u32, u32), UnsentText>,
+    inputs_for: Option<(GithubTarget, u32)>,
+    unsent: HashMap<(GithubTarget, u32), UnsentText>,
 
     pub(super) prs: Vec<PullRequest>,
     pub(super) highlighted_pr: Option<u32>,
@@ -137,8 +139,8 @@ impl PullRequestsModel {
 
     /// Forgets the pull request this Terminal had open in the project.
     pub(super) fn forget_open(&mut self) {
-        if let Some(pid) = self.project_id {
-            self.open_pr.remove(&(self.terminal_id, pid));
+        if let Some(target) = self.target.clone() {
+            self.open_pr.remove(&(self.terminal_id, target));
         }
     }
 
@@ -150,11 +152,29 @@ impl PullRequestsModel {
         project_id: Option<u32>,
         typed: Option<ParkedCreate>,
     ) -> ContextSwitch {
-        if self.terminal_id == terminal_id && self.project_id == project_id {
+        let context = match project_id {
+            Some(pid) => GithubContext::Project(pid),
+            None => GithubContext::None,
+        };
+        self.switch_github_context(terminal_id, &context, typed)
+    }
+
+    pub(super) fn switch_github_context(
+        &mut self,
+        terminal_id: Option<u32>,
+        context: &GithubContext,
+        typed: Option<ParkedCreate>,
+    ) -> ContextSwitch {
+        let next_target = context.target();
+        let next_unlinked = context.is_remote_unlinked();
+        if self.terminal_id == terminal_id
+            && self.target == next_target
+            && self.remote_unlinked == next_unlinked
+        {
             return ContextSwitch::Unchanged;
         }
-        if let Some(prev_pid) = self.project_id {
-            let key = (self.terminal_id, prev_pid);
+        if let Some(prev_target) = self.target.clone() {
+            let key = (self.terminal_id, prev_target);
             match self.mode {
                 PrMode::Detail(number) => {
                     self.open_pr.insert(key, number);
@@ -171,11 +191,14 @@ impl PullRequestsModel {
             }
         }
         self.terminal_id = terminal_id;
-        let number = project_id.and_then(|pid| self.open_pr.get(&(terminal_id, pid)).copied());
-        if self.project_id == project_id {
+        self.remote_unlinked = next_unlinked;
+        let number = next_target
+            .as_ref()
+            .and_then(|t| self.open_pr.get(&(terminal_id, t.clone())).copied());
+        if self.target == next_target {
             return ContextSwitch::SameProject(number);
         }
-        self.project_id = project_id;
+        self.target = next_target;
         self.reset_project();
         ContextSwitch::NewProject(number)
     }
@@ -201,12 +224,12 @@ impl PullRequestsModel {
     pub(super) fn show_pull_request(
         &mut self,
         terminal_id: u32,
-        project_id: u32,
+        target: GithubTarget,
         number: u32,
     ) -> bool {
-        let here = self.terminal_id == Some(terminal_id) && self.project_id == Some(project_id);
+        let here = self.terminal_id == Some(terminal_id) && self.target.as_ref() == Some(&target);
         if !here {
-            self.open_pr.insert((Some(terminal_id), project_id), number);
+            self.open_pr.insert((Some(terminal_id), target), number);
         }
         here
     }

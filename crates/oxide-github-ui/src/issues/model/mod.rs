@@ -12,7 +12,8 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use oxide_core::PullRequestCandidates;
+use oxide_core::{GithubTarget, PullRequestCandidates};
+use crate::GithubContext;
 
 use self::compose::Compose;
 use self::detail::OpenIssue;
@@ -72,17 +73,18 @@ pub(super) struct DetailRequest {
 pub(super) struct IssuesModel {
     /// The Terminal whose dock the surface shows.
     pub(super) terminal_id: Option<u32>,
-    pub(super) project_id: Option<u32>,
+    pub(super) target: Option<GithubTarget>,
+    pub(super) remote_unlinked: bool,
     pub(super) mode: IssuesMode,
     /// The issues opened one from another, the shown one last.
     pub(super) issue_stack: Vec<u32>,
-    /// The issues each Terminal has open, per Project, the shown one last.
-    open_issues: HashMap<(Option<u32>, u32), Vec<u32>>,
+    /// The issues each Terminal has open, per repository target, the shown one last.
+    open_issues: HashMap<(Option<u32>, GithubTarget), Vec<u32>>,
     /// The issue the comment inputs hold text for, and the text set aside for others.
-    inputs_for: Option<(u32, u32)>,
-    unsent: HashMap<(u32, u32), UnsentText>,
-    /// Per Terminal, Project and issue.
-    unsaved_edits: HashMap<(Option<u32>, u32, u32), UnsavedEdits>,
+    inputs_for: Option<(GithubTarget, u32)>,
+    unsent: HashMap<(GithubTarget, u32), UnsentText>,
+    /// Per Terminal, target and issue.
+    unsaved_edits: HashMap<(Option<u32>, GithubTarget, u32), UnsavedEdits>,
     pub(super) error: Option<String>,
     pub(super) submitting: bool,
     /// The repository's users and labels.
@@ -100,10 +102,27 @@ impl IssuesModel {
         terminal_id: Option<u32>,
         project_id: Option<u32>,
     ) -> ContextSwitch {
-        if self.terminal_id == terminal_id && self.project_id == project_id {
+        let context = match project_id {
+            Some(pid) => GithubContext::Project(pid),
+            None => GithubContext::None,
+        };
+        self.switch_github_context(terminal_id, &context)
+    }
+
+    pub(super) fn switch_github_context(
+        &mut self,
+        terminal_id: Option<u32>,
+        context: &GithubContext,
+    ) -> ContextSwitch {
+        let next_target = context.target();
+        let next_unlinked = context.is_remote_unlinked();
+        if self.terminal_id == terminal_id
+            && self.target == next_target
+            && self.remote_unlinked == next_unlinked
+        {
             return ContextSwitch::Unchanged;
         }
-        if let Some(previous) = self.project_id {
+        if let Some(previous) = self.target.clone() {
             let key = (self.terminal_id, previous);
             match self.mode {
                 IssuesMode::Detail(number) => {
@@ -119,15 +138,17 @@ impl IssuesModel {
             }
         }
         self.terminal_id = terminal_id;
-        let saved = project_id
-            .and_then(|pid| self.open_issues.get(&(terminal_id, pid)).cloned())
+        self.remote_unlinked = next_unlinked;
+        let saved = next_target
+            .as_ref()
+            .and_then(|t| self.open_issues.get(&(terminal_id, t.clone())).cloned())
             .unwrap_or_default();
         let reopen = saved.last().copied();
-        if self.project_id == project_id {
+        if self.target == next_target {
             self.issue_stack = saved;
             return ContextSwitch::SameProject { reopen };
         }
-        self.project_id = project_id;
+        self.target = next_target;
         self.mode = IssuesMode::List;
         self.issue_stack = saved;
         self.list.reset();
@@ -142,8 +163,8 @@ impl IssuesModel {
 
     /// Forgets what the dock had open. False when the list already shows.
     pub(super) fn reset_to_list(&mut self) -> bool {
-        if let Some(pid) = self.project_id {
-            self.open_issues.remove(&(self.terminal_id, pid));
+        if let Some(target) = self.target.clone() {
+            self.open_issues.remove(&(self.terminal_id, target));
         }
         if self.mode == IssuesMode::List {
             return false;
@@ -216,13 +237,13 @@ impl IssuesModel {
     }
 
     /// Whether the dock still shows this issue.
-    pub(super) fn shows(&self, project_id: u32, number: u32) -> bool {
-        self.project_id == Some(project_id) && self.mode == IssuesMode::Detail(number)
+    pub(super) fn shows(&self, target: &GithubTarget, number: u32) -> bool {
+        self.target.as_ref() == Some(target) && self.mode == IssuesMode::Detail(number)
     }
 
     /// Keeps a title or body edit in progress on the open issue.
     pub(super) fn park_edits(&mut self, title: String, body: String) {
-        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
+        let (Some(target), IssuesMode::Detail(number)) = (self.target.clone(), self.mode) else {
             return;
         };
         if !self.open.editing_title && !self.open.editing_body {
@@ -233,17 +254,17 @@ impl IssuesModel {
             body: self.open.editing_body.then_some(body),
         };
         self.unsaved_edits
-            .insert((self.terminal_id, pid, number), edits);
+            .insert((self.terminal_id, target, number), edits);
     }
 
     /// Takes back the edits kept for the open issue, for the view to put in its inputs.
     pub(super) fn restore_edits(&mut self) -> Option<UnsavedEdits> {
-        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
+        let (Some(target), IssuesMode::Detail(number)) = (self.target.clone(), self.mode) else {
             return None;
         };
         let edits = self
             .unsaved_edits
-            .remove(&(self.terminal_id, pid, number))?;
+            .remove(&(self.terminal_id, target, number))?;
         self.open.editing_title |= edits.title.is_some();
         self.open.editing_body |= edits.body.is_some();
         Some(edits)
@@ -255,14 +276,14 @@ impl IssuesModel {
         &mut self,
         typed: impl FnOnce() -> (String, String),
     ) -> Option<UnsentText> {
-        let (Some(pid), IssuesMode::Detail(number)) = (self.project_id, self.mode) else {
+        let (Some(target), IssuesMode::Detail(number)) = (self.target.clone(), self.mode) else {
             return None;
         };
-        let key = (pid, number);
-        if self.inputs_for == Some(key) {
+        let key = (target, number);
+        if self.inputs_for.as_ref() == Some(&key) {
             return None;
         }
-        if let Some(previous) = self.inputs_for.replace(key) {
+        if let Some(previous) = self.inputs_for.replace(key.clone()) {
             let (comment, edited) = typed();
             let text = UnsentText {
                 comment,
@@ -282,12 +303,11 @@ impl IssuesModel {
     pub(super) fn created(
         &mut self,
         terminal_id: Option<u32>,
-        project_id: u32,
+        target: GithubTarget,
         number: u32,
     ) -> bool {
-        if self.terminal_id != terminal_id || self.project_id != Some(project_id) {
-            self.open_issues
-                .insert((terminal_id, project_id), vec![number]);
+        if self.terminal_id != terminal_id || self.target.as_ref() != Some(&target) {
+            self.open_issues.insert((terminal_id, target), vec![number]);
             return false;
         }
         if self.mode != IssuesMode::Create {

@@ -14,7 +14,7 @@ use oxide_ui::bridge::run_core;
 impl IssuesSurface {
     /// Sets a half-filled new issue form aside, to be there when it is opened again.
     pub(super) fn park_create(&mut self, cx: &gpui_kit::App) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         let parked = ParkedCreate {
@@ -26,14 +26,16 @@ impl IssuesSurface {
             subscriptions: std::mem::take(&mut self.form_subscriptions),
         };
         self.parked_create
-            .insert((self.model.terminal_id, pid), parked);
+            .insert((self.model.terminal_id, target), parked);
     }
 
     pub(super) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
-        let parked = self.parked_create.remove(&(self.model.terminal_id, pid));
+        let parked = self
+            .parked_create
+            .remove(&(self.model.terminal_id, target.clone()));
         self.model.mode = IssuesMode::Create;
         self.model.open.loading = false;
         self.model.open.next_request();
@@ -66,15 +68,18 @@ impl IssuesSurface {
             }
         }
 
+        let target_bg = target.clone();
         run_core(
             cx,
             move |core| {
-                let files = core.issue_templates(pid)?;
-                let candidates = core.pull_request_candidates(pid).ok();
+                let files = core.issue_templates_for_target(&target_bg)?;
+                let candidates = core.pull_request_candidates_for_target(&target_bg).ok();
                 Ok::<_, oxide_core::Error>((files, candidates))
             },
             move |this, result, cx| {
-                if this.model.project_id != Some(pid) || this.model.mode != IssuesMode::Create {
+                if this.model.target.as_ref() != Some(&target)
+                    || this.model.mode != IssuesMode::Create
+                {
                     return;
                 }
                 match result {
@@ -82,9 +87,9 @@ impl IssuesSurface {
                         let set = parse_issue_templates(&files);
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
                             cache.update(cx, |c, _| {
-                                c.put_issue_templates(pid, set.clone());
+                                c.put_issue_templates_for_target(target.clone(), set.clone());
                                 if let Some(ref cands) = candidates {
-                                    c.put_candidates(pid, cands.clone());
+                                    c.put_candidates_for_target(target.clone(), cands.clone());
                                 }
                             });
                         }
@@ -204,7 +209,7 @@ impl IssuesSurface {
     }
 
     pub(super) fn submit_create(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         let issue = match self.model.compose.new_issue(
@@ -223,12 +228,13 @@ impl IssuesSurface {
         self.model.error = None;
         cx.notify();
         let terminal_id = self.model.terminal_id;
+        let target_bg = target.clone();
 
         run_core(
             cx,
             move |core| {
-                core.create_issue(
-                    pid,
+                core.create_issue_for_target(
+                    &target_bg,
                     &issue.title,
                     &issue.body,
                     &issue.assignees,
@@ -240,11 +246,13 @@ impl IssuesSurface {
                 match result {
                     Ok(summary) => {
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
+                            cache.update(cx, |c, _| {
+                                c.invalidate_issues_lists_for_target(&target)
+                            });
                         }
                         // A form set aside while it was being sent is done with.
-                        this.parked_create.remove(&(terminal_id, pid));
-                        if this.model.created(terminal_id, pid, summary.number) {
+                        this.parked_create.remove(&(terminal_id, target.clone()));
+                        if this.model.created(terminal_id, target, summary.number) {
                             this.open_detail(summary.number, cx);
                             this.pending_surface_focus = true;
                             this.load_list(cx);

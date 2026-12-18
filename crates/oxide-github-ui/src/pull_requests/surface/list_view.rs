@@ -291,7 +291,7 @@ impl PullRequestsSurface {
         let palette = OxideTheme::read(cx).palette;
         let radius = cx.theme().radius;
         let mono_font = cx.theme().mono_font_family.clone();
-        let pid = self.model.project_id;
+        let target = self.model.target.as_ref();
         let has_outcome = self.model.outcome.is_some();
         let is_first = ix == 0;
         let is_last = ix + 1 >= total_rows;
@@ -389,7 +389,7 @@ impl PullRequestsSurface {
                             .overflow_hidden()
                             .gap_1p5()
                             .items_center()
-                            .child(render_avatar(&pr.author, 16.0, pid, cx))
+                            .child(render_avatar_for_target(&pr.author, 16.0, target, cx))
                             .child(
                                 div()
                                     .min_w_0()
@@ -426,7 +426,7 @@ impl PullRequestsSurface {
                 h_flex()
                     // Per Project, so one never inherits another's sideways scroll.
                     .id(SharedString::from(format!(
-                        "pr-row-{number}-branches-{pid:?}"
+                        "pr-row-{number}-branches-{target:?}"
                     )))
                     .w_full()
                     .min_w_0()

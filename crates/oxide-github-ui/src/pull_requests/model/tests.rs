@@ -77,12 +77,12 @@ fn detail(number: u32, body: &str) -> PullRequestDetail {
 /// A model of project 1 showing `number`, loaded.
 fn showing(number: u32) -> PullRequestsModel {
     let mut model = PullRequestsModel {
-        project_id: Some(1),
+        target: Some(GithubTarget::Project(1)),
         ..PullRequestsModel::default()
     };
     let fetch = model.begin_detail_fetch(number);
     model.show_while_fetching(number, None);
-    assert!(model.is_current_fetch(fetch.request_id, 1, number));
+    assert!(model.is_current_fetch(fetch.request_id, &GithubTarget::Project(1), number));
     model.finish_detail_fetch(number, Ok((detail(number, "body"), None)));
     model
 }
@@ -111,7 +111,7 @@ fn fetching_another_pull_request_starts_on_overview_with_its_own_choices() {
 #[test]
 fn a_cached_pull_request_shows_at_once_with_its_merge_choices_while_it_refreshes() {
     let mut model = PullRequestsModel {
-        project_id: Some(1),
+        target: Some(GithubTarget::Project(1)),
         ..PullRequestsModel::default()
     };
 
@@ -127,15 +127,15 @@ fn a_cached_pull_request_shows_at_once_with_its_merge_choices_while_it_refreshes
 #[test]
 fn a_late_result_for_an_earlier_request_is_not_current() {
     let mut model = PullRequestsModel {
-        project_id: Some(1),
+        target: Some(GithubTarget::Project(1)),
         ..PullRequestsModel::default()
     };
     let first = model.begin_detail_fetch(1);
     let second = model.begin_detail_fetch(2);
 
-    assert!(!model.is_current_fetch(first.request_id, 1, 1));
-    assert!(model.is_current_fetch(second.request_id, 1, 2));
-    assert!(!model.is_current_fetch(second.request_id, 2, 2));
+    assert!(!model.is_current_fetch(first.request_id, &GithubTarget::Project(1), 1));
+    assert!(model.is_current_fetch(second.request_id, &GithubTarget::Project(1), 2));
+    assert!(!model.is_current_fetch(second.request_id, &GithubTarget::Project(2), 2));
 }
 
 #[test]

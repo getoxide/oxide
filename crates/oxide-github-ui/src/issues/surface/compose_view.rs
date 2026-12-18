@@ -37,9 +37,12 @@ impl IssuesSurface {
     ) -> AnyElement {
         let radius = cx.theme().radius;
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.model.project_id;
+        let target = self.model.target.as_ref();
         let md_ctx = MarkdownContext {
-            project_id: pid,
+            project_id: target.and_then(|t| match t {
+                oxide_core::GithubTarget::Project(id) => Some(*id),
+                oxide_core::GithubTarget::RemoteRepo(_) => None,
+            }),
             signed_images: &[],
             text_views: None,
         };
@@ -523,7 +526,7 @@ impl IssuesSurface {
                     .child(render_people_card(
                         PeopleCardProps {
                             id_prefix: "issue-create",
-                            project_id: pid,
+                            target: target.cloned(),
                             editable: true,
                             busy: self.model.submitting,
                             viewer: "",

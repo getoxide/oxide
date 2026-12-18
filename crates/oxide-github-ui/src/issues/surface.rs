@@ -80,7 +80,7 @@ pub struct IssuesSurface {
     list_focus_handle: FocusHandle,
     detail_tabs_focus: FocusHandle,
     active: bool,
-    parked_create: HashMap<(Option<u32>, u32), ParkedCreate>,
+    parked_create: HashMap<(Option<u32>, oxide_core::GithubTarget), ParkedCreate>,
     issues_list_state: ListState,
     issues_list_synced_generation: u64,
     pending_create_focus: bool,
@@ -189,11 +189,11 @@ impl IssuesSurface {
         }
         if let Some(gh_cache) = GithubProjectCache::try_entity(cx) {
             subs.push(cx.observe(&gh_cache, |this, cache, cx| {
-                let Some(pid) = this.model.project_id else {
+                let Some(target) = this.model.target.clone() else {
                     return;
                 };
-                if cache.read(cx).last_updated_project() == Some(pid) {
-                    this.hydrate_from_cache(pid, cx);
+                if cache.read(cx).last_updated_target() == Some(&target) {
+                    this.hydrate_from_cache(&target, cx);
                     cx.notify();
                 }
             }));
@@ -219,7 +219,7 @@ impl IssuesSurface {
                     .timer(Duration::from_secs(AUTO_REFRESH_SECS))
                     .await;
                 let _updated = weak.update(cx, |this, cx| {
-                    if this.active && this.model.project_id.is_some() {
+                    if this.active && this.model.target.is_some() {
                         this.silent_poll(cx);
                     }
                 });
@@ -401,16 +401,16 @@ impl IssuesSurface {
             return;
         }
         self.active = active;
-        if active && let Some(pid) = self.model.project_id {
+        if active && let Some(target) = self.model.target.clone() {
             let needs_poll = match self.model.mode {
                 IssuesMode::List => {
                     let key = self.list_cache_key(cx);
                     GithubProjectCache::try_entity(cx).is_none_or(|c| {
                         let cache = c.read(cx);
-                        if cache.is_prefetching(pid) {
+                        if cache.is_prefetching_target(&target) {
                             return false;
                         }
-                        match cache.get_issues_list(pid, &key) {
+                        match cache.get_issues_list_for_target(&target, &key) {
                             Some((_, at)) => !GithubProjectCache::is_fresh(*at),
                             None => true,
                         }
@@ -418,7 +418,7 @@ impl IssuesSurface {
                 }
                 IssuesMode::Detail(num) => GithubProjectCache::try_entity(cx).is_none_or(|c| {
                     c.read(cx)
-                        .get_issue_detail(pid, num)
+                        .get_issue_detail_for_target(&target, num)
                         .is_none_or(|(_, at)| !GithubProjectCache::is_fresh(*at))
                 }),
                 IssuesMode::Create => false,
@@ -448,15 +448,34 @@ impl IssuesSurface {
         project_id: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        let changes = self.model.terminal_id != terminal_id || self.model.project_id != project_id;
-        if changes && self.model.project_id.is_some() {
+        let context = match project_id {
+            Some(pid) => crate::GithubContext::Project(pid),
+            None => crate::GithubContext::None,
+        };
+        self.set_github_context(terminal_id, context, cx);
+    }
+
+    /// Shows what `terminal_id`'s dock had open in `context` (local Project, remote GitHub
+    /// repository, or unlinked remote folder).
+    pub fn set_github_context(
+        &mut self,
+        terminal_id: Option<u32>,
+        context: crate::GithubContext,
+        cx: &mut Context<Self>,
+    ) {
+        let next_target = context.target();
+        let next_unlinked = context.is_remote_unlinked();
+        let changes = self.model.terminal_id != terminal_id
+            || self.model.target != next_target
+            || self.model.remote_unlinked != next_unlinked;
+        if changes && self.model.target.is_some() {
             match self.model.mode {
                 IssuesMode::Detail(_) => self.park_edits(cx),
                 IssuesMode::Create => self.park_create(cx),
                 IssuesMode::List => {}
             }
         }
-        let reopen = match self.model.switch_context(terminal_id, project_id) {
+        let reopen = match self.model.switch_github_context(terminal_id, &context) {
             ContextSwitch::Unchanged => return,
             ContextSwitch::SameProject { reopen } => {
                 match reopen {
@@ -469,8 +488,8 @@ impl IssuesSurface {
         };
         self.drop_detail_view();
         self._list_fetch_task = None;
-        if let Some(pid) = project_id {
-            let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
+        if let Some(target) = next_target {
+            let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(&target, cx);
             if let Some(number) = reopen {
                 self.model.list.loading = false;
                 self.model.list.awaiting_prefetch = false;
@@ -495,7 +514,7 @@ impl IssuesSurface {
     }
 
     pub(super) fn silent_poll(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         match self.model.mode {
@@ -504,17 +523,22 @@ impl IssuesSurface {
                 let mine = self.model.list.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
                 let key = (closed, mine, search.clone());
+                let target_bg = target.clone();
                 run_core(
                     cx,
-                    move |core| core.list_issues(pid, closed, mine, &search),
+                    move |core| core.list_issues_for_target(&target_bg, closed, mine, &search),
                     move |this, result, cx| {
                         if let Ok(list) = result {
                             if let Some(cache) = GithubProjectCache::try_entity(cx) {
                                 cache.update(cx, |c, _| {
-                                    c.put_issues_list(pid, key, list.clone());
+                                    c.put_issues_list_for_target(
+                                        target.clone(),
+                                        key,
+                                        list.clone(),
+                                    );
                                 });
                             }
-                            if this.model.project_id == Some(pid)
+                            if this.model.target.as_ref() == Some(&target)
                                 && this.model.mode == IssuesMode::List
                             {
                                 this.model.list.issues = list;
@@ -526,17 +550,22 @@ impl IssuesSurface {
                 .detach();
             }
             IssuesMode::Detail(number) => {
+                let target_bg = target.clone();
                 run_core(
                     cx,
-                    move |core| core.poll_issue_detail(pid, number),
+                    move |core| core.poll_issue_detail_for_target(&target_bg, number),
                     move |this, result, cx| {
                         if let Ok(detail) = result {
                             if let Some(cache) = GithubProjectCache::try_entity(cx) {
                                 cache.update(cx, |c, _| {
-                                    c.put_issue_detail(pid, number, detail.clone());
+                                    c.put_issue_detail_for_target(
+                                        target.clone(),
+                                        number,
+                                        detail.clone(),
+                                    );
                                 });
                             }
-                            if this.model.project_id == Some(pid)
+                            if this.model.target.as_ref() == Some(&target)
                                 && this.model.mode == IssuesMode::Detail(number)
                             {
                                 this.set_detail(detail);
@@ -590,9 +619,18 @@ impl Render for IssuesSurface {
             .font_family(FontRole::Surfaces)
             .to_string()
             .into();
-        let pid = self.model.project_id;
-
-        if pid.is_none() {
+        if self.model.target.is_none() {
+            let (title, message) = if self.model.remote_unlinked {
+                (
+                    "No GitHub repository linked",
+                    "This remote folder is outside Git or has no GitHub remote.",
+                )
+            } else {
+                (
+                    "No Project selected",
+                    "Select a Project terminal to view and manage GitHub issues.",
+                )
+            };
             return v_flex()
                 .id("issues-surface")
                 .test_support()
@@ -613,13 +651,13 @@ impl Render for IssuesSurface {
                         .text_sm()
                         .font_semibold()
                         .text_color(palette.text_bright)
-                        .child("No Project selected"),
+                        .child(title),
                 )
                 .child(
                     div()
                         .text_sm()
                         .text_color(palette.text_muted)
-                        .child("Select a Project terminal to view and manage GitHub issues."),
+                        .child(message),
                 )
                 .into_any_element();
         }

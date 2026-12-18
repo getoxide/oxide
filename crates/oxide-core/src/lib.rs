@@ -69,7 +69,8 @@ pub use files::{
 pub use git::FETCH_INTERVAL;
 pub use github::{
     CheckState, CheckboxOption, ContactLink, FormAnswer, FormAnswers, FormElement,
-    GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason, IssueDetail,
+    GithubAccountStatus, GithubAvailability, GithubRepository, GithubTarget, IssueCloseReason,
+    IssueDetail,
     IssueEdit, IssueStatus, IssueSummary, IssueTemplateFile, IssueTemplateSet, IssuesState,
     LinkedIssue, MergeMethod, MergeState, NewPullRequest, ParsedIssueTemplate, PullRequest,
     PullRequestCandidates, PullRequestCheck, PullRequestDetail, PullRequestDraft, PullRequestEdit,
@@ -148,7 +149,7 @@ pub struct Core {
     real_ssh_transfer_runner: Arc<ssh_upload::RealSshTransferRunner>,
     ssh_transfer_runner: Mutex<Arc<dyn SshTransferRunner>>,
     known_hosts_lock: Mutex<()>,
-    ssh: ssh_transport::SshManager,
+    ssh: Arc<ssh_transport::SshManager>,
     updates: updates::UpdateTracker,
 }
 
@@ -227,7 +228,7 @@ impl Core {
             real_ssh_transfer_runner,
             ssh_transfer_runner: Mutex::new(ssh_transfer_runner),
             known_hosts_lock: Mutex::new(()),
-            ssh: ssh_transport::SshManager::new()?,
+            ssh: Arc::new(ssh_transport::SshManager::new()?),
             updates: updates::UpdateTracker::new(),
         })
     }
