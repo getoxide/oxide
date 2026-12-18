@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -31,6 +32,8 @@ pub struct TestSshServerConfig {
     pub expected_password: Option<String>,
     pub accepted_pubkeys: Vec<PublicKey>,
     pub allow_direct_tcpip: bool,
+    pub uname_output: Option<String>,
+    pub remote_daemon: Option<(PathBuf, PathBuf)>,
     pub exec_responder: Option<ExecResponder>,
 }
 
@@ -43,8 +46,20 @@ impl TestSshServerConfig {
             expected_password: None,
             accepted_pubkeys: Vec::new(),
             allow_direct_tcpip: false,
+            uname_output: None,
+            remote_daemon: None,
             exec_responder: None,
         }
+    }
+
+    pub fn with_uname(mut self, uname: impl Into<String>) -> Self {
+        self.uname_output = Some(uname.into());
+        self
+    }
+
+    pub fn with_remote_daemon(mut self, bin_path: PathBuf, socket_path: PathBuf) -> Self {
+        self.remote_daemon = Some((bin_path, socket_path));
+        self
     }
 
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
@@ -527,22 +542,132 @@ impl Handler for SshTestHandler {
         Ok(())
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        clippy::let_underscore_must_use,
+        reason = "test fixture spawns the local oxide-remote binary for loopback SSH testing"
+    )]
     async fn exec_request(
         &mut self,
-        channel: ChannelId,
+        channel_id: ChannelId,
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let cmd = String::from_utf8_lossy(data);
-        session.channel_success(channel)?;
-        if let Some(responder) = &self.config.exec_responder {
-            let out = responder(&cmd);
-            if !out.is_empty() {
-                session.data(channel, out)?;
+        let cmd = String::from_utf8_lossy(data).trim().to_owned();
+        if cmd == "uname -s -m" {
+            if let Some(uname) = &self.config.uname_output {
+                session.channel_success(channel_id)?;
+                session.data(channel_id, format!("{uname}\n").into_bytes())?;
+                session.exit_status_request(channel_id, 0)?;
+                session.eof(channel_id)?;
+                session.close(channel_id)?;
+                return Ok(());
             }
+            session.channel_failure(channel_id)?;
+            return Ok(());
         }
-        session.eof(channel)?;
-        session.close(channel)?;
+        if cmd == ".oxide/remote/oxide-remote version" {
+            if let Some((bin, _)) = &self.config.remote_daemon
+                && let Ok(output) = std::process::Command::new(bin).arg("version").output()
+            {
+                session.channel_success(channel_id)?;
+                session.data(channel_id, output.stdout)?;
+                let code = output.status.code().unwrap_or(1) as u32;
+                session.exit_status_request(channel_id, code)?;
+                session.eof(channel_id)?;
+                session.close(channel_id)?;
+                return Ok(());
+            }
+            session.channel_success(channel_id)?;
+            session.exit_status_request(channel_id, 127)?;
+            session.eof(channel_id)?;
+            session.close(channel_id)?;
+            return Ok(());
+        }
+        if cmd == ".oxide/remote/oxide-remote stdio" {
+            if let Some((bin, sock)) = self.config.remote_daemon.clone()
+                && let Some(channel) = self.channels.remove(&channel_id)
+            {
+                session.channel_success(channel_id)?;
+                let mut child = std::process::Command::new(&bin)
+                    .arg("stdio")
+                    .arg("--socket")
+                    .arg(&sock)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut child_stdin = child.stdin.take().unwrap();
+                let mut child_stdout = child.stdout.take().unwrap();
+                let stream = channel.into_stream();
+                tokio::spawn(async move {
+                    let (mut ssh_read, mut ssh_write) = tokio::io::split(stream);
+                    let (tx_out, mut rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    std::thread::spawn(move || {
+                        use std::io::Read as _;
+                        let mut buf = [0u8; 16 * 1024];
+                        while let Ok(n) = child_stdout.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            if tx_out.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let (tx_in, rx_in) = std::sync::mpsc::channel::<Vec<u8>>();
+                    std::thread::spawn(move || {
+                        use std::io::Write as _;
+                        while let Ok(bytes) = rx_in.recv() {
+                            if child_stdin.write_all(&bytes).is_err()
+                                || child_stdin.flush().is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    let write_task = tokio::spawn(async move {
+                        while let Some(bytes) = rx_out.recv().await {
+                            if ssh_write.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                            let _ = ssh_write.flush().await;
+                        }
+                    });
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        use tokio::io::AsyncReadExt as _;
+                        match ssh_read.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tx_in.send(buf[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    drop(tx_in);
+                    let _ = write_task.await;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        }
+        if let Some(responder) = &self.config.exec_responder {
+            session.channel_success(channel_id)?;
+            let raw = String::from_utf8_lossy(data);
+            let out = responder(&raw);
+            if !out.is_empty() {
+                session.data(channel_id, out)?;
+            }
+            session.eof(channel_id)?;
+            session.close(channel_id)?;
+            return Ok(());
+        }
+        session.channel_failure(channel_id)?;
         Ok(())
     }
 

@@ -30,6 +30,7 @@ mod fonts;
 pub mod fs;
 pub mod process;
 pub mod registry;
+pub mod remote;
 pub mod secrets;
 pub mod ssh;
 pub mod sync;

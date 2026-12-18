@@ -72,6 +72,21 @@ pub struct SshUploadChanged;
 
 impl EventEmitter<SshUploadChanged> for TerminalSessionView {}
 
+/// Emitted when an SSH terminal attaches to or creates a persistent `oxide-remote` session.
+pub struct SshRemoteSessionAttached {
+    pub connection_key: String,
+    pub remote_session_id: Option<String>,
+}
+
+impl EventEmitter<SshRemoteSessionAttached> for TerminalSessionView {}
+
+/// Emitted when an SSH terminal's output stream ends (exit or unexpected network drop).
+pub struct SshShellEnded {
+    pub connection_key: String,
+}
+
+impl EventEmitter<SshShellEnded> for TerminalSessionView {}
+
 pub fn format_ssh_upload_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -368,6 +383,15 @@ impl TerminalSessionView {
     }
 
     pub fn start_ssh_shell(&mut self, connection_key: String, cx: &mut Context<Self>) {
+        self.attach_ssh_shell(connection_key, None, cx);
+    }
+
+    pub fn attach_ssh_shell(
+        &mut self,
+        connection_key: String,
+        remote_session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(old_id) = self.forget_shell(cx) {
             let core = Arc::clone(&CoreGlobal::read(cx).core);
             cx.background_executor()
@@ -382,7 +406,12 @@ impl TerminalSessionView {
         run_core(
             cx,
             move |core| {
-                let summary = core.open_ssh_terminal(&connection_key, cols, rows)?;
+                let summary = match remote_session_id {
+                    Some(sid) => core
+                        .attach_ssh_terminal(&connection_key, &sid, cols, rows)
+                        .or_else(|_| core.open_ssh_terminal(&connection_key, cols, rows))?,
+                    None => core.open_ssh_terminal(&connection_key, cols, rows)?,
+                };
                 let out_rx = core.subscribe_terminal(summary.id)?;
                 let place_rx = core.subscribe_terminal_place(summary.id)?;
                 let branch_rx = core.subscribe_terminal_branch(summary.id)?;
@@ -391,31 +420,13 @@ impl TerminalSessionView {
             |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx)) => {
                     this.model.ssh = summary.ssh.clone();
-                    this.shell_started(summary.id, cx);
-
-                    let out_task = bridge_byte_channel_until_end(
-                        out_rx,
-                        cx,
-                        |this, chunk, cx| {
-                            this.process_pty_bytes(chunk, cx);
-                        },
-                        move |this, cx| this.output_channel_ended(summary.id, cx),
-                    );
-                    let place_task = bridge_channel(place_rx, cx, |this, places, cx| {
-                        if let Some(place) = places.into_iter().last() {
-                            this.model.enter_place(&place);
-                            (this.on_place_change)(place, cx);
-                            cx.notify();
-                        }
-                    });
-                    let branch_task = bridge_channel(branch_rx, cx, |this, branches, cx| {
-                        if let Some(branch) = branches.into_iter().last() {
-                            this.model.branch = branch;
-                            cx.notify();
-                        }
-                    });
-                    this._bridge_tasks = vec![out_task, place_task, branch_task];
-                    cx.notify();
+                    if let Some(ssh) = &summary.ssh {
+                        cx.emit(SshRemoteSessionAttached {
+                            connection_key: ssh.connection_key.clone(),
+                            remote_session_id: summary.remote_session_id.clone(),
+                        });
+                    }
+                    this.attach_shell_streams(summary.id, out_rx, place_rx, branch_rx, cx);
                 }
                 Err(err) => {
                     this.model.shell_failed_to_start(err.to_string());
@@ -449,31 +460,7 @@ impl TerminalSessionView {
             },
             |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx)) => {
-                    this.shell_started(summary.id, cx);
-
-                    let out_task = bridge_byte_channel_until_end(
-                        out_rx,
-                        cx,
-                        |this, chunk, cx| {
-                            this.process_pty_bytes(chunk, cx);
-                        },
-                        move |this, cx| this.output_channel_ended(summary.id, cx),
-                    );
-                    let place_task = bridge_channel(place_rx, cx, |this, places, cx| {
-                        if let Some(place) = places.into_iter().last() {
-                            this.model.enter_place(&place);
-                            (this.on_place_change)(place, cx);
-                            cx.notify();
-                        }
-                    });
-                    let branch_task = bridge_channel(branch_rx, cx, |this, branches, cx| {
-                        if let Some(branch) = branches.into_iter().last() {
-                            this.model.branch = branch;
-                            cx.notify();
-                        }
-                    });
-                    this._bridge_tasks = vec![out_task, place_task, branch_task];
-                    cx.notify();
+                    this.attach_shell_streams(summary.id, out_rx, place_rx, branch_rx, cx);
                 }
                 Err(err) => {
                     this.model.shell_failed_to_start(err.to_string());
@@ -483,6 +470,40 @@ impl TerminalSessionView {
             },
         )
         .detach();
+    }
+
+    fn attach_shell_streams(
+        &mut self,
+        shell_id: u32,
+        out_rx: crossbeam_channel::Receiver<Vec<u8>>,
+        place_rx: crossbeam_channel::Receiver<TerminalPlace>,
+        branch_rx: crossbeam_channel::Receiver<Option<TerminalBranch>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_started(shell_id, cx);
+        let out_task = bridge_byte_channel_until_end(
+            out_rx,
+            cx,
+            |this, chunk, cx| {
+                this.process_pty_bytes(chunk, cx);
+            },
+            move |this, cx| this.output_channel_ended(shell_id, cx),
+        );
+        let place_task = bridge_channel(place_rx, cx, |this, places, cx| {
+            if let Some(place) = places.into_iter().last() {
+                this.model.enter_place(&place);
+                (this.on_place_change)(place, cx);
+                cx.notify();
+            }
+        });
+        let branch_task = bridge_channel(branch_rx, cx, |this, branches, cx| {
+            if let Some(branch) = branches.into_iter().last() {
+                this.model.branch = branch;
+                cx.notify();
+            }
+        });
+        self._bridge_tasks = vec![out_task, place_task, branch_task];
+        cx.notify();
     }
 
     /// The shell just started: types into it what waited for it.
@@ -623,6 +644,11 @@ impl TerminalSessionView {
     fn shell_exited(&mut self, cx: &mut Context<Self>) {
         self.model.shell_exited();
         self.apply_effects(cx);
+        if let Some(ssh) = &self.model.ssh {
+            cx.emit(SshShellEnded {
+                connection_key: ssh.connection_key.clone(),
+            });
+        }
         cx.notify();
     }
 

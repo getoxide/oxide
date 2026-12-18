@@ -43,6 +43,8 @@ pub struct TerminalSummary {
     pub shell: String,
     /// Present when this Terminal runs over a managed in-process SSHv2 PTY channel.
     pub ssh: Option<TerminalSshHost>,
+    /// Persistent `oxide-remote` PTY session identifier when backed by `oxide-remote`.
+    pub remote_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -336,6 +338,7 @@ impl TerminalSession {
                 cwd: start_cwd,
                 shell: shell_name,
                 ssh: None,
+                remote_session_id: None,
             },
             commands,
             subscribers,
@@ -533,6 +536,116 @@ impl TerminalSession {
                 cwd: cwd.to_owned(),
                 shell: ssh.alias.clone(),
                 ssh: Some(ssh),
+                remote_session_id: None,
+            },
+            commands,
+            subscribers,
+            live_cwd,
+            block_token,
+            remote_info,
+            place,
+            branch,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Starts a Terminal backed by a persistent `oxide-remote` PTY session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_ssh_persistent(
+        id: u32,
+        ssh: TerminalSshHost,
+        remote_session_id: String,
+        cwd: &str,
+        projects: KnownProjects,
+        remote_client: Arc<crate::remote_daemon::RemoteSshClient>,
+        mut sink_rx: tokio::sync::mpsc::UnboundedReceiver<crate::remote_daemon::SessionSinkEvent>,
+        replay_bytes: Vec<u8>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Self {
+        let subscribers = Arc::new(Mutex::new(Subscribers {
+            senders: Vec::new(),
+            ended: false,
+            pending_replay: (!replay_bytes.is_empty()).then_some(replay_bytes),
+        }));
+        let output_subscribers = Arc::clone(&subscribers);
+        let live_cwd = Arc::new(Mutex::new(cwd.to_owned()));
+        let block_token = Arc::new(Mutex::new(None::<String>));
+        let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
+        let place = Arc::new(PlaceTracker::new_remote(cwd, projects));
+        let branch = Arc::new(BranchTracker::new(cwd));
+        let (commands, receiver) = unbounded::<SessionCommand>();
+        let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<SessionCommand>();
+        let session_id = remote_session_id.clone();
+
+        std::thread::spawn(move || {
+            while let Ok(cmd) = receiver.recv() {
+                if async_tx.send(cmd).is_err() {
+                    break;
+                }
+            }
+        });
+
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    cmd = async_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            // Local actor dropped without explicit Close: detach only, keep remote PTY alive.
+                            output_subscribers.lock_recover().end();
+                            break;
+                        };
+                        match cmd {
+                            SessionCommand::Write(input, reply) | SessionCommand::Block(input, reply) => {
+                                let res = remote_client
+                                    .send_input(&session_id, input)
+                                    .map_err(|err| std::io::Error::other(err.to_string()));
+                                reply.tell(res);
+                            }
+                            SessionCommand::Prompt => {}
+                            SessionCommand::Interrupt(reply) => {
+                                let res = remote_client
+                                    .send_input(&session_id, vec![0x03])
+                                    .map_err(|err| std::io::Error::other(err.to_string()));
+                                reply.tell(res);
+                            }
+                            SessionCommand::Resize(size, reply) => {
+                                let res = remote_client
+                                    .send_resize(&session_id, size.cols, size.rows)
+                                    .map_err(|err| err.to_string());
+                                reply.tell(res);
+                            }
+                            SessionCommand::Close(reply) => {
+                                // Explicit close terminates the remote PTY session inside oxide-remote.
+                                remote_client.send_close(&session_id);
+                                output_subscribers.lock_recover().end();
+                                reply.tell(());
+                                break;
+                            }
+                        }
+                    }
+                    event = sink_rx.recv() => {
+                        match event {
+                            Some(crate::remote_daemon::SessionSinkEvent::Output(data)) => {
+                                deliver(&output_subscribers, &data);
+                            }
+                            Some(crate::remote_daemon::SessionSinkEvent::Exited) | None => {
+                                output_subscribers.lock_recover().end();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            summary: TerminalSummary {
+                id,
+                pid: 0,
+                cwd: cwd.to_owned(),
+                shell: ssh.alias.clone(),
+                ssh: Some(ssh),
+                remote_session_id: Some(remote_session_id),
             },
             commands,
             subscribers,
@@ -869,12 +982,16 @@ fn read_output(
 struct Subscribers {
     senders: Vec<Sender<Vec<u8>>>,
     ended: bool,
+    pending_replay: Option<Vec<u8>>,
 }
 
 impl Subscribers {
     fn subscribe(&mut self) -> Receiver<Vec<u8>> {
         let (tx, rx) = bounded(VIEW_BUFFER);
         if !self.ended {
+            if let Some(replay) = self.pending_replay.take() {
+                diag::best_effort("deliver oxide-remote replay", tx.try_send(replay));
+            }
             self.senders.push(tx);
         }
         rx
@@ -1238,6 +1355,34 @@ impl Core {
             cwd,
             Arc::clone(&self.known_projects),
             channel,
+            runtime,
+        ));
+        let summary = session.summary.clone();
+        self.terminals.lock_recover().insert(id, session);
+        summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_ssh_persistent_terminal(
+        &self,
+        ssh: TerminalSshHost,
+        remote_session_id: String,
+        cwd: &str,
+        remote_client: Arc<crate::remote_daemon::RemoteSshClient>,
+        sink_rx: tokio::sync::mpsc::UnboundedReceiver<crate::remote_daemon::SessionSinkEvent>,
+        replay_bytes: Vec<u8>,
+        runtime: &tokio::runtime::Handle,
+    ) -> TerminalSummary {
+        let id = next_id(&self.next_terminal_id);
+        let session = Arc::new(TerminalSession::start_ssh_persistent(
+            id,
+            ssh,
+            remote_session_id,
+            cwd,
+            Arc::clone(&self.known_projects),
+            remote_client,
+            sink_rx,
+            replay_bytes,
             runtime,
         ));
         let summary = session.summary.clone();

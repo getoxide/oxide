@@ -11,6 +11,11 @@ use russh::keys::{PrivateKeyWithHashAlg, PublicKeyBase64 as _, decode_secret_key
 use russh_sftp::client::SftpSession;
 use zeroize::Zeroizing;
 
+use oxide_remote::protocol::RemoteSessionInfo;
+
+use crate::remote_daemon::{
+    RemoteSshClient, SessionSinkEvent, SshTransportMode, prepare_remote_daemon,
+};
 use crate::ssh_known_hosts::{HostKeyVerification, check_known_host};
 use crate::terminal::TerminalSshHost;
 use crate::{
@@ -74,6 +79,7 @@ pub struct SshConnectionInfo {
     pub host: String,
     pub port: u16,
     pub user: Option<String>,
+    pub transport_mode: SshTransportMode,
 }
 
 /// Outcome of [`Core::connect_ssh_host`].
@@ -102,6 +108,8 @@ pub enum SshConnectOutcome {
 struct ActiveSshConnection {
     info: SshConnectionInfo,
     handle: Arc<Handle<OxideClientHandler>>,
+    remote_client: Option<Arc<RemoteSshClient>>,
+    default_remote_folder: Option<String>,
 }
 
 pub(crate) struct SshManager {
@@ -134,9 +142,11 @@ struct ResolvedHostSpec {
     key_file: Option<String>,
     secret_account: Option<String>,
     jump_host: Option<String>,
+    default_remote_folder: Option<String>,
+    persistent_session: bool,
 }
 
-struct OxideClientHandler {
+pub(crate) struct OxideClientHandler {
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
@@ -290,16 +300,38 @@ impl Core {
             return Ok(outcome);
         }
 
+        let (transport_mode, remote_client) = self.ssh.runtime.block_on(async {
+            let mode =
+                prepare_remote_daemon(&handle, &self.home, spec.persistent_session, None).await?;
+            match mode {
+                SshTransportMode::Persistent => match RemoteSshClient::connect(&handle).await {
+                    Ok(client) => {
+                        Ok::<_, Error>((SshTransportMode::Persistent, Some(Arc::new(client))))
+                    }
+                    Err(err) => Ok((
+                        SshTransportMode::DirectFallback {
+                            reason: Some(format!("oxide-remote unavailable ({err})")),
+                        },
+                        None,
+                    )),
+                },
+                fallback @ SshTransportMode::DirectFallback { .. } => Ok((fallback, None)),
+            }
+        })?;
+
         let info = SshConnectionInfo {
             connection_key: spec.connection_key.clone(),
             alias: spec.alias,
             host: spec.host,
             port: spec.port,
             user: spec.user,
+            transport_mode,
         };
         let conn = Arc::new(ActiveSshConnection {
             info: info.clone(),
             handle: Arc::new(handle),
+            remote_client,
+            default_remote_folder: spec.default_remote_folder,
         });
         self.ssh
             .connections
@@ -463,22 +495,38 @@ impl Core {
         }
     }
 
-    /// Opens a new multiplexed SSH PTY Terminal on an already-connected host.
+    /// Opens a new remote Terminal on an already-connected host (via `oxide-remote` when in
+    /// persistent mode, or pure multiplexed SSHv2 PTY channel in fallback mode).
     pub fn open_ssh_terminal(
         &self,
         connection_key: &str,
         cols: u16,
         rows: u16,
     ) -> Result<TerminalSummary> {
-        let conn = self
-            .ssh
-            .connections
-            .lock_recover()
-            .get(connection_key)
-            .cloned()
-            .ok_or_else(|| {
-                Error::SshHost(format!("SSH host '{connection_key}' is not connected."))
+        let conn = self.active_ssh_connection(connection_key)?;
+        let ssh_host = terminal_ssh_host(&conn.info);
+        if let Some(client) = &conn.remote_client {
+            let (session_info, sink_rx, replay) = self.ssh.runtime.block_on(async {
+                let created = client
+                    .create_session(cols, rows, conn.default_remote_folder.clone())
+                    .await?;
+                let (sink_tx, sink_rx) = tokio::sync::mpsc::unbounded_channel::<SessionSinkEvent>();
+                let (attached, replay) = client
+                    .attach_session(&created.session_id, cols, rows, sink_tx)
+                    .await?;
+                Ok::<_, Error>((attached, sink_rx, replay))
             })?;
+            return Ok(self.register_ssh_persistent_terminal(
+                ssh_host,
+                session_info.session_id,
+                session_info.cwd.as_deref().unwrap_or(""),
+                Arc::clone(client),
+                sink_rx,
+                replay,
+                self.ssh.runtime.handle(),
+            ));
+        }
+
         let channel = self.ssh.runtime.block_on(async {
             let channel = conn
                 .handle
@@ -504,19 +552,6 @@ impl Core {
                 .map_err(|err| Error::SshHost(format!("Request SSH shell: {err}")))?;
             Ok::<_, Error>(channel)
         })?;
-        let endpoint = match &conn.info.user {
-            Some(user) if conn.info.port != 22 => {
-                format!("{user}@{}:{}", conn.info.host, conn.info.port)
-            }
-            Some(user) => format!("{user}@{}", conn.info.host),
-            None if conn.info.port != 22 => format!("{}:{}", conn.info.host, conn.info.port),
-            None => conn.info.host.clone(),
-        };
-        let ssh_host = TerminalSshHost {
-            connection_key: conn.info.connection_key.clone(),
-            alias: conn.info.alias.clone(),
-            endpoint,
-        };
         let initial_cwd = self
             .with_ssh_sftp(&conn.info.connection_key, |sftp| async move {
                 sftp.canonicalize(".")
@@ -525,6 +560,68 @@ impl Core {
             })
             .unwrap_or_default();
         Ok(self.register_ssh_terminal(ssh_host, &initial_cwd, channel, self.ssh.runtime.handle()))
+    }
+
+    /// Lists live persistent PTY sessions on a connected host backed by `oxide-remote`.
+    pub fn list_remote_ssh_sessions(&self, connection_key: &str) -> Result<Vec<RemoteSessionInfo>> {
+        let conn = self.active_ssh_connection(connection_key)?;
+        let Some(client) = &conn.remote_client else {
+            return Ok(Vec::new());
+        };
+        self.ssh.runtime.block_on(client.list_sessions())
+    }
+
+    /// Reattaches to an existing `oxide-remote` PTY session, replaying its bounded scrollback and
+    /// restored passive terminal state (KKP, alt-screen, OSC 7501, title) and triggering `SIGWINCH`.
+    pub fn attach_ssh_terminal(
+        &self,
+        connection_key: &str,
+        remote_session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSummary> {
+        let conn = self.active_ssh_connection(connection_key)?;
+        let client = conn.remote_client.as_ref().ok_or_else(|| {
+            Error::SshHost(format!(
+                "SSH host '{connection_key}' is not running oxide-remote."
+            ))
+        })?;
+        let (session_info, sink_rx, replay) = self.ssh.runtime.block_on(async {
+            let (sink_tx, sink_rx) = tokio::sync::mpsc::unbounded_channel::<SessionSinkEvent>();
+            let (attached, replay) = client
+                .attach_session(remote_session_id, cols, rows, sink_tx)
+                .await?;
+            Ok::<_, Error>((attached, sink_rx, replay))
+        })?;
+        let ssh_host = terminal_ssh_host(&conn.info);
+        Ok(self.register_ssh_persistent_terminal(
+            ssh_host,
+            session_info.session_id,
+            session_info.cwd.as_deref().unwrap_or(""),
+            Arc::clone(client),
+            sink_rx,
+            replay,
+            self.ssh.runtime.handle(),
+        ))
+    }
+
+    /// Returns the active [`SshTransportMode`] for `connection_key`, if connected.
+    pub fn ssh_transport_mode(&self, connection_key: &str) -> Option<SshTransportMode> {
+        self.ssh
+            .connections
+            .lock_recover()
+            .get(connection_key)
+            .filter(|conn| !conn.handle.is_closed())
+            .map(|conn| conn.info.transport_mode.clone())
+    }
+
+    fn active_ssh_connection(&self, connection_key: &str) -> Result<Arc<ActiveSshConnection>> {
+        self.ssh
+            .connections
+            .lock_recover()
+            .get(connection_key)
+            .cloned()
+            .ok_or_else(|| Error::SshHost(format!("SSH host '{connection_key}' is not connected.")))
     }
 
     /// Runs an async SFTP operation over an existing multiplexed SSH connection.
@@ -686,6 +783,8 @@ impl Core {
                     key_file: host.key_file,
                     secret_account: Some(host.id),
                     jump_host: host.jump_host,
+                    default_remote_folder: host.default_remote_folder,
+                    persistent_session: host.persistent_session,
                 })
             }
             SshHostTarget::Config(alias) => {
@@ -709,6 +808,8 @@ impl Core {
                     key_file: host.identity_file,
                     secret_account: None,
                     jump_host: host.proxy_jump,
+                    default_remote_folder: None,
+                    persistent_session: true,
                 })
             }
         }
@@ -732,6 +833,20 @@ impl Core {
         } else {
             PathBuf::from(raw)
         }
+    }
+}
+
+fn terminal_ssh_host(info: &SshConnectionInfo) -> TerminalSshHost {
+    let endpoint = match &info.user {
+        Some(user) if info.port != 22 => format!("{user}@{}:{}", info.host, info.port),
+        Some(user) => format!("{user}@{}", info.host),
+        None if info.port != 22 => format!("{}:{}", info.host, info.port),
+        None => info.host.clone(),
+    };
+    TerminalSshHost {
+        connection_key: info.connection_key.clone(),
+        alias: info.alias.clone(),
+        endpoint,
     }
 }
 

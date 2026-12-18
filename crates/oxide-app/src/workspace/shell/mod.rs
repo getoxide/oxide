@@ -44,8 +44,8 @@ use oxide_terminal_ui::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use oxide_terminal_ui::picker_search::PickerSshHost;
 use oxide_terminal_ui::picker_search::empty_state_projects;
 use oxide_terminal_ui::session_view::{
-    GhPrCommandFinished, PullRequestSighting, SshUploadChanged, SshUploadStatusSnapshot,
-    TerminalSessionView, TerminalStatusChanged,
+    GhPrCommandFinished, PullRequestSighting, SshRemoteSessionAttached, SshShellEnded,
+    SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView, TerminalStatusChanged,
 };
 use oxide_terminal_ui::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
 use oxide_terminal_ui::sidebar_entries::{
@@ -781,6 +781,24 @@ impl WorkspaceShell {
                 pv.on_external_pr_mutation(event.project_id, cx)
             });
         })
+        .detach();
+        cx.subscribe(
+            &entity,
+            move |this, _, event: &SshRemoteSessionAttached, cx| {
+                let remote_session_id = event.remote_session_id.clone();
+                this.model.update(cx, |m, cx| {
+                    m.set_tab_remote_session_id(tab_id, remote_session_id, cx);
+                });
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &entity,
+            window,
+            move |this, _, event: &SshShellEnded, window, cx| {
+                this.handle_unexpected_ssh_drop(&event.connection_key, window, cx);
+            },
+        )
         .detach();
         cx.subscribe(&entity, move |this, _, _: &SshUploadChanged, cx| {
             if this.active_ssh_uploads(cx).is_empty() {
