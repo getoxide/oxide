@@ -1263,6 +1263,25 @@ impl WorkspaceShell {
             .items_center()
             .justify_center()
             .p_6()
+            .gap_8()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Icon::empty()
+                            .path("status-icons/oxide-mark.svg")
+                            .size(px(64.0))
+                            .text_color(palette.text_muted),
+                    )
+                    .child(
+                        gpui_kit::svg()
+                            .path("status-icons/oxide-wordmark.svg")
+                            .w(px(64.0 * 1138.7 / 576.0))
+                            .h(px(64.0))
+                            .text_color(palette.text_muted),
+                    ),
+            )
             .child(
                 v_flex()
                     .w_full()
@@ -1806,6 +1825,11 @@ impl Render for WorkspaceShell {
         let model_drag_tools = self.model.clone();
         let model_drag_split = self.model.clone();
 
+        if layout.sidebar_visible && footer_shown(cx) {
+            self.footer
+                .update(cx, |footer, cx| footer.set_width(layout.sidebar.value, cx));
+        }
+
         v_flex()
             .id("oxide-workspace-root")
             .key_context(WORKSPACE_CONTEXT)
@@ -1991,7 +2015,6 @@ impl Render for WorkspaceShell {
                         row.child(self.render_right_dock(layout.tools.value, window, cx))
                     }),
             )
-            .when(footer_shown(cx), |root| root.child(self.footer.clone()))
     }
 }
 

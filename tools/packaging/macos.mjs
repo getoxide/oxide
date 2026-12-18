@@ -64,7 +64,8 @@ export function macosInfoPlist({
 
 /**
  * Assembles `Oxide.app` from the compiled binary, icon, Info.plist, and bundled licences,
- * then signs it (ad-hoc `-` by default per ADR-0013, or Developer ID with hardened runtime).
+ * then signs it (ad-hoc `-` when there is no identity, or Developer ID with the hardened runtime and a
+ * secure timestamp, which notarization requires; ADR-0037).
  */
 export function assembleMacosApp({
   binaryPath,
@@ -100,8 +101,28 @@ export function assembleMacosApp({
 
   const signArgs = signIdentity === "-"
     ? ["--force", "--deep", "--sign", "-", outAppDir]
-    : ["--force", "--deep", "--options", "runtime", "--sign", signIdentity, outAppDir];
+    : ["--force", "--options", "runtime", "--timestamp", "--sign", signIdentity, outAppDir];
   run("codesign", signArgs);
+}
+
+/**
+ * The App Store Connect API key `notarytool` signs in with, read from the environment the
+ * `Apple signing and notarization` step of `build.yml` fills. `null` when any part is missing: the
+ * build is then signed but not notarized.
+ */
+export function notaryOptionsFromEnv(env = process.env) {
+  const keyPath = env.APPLE_API_KEY_PATH;
+  const keyId = env.APPLE_API_KEY;
+  const issuer = env.APPLE_API_ISSUER;
+  return keyPath && keyId && issuer ? { keyPath, keyId, issuer } : null;
+}
+
+/**
+ * Sends `file` (a `.zip` of the app, or the `.dmg`) to Apple and waits for the verdict. `stapler` after it
+ * is the backstop: it fails when no ticket exists, so a rejected submission never ships.
+ */
+function submitForNotarization(file, { keyPath, keyId, issuer }, run) {
+  run("xcrun", ["notarytool", "submit", file, "--key", keyPath, "--key-id", keyId, "--issuer", issuer, "--wait"]);
 }
 
 const pyString = (value) => `'${String(value).replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
@@ -143,6 +164,7 @@ export function packageMacos({
   bundleDir,
   dmgbuildBin = "dmgbuild",
   signIdentity = process.env.APPLE_SIGNING_IDENTITY || "-",
+  notary = notaryOptionsFromEnv(),
   run = defaultRun,
 }) {
   const manifest = RELEASE_MANIFEST.find((entry) => entry.platform === "macos-aarch64");
@@ -166,6 +188,19 @@ export function packageMacos({
       run,
     });
 
+    // Developer ID: check the signature, then notarize and staple the app before it goes into the archive
+    // and the disk image, so both carry the ticket and open offline.
+    const developerId = signIdentity !== "-";
+    if (developerId) run("codesign", ["--verify", "--strict", "--verbose=2", appDir]);
+    if (developerId && notary) {
+      const zipPath = join(workDir, "Oxide-notarize.zip");
+      run("ditto", ["-c", "-k", "--keepParent", appDir, zipPath]);
+      submitForNotarization(zipPath, notary, run);
+      rmSync(zipPath, { force: true });
+      run("xcrun", ["stapler", "staple", appDir]);
+      run("spctl", ["--assess", "--type", "execute", "--verbose=2", appDir]);
+    }
+
     rmSync(tarPath, { force: true });
     run("tar", ["-czf", tarPath, "-C", workDir, appDirName]);
 
@@ -173,6 +208,13 @@ export function packageMacos({
     writeFileSync(settingsPath, dmgbuildSettings({ appPath: appDir }), "utf8");
     rmSync(dmgPath, { force: true });
     run(dmgbuildBin, ["-s", settingsPath, APP_IDENTITY.name, dmgPath]);
+
+    if (developerId) run("codesign", ["--force", "--timestamp", "--sign", signIdentity, dmgPath]);
+    if (developerId && notary) {
+      submitForNotarization(dmgPath, notary, run);
+      run("xcrun", ["stapler", "staple", dmgPath]);
+      run("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", dmgPath]);
+    }
 
     return { dmgPath, tarPath };
   } finally {

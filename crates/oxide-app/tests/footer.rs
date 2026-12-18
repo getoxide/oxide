@@ -186,18 +186,20 @@ impl Harness {
 }
 
 #[gpui_kit::test]
-fn the_footer_runs_below_the_window_and_shows_memory_refreshed_every_three_seconds(
+fn the_footer_sits_under_the_sidebar_and_shows_memory_refreshed_every_three_seconds(
     cx: &mut TestAppContext,
 ) {
     let harness = harness(cx);
 
     harness.update(cx, |window, _| {
+        let sidebar = window.find("workspace-sidebar").bounds();
         let footer = window.find("workspace-footer").bounds();
-        assert_eq!(footer.size.width, px(1280.));
+        assert_eq!(footer.size.width, sidebar.size.width);
+        assert_eq!(footer.left(), sidebar.left());
+        assert_eq!(footer.bottom(), sidebar.bottom());
         assert_eq!(footer.bottom(), px(800.));
         assert!(footer.size.height < px(oxide_ui::theme::BOTTOM_BAR_HEIGHT));
-        assert!(window.find("workspace-sidebar").bounds().bottom() <= footer.top());
-        assert!(window.find("workspace-centre").bounds().bottom() <= footer.top());
+        assert_eq!(window.find("workspace-centre").bounds().bottom(), px(800.));
         assert_eq!(window.find("footer-memory").label(), Some("200 MB"));
     });
 
@@ -207,6 +209,54 @@ fn the_footer_runs_below_the_window_and_shows_memory_refreshed_every_three_secon
 
     harness.update(cx, |window, _| {
         assert_eq!(window.find("footer-memory").label(), Some("1.5 GB"));
+    });
+}
+
+#[gpui_kit::test]
+fn the_footer_items_fit_when_the_sidebar_is_resized_to_minimum_and_hide_with_sidebar(
+    cx: &mut TestAppContext,
+) {
+    let harness = harness(cx);
+
+    for width in [210.0_f32, 160.0] {
+        harness.update(cx, |_, cx| {
+            let model = harness.shell.read(cx).model().clone();
+            model.update(cx, |m, cx| m.set_sidebar_width(Some(width), cx));
+        });
+
+        harness.update(cx, |window, _| {
+            let footer = window.find("workspace-footer").bounds();
+            assert_eq!(footer.size.width, px(width));
+            for id in [
+                "footer-oxygen",
+                "footer-memory",
+                "footer-local-servers",
+                "footer-ssh-hosts",
+            ] {
+                let item = window.find(id).bounds();
+                assert!(
+                    item.left() >= footer.left(),
+                    "{id} left {:?} < footer left {:?} at width {width}",
+                    item.left(),
+                    footer.left()
+                );
+                assert!(
+                    item.right() <= footer.right(),
+                    "{id} right {:?} > footer right {:?} at width {width}",
+                    item.right(),
+                    footer.right()
+                );
+            }
+            assert_eq!(window.find("footer-memory").label(), Some("200 MB"));
+        });
+    }
+
+    harness.update(cx, |_, cx| {
+        let model = harness.shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_sidebar(cx));
+    });
+    harness.update(cx, |window, _| {
+        assert!(window.try_find("workspace-footer").is_none());
     });
 }
 

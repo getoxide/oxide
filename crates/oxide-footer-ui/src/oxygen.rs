@@ -77,6 +77,7 @@ fn mark(lit: bool, cx: &App) -> Icon {
 
 pub(super) struct OxygenItem {
     terminals: Terminals,
+    density: Entity<crate::FooterDensity>,
     focus_handle: FocusHandle,
     popover_focus: FocusHandle,
     open: bool,
@@ -95,7 +96,7 @@ pub(super) struct OxygenItem {
     unsupported: bool,
     /// The last request failed; the next one waits until the assertion is needed anew.
     refused: bool,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Focusable for OxygenItem {
@@ -105,14 +106,22 @@ impl Focusable for OxygenItem {
 }
 
 impl OxygenItem {
-    pub(super) fn new(terminals: Terminals, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        terminals: Terminals,
+        density: Entity<crate::FooterDensity>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let core = CoreGlobal::read(cx);
         let mode = preferences::oxygen_mode(&core.storage);
         let unsupported = !core.core.can_prevent_idle_sleep();
         // The shell passes the Terminals as they change, so nothing is polled.
-        let _subscription = cx.observe(&terminals, |this, _, cx| this.sync(cx));
+        let _subscriptions = [
+            cx.observe(&terminals, |this, _, cx| this.sync(cx)),
+            cx.observe(&density, |_, _, cx| cx.notify()),
+        ];
         let mut item = Self {
             terminals,
+            density,
             focus_handle: cx.focus_handle().tab_stop(true),
             popover_focus: cx.focus_handle(),
             open: false,
@@ -124,7 +133,7 @@ impl OxygenItem {
             taking: None,
             unsupported,
             refused: false,
-            _subscription,
+            _subscriptions,
         };
         item.sync(cx);
         item
@@ -380,9 +389,13 @@ impl Render for OxygenItem {
         };
         let item = cx.entity();
         let toggled = item.clone();
+        let density = *self.density.read(cx);
+        let show_name = density.show_oxygen_name();
+        let show_state =
+            density.show_oxygen_state() && (self.mode != OxygenMode::Off || self.unavailable());
 
         Popover::new("footer-oxygen-popover")
-            .anchor(Anchor::BottomRight)
+            .anchor(Anchor::BottomLeft)
             .track_focus(&self.popover_focus)
             .open(self.open)
             .on_open_change(move |open, _, cx| {
@@ -394,18 +407,16 @@ impl Render for OxygenItem {
                 Button::new("footer-oxygen")
                     .ghost()
                     .xsmall()
+                    .when(density.compact_padding(), |button| button.px_1())
                     .child(mark)
-                    .child("Oxygen")
-                    .when(
-                        self.mode != OxygenMode::Off || self.unavailable(),
-                        |button| {
-                            button.child(
-                                div()
-                                    .text_color(palette.text_muted)
-                                    .child(format!("· {state}")),
-                            )
-                        },
-                    )
+                    .when(show_name, |button| button.child("Oxygen"))
+                    .when(show_state, |button| {
+                        button.child(
+                            div()
+                                .text_color(palette.text_muted)
+                                .child(format!("· {state}")),
+                        )
+                    })
                     .tooltip(SharedString::from(format!("Oxygen: {}", self.status(cx))))
                     .accessibility_label(SharedString::from(format!("Oxygen: {state}")))
                     .track_focus(&self.focus_handle),

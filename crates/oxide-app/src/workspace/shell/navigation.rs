@@ -92,7 +92,7 @@ impl WorkspaceShell {
 
         if m.show_settings {
             landmarks.push(FocusLandmark::Settings);
-            if footer_shown(cx) {
+            if layout.sidebar_visible && footer_shown(cx) {
                 landmarks.push(FocusLandmark::Footer);
             }
             return landmarks;
@@ -122,7 +122,7 @@ impl WorkspaceShell {
         if layout.tools_visible {
             landmarks.push(FocusLandmark::RightDock);
         }
-        if footer_shown(cx) {
+        if layout.sidebar_visible && footer_shown(cx) {
             landmarks.push(FocusLandmark::Footer);
         }
         landmarks

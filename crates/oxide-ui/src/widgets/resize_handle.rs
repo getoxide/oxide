@@ -38,7 +38,6 @@ pub struct ResizeHandle<T: 'static, E: 'static + Render> {
     axis: Axis,
     edge: Option<HandleEdge>,
     drag: Option<(T, DragConstructor<T, E>)>,
-    corner_radius: Option<Pixels>,
     base: Div,
 }
 
@@ -49,7 +48,6 @@ impl<T: 'static, E: 'static + Render> ResizeHandle<T, E> {
             axis,
             edge: None,
             drag: None,
-            corner_radius: None,
             base: div(),
         }
     }
@@ -61,14 +59,6 @@ impl<T: 'static, E: 'static + Render> ResizeHandle<T, E> {
         f: impl Fn(&T, &Point<Pixels>, &mut Window, &mut App) -> Entity<E> + 'static,
     ) -> Self {
         self.drag = Some((value, Box::new(f)));
-        self
-    }
-
-    /// For a horizontal band on the top edge of a panel whose top corners are rounded with
-    /// `radius`: the band draws no straight line (the panel's own border is the divider) and
-    /// the hover pill follows the curve of the corners.
-    pub fn following_rounded_corners(mut self, radius: Pixels) -> Self {
-        self.corner_radius = Some(radius);
         self
     }
 
@@ -131,22 +121,6 @@ impl SharedHandleState {
     }
 }
 
-/// How far the top edge of a panel with rounded top corners of `radius` sits below the panel's
-/// top at `x` (measured from its left edge), for a panel `width` wide: 0 along the straight part,
-/// `radius` at the very corner.
-fn corner_drop(x: Pixels, width: Pixels, radius: Pixels) -> Pixels {
-    let r: f32 = radius.into();
-    let w: f32 = width.into();
-    // Before the first layout the width is unknown: no drop rather than a one-frame jump.
-    if r <= 0.0 || w <= 0.0 {
-        return px(0.);
-    }
-    let x: f32 = x.into();
-    let d = x.min(w - x).clamp(0.0, r);
-    let dx = r - d;
-    px(r - (r * r - dx * dx).max(0.0).sqrt())
-}
-
 fn indicator(state: ResizeHandleState) -> (Pixels, f32) {
     match state {
         ResizeHandleState::Idle => (px(0.), 0.),
@@ -206,7 +180,6 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
         let straddle_extent = HANDLE_SIZE + HANDLE_PADDING * 2.;
         let base = std::mem::replace(&mut self.base, div());
         let drag = self.drag.take();
-        let corner_radius = self.corner_radius;
 
         let Some(id) = id else {
             let mut el = div().into_any_element();
@@ -243,7 +216,7 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
             let hairline = div()
                 .relative()
                 .flex_none()
-                .when(corner_radius.is_none(), |line| line.bg(cx.theme().border))
+                .bg(cx.theme().border)
                 .map(|line| match axis {
                     Axis::Horizontal => line.w(HANDLE_SIZE).h_full(),
                     Axis::Vertical => line.h(HANDLE_SIZE).w_full(),
@@ -262,15 +235,7 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
                                 .h(length),
                             Axis::Vertical => pill
                                 .left(offset)
-                                .top(
-                                    overhang
-                                        + corner_radius.map_or(px(0.), |radius| {
-                                            let width =
-                                                state.bounds().map_or(px(0.), |b| b.size.width);
-                                            let center = offset + length * 0.5;
-                                            corner_drop(center, width, radius)
-                                        }),
-                                )
+                                .top(overhang)
                                 .h(INDICATOR_THICKNESS)
                                 .w(length),
                         });
@@ -477,20 +442,6 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
 mod tests {
     use super::*;
     use gpui_kit::point;
-
-    #[test]
-    fn corner_drop_follows_a_circular_arc() {
-        let width = px(200.);
-        let radius = px(12.);
-        assert_eq!(corner_drop(px(0.), width, radius), px(12.));
-        assert_eq!(corner_drop(px(12.), width, radius), px(0.));
-        assert_eq!(corner_drop(px(100.), width, radius), px(0.));
-        assert_eq!(corner_drop(px(200.), width, radius), px(12.));
-        let mid = corner_drop(px(3.), width, radius);
-        assert!(mid > px(0.) && mid < px(12.));
-        assert_eq!(corner_drop(px(5.), width, px(0.)), px(0.));
-        assert_eq!(corner_drop(px(5.), px(0.), radius), px(0.));
-    }
 
     #[test]
     fn pill_offset_tracks_pointer_and_clamps_to_bounds() {

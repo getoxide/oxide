@@ -54,9 +54,6 @@ impl Render for DragSidebarFiles {
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
-/// Radius of the Files sheet's top corners; its resize handle follows the same arc.
-const FILES_SHEET_RADIUS: f32 = 12.0;
-
 /// Opacity of black laid over the sidebar surface to tint the Files sheet, and of its upward
 /// shadow, in the dark and light themes.
 const FILES_SHEET_TINT: (f32, f32) = (0.14, 0.035);
@@ -1572,85 +1569,91 @@ impl WorkspaceShell {
             .flex_shrink_0()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
-            .on_drag_move::<DragSidebarFiles>(move |ev, _, cx| {
-                let top: f32 = ev.bounds.top().into();
-                let height: f32 = ev.bounds.size.height.into();
-                if height <= 0.0 {
-                    return;
-                }
-                let y: f32 = ev.event.position.y.into();
-                let fraction = (top + height - y) / height;
-                model_for_files_drag.update(cx, |m, cx| m.set_files_fraction(Some(fraction), cx));
-            })
             .child(
                 v_flex()
-                    .id("sidebar-terminals")
-                    .test_support()
-                    .track_focus(&self.terminals_focus_handle)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.sidebar_mouse_clicked = true;
-                            if this.sidebar_keyboard_focus_visible {
-                                this.sidebar_keyboard_focus_visible = false;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_key_down(cx.listener(Self::on_terminals_view_key_down))
                     .w_full()
                     .flex_1()
-                    .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
+                    .min_h_0()
+                    .on_drag_move::<DragSidebarFiles>(move |ev, _, cx| {
+                        let top: f32 = ev.bounds.top().into();
+                        let height: f32 = ev.bounds.size.height.into();
+                        if height <= 0.0 {
+                            return;
+                        }
+                        let y: f32 = ev.event.position.y.into();
+                        let fraction = (top + height - y) / height;
+                        model_for_files_drag
+                            .update(cx, |m, cx| m.set_files_fraction(Some(fraction), cx));
+                    })
                     .child(
-                        div()
-                            .id("sidebar-new-terminal")
-                            .test_support()
-                            .w_full()
-                            .p_3()
-                            .child(
-                                Button::new("sidebar-new-terminal-btn")
-                                    .outline()
-                                    .w_full()
-                                    .h(px(32.0))
-                                    .text_size(px(14.0))
-                                    .font_medium()
-                                    .icon(IconName::Plus)
-                                    .label("New terminal")
-                                    .tooltip(new_tip)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_terminal_picker(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(if sidebar_items.is_empty() {
                         v_flex()
+                            .id("sidebar-terminals")
+                            .test_support()
+                            .track_focus(&self.terminals_focus_handle)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sidebar_mouse_clicked = true;
+                                    if this.sidebar_keyboard_focus_visible {
+                                        this.sidebar_keyboard_focus_visible = false;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_key_down(cx.listener(Self::on_terminals_view_key_down))
+                            .w_full()
                             .flex_1()
-                            .min_h_0()
-                            .px_5()
-                            .py_6()
-                            .gap_2()
-                            .items_start()
-                            .child(
-                                Icon::new(IconName::SquareTerminal)
-                                    .size_5()
-                                    .text_color(palette.text_disabled),
-                            )
+                            .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("No terminals"),
+                                    .id("sidebar-new-terminal")
+                                    .test_support()
+                                    .w_full()
+                                    .p_3()
+                                    .child(
+                                        Button::new("sidebar-new-terminal-btn")
+                                            .outline()
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .text_size(px(14.0))
+                                            .font_medium()
+                                            .icon(IconName::Plus)
+                                            .label("New terminal")
+                                            .tooltip(new_tip)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_terminal_picker(window, cx);
+                                            })),
+                                    ),
                             )
-                            .child(
+                            .child(if sidebar_items.is_empty() {
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .px_5()
+                                    .py_6()
+                                    .gap_2()
+                                    .items_start()
+                                    .child(
+                                        Icon::new(IconName::SquareTerminal)
+                                            .size_5()
+                                            .text_color(palette.text_disabled),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child("No terminals"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Open one with New terminal."),
+                                    )
+                                    .into_any_element()
+                            } else {
                                 div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Open one with New terminal."),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
                             .relative()
                             .flex_1()
                             .min_h_0()
@@ -1727,30 +1730,21 @@ impl WorkspaceShell {
                                 &self.terminals_scroll_handle,
                             ))
                             .into_any_element()
-                    }),
-            )
-            .child(
-                div()
-                    .id("sidebar-files")
-                    .test_support()
-                    .relative()
-                    .w_full()
-                    .flex_shrink_0()
-                    .h(relative(files_fraction))
-                    .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
-                    // The Files view is a sheet resting on the Terminals list: same width,
-                    // flush left, right and bottom, with rounded top corners, a slightly
-                    // darker surface and an upward shadow. Its divider is the sheet's own
-                    // top border, so it follows the corners (the handle draws no line).
+                            }),
+                    )
                     .child(
                         div()
-                            .size_full()
-                            .overflow_hidden()
-                            .rounded_t(px(FILES_SHEET_RADIUS))
+                            .id("sidebar-files")
+                            .test_support()
+                            .relative()
+                            .w_full()
+                            .flex_shrink_0()
+                            .h(relative(files_fraction))
+                            .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
                             .border_t_1()
                             .border_color(palette.border)
-                            // A hair darker than the Terminals list, so the sheet reads as a
-                            // separate layer without changing the sidebar's palette.
+                            // The Files view is a sheet resting on the Terminals list: a hair
+                            // darker than the list, with an upward shadow, square corners.
                             .bg(cx.theme().sidebar.blend(gpui_kit::black().opacity(
                                 if palette.is_dark {
                                     FILES_SHEET_TINT.0
@@ -1773,19 +1767,23 @@ impl WorkspaceShell {
                                 self.files_view
                                     .clone()
                                     .cached(StyleRefinement::default().size_full()),
+                            )
+                            .child(
+                                resize_handle("sidebar-files-resize-handle", Axis::Vertical)
+                                    .inside(HandleEdge::Leading)
+                                    .on_drag(DragSidebarFiles, |drag, _, _, cx| {
+                                        cx.new(|_| drag.clone())
+                                    })
+                                    .on_double_click(move |_, _, cx| {
+                                        model_for_files_reset
+                                            .update(cx, |m, cx| m.set_files_fraction(None, cx));
+                                    }),
                             ),
-                    )
-                    .child(
-                        resize_handle("sidebar-files-resize-handle", Axis::Vertical)
-                            .inside(HandleEdge::Leading)
-                            .following_rounded_corners(px(FILES_SHEET_RADIUS))
-                            .on_drag(DragSidebarFiles, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                            .on_double_click(move |_, _, cx| {
-                                model_for_files_reset
-                                    .update(cx, |m, cx| m.set_files_fraction(None, cx));
-                            }),
                     ),
             )
+            .when(oxide_ui::preferences::footer_shown(cx), |sidebar| {
+                sidebar.child(self.footer.clone())
+            })
             .child(
                 resize_handle("sidebar-resize-handle", Axis::Horizontal)
                     .inside(HandleEdge::Trailing)
