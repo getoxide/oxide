@@ -68,6 +68,8 @@ struct Hosts {
     config: Vec<SshConfigHost>,
     /// The hosts added in Oxide.
     oxide: Vec<SshHost>,
+    /// Aliases of currently connected SSH hosts.
+    connected: Vec<String>,
     /// Why the hosts added in Oxide could not be read.
     error: Option<String>,
 }
@@ -705,15 +707,22 @@ impl SshHostsItem {
                 .background_executor()
                 .spawn(async move {
                     let config = core.ssh_config_hosts();
+                    let connected: Vec<String> = core
+                        .connected_ssh_hosts()
+                        .into_iter()
+                        .map(|c| c.alias)
+                        .collect();
                     match core.oxide_ssh_hosts() {
                         Ok(oxide) => Hosts {
                             config,
                             oxide,
+                            connected,
                             error: None,
                         },
                         Err(error) => Hosts {
                             config,
                             oxide: Vec::new(),
+                            connected,
                             error: Some(error.to_string()),
                         },
                     }
@@ -750,7 +759,15 @@ impl SshHostsItem {
 impl Render for SshHostsItem {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = OxideTheme::read(cx).palette;
-        let count = self.list.read(cx).hosts.len();
+        let hosts_read = &self.list.read(cx).hosts;
+        let count = hosts_read.len();
+        let connected = hosts_read.connected.clone();
+        let has_connected = !connected.is_empty();
+        let connected_label = match connected.as_slice() {
+            [] => None,
+            [single] => Some(single.clone()),
+            [first, rest @ ..] => Some(format!("{first} +{}", rest.len())),
+        };
         let list_focus = self.list.read(cx).focus_handle.clone();
         let list = self.list.clone();
         let item = cx.entity();
@@ -777,7 +794,11 @@ impl Render for SshHostsItem {
                     .child(
                         Icon::new(LucideIcon::Server)
                             .size(px(icon_size))
-                            .text_color(palette.text),
+                            .text_color(if has_connected {
+                                palette.accent
+                            } else {
+                                palette.text
+                            }),
                     )
                     .when(show_label, |button| {
                         button.child(
@@ -786,6 +807,21 @@ impl Render for SshHostsItem {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text)
                                 .child("SSH"),
+                        )
+                    })
+                    .when_some(connected_label, |button, label| {
+                        button.child(
+                            div()
+                                .id("footer-ssh-connected-chip")
+                                .test_support()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(palette.accent.opacity(0.16))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent)
+                                .child(label),
                         )
                     })
                     .tooltip("SSH hosts")

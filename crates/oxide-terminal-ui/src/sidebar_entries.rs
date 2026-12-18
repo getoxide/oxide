@@ -23,6 +23,10 @@ impl SidebarTopKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Terminal variant carries one inline TerminalTab; boxing would churn every sidebar caller"
+)]
 pub enum SidebarEntry {
     Terminal {
         tab: TerminalTab,
@@ -303,6 +307,7 @@ mod tests {
             project_id,
             folder: None,
             repository: None,
+            ssh: None,
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,

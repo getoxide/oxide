@@ -1,0 +1,678 @@
+//! Native in-process SSHv2 + SFTP transport and connection multiplexing (`russh` + `russh-sftp`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use oxide_platform::ssh::{connect_ssh_agent, ssh_agent_endpoint};
+use russh::Pty;
+use russh::client::{AuthResult, Config, Handle, Handler};
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyBase64 as _, decode_secret_key};
+use russh_sftp::client::SftpSession;
+use zeroize::Zeroizing;
+
+use crate::ssh_known_hosts::{HostKeyVerification, check_known_host};
+use crate::terminal::TerminalSshHost;
+use crate::{
+    Core, Error, LockExt as _, Result, SSH_SECRET_SERVICE, SshAuthMode, TerminalSummary, diag,
+};
+
+const KNOWN_HOSTS_FILE: &str = "known_hosts";
+const MAX_JUMP_DEPTH: usize = 8;
+
+/// Identifies which SSH host entry to connect to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SshHostTarget {
+    Oxide(String),
+    Config(String),
+}
+
+/// A host key explicitly approved by the user to persist in Oxide's private `known_hosts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshTrustedHostKey {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub key_base64: String,
+}
+
+/// Options for [`Core::connect_ssh_host`].
+#[derive(Clone, Default)]
+pub struct SshConnectOptions {
+    /// If set, persists this host key in Oxide's private `known_hosts` before connecting.
+    pub trust_host_key: Option<SshTrustedHostKey>,
+    /// Passphrase for an encrypted private key file (zeroized on drop).
+    pub key_passphrase: Option<Zeroizing<String>>,
+}
+
+/// Summary of an active multiplexed SSHv2 connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshConnectionInfo {
+    pub connection_key: String,
+    pub alias: String,
+    pub host: String,
+    pub port: u16,
+    pub user: Option<String>,
+}
+
+/// Outcome of [`Core::connect_ssh_host`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshConnectOutcome {
+    Connected(SshConnectionInfo),
+    HostKeyUnknown {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint_sha256: String,
+        key_base64: String,
+    },
+    HostKeyMismatch {
+        host: String,
+        port: u16,
+        algorithm: String,
+        expected_fingerprint: String,
+        actual_fingerprint: String,
+    },
+    PassphraseRequired {
+        key_path: String,
+    },
+}
+
+struct ActiveSshConnection {
+    info: SshConnectionInfo,
+    handle: Arc<Handle<OxideClientHandler>>,
+}
+
+pub(crate) struct SshManager {
+    runtime: tokio::runtime::Runtime,
+    connections: Mutex<HashMap<String, Arc<ActiveSshConnection>>>,
+}
+
+impl SshManager {
+    pub(crate) fn new() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("oxide-ssh")
+            .build()
+            .map_err(|source| Error::SshHost(format!("start SSH runtime: {source}")))?;
+        Ok(Self {
+            runtime,
+            connections: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct ResolvedHostSpec {
+    connection_key: String,
+    alias: String,
+    host: String,
+    port: u16,
+    user: Option<String>,
+    auth_mode: SshAuthMode,
+    key_file: Option<String>,
+    secret_account: Option<String>,
+    jump_host: Option<String>,
+}
+
+struct OxideClientHandler {
+    host: String,
+    port: u16,
+    known_hosts_path: PathBuf,
+    verification: Arc<Mutex<Option<HostKeyVerification>>>,
+}
+
+impl Handler for OxideClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> std::result::Result<bool, Self::Error> {
+        let (algorithm, bytes) = match server_public_key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => {
+                (key.algorithm().as_str().to_owned(), key.public_key_bytes())
+            }
+            russh::keys::PublicKeyOrCertificate::Certificate(cert) => {
+                let Ok(bytes) = cert.to_bytes() else {
+                    return Ok(false);
+                };
+                (cert.algorithm().as_str().to_owned(), bytes)
+            }
+        };
+        match check_known_host(
+            &self.known_hosts_path,
+            &self.host,
+            self.port,
+            &algorithm,
+            &bytes,
+        ) {
+            Ok(HostKeyVerification::Trusted) => Ok(true),
+            Ok(other) => {
+                *self.verification.lock_recover() = Some(other);
+                Ok(false)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+impl Core {
+    /// Connects (or reuses an existing multiplexed connection) to an SSH host.
+    pub fn connect_ssh_host(
+        &self,
+        target: &SshHostTarget,
+        options: SshConnectOptions,
+    ) -> Result<SshConnectOutcome> {
+        if let Some(trusted) = &options.trust_host_key {
+            self.trust_ssh_host_key(
+                &trusted.host,
+                trusted.port,
+                &trusted.algorithm,
+                &trusted.key_base64,
+            )?;
+        }
+        let mut visited = Vec::new();
+        self.connect_ssh_host_inner(target, options, &mut visited)
+    }
+
+    fn connect_ssh_host_inner(
+        &self,
+        target: &SshHostTarget,
+        options: SshConnectOptions,
+        visited: &mut Vec<String>,
+    ) -> Result<SshConnectOutcome> {
+        let spec = self.resolve_ssh_target(target)?;
+        if visited.contains(&spec.connection_key) {
+            return Err(Error::SshHost(format!(
+                "Circular ProxyJump detected at '{}'.",
+                spec.alias
+            )));
+        }
+        if visited.len() >= MAX_JUMP_DEPTH {
+            return Err(Error::SshHost(format!(
+                "ProxyJump chain exceeds maximum depth ({MAX_JUMP_DEPTH})."
+            )));
+        }
+        visited.push(spec.connection_key.clone());
+
+        if let Some(existing) = self
+            .ssh
+            .connections
+            .lock_recover()
+            .get(&spec.connection_key)
+            .cloned()
+        {
+            if !existing.handle.is_closed() {
+                return Ok(SshConnectOutcome::Connected(existing.info.clone()));
+            }
+            self.ssh
+                .connections
+                .lock_recover()
+                .remove(&spec.connection_key);
+        }
+
+        let jump_handle = if let Some(jump_alias) = &spec.jump_host {
+            let jump_target = self.resolve_jump_target(jump_alias);
+            match self.connect_ssh_host_inner(
+                &jump_target,
+                SshConnectOptions::default(),
+                visited,
+            )? {
+                SshConnectOutcome::Connected(jump_info) => self
+                    .ssh
+                    .connections
+                    .lock_recover()
+                    .get(&jump_info.connection_key)
+                    .map(|c| Arc::clone(&c.handle)),
+                other => return Ok(other),
+            }
+        } else {
+            None
+        };
+
+        let known_hosts_path = self.home.join(KNOWN_HOSTS_FILE);
+        let verification = Arc::new(Mutex::new(None));
+        let handler = OxideClientHandler {
+            host: spec.host.clone(),
+            port: spec.port,
+            known_hosts_path,
+            verification: Arc::clone(&verification),
+        };
+        let config = Arc::new(Config::default());
+
+        let mut handle = match self.ssh.runtime.block_on(async {
+            if let Some(jump) = jump_handle {
+                let channel = jump
+                    .channel_open_direct_tcpip(&spec.host, u32::from(spec.port), "127.0.0.1", 0)
+                    .await
+                    .map_err(|err| Error::SshHost(format!("ProxyJump channel failed: {err}")))?;
+                russh::client::connect_stream(config, channel.into_stream(), handler)
+                    .await
+                    .map_err(|err| Error::SshHost(format!("SSH handshake failed: {err}")))
+            } else {
+                russh::client::connect(config, (spec.host.as_str(), spec.port), handler)
+                    .await
+                    .map_err(|err| Error::SshHost(format!("SSH handshake failed: {err}")))
+            }
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                if let Some(outcome) = verification_to_outcome(verification.lock_recover().take()) {
+                    return Ok(outcome);
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(outcome) = self.authenticate_handle(&mut handle, &spec, options)? {
+            return Ok(outcome);
+        }
+
+        let info = SshConnectionInfo {
+            connection_key: spec.connection_key.clone(),
+            alias: spec.alias,
+            host: spec.host,
+            port: spec.port,
+            user: spec.user,
+        };
+        let conn = Arc::new(ActiveSshConnection {
+            info: info.clone(),
+            handle: Arc::new(handle),
+        });
+        self.ssh
+            .connections
+            .lock_recover()
+            .insert(spec.connection_key, conn);
+        Ok(SshConnectOutcome::Connected(info))
+    }
+
+    fn authenticate_handle(
+        &self,
+        handle: &mut Handle<OxideClientHandler>,
+        spec: &ResolvedHostSpec,
+        options: SshConnectOptions,
+    ) -> Result<Option<SshConnectOutcome>> {
+        let user = spec.user.as_deref().unwrap_or("root");
+        match spec.auth_mode {
+            SshAuthMode::Password => {
+                let account = spec
+                    .secret_account
+                    .as_deref()
+                    .ok_or_else(|| Error::SshHost("Missing credential account for host.".into()))?;
+                let password = self
+                    .system()
+                    .load_secret(SSH_SECRET_SERVICE, account)
+                    .map_err(|err| Error::SshHost(format!("Read SSH password: {err}")))?
+                    .map(Zeroizing::new)
+                    .ok_or_else(|| {
+                        Error::SshHost(format!(
+                            "No saved password found in OS credential store for '{}'.",
+                            spec.alias
+                        ))
+                    })?;
+                let auth = self
+                    .ssh
+                    .runtime
+                    .block_on(handle.authenticate_password(user, password.as_str()))
+                    .map_err(|err| {
+                        Error::SshHost(format!("Password authentication failed: {err}"))
+                    })?;
+                drop(password);
+                if auth.success() {
+                    Ok(None)
+                } else {
+                    Err(Error::SshHost(format!(
+                        "Authentication rejected by '{}' for user '{user}'.",
+                        spec.alias
+                    )))
+                }
+            }
+            SshAuthMode::KeyFile => {
+                let key_path = spec
+                    .key_file
+                    .as_deref()
+                    .ok_or_else(|| Error::SshHost("No key file configured for host.".into()))?;
+                let expanded = self.expand_user_path(key_path);
+                let pem = Zeroizing::new(std::fs::read_to_string(&expanded).map_err(|source| {
+                    Error::Io {
+                        path: expanded.clone(),
+                        source,
+                    }
+                })?);
+                let key = match decode_secret_key(&pem, None) {
+                    Ok(key) => key,
+                    Err(_) => {
+                        let Some(passphrase) = options.key_passphrase else {
+                            return Ok(Some(SshConnectOutcome::PassphraseRequired {
+                                key_path: expanded.to_string_lossy().into_owned(),
+                            }));
+                        };
+                        let decoded = decode_secret_key(&pem, Some(passphrase.as_str()))
+                            .map_err(|err| Error::SshHost(format!("Decrypt SSH key: {err}")))?;
+                        drop(passphrase);
+                        decoded
+                    }
+                };
+                let hash_alg = self
+                    .ssh
+                    .runtime
+                    .block_on(handle.best_supported_rsa_hash())
+                    .map_err(|err| Error::SshHost(format!("Negotiate key hash: {err}")))?
+                    .flatten();
+                let auth = self
+                    .ssh
+                    .runtime
+                    .block_on(handle.authenticate_publickey(
+                        user,
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                    ))
+                    .map_err(|err| Error::SshHost(format!("Key authentication failed: {err}")))?;
+                if matches!(auth, AuthResult::Success) {
+                    Ok(None)
+                } else {
+                    Err(Error::SshHost(format!(
+                        "Public key rejected by '{}' for user '{user}'.",
+                        spec.alias
+                    )))
+                }
+            }
+            SshAuthMode::Agent => {
+                if let Some(endpoint) = ssh_agent_endpoint() {
+                    let authenticated = self.ssh.runtime.block_on(async {
+                        let stream = connect_ssh_agent(&endpoint).await.map_err(|err| {
+                            Error::SshHost(format!("Connect to SSH agent: {err}"))
+                        })?;
+                        let mut agent = russh::keys::agent::client::AgentClient::connect(stream);
+                        let identities = agent.request_identities().await.map_err(|err| {
+                            Error::SshHost(format!("Query SSH agent identities: {err}"))
+                        })?;
+                        for identity in identities {
+                            if let Ok(AuthResult::Success) = handle
+                                .authenticate_publickey_with(
+                                    user,
+                                    identity.public_key().into_owned(),
+                                    None,
+                                    &mut agent,
+                                )
+                                .await
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        Ok::<bool, Error>(false)
+                    })?;
+                    if authenticated {
+                        return Ok(None);
+                    }
+                }
+                // Fallback to unencrypted default keys in ~/.ssh if present.
+                for candidate in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+                    let path = self.user_home.join(".ssh").join(candidate);
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Ok(pem) = std::fs::read_to_string(&path).map(Zeroizing::new) else {
+                        continue;
+                    };
+                    let Ok(key) = decode_secret_key(&pem, None) else {
+                        continue;
+                    };
+                    let hash_alg = self
+                        .ssh
+                        .runtime
+                        .block_on(handle.best_supported_rsa_hash())
+                        .ok()
+                        .flatten()
+                        .flatten();
+                    if let Ok(AuthResult::Success) =
+                        self.ssh.runtime.block_on(handle.authenticate_publickey(
+                            user,
+                            PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                        ))
+                    {
+                        return Ok(None);
+                    }
+                }
+                Err(Error::SshHost(format!(
+                    "SSH agent authentication failed for '{user}@{}'.",
+                    spec.host
+                )))
+            }
+        }
+    }
+
+    /// Opens a new multiplexed SSH PTY Terminal on an already-connected host.
+    pub fn open_ssh_terminal(
+        &self,
+        connection_key: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSummary> {
+        let conn = self
+            .ssh
+            .connections
+            .lock_recover()
+            .get(connection_key)
+            .cloned()
+            .ok_or_else(|| {
+                Error::SshHost(format!("SSH host '{connection_key}' is not connected."))
+            })?;
+        let channel = self.ssh.runtime.block_on(async {
+            let channel = conn
+                .handle
+                .channel_open_session()
+                .await
+                .map_err(|err| Error::SshHost(format!("Open SSH session channel: {err}")))?;
+            let modes: [(Pty, u32); 0] = [];
+            channel
+                .request_pty(
+                    true,
+                    "xterm-256color",
+                    u32::from(cols.max(1)),
+                    u32::from(rows.max(1)),
+                    0,
+                    0,
+                    &modes,
+                )
+                .await
+                .map_err(|err| Error::SshHost(format!("Request SSH PTY: {err}")))?;
+            channel
+                .request_shell(true)
+                .await
+                .map_err(|err| Error::SshHost(format!("Request SSH shell: {err}")))?;
+            Ok::<_, Error>(channel)
+        })?;
+        let endpoint = match &conn.info.user {
+            Some(user) if conn.info.port != 22 => {
+                format!("{user}@{}:{}", conn.info.host, conn.info.port)
+            }
+            Some(user) => format!("{user}@{}", conn.info.host),
+            None if conn.info.port != 22 => format!("{}:{}", conn.info.host, conn.info.port),
+            None => conn.info.host.clone(),
+        };
+        let ssh_host = TerminalSshHost {
+            connection_key: conn.info.connection_key.clone(),
+            alias: conn.info.alias.clone(),
+            endpoint,
+        };
+        Ok(self.register_ssh_terminal(ssh_host, "", channel, self.ssh.runtime.handle()))
+    }
+
+    /// Runs an async SFTP operation over an existing multiplexed SSH connection.
+    pub fn with_ssh_sftp<F, Fut, T>(&self, connection_key: &str, f: F) -> Result<T>
+    where
+        F: FnOnce(SftpSession) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let conn = self
+            .ssh
+            .connections
+            .lock_recover()
+            .get(connection_key)
+            .cloned()
+            .ok_or_else(|| {
+                Error::SshHost(format!("SSH host '{connection_key}' is not connected."))
+            })?;
+        self.ssh.runtime.block_on(async {
+            let channel = conn
+                .handle
+                .channel_open_session()
+                .await
+                .map_err(|err| Error::SshHost(format!("Open SFTP channel: {err}")))?;
+            channel
+                .request_subsystem(true, "sftp")
+                .await
+                .map_err(|err| Error::SshHost(format!("Request SFTP subsystem: {err}")))?;
+            let sftp = SftpSession::new(channel.into_stream())
+                .await
+                .map_err(|err| Error::SshHost(format!("Initialize SFTP session: {err}")))?;
+            f(sftp).await
+        })
+    }
+
+    /// Disconnects a connected SSH host and removes it from the active pool.
+    pub fn disconnect_ssh_host(&self, connection_key: &str) -> Result<()> {
+        let Some(conn) = self.ssh.connections.lock_recover().remove(connection_key) else {
+            return Ok(());
+        };
+        diag::best_effort(
+            "disconnect SSH host",
+            self.ssh.runtime.block_on(conn.handle.disconnect(
+                russh::Disconnect::ByApplication,
+                "Disconnected by user",
+                "en",
+            )),
+        );
+        Ok(())
+    }
+
+    /// Disconnects every active SSH connection during shutdown.
+    pub(crate) fn disconnect_all_ssh_hosts(&self) {
+        let conns: Vec<_> = self
+            .ssh
+            .connections
+            .lock_recover()
+            .drain()
+            .map(|(_, conn)| conn)
+            .collect();
+        if conns.is_empty() {
+            return;
+        }
+        self.ssh.runtime.block_on(async {
+            for conn in conns {
+                diag::best_effort(
+                    "disconnect SSH host on shutdown",
+                    conn.handle
+                        .disconnect(russh::Disconnect::ByApplication, "Shutdown", "en")
+                        .await,
+                );
+            }
+        });
+    }
+
+    /// Lists all currently connected SSH hosts.
+    pub fn connected_ssh_hosts(&self) -> Vec<SshConnectionInfo> {
+        let mut guard = self.ssh.connections.lock_recover();
+        guard.retain(|_, conn| !conn.handle.is_closed());
+        guard.values().map(|conn| conn.info.clone()).collect()
+    }
+
+    fn resolve_ssh_target(&self, target: &SshHostTarget) -> Result<ResolvedHostSpec> {
+        match target {
+            SshHostTarget::Oxide(alias) => {
+                let host = self
+                    .oxide_ssh_hosts()?
+                    .into_iter()
+                    .find(|h| h.alias == *alias)
+                    .ok_or_else(|| Error::SshHost(format!("Unknown SSH host '{alias}'.")))?;
+                Ok(ResolvedHostSpec {
+                    connection_key: format!("oxide:{}", host.alias),
+                    alias: host.alias,
+                    host: host.address,
+                    port: host.port,
+                    user: host.user,
+                    auth_mode: host.auth_mode,
+                    key_file: host.key_file,
+                    secret_account: Some(host.id),
+                    jump_host: host.jump_host,
+                })
+            }
+            SshHostTarget::Config(alias) => {
+                let host = self
+                    .ssh_config_hosts()
+                    .into_iter()
+                    .find(|h| h.alias == *alias)
+                    .ok_or_else(|| Error::SshHost(format!("Unknown SSH config host '{alias}'.")))?;
+                let auth_mode = if host.identity_file.is_some() {
+                    SshAuthMode::KeyFile
+                } else {
+                    SshAuthMode::Agent
+                };
+                Ok(ResolvedHostSpec {
+                    connection_key: format!("config:{}", host.alias),
+                    alias: host.alias.clone(),
+                    host: host.hostname.unwrap_or(host.alias),
+                    port: host.port.unwrap_or(22),
+                    user: host.user,
+                    auth_mode,
+                    key_file: host.identity_file,
+                    secret_account: None,
+                    jump_host: host.proxy_jump,
+                })
+            }
+        }
+    }
+
+    fn resolve_jump_target(&self, jump_alias: &str) -> SshHostTarget {
+        if self
+            .oxide_ssh_hosts()
+            .ok()
+            .is_some_and(|hosts| hosts.iter().any(|h| h.alias == jump_alias))
+        {
+            SshHostTarget::Oxide(jump_alias.to_owned())
+        } else {
+            SshHostTarget::Config(jump_alias.to_owned())
+        }
+    }
+
+    fn expand_user_path(&self, raw: &str) -> PathBuf {
+        if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+            self.user_home.join(rest)
+        } else {
+            PathBuf::from(raw)
+        }
+    }
+}
+
+fn verification_to_outcome(verification: Option<HostKeyVerification>) -> Option<SshConnectOutcome> {
+    match verification {
+        Some(HostKeyVerification::Unknown {
+            host,
+            port,
+            algorithm,
+            fingerprint_sha256,
+            key_base64,
+        }) => Some(SshConnectOutcome::HostKeyUnknown {
+            host,
+            port,
+            algorithm,
+            fingerprint_sha256,
+            key_base64,
+        }),
+        Some(HostKeyVerification::Mismatch {
+            host,
+            port,
+            algorithm,
+            expected_fingerprint,
+            actual_fingerprint,
+        }) => Some(SshConnectOutcome::HostKeyMismatch {
+            host,
+            port,
+            algorithm,
+            expected_fingerprint,
+            actual_fingerprint,
+        }),
+        Some(HostKeyVerification::Trusted) | None => None,
+    }
+}

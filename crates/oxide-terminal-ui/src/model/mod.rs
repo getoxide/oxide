@@ -21,7 +21,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oxide_core::{AltScreenFilter, BlockParser, BranchChoice, TerminalBranch, TerminalPlace};
+use oxide_core::{
+    AltScreenFilter, BlockParser, BranchChoice, TerminalBranch, TerminalPlace, TerminalSshHost,
+};
 
 pub use block::CommandBlock;
 #[cfg(test)]
@@ -98,6 +100,7 @@ pub(super) struct TerminalModel {
     #[cfg(test)]
     pub(super) pty_write_sink: Option<PtyWriteSink>,
     pub(super) ssh_session: Option<ActiveSshSession>,
+    pub(super) ssh: Option<TerminalSshHost>,
     pub(super) ssh_peek_blocks: bool,
     pub(super) ssh_upload: Option<ActiveSshUpload>,
     pub(super) ssh_upload_error: Option<String>,
@@ -192,6 +195,7 @@ impl TerminalModel {
             #[cfg(test)]
             pty_write_sink: None,
             ssh_session: None,
+            ssh: None,
             ssh_peek_blocks: false,
             ssh_upload: None,
             ssh_upload_error: None,

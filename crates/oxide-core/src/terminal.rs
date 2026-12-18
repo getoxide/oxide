@@ -25,6 +25,14 @@ pub use blocks::{
     AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, normalize_vt_sequences,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSshHost {
+    pub connection_key: String,
+    pub alias: String,
+    pub endpoint: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSummary {
@@ -33,6 +41,8 @@ pub struct TerminalSummary {
     pub cwd: String,
     /// The shell the Terminal runs, as the header names it: `zsh`, `bash` or `PowerShell`.
     pub shell: String,
+    /// Present when this Terminal runs over a managed in-process SSHv2 PTY channel.
+    pub ssh: Option<TerminalSshHost>,
 }
 
 pub struct TerminalSession {
@@ -310,6 +320,7 @@ impl TerminalSession {
                 pid,
                 cwd: start_cwd,
                 shell: shell_name,
+                ssh: None,
             },
             commands,
             subscribers,
@@ -319,6 +330,112 @@ impl TerminalSession {
             branch,
             closed: AtomicBool::new(false),
         })
+    }
+
+    /// Starts a Terminal backed by an already-opened multiplexed SSH PTY channel.
+    ///
+    /// Output bytes (including Kitty Keyboard Protocol, OSC 633/7501/52, truecolor, and
+    /// alternate-screen sequences) are forwarded raw and untouched.
+    pub(crate) fn start_ssh(
+        id: u32,
+        ssh: TerminalSshHost,
+        cwd: &str,
+        projects: KnownProjects,
+        mut channel: russh::Channel<russh::client::Msg>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Self {
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
+        let output_subscribers = Arc::clone(&subscribers);
+        let live_cwd = Arc::new(Mutex::new(cwd.to_owned()));
+        let block_token = Arc::new(Mutex::new(None::<String>));
+        let place = Arc::new(PlaceTracker::new(cwd, projects));
+        let branch = Arc::new(BranchTracker::new(cwd));
+        let (commands, receiver) = unbounded::<SessionCommand>();
+        let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<SessionCommand>();
+
+        std::thread::spawn(move || {
+            while let Ok(cmd) = receiver.recv() {
+                if async_tx.send(cmd).is_err() {
+                    break;
+                }
+            }
+        });
+
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    cmd = async_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            diag::best_effort("ssh channel eof", channel.eof().await);
+                            diag::best_effort("ssh channel close", channel.close().await);
+                            output_subscribers.lock_recover().end();
+                            break;
+                        };
+                        match cmd {
+                            SessionCommand::Write(input, reply) | SessionCommand::Block(input, reply) => {
+                                let res = channel
+                                    .data(&input[..])
+                                    .await
+                                    .map_err(|err| std::io::Error::other(err.to_string()));
+                                reply.tell(res);
+                            }
+                            SessionCommand::Prompt => {}
+                            SessionCommand::Interrupt(reply) => {
+                                let res = channel
+                                    .data(&[0x03][..])
+                                    .await
+                                    .map_err(|err| std::io::Error::other(err.to_string()));
+                                reply.tell(res);
+                            }
+                            SessionCommand::Resize(size, reply) => {
+                                let res = channel
+                                    .window_change(u32::from(size.cols), u32::from(size.rows), 0, 0)
+                                    .await
+                                    .map_err(|err| err.to_string());
+                                reply.tell(res);
+                            }
+                            SessionCommand::Close(reply) => {
+                                diag::best_effort("ssh channel eof", channel.eof().await);
+                                diag::best_effort("ssh channel close", channel.close().await);
+                                output_subscribers.lock_recover().end();
+                                reply.tell(());
+                                break;
+                            }
+                        }
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(russh::ChannelMsg::Data { data })
+                            | Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                                deliver(&output_subscribers, &data);
+                            }
+                            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                                output_subscribers.lock_recover().end();
+                                break;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            summary: TerminalSummary {
+                id,
+                pid: 0,
+                cwd: cwd.to_owned(),
+                shell: ssh.alias.clone(),
+                ssh: Some(ssh),
+            },
+            commands,
+            subscribers,
+            live_cwd,
+            block_token,
+            place,
+            branch,
+            closed: AtomicBool::new(false),
+        }
     }
 
     /// The shell's current folder, as its last block `end` marker reported it.
@@ -912,6 +1029,27 @@ impl Core {
         let summary = session.summary.clone();
         self.terminals.lock_recover().insert(id, session);
         Ok(summary)
+    }
+
+    pub(crate) fn register_ssh_terminal(
+        &self,
+        ssh: TerminalSshHost,
+        cwd: &str,
+        channel: russh::Channel<russh::client::Msg>,
+        runtime: &tokio::runtime::Handle,
+    ) -> TerminalSummary {
+        let id = next_id(&self.next_terminal_id);
+        let session = Arc::new(TerminalSession::start_ssh(
+            id,
+            ssh,
+            cwd,
+            Arc::clone(&self.known_projects),
+            channel,
+            runtime,
+        ));
+        let summary = session.summary.clone();
+        self.terminals.lock_recover().insert(id, session);
+        summary
     }
 
     /// Where the Terminal is now: its folder, its Project and, outside every Project, the Git
