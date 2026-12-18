@@ -4,7 +4,7 @@
 use super::is_newer;
 use minisign_verify::{PublicKey, Signature};
 
-pub(super) const UPDATE_PUBKEY_LINE: &str =
+pub(crate) const UPDATE_PUBKEY_LINE: &str =
     "RWQ9lYtChIkqaRBQp5Uwv2hUe1hC5/PfKHXb7o4FYMkKtqfhW9KnZpvN";
 
 /// Verifies `payload` against `signature_text` using Oxide's compiled-in minisign public key,

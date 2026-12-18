@@ -63,6 +63,11 @@ impl WorkspaceShell {
                             SshConnectionState::Connected,
                             cx,
                         );
+                        model.set_ssh_transport_mode(
+                            &info.connection_key,
+                            info.transport_mode.clone(),
+                            cx,
+                        );
                     });
                     this.open_ssh_terminal_for_connection(info, window, cx);
                 }
@@ -180,6 +185,11 @@ impl WorkspaceShell {
                             SshConnectionState::Connected,
                             cx,
                         );
+                        model.set_ssh_transport_mode(
+                            &info.connection_key,
+                            info.transport_mode.clone(),
+                            cx,
+                        );
                     });
                     this.attach_ssh_shells_for_host(&info.connection_key, window, cx);
                 }
@@ -273,11 +283,98 @@ impl WorkspaceShell {
         for tab in tabs {
             let view = self.ensure_terminal_view(&tab, window, cx);
             if self.auto_start_terminals {
+                let remote_session_id = tab.remote_session_id.clone();
                 view.update(cx, |view, cx| {
-                    view.start_ssh_shell(connection_key.to_string(), cx);
+                    view.attach_ssh_shell(connection_key.to_string(), remote_session_id, cx);
                 });
             }
         }
+    }
+
+    /// Triggers automatic reconnect with exponential backoff after an unexpected connection drop.
+    pub(super) fn handle_unexpected_ssh_drop(
+        &mut self,
+        connection_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.read(cx).ssh_host_state(connection_key) != SshConnectionState::Connected {
+            return;
+        }
+        let key = connection_key.to_string();
+        self.model.update(cx, |model, cx| {
+            model.set_ssh_host_state(&key, SshConnectionState::Reconnecting, cx);
+        });
+        let Some(target) = SshHostTarget::from_connection_key(connection_key) else {
+            return;
+        };
+        let key_task = connection_key.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            const BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
+            for delay in BACKOFF_SECS {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(delay))
+                    .await;
+                let should_continue = this
+                    .update(cx, |shell, cx| {
+                        shell.model.read(cx).ssh_host_state(&key_task)
+                            == SshConnectionState::Reconnecting
+                    })
+                    .unwrap_or(false);
+                if !should_continue {
+                    return;
+                }
+                let core = this
+                    .update(cx, |_, cx| {
+                        std::sync::Arc::clone(&oxide_ui::bridge::CoreGlobal::read(cx).core)
+                    })
+                    .ok();
+                let Some(core) = core else { return };
+                let target_clone = target.clone();
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        core.connect_ssh_host(&target_clone, SshConnectOptions::default())
+                    })
+                    .await;
+                if let Ok(SshConnectOutcome::Connected(info)) = outcome {
+                    oxide_core::diag::best_effort(
+                        "attach SSH shells after auto-reconnect",
+                        this.update_in(cx, |shell, window, cx| {
+                            shell.model.update(cx, |model, cx| {
+                                model.set_ssh_host_state(
+                                    &info.connection_key,
+                                    SshConnectionState::Connected,
+                                    cx,
+                                );
+                                model.set_ssh_transport_mode(
+                                    &info.connection_key,
+                                    info.transport_mode.clone(),
+                                    cx,
+                                );
+                            });
+                            shell.attach_ssh_shells_for_host(&info.connection_key, window, cx);
+                        }),
+                    );
+                    return;
+                }
+            }
+            oxide_core::diag::best_effort(
+                "mark SSH host disconnected after backoff",
+                this.update(cx, |shell, cx| {
+                    shell.model.update(cx, |model, cx| {
+                        if model.ssh_host_state(&key_task) == SshConnectionState::Reconnecting {
+                            model.set_ssh_host_state(
+                                &key_task,
+                                SshConnectionState::Disconnected,
+                                cx,
+                            );
+                        }
+                    });
+                }),
+            );
+        })
+        .detach();
     }
 
     /// Disconnects the multiplexed SSH connection for `connection_key`, keeping its tabs in

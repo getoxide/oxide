@@ -415,6 +415,7 @@ async fn session_restore_restores_ssh_groups_blocks_and_auto_reconnects_or_promp
                             alias: "prod-ssh".into(),
                             endpoint: "alice@127.0.0.1".into(),
                         }),
+                        remote_session_id: Some("oxide-pty-1".into()),
                         name: "API logs".into(),
                         custom_name: true,
                     },
@@ -426,6 +427,7 @@ async fn session_restore_restores_ssh_groups_blocks_and_auto_reconnects_or_promp
                             alias: "prod-ssh".into(),
                             endpoint: "alice@127.0.0.1".into(),
                         }),
+                        remote_session_id: None,
                         name: "Terminal 2".into(),
                         custom_name: false,
                     },
@@ -508,4 +510,88 @@ async fn session_restore_restores_ssh_groups_blocks_and_auto_reconnects_or_promp
         })
         .await
     );
+}
+
+#[gpui_kit::test]
+async fn pure_sshv2_fallback_shows_subtle_indicator_and_disconnect_keeps_remote_session_id(
+    cx: &mut TestAppContext,
+) {
+    let storage = UiStorage::in_memory();
+    let h = setup_with_storage(cx, &storage, true);
+    let key = "oxide:prod-ssh";
+    let host_key = ssh_host_key(key);
+
+    h.handle
+        .update(cx, |_, window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                shell.model().update(cx, |model, cx| {
+                    let tab = model.open_ssh_terminal(
+                        oxide_core::TerminalSshHost {
+                            connection_key: key.into(),
+                            alias: "prod-ssh".into(),
+                            endpoint: "alice@127.0.0.1".into(),
+                        },
+                        cx,
+                    );
+                    let _tab2 = model.open_ssh_terminal(
+                        oxide_core::TerminalSshHost {
+                            connection_key: key.into(),
+                            alias: "prod-ssh".into(),
+                            endpoint: "alice@127.0.0.1".into(),
+                        },
+                        cx,
+                    );
+                    model.set_tab_remote_session_id(tab.id, Some("oxide-pty-9".into()), cx);
+                    model.set_ssh_transport_mode(
+                        key,
+                        oxide_core::SshTransportMode::DirectFallback {
+                            reason: Some("Persistent sessions disabled".into()),
+                        },
+                        cx,
+                    );
+                });
+            });
+            let _arena = window.draw(cx);
+            assert!(
+                window.try_find(("ssh-state-connected", host_key)).is_some(),
+                "expected connected dot"
+            );
+            assert!(
+                window.try_find(("ssh-state-fallback", host_key)).is_some(),
+                "expected subtle SSHv2 fallback indicator"
+            );
+        })
+        .unwrap();
+
+    // Switching to Persistent hides the fallback badge, and Disconnect preserves remote_session_id.
+    h.handle
+        .update(cx, |_, window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                shell.model().update(cx, |model, cx| {
+                    model.set_ssh_transport_mode(key, oxide_core::SshTransportMode::Persistent, cx);
+                });
+                shell.disconnect_ssh_host(key, cx);
+            });
+            let _arena = window.draw(cx);
+            assert!(
+                window.try_find(("ssh-state-fallback", host_key)).is_none(),
+                "fallback badge should disappear in Persistent mode"
+            );
+            assert!(
+                window
+                    .try_find(("ssh-state-disconnected", host_key))
+                    .is_some(),
+                "expected Reconnect badge after Disconnect (keep running)"
+            );
+            let persisted = oxide_app_lib::workspace::session::read_session(&storage).unwrap();
+            assert!(
+                persisted
+                    .terminals
+                    .tabs
+                    .iter()
+                    .any(|t| t.remote_session_id.as_deref() == Some("oxide-pty-9")),
+                "expected persisted remote_session_id"
+            );
+        })
+        .unwrap();
 }

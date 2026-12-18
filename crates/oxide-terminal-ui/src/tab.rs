@@ -22,6 +22,7 @@ pub struct TerminalTab {
     pub folder: Option<String>,
     pub repository: Option<String>,
     pub ssh: Option<TerminalSshHost>,
+    pub remote_session_id: Option<String>,
     pub name: String,
     pub custom_name: bool,
     pub running: Option<RunningProgram>,
