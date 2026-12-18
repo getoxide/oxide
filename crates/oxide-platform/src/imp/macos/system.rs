@@ -244,37 +244,12 @@ pub fn llvm_dirs() -> Vec<std::path::PathBuf> {
     ]
 }
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
 
-use crate::diag::SenderExt as _;
-use crate::sync::LockExt as _;
+use crate::system::{drops_dir, emit_dropped_paths, write_dropped_image_bytes};
 
-static DROP_SENDERS: OnceLock<Mutex<Vec<crossbeam_channel::Sender<Vec<std::path::PathBuf>>>>> =
-    OnceLock::new();
 static CUSTOM_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
-static DROP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn drop_senders() -> &'static Mutex<Vec<crossbeam_channel::Sender<Vec<std::path::PathBuf>>>> {
-    DROP_SENDERS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn emit_dropped_paths(paths: &[std::path::PathBuf]) {
-    if paths.is_empty() {
-        return;
-    }
-    let mut guard = drop_senders().lock_recover();
-    guard.retain(|tx| !tx.is_full());
-    for tx in guard.iter() {
-        tx.tell(paths.to_owned());
-    }
-}
-
-pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::PathBuf>> {
-    let (tx, rx) = crossbeam_channel::unbounded();
-    drop_senders().lock_recover().push(tx);
-    rx
-}
 
 pub fn configure_hybrid_window() {
     use objc2::MainThreadMarker;
@@ -523,26 +498,6 @@ fn pasteboard_supports_image_or_file(dragging_info: *mut objc2::runtime::AnyObje
     }
     let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
     pb.availableTypeFromArray(&promise_types).is_some()
-}
-
-fn drops_dir() -> std::io::Result<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join("oxide-drops");
-    crate::fs::create_private_dir_all(&dir)?;
-    Ok(dir)
-}
-
-fn write_dropped_image_bytes(bytes: &[u8], ext: &str) -> Option<std::path::PathBuf> {
-    let dir = drops_dir().ok()?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("dropped-image-{ts}-{seq}.{ext}"));
-    let mut file = crate::fs::create_private_file(&path).ok()?;
-    file.write_all(bytes).ok()?;
-    file.sync_all().ok()?;
-    Some(path)
 }
 
 fn handle_custom_drop(dragging_info: *mut objc2::runtime::AnyObject) -> bool {

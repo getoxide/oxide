@@ -8,8 +8,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, Render, Styled as _, TestSupportExt as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::TerminalSessionView;
@@ -261,6 +261,56 @@ impl Render for TerminalSessionView {
             .on_drop(cx.listener(Self::on_drop_github_link))
             .size_full()
             .bg(terminal_bg)
+            .when_some(self.model.ssh.as_ref(), |col, ssh| {
+                let connection_key = ssh.connection_key.clone();
+                let alias = ssh.alias.clone();
+                let endpoint = ssh.endpoint.clone();
+                col.child(
+                    h_flex()
+                        .id(("terminal-ssh-header", self.model.tab_id))
+                        .test_support()
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(5.))
+                        .gap(px(8.))
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .child(
+                            div()
+                                .id(("terminal-ssh-host-chip", self.model.tab_id))
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(palette.accent.opacity(0.14))
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(cb) = &this.on_ssh_host_click {
+                                        cb(connection_key.clone(), window, cx);
+                                    }
+                                }))
+                                .child(
+                                    Icon::new(LucideIcon::Server)
+                                        .size(px(12.))
+                                        .text_color(palette.accent),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text)
+                                        .child(format!("SSH: {alias}")),
+                                )
+                                .child(div().text_color(palette.text_muted).child(endpoint)),
+                        ),
+                )
+            })
             .when_some(self.model.error.as_ref(), |col, err| {
                 col.child(
                     div()

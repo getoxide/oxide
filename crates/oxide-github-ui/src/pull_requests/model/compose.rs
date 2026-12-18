@@ -14,7 +14,7 @@ pub(in crate::pull_requests) struct ParkedCreate {
 
 /// The new pull request form being opened.
 pub(in crate::pull_requests) struct NewCreate {
-    pub(in crate::pull_requests) project_id: u32,
+    pub(in crate::pull_requests) target: GithubTarget,
     /// What was typed in it before, to bring back.
     pub(in crate::pull_requests) parked: Option<ParkedCreate>,
 }
@@ -31,22 +31,25 @@ pub(in crate::pull_requests) struct CreateFields {
 impl PullRequestsModel {
     /// Sets a half-filled new pull request form aside, to be there when it is opened again.
     pub(in crate::pull_requests) fn park_create(&mut self, parked: ParkedCreate) {
-        if let Some(pid) = self.project_id {
-            self.parked_create.insert((self.terminal_id, pid), parked);
+        if let Some(target) = self.target.clone() {
+            self.parked_create
+                .insert((self.terminal_id, target), parked);
         }
     }
 
     /// Switches to the new pull request form; `None` outside a Project.
     pub(in crate::pull_requests) fn begin_create(&mut self) -> Option<NewCreate> {
-        let project_id = self.project_id?;
+        let target = self.target.clone()?;
         self.mode = PrMode::Create;
         self.stop_detail_fetch();
         self.list_refresh_pulse_gen = 0;
         self.error = None;
         self.draft = None;
-        let parked = self.parked_create.remove(&(self.terminal_id, project_id));
+        let parked = self
+            .parked_create
+            .remove(&(self.terminal_id, target.clone()));
         self.create_draft_flag = parked.as_ref().is_some_and(|p| p.draft);
-        Some(NewCreate { project_id, parked })
+        Some(NewCreate { target, parked })
     }
 
     /// Fills the form from GitHub's draft, keeping what was typed or picked before.
@@ -117,13 +120,13 @@ impl PullRequestsModel {
     pub(in crate::pull_requests) fn settle_created(
         &mut self,
         terminal_id: Option<u32>,
-        pid: u32,
+        target: GithubTarget,
         number: u32,
     ) -> bool {
         // A form set aside while it was being sent is done with.
-        self.parked_create.remove(&(terminal_id, pid));
-        if self.terminal_id != terminal_id || self.project_id != Some(pid) {
-            self.open_pr.insert((terminal_id, pid), number);
+        self.parked_create.remove(&(terminal_id, target.clone()));
+        if self.terminal_id != terminal_id || self.target.as_ref() != Some(&target) {
+            self.open_pr.insert((terminal_id, target), number);
             return false;
         }
         self.mode == PrMode::Create

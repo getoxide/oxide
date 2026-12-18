@@ -4,6 +4,7 @@ use crate::{
     Core, Error, LocalServers, LockExt as _, MemoryUsage, Result, diag, local_server_url,
     local_servers, memory,
 };
+use oxide_platform::secrets::SecretError;
 use oxide_platform::{ListeningPort, ProcessRow};
 use std::io;
 use std::path::Path;
@@ -45,6 +46,27 @@ pub trait System: Send + Sync + 'static {
     /// replaces it.
     fn interrupt_program(&self, pid: u32, group: Option<u32>, shell_pid: u32) -> io::Result<()> {
         oxide_platform::process::interrupt_program(pid, group, shell_pid)
+    }
+    /// Stores or overwrites a secret in the host OS credential store (ADR-0016, ADR-0034).
+    fn store_secret(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> std::result::Result<(), SecretError> {
+        oxide_platform::secrets::store(service, account, secret)
+    }
+    /// Loads a secret from the host OS credential store, returning `None` if absent.
+    fn load_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> std::result::Result<Option<String>, SecretError> {
+        oxide_platform::secrets::load(service, account)
+    }
+    /// Deletes a secret from the host OS credential store if present.
+    fn delete_secret(&self, service: &str, account: &str) -> std::result::Result<(), SecretError> {
+        oxide_platform::secrets::delete(service, account)
     }
 }
 

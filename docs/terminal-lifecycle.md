@@ -209,6 +209,37 @@ the shell, its blocks and its id stay.
   changes no state.
 - "Start a new shell" returns to the folder the old shell was in (E9 in Shell exited).
 
+## Remote SSH Terminals (disconnect and reattach)
+
+A remote SSH Terminal is grouped under its **SSH host** rather than a local Project ([ADR-0038](adr/0038-native-ssh-transport-and-oxide-remote.md)). When connected in **Persistent** mode (`oxide-remote`), the remote PTY lives in the `oxide-remote` daemon on the server rather than inside Oxide's local process, so disconnecting or restarting Oxide does not end the remote shell.
+
+```mermaid
+stateDiagram-v2
+    state "Connected (live remote PTY)" as RemoteLive
+    state "Disconnected (keep running)" as RemoteDetached
+    state "Shell exited" as Exited
+
+    [*] --> RemoteLive: open SSH Terminal
+    [*] --> Restored: launch, Session restore on
+    RemoteLive --> RemoteDetached: Disconnect (keep running) / network drop
+    RemoteLive --> Exited: remote shell exits (EOF)
+    RemoteLive --> Closed: close Terminal (terminates remote PTY)
+    RemoteDetached --> RemoteLive: Reconnect & reattach (scrollback + offline OSC 7501 replay)
+    RemoteDetached --> Exited: Reconnect & remote session already gone
+    RemoteDetached --> Closed: close Terminal
+    Restored --> RemoteLive: Reconnect & reattach (when remote_session_id alive)
+    Restored --> RemoteLive: Reconnect & open fresh remote shell (when gone or DirectFallback)
+    Closed --> [*]
+```
+
+| Event | Result |
+| --- | --- |
+| **Disconnect (keep running)** or network drop | `Core::disconnect_ssh_host` closes the `russh` transport; local `TerminalSession` channels close without sending `CloseSession` to `oxide-remote`, so the remote PTY stays alive on the server. The sidebar group shows **Disconnected** with **Reconnect**. |
+| **Reconnect** (`oxide-remote` session alive) | `Core::connect_ssh_host` opens a new `russh` session, `oxide-remote stdio` lists live sessions, and `Core::attach_ssh_terminal` reattaches to `remote_session_id`, replaying bounded scrollback, current `cwd`, foreground process, and any offline OSC 7501 status. |
+| **Reconnect** (`oxide-remote` session ended or `DirectFallback`) | If `remote_session_id` is no longer alive (or host uses direct SSHv2 PTY channels), reconnecting marks the old Terminal exited or opens a fresh remote shell in the saved folder. |
+| **Explicit Close** (`close_terminal`) | Sends `CloseSession` to `oxide-remote` (terminating the remote PTY and removing it from `list_remote_ssh_sessions`), or closes the direct SSHv2 PTY channel, and removes the saved session. |
+| **Quit & Session restore** | `Core::shutdown` tears down the local SSH transport without terminating `oxide-remote` PTYs; on next launch, restored SSH Terminals carry their `ssh_host_key` and `remote_session_id` so reconnecting reattaches seamlessly. |
+
 ## What keeps this current
 
 The lifecycle changes only by an ADR-level event: a new state or a new kind of marker, a change to when Core moves a Terminal's folder

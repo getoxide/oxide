@@ -1,7 +1,8 @@
 //! Core integration and security negative tests for hardened SSH file upload (ADR-0016).
 #![allow(
     clippy::unwrap_used,
-    reason = "integration tests: a failed unwrap is a test failure"
+    clippy::panic,
+    reason = "integration tests: a failed unwrap or panic is a test failure"
 )]
 
 mod support;
@@ -515,4 +516,300 @@ fn target_detects_control_path_and_builds_control_check_and_upload_args() {
 
     let with_cp = parse_ssh_upload_target("ssh -o ControlPath=/tmp/mux matteo@host").unwrap();
     assert!(with_cp.has_control_path_or_socket());
+}
+
+fn connect_loopback_sftp_server() -> (
+    support::ssh_server::TestSshServer,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Core,
+    oxide_core::SshConnectionInfo,
+) {
+    use oxide_core::{
+        LockExt as _, SecretError, SshAuthMode, SshConnectOptions, SshConnectOutcome, SshHostDraft,
+        SshHostTarget, SshTrustedHostKey, System,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use support::ssh_server::{TestSshServer, TestSshServerConfig};
+
+    #[derive(Default)]
+    struct MemorySecretsSystem {
+        secrets: Mutex<HashMap<(String, String), String>>,
+    }
+
+    impl System for MemorySecretsSystem {
+        fn open_url(&self, _url: &str) {}
+        fn open_path(&self, _path: &Path) {}
+        fn reveal_in_finder(&self, _path: &Path) {}
+        fn store_secret(
+            &self,
+            service: &str,
+            account: &str,
+            value: &str,
+        ) -> Result<(), SecretError> {
+            self.secrets
+                .lock_recover()
+                .insert((service.to_owned(), account.to_owned()), value.to_owned());
+            Ok(())
+        }
+        fn load_secret(&self, service: &str, account: &str) -> Result<Option<String>, SecretError> {
+            Ok(self
+                .secrets
+                .lock_recover()
+                .get(&(service.to_owned(), account.to_owned()))
+                .cloned())
+        }
+        fn delete_secret(&self, service: &str, account: &str) -> Result<(), SecretError> {
+            self.secrets
+                .lock_recover()
+                .remove(&(service.to_owned(), account.to_owned()));
+            Ok(())
+        }
+    }
+
+    let server = TestSshServer::start(TestSshServerConfig::new("test").with_password("pw"));
+    let home = tempfile::tempdir().unwrap();
+    let user_home = tempfile::tempdir().unwrap();
+    let core = Core::open_with_user_home(home.path(), user_home.path()).unwrap();
+    core.set_system(Arc::new(MemorySecretsSystem::default()));
+    core.set_ssh_search_path(Some(Vec::new()));
+    core.save_ssh_host(
+        None,
+        &SshHostDraft {
+            alias: "sftp-test".into(),
+            address: "127.0.0.1".into(),
+            user: "test".into(),
+            port: server.port().to_string(),
+            auth_mode: SshAuthMode::Password,
+            key_file: String::new(),
+            jump_host: String::new(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let target = SshHostTarget::Oxide("sftp-test".to_owned());
+    let SshConnectOutcome::HostKeyUnknown {
+        host,
+        port,
+        algorithm,
+        key_base64,
+        ..
+    } = core
+        .connect_ssh_host(&target, SshConnectOptions::default())
+        .unwrap()
+    else {
+        panic!("expected HostKeyUnknown");
+    };
+    let SshConnectOutcome::Connected(info) = core
+        .connect_ssh_host(
+            &target,
+            SshConnectOptions {
+                trust_host_key: Some(SshTrustedHostKey {
+                    host,
+                    port,
+                    algorithm,
+                    key_base64,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Connected");
+    };
+    (server, home, user_home, core, info)
+}
+
+#[test]
+fn sftp_upload_streams_into_0700_drop_dir_reports_progress_and_cleans_temp_files() {
+    let (server, _home, _user_home, core, info) = connect_loopback_sftp_server();
+
+    let local_dir = tempfile::tempdir().unwrap();
+    let temp_img = local_dir.path().join("pasted-1.png");
+    let local_doc = local_dir.path().join("notes & draft.txt");
+    let img_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let doc_bytes = vec![b'x'; 100 * 1024];
+    std::fs::write(&temp_img, &img_bytes).unwrap();
+    std::fs::write(&local_doc, &doc_bytes).unwrap();
+
+    let mut progress = Vec::new();
+    let cancel = SshUploadCancel::new();
+    let remote_paths = core
+        .upload_ssh_files_sftp(
+            &info.connection_key,
+            &[
+                SshUploadItem {
+                    path: temp_img.clone(),
+                    remove_after: true,
+                },
+                SshUploadItem {
+                    path: local_doc.clone(),
+                    remove_after: false,
+                },
+            ],
+            &cancel,
+            |p| progress.push(p),
+        )
+        .unwrap();
+
+    assert_eq!(remote_paths.len(), 2);
+    assert!(remote_paths[0].starts_with("/home/test/.oxide-drops/oxide-"));
+    assert!(remote_paths[0].ends_with(".png"));
+    assert!(remote_paths[1].starts_with("/home/test/.oxide-drops/oxide-"));
+    assert!(remote_paths[1].ends_with(".txt"));
+    assert_eq!(
+        server.sftp_permissions("/home/test/.oxide-drops"),
+        Some(0o700)
+    );
+    assert_eq!(
+        server.sftp_file_bytes(&remote_paths[0]).as_deref(),
+        Some(img_bytes.as_slice())
+    );
+    assert_eq!(
+        server.sftp_file_bytes(&remote_paths[1]).as_deref(),
+        Some(doc_bytes.as_slice())
+    );
+    assert!(!temp_img.exists(), "temp image must be cleaned up");
+    assert!(local_doc.exists(), "dropped local file must be preserved");
+    assert!(!progress.is_empty());
+    assert_eq!(progress.last().unwrap().file_index, 1);
+    assert_eq!(progress.last().unwrap().file_count, 2);
+    assert_eq!(progress.last().unwrap().bytes_sent, doc_bytes.len() as u64);
+}
+
+#[test]
+fn sftp_upload_rejects_symlink_and_wrong_owner_and_tightens_loose_permissions() {
+    // 1. Symlink drop dir is rejected and temp file is cleaned up.
+    let (server, _home, _user_home, core, info) = connect_loopback_sftp_server();
+    server.insert_sftp_symlink("/home/test/.oxide-drops", "/tmp/evil", 1000);
+
+    let local_dir = tempfile::tempdir().unwrap();
+    let temp_img = local_dir.path().join("shot.png");
+    std::fs::write(&temp_img, b"png").unwrap();
+
+    let err = core
+        .upload_ssh_files_sftp(
+            &info.connection_key,
+            &[SshUploadItem {
+                path: temp_img.clone(),
+                remove_after: true,
+            }],
+            &SshUploadCancel::new(),
+            |_| {},
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("symbolic link"),
+        "expected symlink rejection, got {err}"
+    );
+    assert!(!temp_img.exists(), "temp file must be cleaned up on error");
+
+    // 2. Wrong-owner drop dir is rejected.
+    let (server2, _home2, _user_home2, core2, info2) = connect_loopback_sftp_server();
+    server2.insert_sftp_dir("/home/test/.oxide-drops", 0o700, 9999);
+    let file2 = local_dir.path().join("doc.txt");
+    std::fs::write(&file2, b"hello").unwrap();
+    let err2 = core2
+        .upload_ssh_files_sftp(
+            &info2.connection_key,
+            &[SshUploadItem {
+                path: file2.clone(),
+                remove_after: false,
+            }],
+            &SshUploadCancel::new(),
+            |_| {},
+        )
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("not owned"),
+        "expected ownership rejection, got {err2}"
+    );
+
+    // 3. Existing group/world-accessible drop dir owned by the user is tightened to 0700.
+    let (server3, _home3, _user_home3, core3, info3) = connect_loopback_sftp_server();
+    server3.insert_sftp_dir("/home/test/.oxide-drops", 0o755, 1000);
+    let remote_paths = core3
+        .upload_ssh_files_sftp(
+            &info3.connection_key,
+            &[SshUploadItem {
+                path: file2,
+                remove_after: false,
+            }],
+            &SshUploadCancel::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(remote_paths.len(), 1);
+    assert_eq!(
+        server3.sftp_permissions("/home/test/.oxide-drops"),
+        Some(0o700)
+    );
+}
+
+#[test]
+fn sftp_upload_enforces_size_limit_and_cancellation_cleans_up_temp_files() {
+    let (server, _home, _user_home, core, info) = connect_loopback_sftp_server();
+    core.set_terminal_settings(TerminalSettings {
+        shell: ShellKind::Default,
+        load_user_config: true,
+        ssh_upload_max_mb: 1,
+    })
+    .unwrap();
+
+    let local_dir = tempfile::tempdir().unwrap();
+    let oversized = local_dir.path().join("huge.bin");
+    std::fs::write(&oversized, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+
+    let err = core
+        .upload_ssh_files_sftp(
+            &info.connection_key,
+            &[SshUploadItem {
+                path: oversized.clone(),
+                remove_after: true,
+            }],
+            &SshUploadCancel::new(),
+            |_| {},
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds"),
+        "expected size-limit error, got {err}"
+    );
+    assert!(
+        !oversized.exists(),
+        "oversized temp file must be cleaned up"
+    );
+
+    // Cancellation mid-stream removes temp file and cleans up partial remote file.
+    let multi_chunk = local_dir.path().join("stream.bin");
+    std::fs::write(&multi_chunk, vec![b'z'; 256 * 1024]).unwrap();
+    let cancel = SshUploadCancel::new();
+    let cancel_cb = cancel.clone();
+    let err = core
+        .upload_ssh_files_sftp(
+            &info.connection_key,
+            &[SshUploadItem {
+                path: multi_chunk.clone(),
+                remove_after: true,
+            }],
+            &cancel,
+            move |p| {
+                if p.bytes_sent > 0 {
+                    cancel_cb.cancel();
+                }
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("cancelled"),
+        "expected cancellation error, got {err}"
+    );
+    assert!(
+        !multi_chunk.exists(),
+        "cancelled temp file must be cleaned up"
+    );
+    let _ = server;
 }

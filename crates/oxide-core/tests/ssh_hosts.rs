@@ -7,9 +7,14 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use oxide_core::{Core, ShellKind, SshHost, SshHostDraft, TerminalSettings};
+use oxide_core::{
+    Core, LockExt as _, SecretError, ShellKind, SshAuthMode, SshConfigHost, SshHost, SshHostDraft,
+    SshHostValidation, System, TerminalSettings,
+};
 
 fn open(config: &str) -> (tempfile::TempDir, tempfile::TempDir, Core) {
     let home = tempfile::tempdir().unwrap();
@@ -108,6 +113,7 @@ fn draft(alias: &str) -> SshHostDraft {
         user: String::new(),
         port: "22".into(),
         key_file: String::new(),
+        ..SshHostDraft::default()
     }
 }
 
@@ -117,14 +123,20 @@ fn an_added_host_is_edited_and_deleted_across_reopens() {
     assert_eq!(core.oxide_ssh_hosts().unwrap(), []);
 
     let saved = core.save_ssh_host(None, &draft("box")).unwrap();
+    assert!(!saved.id.is_empty());
     assert_eq!(
         saved,
         SshHost {
+            id: saved.id.clone(),
             alias: "box".into(),
             address: "example.com".into(),
             user: None,
             port: 22,
+            auth_mode: SshAuthMode::Agent,
             key_file: None,
+            jump_host: None,
+            default_remote_folder: None,
+            persistent_session: true,
         }
     );
     core.save_ssh_host(None, &draft("other")).unwrap();
@@ -292,12 +304,14 @@ fn a_key_file_must_be_a_file_under_dot_ssh() {
     }
     for path in refused {
         let mut host = draft("box");
+        host.auth_mode = SshAuthMode::KeyFile;
         host.key_file = path.to_str().unwrap().into();
         let error = refusal(&core, &host);
         assert!(error.contains("Key file"), "{path:?}: {error}");
     }
 
     let mut host = draft("box");
+    host.auth_mode = SshAuthMode::KeyFile;
     host.key_file = ssh.join("keys/id_test").to_str().unwrap().into();
     let saved = core.save_ssh_host(None, &host).unwrap();
     assert!(Path::new(&saved.key_file.unwrap()).ends_with(".ssh/keys/id_test"));
@@ -311,6 +325,7 @@ fn an_added_host_gets_a_command_quoted_for_the_terminal_shell() {
     let mut host = draft("box");
     host.user = "deploy".into();
     host.port = "2222".into();
+    host.auth_mode = SshAuthMode::KeyFile;
     host.key_file = key.to_str().unwrap().into();
     let saved = core.save_ssh_host(None, &host).unwrap();
     let saved_key = saved.key_file.unwrap();
@@ -369,10 +384,216 @@ fn the_key_files_on_offer_are_those_a_host_can_be_saved_with() {
     assert_eq!(names, ["id_ed25519", "keys/work"]);
     for (index, key) in files.iter().enumerate() {
         let mut host = draft(&format!("box{index}"));
+        host.auth_mode = SshAuthMode::KeyFile;
         host.key_file.clone_from(&key.path);
         assert_eq!(
             core.save_ssh_host(None, &host).unwrap().key_file.as_ref(),
             Some(&key.path)
         );
     }
+}
+
+#[derive(Default)]
+struct InMemorySecretSystem {
+    secrets: Mutex<HashMap<(String, String), String>>,
+    unavailable: Option<String>,
+}
+
+impl System for InMemorySecretSystem {
+    fn store_secret(&self, service: &str, account: &str, secret: &str) -> Result<(), SecretError> {
+        if let Some(reason) = &self.unavailable {
+            return Err(SecretError::Unavailable(reason.clone()));
+        }
+        self.secrets
+            .lock_recover()
+            .insert((service.to_owned(), account.to_owned()), secret.to_owned());
+        Ok(())
+    }
+
+    fn load_secret(&self, service: &str, account: &str) -> Result<Option<String>, SecretError> {
+        if let Some(reason) = &self.unavailable {
+            return Err(SecretError::Unavailable(reason.clone()));
+        }
+        Ok(self
+            .secrets
+            .lock_recover()
+            .get(&(service.to_owned(), account.to_owned()))
+            .cloned())
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> Result<(), SecretError> {
+        if let Some(reason) = &self.unavailable {
+            return Err(SecretError::Unavailable(reason.clone()));
+        }
+        self.secrets
+            .lock_recover()
+            .remove(&(service.to_owned(), account.to_owned()));
+        Ok(())
+    }
+}
+
+#[test]
+fn ssh_config_hosts_parses_details_and_refuses_match_exec() {
+    let config = "\
+Include conf.d/*.conf
+Host prod
+  HostName 10.0.0.5
+  User deploy
+  Port 2222
+  IdentityFile ~/.ssh/id_prod
+  ProxyJump bastion
+Match exec \"touch pwned\"
+  User root
+  Port 9999
+Host *
+  User fallback
+  Port 2200
+";
+    let (_home, user_home, core) = open(config);
+    let conf_d = user_home.path().join(".ssh/conf.d");
+    std::fs::create_dir_all(&conf_d).unwrap();
+    std::fs::write(
+        conf_d.join("staging.conf"),
+        "Host staging\n  HostName staging.example.com\n",
+    )
+    .unwrap();
+
+    let hosts = core.ssh_config_hosts();
+    assert_eq!(
+        hosts,
+        vec![
+            SshConfigHost {
+                alias: "staging".into(),
+                hostname: Some("staging.example.com".into()),
+                user: Some("fallback".into()),
+                port: Some(2200),
+                identity_file: None,
+                proxy_jump: None,
+            },
+            SshConfigHost {
+                alias: "prod".into(),
+                hostname: Some("10.0.0.5".into()),
+                user: Some("deploy".into()),
+                port: Some(2222),
+                identity_file: Some("~/.ssh/id_prod".into()),
+                proxy_jump: Some("bastion".into()),
+            },
+        ]
+    );
+    assert!(!user_home.path().join("pwned").exists());
+}
+
+#[test]
+fn password_auth_uses_system_secret_store_never_sqlite_and_cleans_up_on_switch_or_delete() {
+    let (home, _user_home, core) = open("");
+    let secrets = Arc::new(InMemorySecretSystem::default());
+    core.set_system(secrets);
+
+    let mut host_draft = draft("pwbox");
+    host_draft.auth_mode = SshAuthMode::Password;
+    host_draft.password = "super-secret-pw".into();
+    host_draft.jump_host = "bastion".into();
+    host_draft.default_remote_folder = "/srv/app".into();
+    host_draft.persistent_session = false;
+
+    let saved = core.save_ssh_host(None, &host_draft).unwrap();
+    assert_eq!(saved.auth_mode, SshAuthMode::Password);
+    assert_eq!(
+        core.load_ssh_password(&saved.id).unwrap(),
+        Some("super-secret-pw".to_owned())
+    );
+
+    // Password must never appear in the SQLite database file.
+    let db_bytes = std::fs::read(home.path().join("oxide.db")).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&db_bytes).contains("super-secret-pw"),
+        "password leaked into sqlite database"
+    );
+
+    // Editing without typing a new password preserves the existing stored secret.
+    let mut edit_keep = SshHostDraft::from(&saved);
+    assert_eq!(edit_keep.password, "");
+    edit_keep.alias = "pwbox-renamed".into();
+    let renamed = core.save_ssh_host(Some("pwbox"), &edit_keep).unwrap();
+    assert_eq!(renamed.id, saved.id);
+    assert_eq!(
+        core.load_ssh_password(&renamed.id).unwrap(),
+        Some("super-secret-pw".to_owned())
+    );
+
+    // Switching away from Password auth removes the stored secret immediately.
+    let mut switch_to_agent = SshHostDraft::from(&renamed);
+    switch_to_agent.auth_mode = SshAuthMode::Agent;
+    core.save_ssh_host(Some("pwbox-renamed"), &switch_to_agent)
+        .unwrap();
+    assert_eq!(core.load_ssh_password(&renamed.id).unwrap(), None);
+
+    // Re-save as Password, then delete host -> secret is removed immediately.
+    let mut back_to_pw = SshHostDraft::from(&renamed);
+    back_to_pw.auth_mode = SshAuthMode::Password;
+    back_to_pw.password = "second-pw".into();
+    core.save_ssh_host(Some("pwbox-renamed"), &back_to_pw)
+        .unwrap();
+    assert_eq!(
+        core.load_ssh_password(&renamed.id).unwrap(),
+        Some("second-pw".to_owned())
+    );
+    core.delete_ssh_host("pwbox-renamed").unwrap();
+    assert_eq!(core.load_ssh_password(&renamed.id).unwrap(), None);
+}
+
+#[test]
+fn unavailable_linux_keyring_refuses_to_save_password_host_without_plaintext_fallback() {
+    let (_home, _user_home, core) = open("");
+    core.set_system(Arc::new(InMemorySecretSystem {
+        unavailable: Some("No unlocked Linux Secret Service keyring is available.".into()),
+        ..Default::default()
+    }));
+
+    let mut host_draft = draft("pwbox");
+    host_draft.auth_mode = SshAuthMode::Password;
+    host_draft.password = "secret".into();
+
+    let err = core
+        .save_ssh_host(None, &host_draft)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Secret Service keyring"), "{err}");
+    assert_eq!(core.oxide_ssh_hosts().unwrap(), []);
+}
+
+#[test]
+fn validate_ssh_host_draft_reports_per_field_errors() {
+    let (_home, _user_home, core) = open("Host taken\n");
+    let bad = SshHostDraft {
+        alias: "-bad".into(),
+        address: "not valid host!".into(),
+        user: "-baduser".into(),
+        port: "99999".into(),
+        auth_mode: SshAuthMode::Password,
+        key_file: String::new(),
+        password: String::new(),
+        jump_host: "bad jump".into(),
+        default_remote_folder: "/bad\nfolder".into(),
+        persistent_session: true,
+    };
+    let validation: SshHostValidation = core.validate_ssh_host_draft(None, &bad);
+    assert!(!validation.is_valid());
+    assert!(validation.alias.is_some());
+    assert!(validation.address.is_some());
+    assert!(validation.user.is_some());
+    assert!(validation.port.is_some());
+    assert!(validation.password.is_some());
+    assert!(validation.jump_host.is_some());
+    assert!(validation.default_remote_folder.is_some());
+}
+
+#[test]
+fn legacy_ssh_host_json_deserializes_with_backwards_compatible_defaults() {
+    let raw =
+        r#"{"alias":"old","address":"10.0.0.1","user":"u","port":22,"keyFile":"/h/.ssh/id_rsa"}"#;
+    let host: SshHost = serde_json::from_str(raw).unwrap();
+    assert_eq!(host.id, "legacy-old");
+    assert_eq!(host.auth_mode, SshAuthMode::KeyFile);
+    assert!(host.persistent_session);
 }

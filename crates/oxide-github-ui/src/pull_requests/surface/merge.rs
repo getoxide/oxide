@@ -20,10 +20,10 @@ impl PullRequestsSurface {
             .take_merged(number, cx.background_executor().now());
 
         let linger_duration = preferences::merged_pr_linger_duration(&CoreGlobal::read(cx).storage);
-        if let Some(pid) = self.model.project_id
+        if let Some(pid) = self.model.target.as_ref()
             && let Some(cache) = GithubProjectCache::try_entity(cx)
         {
-            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+            cache.update(cx, |c, _| c.invalidate_prs_lists_for_target(pid));
         }
         if !linger_duration.is_zero()
             && let Some((pr, index)) = merged
@@ -65,7 +65,7 @@ impl PullRequestsSurface {
         auto: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         let delete_branch = self.model.delete_branch_on_merge;
@@ -73,9 +73,12 @@ impl PullRequestsSurface {
         self.model.begin_merge(method, auto);
         cx.notify();
 
+        let pid_bg = pid.clone();
         run_core(
             cx,
-            move |core| core.merge_pull_request(pid, number, method, delete_branch, auto),
+            move |core| {
+                core.merge_pull_request_for_target(&pid_bg, number, method, delete_branch, auto)
+            },
             move |this, result, cx| {
                 this.model.end_merge_action();
                 if let Err(err) = result {
@@ -83,11 +86,11 @@ impl PullRequestsSurface {
                     cx.notify();
                 } else if auto {
                     this.model.auto_merge = true;
-                    this.refetch_if_open(pid, number, cx);
-                } else if this.model.project_id == Some(pid) {
+                    this.refetch_if_open(&pid, number, cx);
+                } else if this.model.target.as_ref() == Some(&pid) {
                     this.finish_pr_merge(number, cx);
                 } else if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                    cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                    cache.update(cx, |c, _| c.invalidate_prs_lists_for_target(&pid));
                 }
             },
         )
@@ -95,16 +98,17 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn disable_auto_merge(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         self.merge_menu_open = false;
         self.model.begin_disable_auto_merge();
         cx.notify();
 
+        let pid_bg = pid.clone();
         run_core(
             cx,
-            move |core| core.disable_pull_request_auto_merge(pid, number),
+            move |core| core.disable_pull_request_auto_merge_for_target(&pid_bg, number),
             move |this, result, cx| {
                 this.model.end_merge_action();
                 if let Err(err) = result {
@@ -112,7 +116,7 @@ impl PullRequestsSurface {
                     cx.notify();
                 } else {
                     this.model.auto_merge = false;
-                    this.refetch_if_open(pid, number, cx);
+                    this.refetch_if_open(&pid, number, cx);
                 }
             },
         )
@@ -120,14 +124,15 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn close_pr(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         self.model.begin_action();
         cx.notify();
+        let pid_bg = pid.clone();
         run_core(
             cx,
-            move |core| core.close_pull_request(pid, number),
+            move |core| core.close_pull_request_for_target(&pid_bg, number),
             move |this, result, cx| {
                 this.model.submitting = false;
                 if let Err(err) = result {
@@ -135,9 +140,9 @@ impl PullRequestsSurface {
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                        cache.update(cx, |c, _| c.invalidate_prs_lists_for_target(&pid));
                     }
-                    if this.model.project_id == Some(pid) {
+                    if this.model.target.as_ref() == Some(&pid) {
                         this.show_outcome("closed", number, cx);
                         this.leave_done_pr(number, cx);
                     }
@@ -148,14 +153,15 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn set_draft_flag(&mut self, number: u32, draft: bool, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         self.model.begin_action();
         cx.notify();
+        let pid_bg = pid.clone();
         run_core(
             cx,
-            move |core| core.set_pull_request_draft(pid, number, draft),
+            move |core| core.set_pull_request_draft_for_target(&pid_bg, number, draft),
             move |this, result, cx| {
                 this.model.submitting = false;
                 if let Err(err) = result {
@@ -163,9 +169,9 @@ impl PullRequestsSurface {
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                        cache.update(cx, |c, _| c.invalidate_prs_lists_for_target(&pid));
                     }
-                    this.refetch_if_open(pid, number, cx);
+                    this.refetch_if_open(&pid, number, cx);
                     this.load_list(cx);
                 }
             },
@@ -174,21 +180,22 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn update_branch(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         self.model.begin_action();
         cx.notify();
+        let pid_bg = pid.clone();
         run_core(
             cx,
-            move |core| core.update_pull_request_branch(pid, number),
+            move |core| core.update_pull_request_branch_for_target(&pid_bg, number),
             move |this, result, cx| {
                 this.model.submitting = false;
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.refetch_if_open(pid, number, cx);
+                    this.refetch_if_open(&pid, number, cx);
                 }
             },
         )

@@ -58,14 +58,19 @@ impl PullRequestsSurface {
     }
 
     /// Reads an item again after a change to it, unless the dock has moved on since.
-    pub(super) fn refetch_if_open(&mut self, project_id: u32, number: u32, cx: &mut Context<Self>) {
-        if self.model.project_id == Some(project_id) && self.model.mode == PrMode::Detail(number) {
+    pub(super) fn refetch_if_open(
+        &mut self,
+        target: &oxide_core::GithubTarget,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.target.as_ref() == Some(target) && self.model.mode == PrMode::Detail(number) {
             self.fetch_detail(number, cx);
         }
     }
 
     pub(super) fn fetch_detail(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         let fetch = self.model.begin_detail_fetch(number);
@@ -80,7 +85,7 @@ impl PullRequestsSurface {
         }
 
         let cached = GithubProjectCache::try_entity(cx)
-            .and_then(|c| c.read(cx).get_pr_detail(pid, number).cloned())
+            .and_then(|c| c.read(cx).get_pr_detail_for_target(&pid, number).cloned())
             .map(|(detail, _)| detail);
         self.model.show_while_fetching(number, cached);
         if self.model.detail.is_none() {
@@ -91,15 +96,16 @@ impl PullRequestsSurface {
         cx.notify();
 
         let request_id = fetch.request_id;
+        let pid_bg = pid.clone();
         self._detail_fetch_task = Some(run_core(
             cx,
             move |core| {
-                let detail = core.pull_request_detail(pid, number)?;
-                let candidates = core.pull_request_candidates(pid).ok();
+                let detail = core.pull_request_detail_for_target(&pid_bg, number)?;
+                let candidates = core.pull_request_candidates_for_target(&pid_bg).ok();
                 Ok::<_, oxide_core::Error>((detail, candidates))
             },
             move |this, result, cx| {
-                this.apply_detail_result(request_id, pid, number, result, cx);
+                this.apply_detail_result(request_id, &pid, number, result, cx);
             },
         ));
     }
@@ -107,7 +113,7 @@ impl PullRequestsSurface {
     pub(super) fn apply_detail_result(
         &mut self,
         request_id: u64,
-        pid: u32,
+        pid: &oxide_core::GithubTarget,
         number: u32,
         result: oxide_core::Result<(PullRequestDetail, Option<PullRequestCandidates>)>,
         cx: &mut Context<Self>,
@@ -116,9 +122,9 @@ impl PullRequestsSurface {
             && let Some(cache) = GithubProjectCache::try_entity(cx)
         {
             cache.update(cx, |c, _| {
-                c.put_pr_detail(pid, number, detail.clone());
+                c.put_pr_detail_for_target(pid.clone(), number, detail.clone());
                 if let Some(cands) = candidates {
-                    c.put_candidates(pid, cands.clone());
+                    c.put_candidates_for_target(pid.clone(), cands.clone());
                 }
             });
         }
@@ -301,7 +307,7 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         let body = self.comment_input.read(cx).value().trim().to_string();
@@ -314,16 +320,17 @@ impl PullRequestsSurface {
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
 
+        let pid_bg = pid.clone();
         run_core(
             cx,
-            move |core| core.comment_pull_request(pid, number, &body),
+            move |core| core.comment_pull_request_for_target(&pid_bg, number, &body),
             move |this, result, cx| {
                 this.model.submitting = false;
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.refetch_if_open(pid, number, cx);
+                    this.refetch_if_open(&pid, number, cx);
                 }
             },
         )
@@ -337,7 +344,7 @@ impl PullRequestsSurface {
         add: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         let PrMode::Detail(number) = self.model.mode else {
@@ -347,13 +354,14 @@ impl PullRequestsSurface {
             self.sync_detail_slots();
             cx.notify();
         }
+        let pid_bg = pid.clone();
         run_core(
             cx,
-            move |core| core.toggle_reaction(pid, &subject_id, content, add),
+            move |core| core.toggle_reaction_for_target(&pid_bg, &subject_id, content, add),
             move |this, result, cx| {
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
-                    this.refetch_if_open(pid, number, cx);
+                    this.refetch_if_open(&pid, number, cx);
                 }
             },
         )
@@ -361,15 +369,16 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn save_body_edit(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
+        let target_for_core = target.clone();
         let next = self.edit_body_input.read(cx).value().to_string();
         self.model.submitting = true;
         cx.notify();
         run_core(
             cx,
-            move |core| core.edit_pull_request_body(pid, number, &next),
+            move |core| core.edit_pull_request_body_for_target(&target_for_core, number, &next),
             move |this, result, cx| {
                 this.model.submitting = false;
                 this.model.editing_body = false;
@@ -378,7 +387,7 @@ impl PullRequestsSurface {
                     this.sync_detail_slots();
                     cx.notify();
                 } else {
-                    this.refetch_if_open(pid, number, cx);
+                    this.refetch_if_open(&target, number, cx);
                 }
             },
         )
@@ -550,7 +559,7 @@ impl PullRequestsSurface {
             }),
             on_save_edit_comment: Arc::new(move |id, body, cx| {
                 let _updated = weak_save.update(cx, |this, cx| {
-                    let Some(pid) = this.model.project_id else {
+                    let Some(pid) = this.model.target.clone() else {
                         return;
                     };
                     let PrMode::Detail(number) = this.model.mode else {
@@ -558,15 +567,16 @@ impl PullRequestsSurface {
                     };
                     this.remeasure_editing_comment_slot(&id);
                     this.editing_comment = None;
+                    let pid_bg = pid.clone();
                     run_core(
                         cx,
-                        move |core| core.edit_comment(pid, &id, &body),
+                        move |core| core.edit_comment_for_target(&pid_bg, &id, &body),
                         move |this, res, cx| {
                             if let Err(e) = res {
                                 this.model.error = Some(e.to_string());
                                 cx.notify();
                             } else {
-                                this.refetch_if_open(pid, number, cx);
+                                this.refetch_if_open(&pid, number, cx);
                             }
                         },
                     )
@@ -592,21 +602,22 @@ impl PullRequestsSurface {
             }),
             on_delete_comment: Arc::new(move |id, cx| {
                 let _updated = weak_del.update(cx, |this, cx| {
-                    let Some(pid) = this.model.project_id else {
+                    let Some(pid) = this.model.target.clone() else {
                         return;
                     };
                     let PrMode::Detail(number) = this.model.mode else {
                         return;
                     };
+                    let pid_bg = pid.clone();
                     run_core(
                         cx,
-                        move |core| core.delete_comment(pid, &id),
+                        move |core| core.delete_comment_for_target(&pid_bg, &id),
                         move |this, res, cx| {
                             if let Err(e) = res {
                                 this.model.error = Some(e.to_string());
                                 cx.notify();
                             } else {
-                                this.refetch_if_open(pid, number, cx);
+                                this.refetch_if_open(&pid, number, cx);
                             }
                         },
                     )

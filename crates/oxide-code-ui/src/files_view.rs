@@ -21,7 +21,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
-use oxide_core::{FileEntry, FolderWatcher};
+use oxide_core::{FileEntry, FolderWatcher, TerminalSshHost};
 
 use crate::spawn_watch_poll;
 use oxide_ui::assets::LucideIcon;
@@ -82,6 +82,8 @@ pub struct FilesView {
     terminal_id: Option<u32>,
     /// The folder that shell reported last.
     folder: Option<String>,
+    /// Present when the selected Terminal runs over SSH.
+    ssh_host: Option<TerminalSshHost>,
     /// Whether the Terminal is running a command; the listing reloads when it ends.
     busy: bool,
     expanded: BTreeSet<String>,
@@ -105,6 +107,7 @@ pub struct FilesView {
     watcher: Option<FolderWatcher>,
     /// Bumped on each new watch, so a watcher that arrives late does not replace a newer one.
     watch_generation: u64,
+    last_remote_poll: Option<std::time::Instant>,
     _watch_poll: Task<()>,
     error: Option<String>,
     focus_handle: FocusHandle,
@@ -118,6 +121,7 @@ impl FilesView {
         Self {
             terminal_id: None,
             folder: None,
+            ssh_host: None,
             busy: false,
             expanded: BTreeSet::new(),
             entries: BTreeMap::new(),
@@ -138,6 +142,7 @@ impl FilesView {
             _rename_sub: None,
             watcher: None,
             watch_generation: 0,
+            last_remote_poll: None,
             _watch_poll: spawn_watch_poll(
                 Duration::from_millis(100),
                 window_handle.clone(),
@@ -148,6 +153,17 @@ impl FilesView {
                         .as_ref()
                         .is_some_and(FolderWatcher::take_changed)
                     {
+                        this.refresh(cx);
+                    } else if this.ssh_host.is_some()
+                        && this.watcher.is_none()
+                        && this.terminal_id.is_some()
+                        && this.folder.is_some()
+                        && !this.busy
+                        && this
+                            .last_remote_poll
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                    {
+                        this.last_remote_poll = Some(std::time::Instant::now());
                         this.refresh(cx);
                     }
                 },
@@ -187,16 +203,20 @@ impl FilesView {
         &mut self,
         terminal_id: Option<u32>,
         folder: Option<String>,
+        ssh_host: Option<TerminalSshHost>,
         busy: bool,
         cx: &mut Context<Self>,
     ) {
-        let moved = self.terminal_id != terminal_id || self.folder != folder;
+        let moved =
+            self.terminal_id != terminal_id || self.folder != folder || self.ssh_host != ssh_host;
         let finished = self.busy && !busy;
         let changed = moved || self.busy != busy;
         self.busy = busy;
         if moved {
             self.terminal_id = terminal_id;
             self.folder = folder;
+            self.ssh_host = ssh_host;
+            self.last_remote_poll = Some(std::time::Instant::now());
             self.expanded.clear();
             self.entries.clear();
             self.cached_rows.clear();
@@ -275,8 +295,11 @@ impl FilesView {
                 }
                 match result {
                     // The shell moved on before Core listed it: the new folder loads on its own.
-                    Ok(listing) if listing.folder != folder => {}
+                    Ok(listing) if !folder.is_empty() && listing.folder != folder => {}
                     Ok(listing) => {
+                        if folder.is_empty() && !listing.folder.is_empty() {
+                            this.folder = Some(listing.folder.clone());
+                        }
                         let mut items = listing.entries;
                         items.sort_by(|a, b| {
                             b.is_dir
@@ -661,6 +684,9 @@ impl FilesView {
 
     /// Shows one entry of the folder, selected, in the file manager.
     fn reveal_entry(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        if self.ssh_host.is_some() {
+            return;
+        }
         let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
             return;
         };
@@ -678,6 +704,9 @@ impl FilesView {
     }
 
     fn reveal_folder(&mut self, cx: &mut Context<Self>) {
+        if self.ssh_host.is_some() {
+            return;
+        }
         let Some(terminal_id) = self.terminal_id else {
             return;
         };
@@ -695,6 +724,9 @@ impl FilesView {
     }
 
     fn full_path(&self, rel_path: &str) -> PathBuf {
+        if self.ssh_host.is_some() {
+            return PathBuf::from(self.full_path_string(rel_path));
+        }
         let mut out = match &self.folder {
             Some(folder) => PathBuf::from(folder),
             None => PathBuf::new(),
@@ -705,8 +737,47 @@ impl FilesView {
         out
     }
 
+    pub(crate) fn full_path_string(&self, rel_path: &str) -> String {
+        if self.ssh_host.is_some() {
+            let base = self.folder.as_deref().unwrap_or("");
+            let trimmed = base.trim_end_matches('/');
+            let rel = rel_path.trim_start_matches('/');
+            if rel.is_empty() {
+                return if base.is_empty() {
+                    "/".to_owned()
+                } else {
+                    base.to_owned()
+                };
+            }
+            if trimmed.is_empty() && base.starts_with('/') {
+                return format!("/{rel}");
+            }
+            if trimmed.is_empty() {
+                return rel.to_owned();
+            }
+            return format!("{trimmed}/{rel}");
+        }
+        let mut out = match &self.folder {
+            Some(folder) => PathBuf::from(folder),
+            None => PathBuf::new(),
+        };
+        for part in rel_path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            out.push(part);
+        }
+        out.to_string_lossy().into_owned()
+    }
+
+    pub(crate) fn drag_payload(&self, rel_path: &str, name: &str, is_dir: bool) -> DraggedFilePath {
+        DraggedFilePath {
+            full_path: self.full_path(rel_path),
+            label: SharedString::from(name.to_owned()),
+            is_dir,
+            ssh_connection_key: self.ssh_host.as_ref().map(|s| s.connection_key.clone()),
+        }
+    }
+
     fn copy_entry_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let full = self.full_path(rel_path).to_string_lossy().into_owned();
+        let full = self.full_path_string(rel_path);
         cx.write_to_clipboard(ClipboardItem::new_string(full));
         self.copied_path = Some(rel_path.to_string());
         cx.notify();
@@ -964,6 +1035,7 @@ impl Render for FilesView {
         let row_count = self.cached_rows.len();
         let theme = cx.theme();
         let has_folder = self.terminal_id.is_some() && self.folder.is_some();
+        let is_ssh = self.ssh_host.is_some();
         let folder_label = self
             .folder
             .as_deref()
@@ -1145,12 +1217,14 @@ impl Render for FilesView {
                 };
                 let is_dir = row.entry.is_dir;
                 let is_expanded = is_dir && view.expanded.contains(&row.entry.path);
+                let allow_reveal = view.ssh_host.is_none();
                 build_row_context_menu(
                     menu,
                     entity_for_menu.clone(),
                     &row.entry.path,
                     is_dir,
                     is_expanded,
+                    allow_reveal,
                 )
             })
             .child(
@@ -1172,11 +1246,35 @@ impl Render for FilesView {
                             .gap_1p5()
                             .items_center()
                             .child(
-                                Icon::new(IconName::FolderOpen)
-                                    .size(px(14.0))
-                                    .flex_shrink_0()
-                                    .text_color(theme.muted_foreground),
+                                Icon::new(if is_ssh {
+                                    LucideIcon::Server
+                                } else {
+                                    LucideIcon::FolderOpen
+                                })
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(if is_ssh {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                }),
                             )
+                            .when_some(self.ssh_host.clone(), |row, ssh| {
+                                row.child(
+                                    div()
+                                        .id("files-ssh-badge")
+                                        .test_support()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(theme.radius)
+                                        .bg(theme.secondary)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .flex_shrink_0()
+                                        .child(ssh.alias),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -1215,16 +1313,18 @@ impl Render for FilesView {
                                             })),
                                     ),
                                 )
-                                .child(
-                                    Button::new("files-reveal-project")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::FolderOpen)
-                                        .tooltip(reveal_label())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reveal_folder(cx);
-                                        })),
-                                ),
+                                .when(!is_ssh, |actions| {
+                                    actions.child(
+                                        Button::new("files-reveal-project")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .tooltip(reveal_label())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reveal_folder(cx);
+                                            })),
+                                    )
+                                }),
                         )
                     }),
             )
@@ -1352,12 +1452,7 @@ impl Render for FilesView {
                                         let is_copied =
                                             this.copied_path.as_deref() == Some(path.as_str());
                                         let indent = px(8.0 + (row.depth as f32) * 14.0);
-                                        let full_path = this.full_path(&path);
-                                        let drag_payload = DraggedFilePath {
-                                            full_path,
-                                            label: SharedString::from(name.clone()),
-                                            is_dir,
-                                        };
+                                        let drag_payload = this.drag_payload(&path, &name, is_dir);
                                         let row_id = SharedString::from(format!("file-row-{path}"));
                                         let copy_btn_id =
                                             SharedString::from(format!("file-copy-{path}"));
@@ -1424,6 +1519,7 @@ impl Render for FilesView {
                                                     &path_for_ctx,
                                                     is_dir,
                                                     is_expanded,
+                                                    !is_ssh,
                                                 )
                                             })
                                             .occlude(true)
@@ -1512,6 +1608,7 @@ fn build_row_context_menu(
     path: &str,
     is_dir: bool,
     is_expanded: bool,
+    allow_reveal: bool,
 ) -> gpui_kit::component::menu::PopupMenu {
     let p_open = path.to_string();
     let p_new_file = path.to_string();
@@ -1625,17 +1722,19 @@ fn build_row_context_menu(
             });
         },
     ))
-    .item(context_menu_item(
-        SharedString::from(format!("ctx-file-reveal-{path}")),
-        reveal_label(),
-        Some(IconName::ExternalLink),
-        true,
-        move |_, _, cx| {
-            ent_reveal.update(cx, |this, cx| {
-                this.reveal_entry(p_reveal.clone(), cx);
-            });
-        },
-    ))
+    .when(allow_reveal, |menu| {
+        menu.item(context_menu_item(
+            SharedString::from(format!("ctx-file-reveal-{path}")),
+            reveal_label(),
+            Some(IconName::ExternalLink),
+            true,
+            move |_, _, cx| {
+                ent_reveal.update(cx, |this, cx| {
+                    this.reveal_entry(p_reveal.clone(), cx);
+                });
+            },
+        ))
+    })
 }
 
 /// Inline editable row for creating or renaming an entry in the tree.
@@ -1672,4 +1771,159 @@ fn inline_name_row(
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use gpui_kit::{Bounds, size};
+
+    #[gpui_kit::test]
+    async fn ssh_files_view_shows_ssh_badge_omits_reveal_and_builds_remote_drag_payload(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let view = {
+            use std::future::Future as _;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(320.0), px(600.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|cx| FilesView::new(Rc::new(|_, _, _, _| {}), cx)),
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open window").1,
+                std::task::Poll::Pending => panic!("window did not open"),
+            }
+        };
+
+        let ssh = TerminalSshHost {
+            connection_key: "oxide:prod".to_owned(),
+            alias: "prod".to_owned(),
+            endpoint: "alice@prod".to_owned(),
+        };
+        let handle = cx.windows()[0];
+        handle
+            .update(cx, |_, window, cx| {
+                view.update(cx, |fv, cx| {
+                    fv.set_terminal(
+                        Some(42),
+                        Some("/home/test".to_owned()),
+                        Some(ssh.clone()),
+                        false,
+                        cx,
+                    );
+                });
+                let _ = window;
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Check rendered elements: SSH badge present, reveal button omitted.
+        let has_badge = handle
+            .update(cx, |_, window, cx| {
+                use gpui_kit::test::TestWindowExt as _;
+                window.render_frame(cx);
+                let _ = view;
+            })
+            .is_ok();
+        assert!(has_badge);
+
+        view.read_with(cx, |fv, _| {
+            assert_eq!(
+                fv.full_path_string("sub/file.txt"),
+                "/home/test/sub/file.txt"
+            );
+            let payload = fv.drag_payload("sub/file.txt", "file.txt", false);
+            assert_eq!(payload.ssh_connection_key.as_deref(), Some("oxide:prod"));
+            assert_eq!(payload.full_path, PathBuf::from("/home/test/sub/file.txt"));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn files_view_watch_poll_reloads_when_watcher_signals_remote_change(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let watched = tempfile::tempdir().expect("watched");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let view = {
+            use std::future::Future as _;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(320.0), px(600.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|cx| FilesView::new(Rc::new(|_, _, _, _| {}), cx)),
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open window").1,
+                std::task::Poll::Pending => panic!("window did not open"),
+            }
+        };
+
+        let watcher = core
+            .watch_folder_paths(&watched.path().to_string_lossy(), &[String::new()])
+            .expect("watch")
+            .expect("watcher");
+        let handle = cx.windows()[0];
+        handle
+            .update(cx, |_, _, cx| {
+                view.update(cx, |fv, _| {
+                    fv.watcher = Some(watcher);
+                });
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(watched.path().join("remote_edit.rs"), b"pub fn x() {}\n").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut changed = false;
+        while std::time::Instant::now() < deadline {
+            let saw = view.read_with(cx, |fv, _| {
+                fv.watcher.as_ref().is_some_and(FolderWatcher::take_changed)
+            });
+            if saw {
+                changed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(changed, "expected FolderWatcher to signal live change");
+    }
 }

@@ -1,7 +1,11 @@
 //! Native system integration: the browser, the file manager, the Dock and installed fonts.
 
 use crate::imp::system as imp;
+use crate::sync::LockExt as _;
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// How the running Oxide binary was packaged, when installed from a release bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,11 +119,66 @@ pub fn configure_hybrid_window() {
     imp::configure_hybrid_window();
 }
 
+static DROP_SENDERS: OnceLock<Mutex<Vec<crossbeam_channel::Sender<Vec<std::path::PathBuf>>>>> =
+    OnceLock::new();
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "used by macOS native drop hooks")
+)]
+static DROP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn drop_senders() -> &'static Mutex<Vec<crossbeam_channel::Sender<Vec<std::path::PathBuf>>>> {
+    DROP_SENDERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "used by macOS native drop hooks")
+)]
+pub(crate) fn emit_dropped_paths(paths: &[std::path::PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut guard = drop_senders().lock_recover();
+    guard.retain(|tx| tx.send(paths.to_owned()).is_ok());
+}
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "used by macOS native drop hooks")
+)]
+pub(crate) fn drops_dir() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("oxide-drops");
+    crate::fs::create_private_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "used by macOS native drop hooks")
+)]
+pub(crate) fn write_dropped_image_bytes(bytes: &[u8], ext: &str) -> Option<std::path::PathBuf> {
+    let dir = drops_dir().ok()?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("dropped-image-{ts}-{seq}.{ext}"));
+    let mut file = crate::fs::create_private_file(&path).ok()?;
+    file.write_all(bytes).ok()?;
+    file.sync_all().ok()?;
+    Some(path)
+}
+
 /// Subscribes to file paths produced by OS-native drops that bypass GPUI's built-in file-path
 /// drop type (such as macOS floating screenshot thumbnails, Preview/browser images, and file
 /// promises).
 pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::PathBuf>> {
-    imp::subscribe_dropped_files()
+    let (tx, rx) = crossbeam_channel::unbounded();
+    drop_senders().lock_recover().push(tx);
+    rx
 }
 
 /// Briefly highlights (flashes) the top-level native menu bar item named `title`
@@ -133,11 +192,41 @@ pub fn flash_menu_bar_title(title: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::windows_update_args;
+    use super::{
+        emit_dropped_paths, subscribe_dropped_files, windows_update_args, write_dropped_image_bytes,
+    };
+    use std::path::PathBuf;
 
     #[test]
     fn windows_update_args_use_passive_update_and_restart_only_when_requested() {
         assert_eq!(windows_update_args(false), &["/P", "/UPDATE"]);
         assert_eq!(windows_update_args(true), &["/P", "/UPDATE", "/R"]);
+    }
+
+    #[test]
+    fn emit_dropped_paths_delivers_to_live_subscribers_and_ignores_empty() {
+        let rx1 = subscribe_dropped_files();
+        let rx2 = subscribe_dropped_files();
+        drop(rx2);
+
+        emit_dropped_paths(&[]);
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+
+        let expected = vec![PathBuf::from("/tmp/example.png")];
+        emit_dropped_paths(&expected);
+        assert_eq!(rx1.try_recv(), Ok(expected));
+    }
+
+    #[test]
+    fn write_dropped_image_bytes_creates_private_temp_file() {
+        let bytes = b"\x89PNG\r\n\x1a\ntest";
+        let path = write_dropped_image_bytes(bytes, "png").expect("write dropped image");
+        assert!(path.starts_with(std::env::temp_dir().join("oxide-drops")));
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(std::fs::read(&path).expect("read image"), bytes);
+        assert!(std::fs::remove_file(&path).is_ok());
     }
 }
