@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -8,9 +8,38 @@ const MAX_FILES: usize = 64;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_HOSTS: usize = 4096;
 
+/// A non-wildcard `Host` entry parsed read-only from `~/.ssh/config` and any `Include`d files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshConfigHost {
+    pub alias: String,
+    pub hostname: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+}
+
+#[derive(Default)]
+struct HostDefaults {
+    hostname: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    identity_file: Option<String>,
+    proxy_jump: Option<String>,
+}
+
 /// Parses non-wildcard `Host` aliases read-only from `<user_home>/.ssh/config` and any `Include`d
 /// files, enforcing strict recursion, file-count, and byte-size caps.
 pub(crate) fn parse_hosts(user_home: &Path) -> Vec<String> {
+    parse_config_hosts(user_home)
+        .into_iter()
+        .map(|host| host.alias)
+        .collect()
+}
+
+/// Parses non-wildcard `Host` entries and their read-only connection details from
+/// `<user_home>/.ssh/config` and any `Include`d files.
+pub(crate) fn parse_config_hosts(user_home: &Path) -> Vec<SshConfigHost> {
     let ssh_dir = user_home.join(".ssh");
     let config_path = ssh_dir.join("config");
     let mut state = ParseState {
@@ -18,10 +47,32 @@ pub(crate) fn parse_hosts(user_home: &Path) -> Vec<String> {
         user_home,
         visited: HashSet::new(),
         files_read: 0,
-        seen_hosts: HashSet::new(),
+        seen_hosts: HashMap::new(),
         hosts: Vec::new(),
+        wildcard_blocks: Vec::new(),
     };
     state.parse_file(&config_path, 0);
+    for host in &mut state.hosts {
+        for (patterns, defaults) in &state.wildcard_blocks {
+            if patterns_match(patterns, &host.alias) {
+                if host.hostname.is_none() {
+                    host.hostname.clone_from(&defaults.hostname);
+                }
+                if host.user.is_none() {
+                    host.user.clone_from(&defaults.user);
+                }
+                if host.port.is_none() {
+                    host.port = defaults.port;
+                }
+                if host.identity_file.is_none() {
+                    host.identity_file.clone_from(&defaults.identity_file);
+                }
+                if host.proxy_jump.is_none() {
+                    host.proxy_jump.clone_from(&defaults.proxy_jump);
+                }
+            }
+        }
+    }
     state.hosts
 }
 
@@ -30,8 +81,18 @@ struct ParseState<'a> {
     user_home: &'a Path,
     visited: HashSet<PathBuf>,
     files_read: usize,
-    seen_hosts: HashSet<String>,
-    hosts: Vec<String>,
+    seen_hosts: HashMap<String, usize>,
+    hosts: Vec<SshConfigHost>,
+    wildcard_blocks: Vec<(Vec<String>, HostDefaults)>,
+}
+
+enum BlockTarget {
+    TopLevel,
+    Host {
+        concrete_indices: Vec<usize>,
+        wildcard_index: Option<usize>,
+    },
+    IgnoredMatch,
 }
 
 impl ParseState<'_> {
@@ -50,10 +111,9 @@ impl ParseState<'_> {
         };
         self.files_read += 1;
 
+        let mut target = BlockTarget::TopLevel;
+
         for raw_line in content.lines() {
-            if self.hosts.len() >= MAX_HOSTS {
-                break;
-            }
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -62,15 +122,49 @@ impl ParseState<'_> {
                 continue;
             };
             if keyword.eq_ignore_ascii_case("host") {
-                for token in split_tokens(rest) {
-                    if is_concrete_host(&token) && self.seen_hosts.insert(token.clone()) {
-                        self.hosts.push(token);
-                        if self.hosts.len() >= MAX_HOSTS {
-                            break;
+                let tokens = split_tokens(rest);
+                let mut concrete_indices = Vec::new();
+                let mut has_wildcard = false;
+                for token in &tokens {
+                    if is_concrete_host(token) {
+                        if let Some(&idx) = self.seen_hosts.get(token) {
+                            concrete_indices.push(idx);
+                        } else if self.hosts.len() < MAX_HOSTS {
+                            let idx = self.hosts.len();
+                            self.seen_hosts.insert(token.clone(), idx);
+                            self.hosts.push(SshConfigHost {
+                                alias: token.clone(),
+                                hostname: None,
+                                user: None,
+                                port: None,
+                                identity_file: None,
+                                proxy_jump: None,
+                            });
+                            concrete_indices.push(idx);
                         }
+                    } else if !token.is_empty() {
+                        has_wildcard = true;
                     }
                 }
+                let wildcard_index = if has_wildcard {
+                    let idx = self.wildcard_blocks.len();
+                    self.wildcard_blocks.push((tokens, HostDefaults::default()));
+                    Some(idx)
+                } else {
+                    None
+                };
+                target = BlockTarget::Host {
+                    concrete_indices,
+                    wildcard_index,
+                };
+            } else if keyword.eq_ignore_ascii_case("match") {
+                // `Match` (including `Match exec`) is never evaluated or executed, and its
+                // directives must not leak into surrounding `Host` blocks.
+                target = BlockTarget::IgnoredMatch;
             } else if keyword.eq_ignore_ascii_case("include") {
+                if matches!(target, BlockTarget::IgnoredMatch) {
+                    continue;
+                }
                 for pattern in split_tokens(rest) {
                     for included in expand_include_pattern(&pattern, self.ssh_dir, self.user_home) {
                         if self.files_read >= MAX_FILES {
@@ -79,10 +173,93 @@ impl ParseState<'_> {
                         self.parse_file(&included, depth + 1);
                     }
                 }
+            } else {
+                self.apply_option(&target, keyword, rest);
             }
-            // `Match` (including `Match exec`) and all other directives are never evaluated or executed.
         }
     }
+
+    fn apply_option(&mut self, target: &BlockTarget, keyword: &str, rest: &str) {
+        let Some(value) = split_tokens(rest).into_iter().next() else {
+            return;
+        };
+        match target {
+            BlockTarget::IgnoredMatch | BlockTarget::TopLevel => {}
+            BlockTarget::Host {
+                concrete_indices,
+                wildcard_index,
+            } => {
+                for &idx in concrete_indices {
+                    if let Some(host) = self.hosts.get_mut(idx) {
+                        apply_host_option(host, keyword, &value);
+                    }
+                }
+                if let Some(w_idx) = *wildcard_index
+                    && let Some((_, defaults)) = self.wildcard_blocks.get_mut(w_idx)
+                {
+                    apply_defaults_option(defaults, keyword, &value);
+                }
+            }
+        }
+    }
+}
+
+fn apply_host_option(host: &mut SshConfigHost, keyword: &str, value: &str) {
+    if keyword.eq_ignore_ascii_case("hostname") {
+        if host.hostname.is_none() {
+            host.hostname = Some(value.to_owned());
+        }
+    } else if keyword.eq_ignore_ascii_case("user") {
+        if host.user.is_none() {
+            host.user = Some(value.to_owned());
+        }
+    } else if keyword.eq_ignore_ascii_case("port") {
+        if host.port.is_none() {
+            host.port = value.parse::<u16>().ok().filter(|p| *p != 0);
+        }
+    } else if keyword.eq_ignore_ascii_case("identityfile") {
+        if host.identity_file.is_none() {
+            host.identity_file = Some(value.to_owned());
+        }
+    } else if keyword.eq_ignore_ascii_case("proxyjump") && host.proxy_jump.is_none() {
+        host.proxy_jump = Some(value.to_owned());
+    }
+}
+
+fn apply_defaults_option(defaults: &mut HostDefaults, keyword: &str, value: &str) {
+    if keyword.eq_ignore_ascii_case("hostname") {
+        if defaults.hostname.is_none() {
+            defaults.hostname = Some(value.to_owned());
+        }
+    } else if keyword.eq_ignore_ascii_case("user") {
+        if defaults.user.is_none() {
+            defaults.user = Some(value.to_owned());
+        }
+    } else if keyword.eq_ignore_ascii_case("port") {
+        if defaults.port.is_none() {
+            defaults.port = value.parse::<u16>().ok().filter(|p| *p != 0);
+        }
+    } else if keyword.eq_ignore_ascii_case("identityfile") {
+        if defaults.identity_file.is_none() {
+            defaults.identity_file = Some(value.to_owned());
+        }
+    } else if keyword.eq_ignore_ascii_case("proxyjump") && defaults.proxy_jump.is_none() {
+        defaults.proxy_jump = Some(value.to_owned());
+    }
+}
+
+fn patterns_match(patterns: &[String], alias: &str) -> bool {
+    let mut matched = false;
+    for pattern in patterns {
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if glob_match(negated, alias) {
+                return false;
+            }
+        } else if glob_match(pattern, alias) {
+            matched = true;
+        }
+    }
+    matched
 }
 
 fn split_tokens(input: &str) -> Vec<String> {

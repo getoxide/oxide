@@ -17,7 +17,7 @@ use gpui_kit::{
 use oxide_app_lib::init_app;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
-use oxide_core::{Core, SshHost, SshHostDraft};
+use oxide_core::{Core, SshAuthMode, SshHost, SshHostDraft};
 use oxide_terminal_ui::tab::TerminalTab;
 use oxide_ui::storage::UiStorage;
 
@@ -357,9 +357,10 @@ impl Harness {
         self.update(cx, |_, _| {});
     }
 
-    fn error(&self, cx: &mut TestAppContext) -> String {
-        self.update(cx, |window, _| {
-            let error = window.find("ssh-host-error");
+    fn field_error(&self, cx: &mut TestAppContext, field: &str) -> String {
+        let id = format!("ssh-host-{field}-error");
+        self.update(cx, move |window, _| {
+            let error = window.find(id);
             error.label().unwrap_or_default().to_string()
         })
     }
@@ -378,12 +379,22 @@ fn a_host_is_added_by_keyboard_and_connected_over_a_code_workspace(cx: &mut Test
         harness.present(cx, "ssh-host-form"),
         "Add host opens a form"
     );
-    for field in ["alias", "address", "user", "port", "key"] {
+    for field in [
+        "alias",
+        "address",
+        "user",
+        "port",
+        "auth-mode",
+        "jump",
+        "folder",
+        "persistent",
+    ] {
         assert!(harness.update(cx, |window, _| {
             window.try_find(format!("ssh-host-{field}")).is_some()
         }));
     }
     assert!(!harness.present(cx, "ssh-host-password"));
+    assert!(!harness.present(cx, "ssh-host-password-warning"));
 
     harness.type_text(cx, "box");
     harness.press(cx, "tab");
@@ -391,14 +402,21 @@ fn a_host_is_added_by_keyboard_and_connected_over_a_code_workspace(cx: &mut Test
     harness.press(cx, "tab");
     harness.type_text(cx, "me");
     harness.press(cx, "enter");
+    let saved = harness.saved();
+    assert_eq!(saved.len(), 1);
     assert_eq!(
-        harness.saved(),
+        saved,
         [SshHost {
+            id: saved[0].id.clone(),
             alias: "box".into(),
             address: "localhost".into(),
             user: Some("me".into()),
             port: 22,
+            auth_mode: SshAuthMode::Agent,
             key_file: None,
+            jump_host: None,
+            default_remote_folder: None,
+            persistent_session: true,
         }],
         "Port is prefilled with 22"
     );
@@ -419,15 +437,20 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     harness.update(cx, |window, cx| window.click("footer-ssh-add-host", cx));
 
     harness.press(cx, "enter");
-    assert_eq!(harness.error(cx), "Alias is required.");
+    assert_eq!(harness.field_error(cx, "alias"), "Alias is required.");
+    assert_eq!(harness.field_error(cx, "address"), "Address is required.");
     harness.type_text(cx, "prod");
     harness.press(cx, "enter");
-    assert_eq!(harness.error(cx), "Address is required.");
+    assert_eq!(
+        harness.field_error(cx, "alias"),
+        "Alias \"prod\" is already used by a host in ~/.ssh/config."
+    );
+    assert_eq!(harness.field_error(cx, "address"), "Address is required.");
     harness.press(cx, "tab");
     harness.type_text(cx, "localhost");
     harness.press(cx, "enter");
     assert_eq!(
-        harness.error(cx),
+        harness.field_error(cx, "alias"),
         "Alias \"prod\" is already used by a host in ~/.ssh/config."
     );
 
@@ -443,7 +466,7 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     harness.type_text(cx, "box");
     harness.press(cx, "enter");
     assert_eq!(
-        harness.error(cx),
+        harness.field_error(cx, "alias"),
         "Alias \"box\" is already used by a host added in Oxide."
     );
 
@@ -459,7 +482,10 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     );
     harness.type_text(cx, "70000");
     harness.press(cx, "enter");
-    assert_eq!(harness.error(cx), "Port must be a number from 1 to 65535.");
+    assert_eq!(
+        harness.field_error(cx, "port"),
+        "Port must be a number from 1 to 65535."
+    );
     assert_eq!(harness.saved().len(), 1);
 
     harness.press(cx, "escape");
@@ -475,8 +501,8 @@ fn enter_on_cancel_saves_nothing(cx: &mut TestAppContext) {
     harness.press(cx, "tab");
     harness.type_text(cx, "localhost");
 
-    // Address, User, Port, Key file, then Cancel.
-    harness.press(cx, "tab tab tab tab");
+    // Address -> User, Port, Authentication, Jump host, Default remote folder, Persistent, then Cancel.
+    harness.press(cx, "tab tab tab tab tab tab tab");
     harness.press(cx, "enter");
     assert!(!harness.present(cx, "ssh-host-form"));
     assert_eq!(harness.saved(), []);
@@ -564,8 +590,13 @@ fn the_key_file_is_picked_from_dot_ssh(cx: &mut TestAppContext) {
     harness.type_text(cx, "box");
     harness.press(cx, "tab");
     harness.type_text(cx, "localhost");
+    // User, Port, Authentication -> select Key File.
     harness.press(cx, "tab tab tab");
-    // The first choice is None, the files of ~/.ssh follow it.
+    harness.press(cx, "enter");
+    harness.press(cx, "down");
+    harness.press(cx, "enter");
+    // Key file -> first choice is None, the files of ~/.ssh follow it.
+    harness.press(cx, "tab");
     harness.press(cx, "enter");
     harness.press(cx, "down");
     harness.press(cx, "enter");
