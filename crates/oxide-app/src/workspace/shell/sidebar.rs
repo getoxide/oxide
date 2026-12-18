@@ -1349,15 +1349,16 @@ impl WorkspaceShell {
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            let _ = shell_click
-                                .update(cx, |shell, cx| {
+                            oxide_core::diag::best_effort(
+                                "handle ssh chip click",
+                                shell_click.update(cx, |shell, cx| {
                                     if ssh_state == SshConnectionState::Disconnected {
                                         shell.reconnect_ssh_host(&key, true, window, cx);
                                     } else {
                                         shell.open_ssh_hosts(window, cx);
                                     }
-                                })
-                                .ok();
+                                }),
+                            );
                         })
                         .child(chip_label),
                 )

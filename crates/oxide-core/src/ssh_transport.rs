@@ -14,9 +14,10 @@ use zeroize::Zeroizing;
 use oxide_remote::protocol::RemoteSessionInfo;
 
 use crate::remote_daemon::{
-    RemoteSshClient, SessionSinkEvent, SshTransportMode, prepare_remote_daemon,
+    RemoteDaemonReleaseOverride, RemoteSshClient, SessionSinkEvent, SshTransportMode,
+    prepare_remote_daemon,
 };
-use crate::ssh_known_hosts::{HostKeyVerification, check_known_host};
+use crate::ssh_known_hosts::{HostKeyVerification, check_known_hosts};
 use crate::terminal::TerminalSshHost;
 use crate::{
     Core, Error, LockExt as _, Result, SSH_SECRET_SERVICE, SshAuthMode, TerminalSummary, diag,
@@ -122,6 +123,7 @@ pub(crate) struct SshExecOutput {
 pub(crate) struct SshManager {
     runtime: tokio::runtime::Runtime,
     connections: Mutex<HashMap<String, Arc<ActiveSshConnection>>>,
+    remote_daemon_override: Mutex<Option<RemoteDaemonReleaseOverride>>,
 }
 
 impl SshManager {
@@ -134,6 +136,7 @@ impl SshManager {
         Ok(Self {
             runtime,
             connections: Mutex::new(HashMap::new()),
+            remote_daemon_override: Mutex::new(None),
         })
     }
 
@@ -252,6 +255,7 @@ pub(crate) struct OxideClientHandler {
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
+    user_known_hosts_path: PathBuf,
     verification: Arc<Mutex<Option<HostKeyVerification>>>,
 }
 
@@ -273,8 +277,8 @@ impl Handler for OxideClientHandler {
                 (cert.algorithm().as_str().to_owned(), bytes)
             }
         };
-        match check_known_host(
-            &self.known_hosts_path,
+        match check_known_hosts(
+            &[&self.known_hosts_path, &self.user_known_hosts_path],
             &self.host,
             self.port,
             &algorithm,
@@ -291,6 +295,26 @@ impl Handler for OxideClientHandler {
 }
 
 impl Core {
+    /// Overrides the `oxide-remote` release download URL, public key, and expected version in tests.
+    #[doc(hidden)]
+    pub fn set_remote_daemon_release_override(
+        &self,
+        base_url: Option<String>,
+        pubkey_b64: Option<String>,
+        version: Option<String>,
+    ) {
+        let next = if base_url.is_none() && pubkey_b64.is_none() && version.is_none() {
+            None
+        } else {
+            Some(RemoteDaemonReleaseOverride {
+                base_url,
+                pubkey_b64,
+                version,
+            })
+        };
+        *self.ssh.remote_daemon_override.lock_recover() = next;
+    }
+
     /// Connects (or reuses an existing multiplexed connection) to an SSH host.
     pub fn connect_ssh_host(
         &self,
@@ -365,11 +389,13 @@ impl Core {
         };
 
         let known_hosts_path = self.home.join(KNOWN_HOSTS_FILE);
+        let user_known_hosts_path = self.user_home.join(".ssh").join(KNOWN_HOSTS_FILE);
         let verification = Arc::new(Mutex::new(None));
         let handler = OxideClientHandler {
             host: spec.host.clone(),
             port: spec.port,
             known_hosts_path,
+            user_known_hosts_path,
             verification: Arc::clone(&verification),
         };
         let config = Arc::new(Config::default());
@@ -402,9 +428,15 @@ impl Core {
             return Ok(outcome);
         }
 
+        let release_override = self.ssh.remote_daemon_override.lock_recover().clone();
         let (transport_mode, remote_client) = self.ssh.runtime.block_on(async {
-            let mode =
-                prepare_remote_daemon(&handle, &self.home, spec.persistent_session, None).await?;
+            let mode = prepare_remote_daemon(
+                &handle,
+                &self.home,
+                spec.persistent_session,
+                release_override,
+            )
+            .await?;
             match mode {
                 SshTransportMode::Persistent => match RemoteSshClient::connect(&handle).await {
                     Ok(client) => {

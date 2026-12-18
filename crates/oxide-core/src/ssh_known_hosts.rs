@@ -140,6 +140,50 @@ pub fn check_known_host(
     })
 }
 
+/// Checks a server's public key against multiple `known_hosts` files (read-only).
+/// Returns `Mismatch` if any file mismatches, `Trusted` if at least one matches and none mismatch,
+/// or `Unknown` otherwise.
+pub fn check_known_hosts(
+    known_hosts_paths: &[&Path],
+    host: &str,
+    port: u16,
+    algorithm: &str,
+    key_bytes: &[u8],
+) -> Result<HostKeyVerification> {
+    let mut trusted = false;
+    for path in known_hosts_paths {
+        match check_known_host(path, host, port, algorithm, key_bytes)? {
+            HostKeyVerification::Mismatch {
+                host,
+                port,
+                algorithm,
+                expected_fingerprint,
+                actual_fingerprint,
+            } => {
+                return Ok(HostKeyVerification::Mismatch {
+                    host,
+                    port,
+                    algorithm,
+                    expected_fingerprint,
+                    actual_fingerprint,
+                });
+            }
+            HostKeyVerification::Trusted => trusted = true,
+            HostKeyVerification::Unknown { .. } => {}
+        }
+    }
+    if trusted {
+        return Ok(HostKeyVerification::Trusted);
+    }
+    Ok(HostKeyVerification::Unknown {
+        host: host.to_owned(),
+        port,
+        algorithm: algorithm.to_owned(),
+        fingerprint_sha256: sha256_fingerprint(key_bytes),
+        key_base64: STANDARD.encode(key_bytes),
+    })
+}
+
 pub fn trust_known_host(
     known_hosts_path: &Path,
     host: &str,
@@ -198,7 +242,8 @@ pub fn trust_known_host(
 }
 
 impl Core {
-    /// Checks a remote host's public key against Oxide's private `known_hosts` store.
+    /// Checks a remote host's public key against Oxide's private `known_hosts` store and the
+    /// user's `~/.ssh/known_hosts` (read-only).
     pub fn check_ssh_host_key(
         &self,
         host: &str,
@@ -207,8 +252,10 @@ impl Core {
         key_bytes: &[u8],
     ) -> Result<HostKeyVerification> {
         let _guard = self.known_hosts_lock.lock_recover();
-        check_known_host(
-            &self.home.join(KNOWN_HOSTS_FILE),
+        let oxide_known_hosts = self.home.join(KNOWN_HOSTS_FILE);
+        let user_known_hosts = self.user_home.join(".ssh").join(KNOWN_HOSTS_FILE);
+        check_known_hosts(
+            &[&oxide_known_hosts, &user_known_hosts],
             host,
             port,
             algorithm,

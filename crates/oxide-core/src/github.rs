@@ -133,6 +133,16 @@ pub(crate) fn parse_github_owner_repo(url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+pub(crate) fn validate_github_slug(slug: &str) -> std::result::Result<(&str, &str), String> {
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return Err(format!("Invalid GitHub repository '{slug}'."));
+    };
+    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) || owner.starts_with('-') {
+        return Err(format!("Invalid GitHub repository '{slug}'."));
+    }
+    Ok((owner, repo))
+}
+
 fn is_safe_github_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment != "."
@@ -650,11 +660,7 @@ impl Gh {
         match loc {
             RepoLocation::Local(cwd) => self.run_with_input(cwd, args, input),
             RepoLocation::Remote { cwd, slug } => {
-                let Some((owner, repo)) = slug.split_once('/') else {
-                    return Err(GhError::Failed(format!(
-                        "Invalid GitHub repository '{slug}'."
-                    )));
-                };
+                let (owner, repo) = validate_github_slug(slug).map_err(GhError::Failed)?;
                 if args.first() == Some(&"api") {
                     let rewritten: Vec<String> = args
                         .iter()

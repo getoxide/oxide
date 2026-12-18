@@ -26,8 +26,19 @@ use crate::{Error, LockExt as _, Result, diag};
 pub(crate) const REMOTE_DIR: &str = ".oxide";
 pub(crate) const REMOTE_SUBDIR: &str = ".oxide/remote";
 pub(crate) const REMOTE_BIN_PATH: &str = ".oxide/remote/oxide-remote";
+const REMOTE_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/getoxide/oxide/releases/download";
 const EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REMOTE_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REMOTE_METADATA_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Default)]
+pub(crate) struct RemoteDaemonReleaseOverride {
+    pub base_url: Option<String>,
+    pub pubkey_b64: Option<String>,
+    pub version: Option<String>,
+}
 
 /// Supported remote server OS/architecture targets for `oxide-remote`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,13 +338,101 @@ async fn upload_remote_binary_atomic(
     Ok(())
 }
 
+async fn fetch_bounded_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| format!("fetch {url}: {err}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {} fetching {url}", response.status()));
+    }
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("{url} exceeds maximum allowed size ({len} bytes)"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("read {url}: {err}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{url} exceeds maximum allowed size"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn download_verify_and_cache_remote_binary(
+    oxide_home: &Path,
+    version: &str,
+    target: RemoteTarget,
+    release_override: &RemoteDaemonReleaseOverride,
+) -> std::result::Result<Vec<u8>, String> {
+    let base_url = release_override
+        .base_url
+        .as_deref()
+        .map(|url| url.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| format!("{REMOTE_RELEASE_DOWNLOAD_BASE}/v{version}"));
+    let artifact = target.artifact_name();
+    let bin_url = format!("{base_url}/{artifact}");
+    let sig_url = format!("{base_url}/{artifact}.minisig");
+    let sha_url = format!("{base_url}/{artifact}.sha256");
+
+    let client = reqwest::Client::builder()
+        .https_only(!cfg!(debug_assertions))
+        .timeout(DOWNLOAD_TIMEOUT)
+        .user_agent(format!("Oxide/{version}"))
+        .build()
+        .map_err(|err| format!("build HTTP client: {err}"))?;
+
+    let bytes = fetch_bounded_bytes(&client, &bin_url, MAX_REMOTE_BINARY_BYTES).await?;
+    let sig_bytes = fetch_bounded_bytes(&client, &sig_url, MAX_REMOTE_METADATA_BYTES).await?;
+    let sha_bytes = fetch_bounded_bytes(&client, &sha_url, MAX_REMOTE_METADATA_BYTES).await?;
+
+    let sig = String::from_utf8(sig_bytes)
+        .map_err(|err| format!("invalid UTF-8 in oxide-remote signature: {err}"))?;
+    let sha = String::from_utf8(sha_bytes)
+        .map_err(|err| format!("invalid UTF-8 in oxide-remote sha256: {err}"))?;
+
+    let pubkey = release_override
+        .pubkey_b64
+        .as_deref()
+        .unwrap_or(UPDATE_PUBKEY_LINE);
+    verify_remote_binary_with_key(&bytes, &sig, pubkey, &sha, version, target)?;
+
+    let cache_dir = oxide_home
+        .join("remote")
+        .join(version)
+        .join(target.as_str());
+    diag::best_effort(
+        "cache verified oxide-remote binary",
+        (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&cache_dir)?;
+            std::fs::write(cache_dir.join("oxide-remote"), &bytes)?;
+            std::fs::write(cache_dir.join("oxide-remote.minisig"), sig.as_bytes())?;
+            std::fs::write(cache_dir.join("oxide-remote.sha256"), sha.as_bytes())?;
+            Ok(())
+        })(),
+    );
+
+    Ok(bytes)
+}
+
 /// Ensures `oxide-remote` is available on the remote host (or returns `DirectFallback` when
-/// disabled/unsupported/unstaged). Fails hard if a staged local binary fails signature/hash check.
+/// disabled/unsupported/download-failed). Fails hard if a staged local binary fails signature/hash check.
 pub(crate) async fn prepare_remote_daemon(
     handle: &Handle<crate::ssh_transport::OxideClientHandler>,
     oxide_home: &Path,
     persistent_enabled: bool,
-    override_pubkey_b64: Option<&str>,
+    release_override: Option<RemoteDaemonReleaseOverride>,
 ) -> Result<SshTransportMode> {
     if !persistent_enabled {
         return Ok(SshTransportMode::DirectFallback {
@@ -358,7 +457,11 @@ pub(crate) async fn prepare_remote_daemon(
         });
     };
 
-    let expected_version = env!("CARGO_PKG_VERSION");
+    let release_override = release_override.unwrap_or_default();
+    let expected_version = release_override
+        .version
+        .as_deref()
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
     let expected_banner = format!("oxide-remote {expected_version}");
     if let Some((Some(0), ver_out)) =
         exec_capture(handle, &format!("{REMOTE_BIN_PATH} version")).await
@@ -367,21 +470,35 @@ pub(crate) async fn prepare_remote_daemon(
         return Ok(SshTransportMode::Persistent);
     }
 
-    // Verify local staged binary BEFORE attempting any SFTP upload.
+    // Verify local staged binary BEFORE attempting any SFTP upload; on cache miss, download from
+    // the release URL, verify signature + SHA-256, and cache locally before uploading.
     let bin_bytes = match load_verified_staged_binary(
         oxide_home,
         expected_version,
         target,
-        override_pubkey_b64,
+        release_override.pubkey_b64.as_deref(),
     )? {
         StagedRemoteBinary::Verified(bytes) => bytes,
         StagedRemoteBinary::NotStaged => {
-            return Ok(SshTransportMode::DirectFallback {
-                reason: Some(format!(
-                    "oxide-remote binary for {} not staged locally",
-                    target.as_str()
-                )),
-            });
+            match download_verify_and_cache_remote_binary(
+                oxide_home,
+                expected_version,
+                target,
+                &release_override,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    diag::best_effort(
+                        "download and verify oxide-remote",
+                        Err::<(), _>(err.as_str()),
+                    );
+                    return Ok(SshTransportMode::DirectFallback {
+                        reason: Some(format!("oxide-remote unavailable ({err})")),
+                    });
+                }
+            }
         }
     };
 

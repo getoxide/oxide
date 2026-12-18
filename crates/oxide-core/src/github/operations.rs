@@ -29,10 +29,13 @@ impl Core {
             GithubTarget::Project(project_id) => {
                 Ok(OwnedRepoLocation::Local(self.main_checkout(*project_id)?))
             }
-            GithubTarget::RemoteRepo(slug) => Ok(OwnedRepoLocation::Remote {
-                cwd: self.home.clone(),
-                slug: slug.clone(),
-            }),
+            GithubTarget::RemoteRepo(slug) => {
+                github::validate_github_slug(slug).map_err(Error::Github)?;
+                Ok(OwnedRepoLocation::Remote {
+                    cwd: self.home.clone(),
+                    slug: slug.clone(),
+                })
+            }
         }
     }
 

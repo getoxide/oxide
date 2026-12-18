@@ -769,11 +769,12 @@ impl WorkspaceShell {
                 view.set_ssh(tab_ssh, cx);
             }
             view.set_on_ssh_host_click(move |_, window, cx| {
-                let _ = shell_for_ssh_click
-                    .update(cx, |shell, cx| {
+                oxide_core::diag::best_effort(
+                    "open ssh hosts from terminal",
+                    shell_for_ssh_click.update(cx, |shell, cx| {
                         shell.open_ssh_hosts(window, cx);
-                    })
-                    .ok();
+                    }),
+                );
             });
             view
         });

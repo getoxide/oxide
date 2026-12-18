@@ -327,6 +327,43 @@ fn ssh_terminal_loads_issues_and_prs_via_remote_repo_target() {
 }
 
 #[test]
+fn rejects_invalid_remote_github_repo_slug_before_gh_invocation() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("oxide");
+    let user_home = tmp.path().join("user");
+    let empty_gh_dir = tmp.path().join("empty-gh");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&empty_gh_dir).unwrap();
+
+    let core = Core::open_with_user_home(&home, &user_home).unwrap();
+    // Point gh search path at an empty directory: if gh were invoked it would fail with "not found",
+    // not with "Invalid GitHub repository".
+    core.set_gh_search_path(Some(vec![empty_gh_dir]));
+
+    for bad_slug in [
+        "-bad/repo",
+        "owner/repo/extra",
+        "../evil/repo",
+        "owner/..evil",
+        "owner/repo;rm",
+        "owner/repo space",
+        "",
+        "noslash",
+        "owner/",
+        "/repo",
+    ] {
+        let target = GithubTarget::RemoteRepo(bad_slug.to_string());
+        let err = core
+            .list_issues_for_target(&target, false, false, "")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid GitHub repository"),
+            "slug {bad_slug:?} should be rejected before gh invocation, got: {err}"
+        );
+    }
+}
+
+#[test]
 fn ssh_terminal_lists_and_switches_remote_branches_and_refreshes_on_block_end() {
     let current_branch = Arc::new(Mutex::new("main".to_string()));
     let current_for_server = Arc::clone(&current_branch);
