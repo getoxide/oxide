@@ -9,8 +9,9 @@ use gpui_kit::{
 use oxide_core::{LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress};
 
 use super::clipboard::{
-    PTY_PASTE_CHUNK_BYTES, clipboard_paths_from_entries, clipboard_text_only,
-    format_dropped_paths_text, is_bare_ctrl_v, merge_composer_dropped_text,
+    PTY_PASTE_CHUNK_BYTES, PasteShortcut, TerminalOs, classify_paste_keystroke,
+    clipboard_paths_from_entries, format_dropped_paths_text, is_bare_ctrl_v,
+    merge_composer_dropped_text,
 };
 use super::composer::history_popup_layout;
 use super::input::set_command_line;
@@ -3474,41 +3475,7 @@ async fn windows_conpty_ignores_kitty_keyboard_protocol_and_sends_legacy_ctrl_c(
 }
 
 #[test]
-fn clipboard_text_only_accepts_plain_text_and_rejects_images_paths_and_empty() {
-    assert_eq!(
-        clipboard_text_only(&ClipboardItem::new_string("hello".into())).as_deref(),
-        Some("hello")
-    );
-    assert_eq!(
-        clipboard_text_only(&ClipboardItem::new_string(String::new())),
-        None
-    );
-
-    let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
-    let mut image_entries: Vec<_> = ClipboardItem::new_string("shot.png".into())
-        .into_entries()
-        .collect();
-    image_entries.push(ClipboardEntry::Image(png));
-    assert_eq!(
-        clipboard_text_only(&ClipboardItem {
-            entries: image_entries,
-        }),
-        None
-    );
-
-    let mut path_entries: Vec<_> = ClipboardItem::new_string("file.txt".into())
-        .into_entries()
-        .collect();
-    path_entries.push(ClipboardEntry::ExternalPaths(ExternalPaths(
-        vec![PathBuf::from("/tmp/file.txt")].into(),
-    )));
-    assert_eq!(
-        clipboard_text_only(&ClipboardItem {
-            entries: path_entries,
-        }),
-        None
-    );
-
+fn is_bare_ctrl_v_matches_only_unmodified_ctrl_v() {
     let key =
         |key: &str, control: bool, shift: bool, alt: bool, platform: bool| gpui_kit::Keystroke {
             modifiers: gpui_kit::Modifiers {
@@ -3529,8 +3496,57 @@ fn clipboard_text_only_accepts_plain_text_and_rejects_images_paths_and_empty() {
     assert!(!is_bare_ctrl_v(&key("v", false, false, false, false)));
 }
 
+#[test]
+fn classify_paste_keystroke_parameterizes_all_three_oses() {
+    let key =
+        |key: &str, control: bool, shift: bool, alt: bool, platform: bool| gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control,
+                shift,
+                alt,
+                platform,
+                function: false,
+            },
+            key: key.into(),
+            key_char: None,
+        };
+
+    let cmd_v = key("v", false, false, false, true);
+    let ctrl_v = key("v", true, false, false, false);
+    let ctrl_shift_v = key("V", true, true, false, false);
+    let shift_insert = key("insert", false, true, false, false);
+    let alt_ctrl_v = key("v", true, false, true, false);
+
+    assert_eq!(
+        classify_paste_keystroke(TerminalOs::MacOs, &cmd_v),
+        Some(PasteShortcut::PlatformV)
+    );
+    assert_eq!(classify_paste_keystroke(TerminalOs::MacOs, &ctrl_v), None);
+    assert_eq!(
+        classify_paste_keystroke(TerminalOs::MacOs, &ctrl_shift_v),
+        Some(PasteShortcut::Explicit)
+    );
+
+    for os in [TerminalOs::Linux, TerminalOs::Windows] {
+        assert_eq!(classify_paste_keystroke(os, &cmd_v), None);
+        assert_eq!(
+            classify_paste_keystroke(os, &ctrl_v),
+            Some(PasteShortcut::BareCtrlV)
+        );
+        assert_eq!(
+            classify_paste_keystroke(os, &ctrl_shift_v),
+            Some(PasteShortcut::Explicit)
+        );
+        assert_eq!(
+            classify_paste_keystroke(os, &shift_insert),
+            Some(PasteShortcut::Explicit)
+        );
+        assert_eq!(classify_paste_keystroke(os, &alt_ctrl_v), None);
+    }
+}
+
 #[gpui_kit::test]
-async fn windows_ctrl_v_pastes_text_only_clipboard_and_passes_non_text_to_pty(
+async fn paste_dispatch_unifies_text_images_and_paths_across_all_three_oses(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let (view, window, _) = view_reporting_running(cx);
@@ -3538,10 +3554,220 @@ async fn windows_ctrl_v_pastes_text_only_clipboard_and_passes_non_text_to_pty(
 
     view.update_in(window, |v, window, cx| {
         v.focus_handle.focus(window, cx);
-        start_block(v, "ssh prod.example.com", cx);
+        start_block(v, "bash", cx);
     });
     feed(&view, window, "\x1b[?2004hready\r\n");
 
+    let key =
+        |key: &str, control: bool, shift: bool, alt: bool, platform: bool| gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control,
+                shift,
+                alt,
+                platform,
+                function: false,
+            },
+            key: key.into(),
+            key_char: None,
+        };
+    let cmd_v = key("v", false, false, false, true);
+    let bare_ctrl_v = key("v", true, false, false, false);
+    let ctrl_shift_v = key("v", true, true, false, false);
+
+    // 1. Plain & multi-line text pastes to active PTY via Cmd+V (macOS) and Ctrl+V / Ctrl+Shift+V (Linux & Windows).
+    for (os, ks) in [
+        (TerminalOs::MacOs, &cmd_v),
+        (TerminalOs::Linux, &bare_ctrl_v),
+        (TerminalOs::Linux, &ctrl_shift_v),
+        (TerminalOs::Windows, &bare_ctrl_v),
+        (TerminalOs::Windows, &ctrl_shift_v),
+    ] {
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("line1\r\nline2".into()));
+        });
+        let handled = view.update_in(window, |v, window, cx| {
+            v.handle_paste_keystroke_for_os(os, ks, true, window, cx)
+        });
+        assert!(handled, "expected text paste to be handled on {os:?}");
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\x1b[200~line1\rline2\x1b[201~"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+    }
+
+    // 2. Bare Ctrl+V on macOS is NOT a paste shortcut (0x16 passes to PTY).
+    window.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("mac-text".into()));
+    });
+    let handled_mac_ctrl_v = view.update_in(window, |v, window, cx| {
+        v.handle_paste_keystroke_for_os(TerminalOs::MacOs, &bare_ctrl_v, true, window, cx)
+    });
+    assert!(!handled_mac_ctrl_v);
+    assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
+
+    // 3. Empty clipboard on bare Ctrl+V (Linux & Windows) returns false so 0x16 reaches PTY.
+    window.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    });
+    for os in [TerminalOs::Linux, TerminalOs::Windows] {
+        let handled_empty = view.update_in(window, |v, window, cx| {
+            v.handle_paste_keystroke_for_os(os, &bare_ctrl_v, true, window, cx)
+        });
+        assert!(!handled_empty, "empty Ctrl+V on {os:?} must pass 0x16");
+    }
+
+    // Verify end-to-end on_key_down with empty clipboard sends 0x16 on non-macOS hosts.
+    if !cfg!(target_os = "macos") {
+        view.update_in(window, |v, window, cx| {
+            v.on_key_down(
+                &gpui_kit::KeyDownEvent {
+                    keystroke: bare_ctrl_v.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            vec![0x16]
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+    }
+
+    // 4. Clipboard image (with companion text) materializes into oxide-drops and pastes quoted path in local Terminal.
+    let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+    let mut image_entries: Vec<_> = ClipboardItem::new_string("shot.png".into())
+        .into_entries()
+        .collect();
+    image_entries.push(ClipboardEntry::Image(png));
+    for (os, ks) in [
+        (TerminalOs::MacOs, &cmd_v),
+        (TerminalOs::Linux, &bare_ctrl_v),
+        (TerminalOs::Windows, &bare_ctrl_v),
+    ] {
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: image_entries.clone(),
+            });
+        });
+        let handled = view.update_in(window, |v, window, cx| {
+            v.handle_paste_keystroke_for_os(os, ks, true, window, cx)
+        });
+        assert!(handled, "expected image paste to be handled on {os:?}");
+        window.run_until_parked();
+        let written = String::from_utf8(oxide_core::LockExt::lock_recover(&*writes).concat())
+            .expect("utf8 pasted path");
+        assert!(
+            written.contains("oxide-drops") && written.contains(".png' "),
+            "expected materialized png path on {os:?}, got {written:?}"
+        );
+        assert!(
+            !written.contains("shot.png"),
+            "companion text must not override image on {os:?}"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+    }
+
+    // 5. External file paths take priority over image/text and use OS-appropriate quoting.
+    let path = PathBuf::from("/tmp/it's a file.txt");
+    let mut path_entries: Vec<_> = ClipboardItem::new_string("ignored.txt".into())
+        .into_entries()
+        .collect();
+    path_entries.push(ClipboardEntry::ExternalPaths(ExternalPaths(
+        vec![path].into(),
+    )));
+    for (os, ks, expected_quote) in [
+        (TerminalOs::MacOs, &cmd_v, "'/tmp/it'\\''s a file.txt' "),
+        (
+            TerminalOs::Linux,
+            &ctrl_shift_v,
+            "'/tmp/it'\\''s a file.txt' ",
+        ),
+        (
+            TerminalOs::Windows,
+            &bare_ctrl_v,
+            "'/tmp/it''s a file.txt' ",
+        ),
+    ] {
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: path_entries.clone(),
+            });
+        });
+        let handled = view.update_in(window, |v, window, cx| {
+            v.handle_paste_keystroke_for_os(os, ks, true, window, cx)
+        });
+        assert!(handled);
+        window.run_until_parked();
+        let written = String::from_utf8(oxide_core::LockExt::lock_recover(&*writes).concat())
+            .expect("utf8 pasted path");
+        assert_eq!(written, format!("\x1b[200~{expected_quote}\x1b[201~"));
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+    }
+
+    // 6. Idle composer: unfocused inserts text; focused returns false so InputPaste handles it once.
+    for (os, ks) in [
+        (TerminalOs::MacOs, &cmd_v),
+        (TerminalOs::Linux, &bare_ctrl_v),
+        (TerminalOs::Windows, &bare_ctrl_v),
+    ] {
+        view.update_in(window, |v, window, cx| {
+            v.composer.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+            v.focus_handle.focus(window, cx);
+        });
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("echo hi".into()));
+        });
+        let handled_unfocused = view.update_in(window, |v, window, cx| {
+            v.handle_paste_keystroke_for_os(os, ks, false, window, cx)
+        });
+        assert!(handled_unfocused, "unfocused idle composer on {os:?}");
+        view.update(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo hi");
+        });
+
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(" more".into()));
+        });
+        let handled_focused = view.update_in(window, |v, window, cx| {
+            v.composer.read(cx).focus_handle(cx).focus(window, cx);
+            v.handle_paste_keystroke_for_os(os, ks, false, window, cx)
+        });
+        assert!(
+            !handled_focused,
+            "focused idle composer on {os:?} must defer to Textarea InputPaste"
+        );
+        view.update(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo hi");
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn paste_image_or_drop_paths_in_ssh_terminal_triggers_upload(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    view.update_in(window, |v, window, cx| {
+        v.focus_handle.focus(window, cx);
+        start_block(v, "ssh prod.example.com", cx);
+        assert!(v.model.ssh_session.is_some());
+    });
+
+    let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+    window.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png)],
+        });
+    });
     let bare_ctrl_v = gpui_kit::Keystroke {
         modifiers: gpui_kit::Modifiers {
             control: true,
@@ -3553,80 +3779,27 @@ async fn windows_ctrl_v_pastes_text_only_clipboard_and_passes_non_text_to_pty(
         key: "v".into(),
         key_char: None,
     };
-
-    // Text-only clipboard on Windows with active PTY pastes to PTY.
-    window.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string("line1\r\nline2".into()));
-    });
     let handled = view.update_in(window, |v, window, cx| {
-        v.handle_windows_ctrl_v(true, &bare_ctrl_v, true, window, cx)
+        v.handle_paste_keystroke_for_os(TerminalOs::Linux, &bare_ctrl_v, true, window, cx)
     });
     assert!(handled);
-    window.run_until_parked();
-    assert_eq!(
-        oxide_core::LockExt::lock_recover(&*writes).concat(),
-        b"\x1b[200~line1\rline2\x1b[201~"
-    );
-    oxide_core::LockExt::lock_recover(&*writes).clear();
-
-    // Non-Windows ignores bare Ctrl+V so 0x16 goes to PTY.
-    let handled_non_win = view.update_in(window, |v, window, cx| {
-        v.handle_windows_ctrl_v(false, &bare_ctrl_v, true, window, cx)
-    });
-    assert!(!handled_non_win);
-    assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
-
-    // Image + companion text on Windows is not text-only, so 0x16 passes to PTY.
-    let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
-    let mut image_entries: Vec<_> = ClipboardItem::new_string("shot.png".into())
-        .into_entries()
-        .collect();
-    image_entries.push(ClipboardEntry::Image(png));
-    window.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem {
-            entries: image_entries,
-        });
-    });
-    let handled_img = view.update_in(window, |v, window, cx| {
-        v.handle_windows_ctrl_v(true, &bare_ctrl_v, true, window, cx)
-    });
-    assert!(!handled_img);
-    assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
-
-    // Empty text clipboard does not intercept Ctrl+V.
-    window.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-    });
-    let handled_empty = view.update_in(window, |v, window, cx| {
-        v.handle_windows_ctrl_v(true, &bare_ctrl_v, true, window, cx)
-    });
-    assert!(!handled_empty);
-    assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
-
-    // When idle and composer is NOT focused, Windows Ctrl+V inserts into composer.
-    window.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string("echo hi".into()));
-    });
-    let handled_idle_unfocused = view.update_in(window, |v, window, cx| {
-        v.focus_handle.focus(window, cx);
-        v.handle_windows_ctrl_v(true, &bare_ctrl_v, false, window, cx)
-    });
-    assert!(handled_idle_unfocused);
-    view.update(window, |v, cx| {
-        assert_eq!(v.composer.read(cx).value(), "echo hi");
+    view.update(window, |v, _| {
+        assert!(
+            v.model.ssh_upload.is_some(),
+            "pasting image in SSH Terminal must start ssh_upload"
+        );
+        v.model.ssh_upload = None;
     });
 
-    // When idle and composer IS focused, returns false so Textarea handles InputPaste once.
-    window.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(" more".into()));
+    let drop_path = PathBuf::from("/tmp/upload-target.txt");
+    view.update_in(window, |v, window, cx| {
+        v.on_drop_paths(&ExternalPaths(vec![drop_path].into()), window, cx);
     });
-    let handled_idle_focused = view.update_in(window, |v, window, cx| {
-        v.composer.read(cx).focus_handle(cx).focus(window, cx);
-        v.handle_windows_ctrl_v(true, &bare_ctrl_v, false, window, cx)
-    });
-    assert!(!handled_idle_focused);
-    view.update(window, |v, cx| {
-        assert_eq!(v.composer.read(cx).value(), "echo hi");
+    view.update(window, |v, _| {
+        assert!(
+            v.model.ssh_upload.is_some(),
+            "dropping ExternalPaths in SSH Terminal must start ssh_upload"
+        );
     });
 }
 
