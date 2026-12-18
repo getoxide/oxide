@@ -88,7 +88,7 @@ pub use memory::{MemoryUsage, TerminalMemory};
 pub use oxide_platform::secrets::SecretError;
 pub use oxide_platform::{AvailableShell, ShellKind};
 pub use oxide_platform::{ListeningPort, ProcessRow};
-pub use oxide_remote::protocol::RemoteSessionInfo;
+pub use oxide_remote::protocol::{RemoteSessionInfo, RemoteTerminalStatus};
 pub use place::TerminalPlace;
 pub use projects::{ProjectSummary, ProjectTrustState};
 pub use remote_daemon::{
@@ -108,6 +108,7 @@ pub use ssh_upload::{
     safe_remote_filename, strip_command_wrappers, tokenize_first_segment,
 };
 pub use system::{SleepAssertion, System, system_fonts};
+pub use terminal::RemoteTerminalEvent;
 pub use terminal::{
     AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, DEFAULT_SSH_UPLOAD_MAX_MB,
     MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, TerminalSettings, TerminalSshHost,

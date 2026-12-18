@@ -899,3 +899,59 @@ fn ended_agent_banner_only_replaces_empty_output() {
     // While running, no ended banner.
     assert_eq!(ended_agent_banner(agy, false, true, false), None);
 }
+
+#[test]
+fn oxide_remote_foreground_and_offline_status_replay_update_model_immediately() {
+    let mut model = TerminalModel::new(UiStorage::in_memory(), 901, None, None, None);
+    model.is_persistent_ssh = true;
+
+    // Out-of-band foreground process detection for wrapped/aliased agents without Command blocks.
+    model.apply_remote_foreground_programs(&["node".to_owned(), "claude".to_owned()]);
+    assert_eq!(
+        model.running_program().and_then(|p| p.agent).map(|a| a.id),
+        Some("claude")
+    );
+    model.apply_remote_foreground_programs(&["python3".to_owned(), "antigravity".to_owned()]);
+    assert_eq!(
+        model.running_program().and_then(|p| p.agent).map(|a| a.id),
+        Some("antigravity")
+    );
+    model.apply_remote_foreground_programs(&["codex".to_owned()]);
+    assert_eq!(
+        model.running_program().and_then(|p| p.agent).map(|a| a.id),
+        Some("codex")
+    );
+    model.apply_remote_foreground_programs(&["opencode".to_owned()]);
+    assert_eq!(
+        model.running_program().and_then(|p| p.agent).map(|a| a.id),
+        Some("opencode")
+    );
+    model.apply_remote_foreground_programs(&[]);
+    assert!(model.running_program().is_none());
+
+    // Offline OSC 7501 status replayed on reattach surfaces immediately even when !running.
+    let _ = model.take_effects();
+    model.apply_remote_status(Some(oxide_core::RemoteTerminalStatus::Done));
+    let effects = model.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::StatusChanged(Some(TerminalStatus::Done))))
+    );
+
+    model.apply_remote_status(Some(oxide_core::RemoteTerminalStatus::NeedsInput));
+    let effects = model.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::StatusChanged(Some(TerminalStatus::NeedsInput))))
+    );
+
+    model.apply_remote_status(Some(oxide_core::RemoteTerminalStatus::Failed));
+    let effects = model.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::StatusChanged(Some(TerminalStatus::Failed))))
+    );
+}

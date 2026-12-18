@@ -354,7 +354,10 @@ impl WorkbenchSource {
         match self {
             Self::Project(pid) => core.watch_project_folders(*pid, dirs),
             Self::Folder(root) => core.watch_folder_paths(root, dirs),
-            Self::Ssh { .. } => Ok(None),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => core.watch_ssh_folders(connection_key, root_path, dirs),
         }
     }
 }

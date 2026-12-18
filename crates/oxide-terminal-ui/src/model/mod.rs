@@ -21,6 +21,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::agent_icons::CliAgent;
 use oxide_core::{
     AltScreenFilter, BlockParser, BranchChoice, TerminalBranch, TerminalPlace, TerminalSshHost,
 };
@@ -101,6 +102,9 @@ pub(super) struct TerminalModel {
     pub(super) pty_write_sink: Option<PtyWriteSink>,
     pub(super) ssh_session: Option<ActiveSshSession>,
     pub(super) ssh: Option<TerminalSshHost>,
+    pub(super) is_persistent_ssh: bool,
+    pub(super) remote_agent: Option<CliAgent>,
+    pub(super) remote_status: Option<TerminalStatus>,
     pub(super) ssh_peek_blocks: bool,
     pub(super) ssh_upload: Option<ActiveSshUpload>,
     pub(super) ssh_upload_error: Option<String>,
@@ -196,6 +200,9 @@ impl TerminalModel {
             pty_write_sink: None,
             ssh_session: None,
             ssh: None,
+            is_persistent_ssh: false,
+            remote_agent: None,
+            remote_status: None,
             ssh_peek_blocks: false,
             ssh_upload: None,
             ssh_upload_error: None,

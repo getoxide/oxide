@@ -53,6 +53,13 @@ pub(crate) struct RemoteShellInfo {
     pub tty: Option<String>,
 }
 
+/// Out-of-band state pushed by `oxide-remote` for a persistent SSH Terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteTerminalEvent {
+    ForegroundPrograms(Vec<String>),
+    Status(Option<oxide_remote::protocol::RemoteTerminalStatus>),
+}
+
 pub struct TerminalSession {
     pub summary: TerminalSummary,
     commands: Sender<SessionCommand>,
@@ -63,6 +70,12 @@ pub struct TerminalSession {
     block_token: Arc<Mutex<Option<String>>>,
     /// Remote shell PID and TTY reported by the ephemeral SSH hook, for per-Terminal `ps` filtering.
     remote_info: Arc<Mutex<RemoteShellInfo>>,
+    /// Out-of-band foreground programs reported by `oxide-remote`.
+    remote_foreground: Arc<Mutex<Vec<String>>>,
+    /// Out-of-band OSC 7501 status reported by `oxide-remote` (including offline replay on reattach).
+    remote_status: Arc<Mutex<Option<oxide_remote::protocol::RemoteTerminalStatus>>>,
+    /// Subscribers notified of out-of-band `oxide-remote` foreground/status updates.
+    remote_event_senders: Arc<Mutex<Vec<Sender<RemoteTerminalEvent>>>>,
     /// Where the Terminal is, worked out again each time `live_cwd` moves.
     pub place: Arc<PlaceTracker>,
     /// The branch of the repository it is in, worked out again at each prompt and whenever the
@@ -366,6 +379,9 @@ impl TerminalSession {
             live_cwd,
             block_token,
             remote_info,
+            remote_foreground: Arc::new(Mutex::new(Vec::new())),
+            remote_status: Arc::new(Mutex::new(None)),
+            remote_event_senders: Arc::new(Mutex::new(Vec::new())),
             place,
             branch,
             closed: AtomicBool::new(false),
@@ -565,6 +581,9 @@ impl TerminalSession {
             live_cwd,
             block_token,
             remote_info,
+            remote_foreground: Arc::new(Mutex::new(Vec::new())),
+            remote_status: Arc::new(Mutex::new(None)),
+            remote_event_senders: Arc::new(Mutex::new(Vec::new())),
             place,
             branch,
             closed: AtomicBool::new(false),
@@ -578,6 +597,8 @@ impl TerminalSession {
         ssh: TerminalSshHost,
         remote_session_id: String,
         cwd: &str,
+        initial_foreground: Vec<String>,
+        initial_status: Option<oxide_remote::protocol::RemoteTerminalStatus>,
         projects: KnownProjects,
         remote_client: Arc<crate::remote_daemon::RemoteSshClient>,
         mut sink_rx: tokio::sync::mpsc::UnboundedReceiver<crate::remote_daemon::SessionSinkEvent>,
@@ -592,9 +613,17 @@ impl TerminalSession {
         }));
         let output_subscribers = Arc::clone(&subscribers);
         let live_cwd = Arc::new(Mutex::new(cwd.to_owned()));
+        let output_cwd = Arc::clone(&live_cwd);
         let block_token = Arc::new(Mutex::new(None::<String>));
         let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
+        let remote_foreground = Arc::new(Mutex::new(initial_foreground));
+        let fg_for_actor = Arc::clone(&remote_foreground);
+        let remote_status = Arc::new(Mutex::new(initial_status));
+        let status_for_actor = Arc::clone(&remote_status);
+        let remote_event_senders = Arc::new(Mutex::new(Vec::<Sender<RemoteTerminalEvent>>::new()));
+        let events_for_actor = Arc::clone(&remote_event_senders);
         let place = Arc::new(PlaceTracker::new_remote(cwd, projects));
+        let place_for_actor = Arc::clone(&place);
         let branch = remote_branch_tracker(cwd, &ssh.connection_key, ssh_manager);
         let output = OutputState {
             subscribers: Arc::clone(&output_subscribers),
@@ -664,8 +693,33 @@ impl TerminalSession {
                                 }
                                 deliver(&output_subscribers, &data);
                             }
+                            Some(crate::remote_daemon::SessionSinkEvent::CwdChanged(new_cwd)) => {
+                                if new_cwd.starts_with('/') {
+                                    *output_cwd.lock_recover() = new_cwd.clone();
+                                    place_for_actor.moved_to(&new_cwd);
+                                }
+                            }
+                            Some(crate::remote_daemon::SessionSinkEvent::ForegroundChanged(
+                                programs,
+                            )) => {
+                                *fg_for_actor.lock_recover() = programs.clone();
+                                broadcast_remote_event(
+                                    &events_for_actor,
+                                    &RemoteTerminalEvent::ForegroundPrograms(programs),
+                                );
+                            }
+                            Some(crate::remote_daemon::SessionSinkEvent::StatusChanged(
+                                status,
+                            )) => {
+                                *status_for_actor.lock_recover() = status;
+                                broadcast_remote_event(
+                                    &events_for_actor,
+                                    &RemoteTerminalEvent::Status(status),
+                                );
+                            }
                             Some(crate::remote_daemon::SessionSinkEvent::Exited) | None => {
                                 output_subscribers.lock_recover().end();
+                                events_for_actor.lock_recover().clear();
                                 break;
                             }
                         }
@@ -688,6 +742,9 @@ impl TerminalSession {
             live_cwd,
             block_token,
             remote_info,
+            remote_foreground,
+            remote_status,
+            remote_event_senders,
             place,
             branch,
             closed: AtomicBool::new(false),
@@ -696,6 +753,34 @@ impl TerminalSession {
 
     pub(crate) fn remote_shell_info(&self) -> RemoteShellInfo {
         self.remote_info.lock_recover().clone()
+    }
+
+    pub(crate) fn remote_foreground_programs(&self) -> Vec<String> {
+        self.remote_foreground.lock_recover().clone()
+    }
+
+    /// Subscribes to out-of-band `oxide-remote` foreground process and OSC 7501 status updates.
+    /// Immediately delivers any already-known foreground programs or replayed status.
+    pub fn subscribe_remote_events(&self) -> Receiver<RemoteTerminalEvent> {
+        let (tx, rx) = bounded(VIEW_BUFFER);
+        let fg = self.remote_foreground.lock_recover().clone();
+        if !fg.is_empty() {
+            diag::best_effort(
+                "seed remote foreground programs",
+                tx.try_send(RemoteTerminalEvent::ForegroundPrograms(fg)),
+            );
+        }
+        let status = *self.remote_status.lock_recover();
+        if status.is_some() {
+            diag::best_effort(
+                "seed remote OSC 7501 status",
+                tx.try_send(RemoteTerminalEvent::Status(status)),
+            );
+        }
+        if !self.output_ended() {
+            self.remote_event_senders.lock_recover().push(tx);
+        }
+        rx
     }
 
     /// The shell's current folder, as its last block `end` marker reported it.
@@ -864,6 +949,17 @@ fn deliver(subscribers: &Mutex<Subscribers>, chunk: &[u8]) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
         });
+}
+
+fn broadcast_remote_event(
+    senders: &Mutex<Vec<Sender<RemoteTerminalEvent>>>,
+    event: &RemoteTerminalEvent,
+) {
+    let mut guard = senders.lock_recover();
+    guard.retain(|sender| match sender.try_send(event.clone()) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+    });
 }
 
 /// What the output thread shares with the session.
@@ -1404,6 +1500,8 @@ impl Core {
         ssh: TerminalSshHost,
         remote_session_id: String,
         cwd: &str,
+        initial_foreground: Vec<String>,
+        initial_status: Option<oxide_remote::protocol::RemoteTerminalStatus>,
         remote_client: Arc<crate::remote_daemon::RemoteSshClient>,
         sink_rx: tokio::sync::mpsc::UnboundedReceiver<crate::remote_daemon::SessionSinkEvent>,
         replay_bytes: Vec<u8>,
@@ -1416,6 +1514,8 @@ impl Core {
             ssh,
             remote_session_id,
             cwd,
+            initial_foreground,
+            initial_status,
             Arc::clone(&self.known_projects),
             remote_client,
             sink_rx,
@@ -1426,6 +1526,14 @@ impl Core {
         let summary = session.summary.clone();
         self.terminals.lock_recover().insert(id, session);
         summary
+    }
+
+    /// Subscribes to out-of-band `oxide-remote` foreground process and OSC 7501 status updates.
+    pub fn subscribe_terminal_remote_events(
+        &self,
+        terminal_id: u32,
+    ) -> Result<Receiver<RemoteTerminalEvent>> {
+        Ok(self.terminal(terminal_id)?.subscribe_remote_events())
     }
 
     /// Where the Terminal is now: its folder, its Project and, outside every Project, the Git
@@ -1446,6 +1554,7 @@ impl Core {
     pub fn terminal_running_programs(&self, terminal_ids: &[u32]) -> Vec<String> {
         let mut local_shells = Vec::new();
         let mut ssh_sessions = Vec::new();
+        let mut remote_persistent_programs = Vec::new();
         for &id in terminal_ids {
             let Ok(session) = self.terminal(id) else {
                 continue;
@@ -1454,7 +1563,11 @@ impl Core {
                 continue;
             }
             if let Some(ssh) = session.summary.ssh.clone() {
-                ssh_sessions.push((ssh.connection_key, session.remote_shell_info()));
+                if session.summary.remote_session_id.is_some() {
+                    remote_persistent_programs.extend(session.remote_foreground_programs());
+                } else {
+                    ssh_sessions.push((ssh.connection_key, session.remote_shell_info()));
+                }
             } else {
                 local_shells.push(session.summary.pid);
             }
@@ -1464,6 +1577,7 @@ impl Core {
         } else {
             oxide_platform::terminal::running_programs(&local_shells)
         };
+        programs.extend(remote_persistent_programs);
         for (connection_key, info) in ssh_sessions {
             programs.extend(self.remote_running_programs(&connection_key, &info));
         }

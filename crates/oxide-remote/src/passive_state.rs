@@ -4,10 +4,72 @@
 //! minimal terminal state needed to restore keyboard mode, alternate screen, title, and OSC 7501
 //! status on reattach.
 
-use crate::protocol::PassiveTerminalState;
+use std::collections::BTreeMap;
+
+use crate::protocol::{PassiveTerminalState, RemoteTerminalStatus};
 
 const MAX_SEQ_LEN: usize = 4096;
 const MAX_KKP_STACK: usize = 16;
+const MAX_OSC_7501_RECORDS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Osc7501State {
+    Idle,
+    Done,
+    Error,
+    Working,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Osc7501Tracker {
+    records: BTreeMap<String, Osc7501State>,
+    turn_open: bool,
+    status: Option<RemoteTerminalStatus>,
+}
+
+impl Osc7501Tracker {
+    fn feed_payload(&mut self, payload: &str) {
+        let field = |name: &str| payload.split(':').find_map(|f| f.strip_prefix(name));
+        let state = match field("state=") {
+            Some("idle") => Some(Osc7501State::Idle),
+            Some("working") => Some(Osc7501State::Working),
+            Some("blocked") => Some(Osc7501State::Blocked),
+            Some("done") => Some(Osc7501State::Done),
+            Some("error") => Some(Osc7501State::Error),
+            Some("clear") => None,
+            _ => return,
+        };
+        let id: String = field("id=").unwrap_or_default().chars().take(128).collect();
+        match state {
+            Some(s) => {
+                if self.records.len() < MAX_OSC_7501_RECORDS || self.records.contains_key(&id) {
+                    self.records.insert(id, s);
+                }
+            }
+            None if id.is_empty() => self.records.clear(),
+            None => {
+                self.records.remove(&id);
+            }
+        }
+        let max_state = self.records.values().max().copied();
+        self.status = match max_state {
+            Some(Osc7501State::Working) => Some(RemoteTerminalStatus::Working),
+            Some(Osc7501State::Blocked) => Some(RemoteTerminalStatus::NeedsInput),
+            Some(Osc7501State::Done) => Some(RemoteTerminalStatus::Done),
+            Some(Osc7501State::Error) => Some(RemoteTerminalStatus::Failed),
+            Some(Osc7501State::Idle) | None if self.turn_open => Some(RemoteTerminalStatus::Done),
+            Some(Osc7501State::Idle) | None => self
+                .status
+                .filter(|s| matches!(s, RemoteTerminalStatus::Done | RemoteTerminalStatus::Failed)),
+        };
+        match max_state {
+            Some(Osc7501State::Working) => self.turn_open = true,
+            Some(Osc7501State::Blocked) => {}
+            _ => self.turn_open = false,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum ParserState {
@@ -26,6 +88,7 @@ pub struct PassiveStateTracker {
     alt_screen: bool,
     last_osc_7501: Option<String>,
     last_title: Option<String>,
+    osc_7501_tracker: Osc7501Tracker,
 }
 
 impl Default for PassiveStateTracker {
@@ -43,6 +106,7 @@ impl PassiveStateTracker {
             alt_screen: false,
             last_osc_7501: None,
             last_title: None,
+            osc_7501_tracker: Osc7501Tracker::default(),
         }
     }
 
@@ -60,6 +124,7 @@ impl PassiveStateTracker {
             alt_screen: self.alt_screen,
             last_osc_7501: self.last_osc_7501.clone(),
             last_title: self.last_title.clone(),
+            osc_7501_status: self.osc_7501_tracker.status,
         }
     }
 
@@ -181,6 +246,7 @@ impl PassiveStateTracker {
         match code {
             "7501" => {
                 self.last_osc_7501 = Some(payload.to_owned());
+                self.osc_7501_tracker.feed_payload(payload);
             }
             "0" | "1" | "2" => {
                 self.last_title = Some(payload.to_owned());
@@ -241,6 +307,7 @@ mod tests {
             alt_screen: true,
             last_osc_7501: Some("waiting".to_owned()),
             last_title: Some("htop".to_owned()),
+            osc_7501_status: Some(RemoteTerminalStatus::NeedsInput),
         };
         let preamble = restore_preamble(&state);
         let text = String::from_utf8(preamble).unwrap();
@@ -248,5 +315,39 @@ mod tests {
         assert!(text.contains("\x1b[>9u"));
         assert!(text.contains("\x1b]2;htop\x07"));
         assert!(text.contains("\x1b]7501;waiting\x07"));
+    }
+
+    #[test]
+    fn tracks_osc_7501_status_transitions_including_working_to_idle_done_blocked_and_error() {
+        let mut tracker = PassiveStateTracker::new();
+        tracker.feed(b"\x1b]7501;state=working\x07");
+        assert_eq!(
+            tracker.snapshot().osc_7501_status,
+            Some(RemoteTerminalStatus::Working)
+        );
+        // working -> idle resolves to Done
+        tracker.feed(b"\x1b]7501;state=idle\x07");
+        assert_eq!(
+            tracker.snapshot().osc_7501_status,
+            Some(RemoteTerminalStatus::Done)
+        );
+        // blocked -> NeedsInput
+        tracker.feed(b"\x1b]7501;state=blocked:kind=permission\x07");
+        assert_eq!(
+            tracker.snapshot().osc_7501_status,
+            Some(RemoteTerminalStatus::NeedsInput)
+        );
+        // error -> Failed
+        tracker.feed(b"\x1b]7501;state=error\x07");
+        assert_eq!(
+            tracker.snapshot().osc_7501_status,
+            Some(RemoteTerminalStatus::Failed)
+        );
+        // done -> Done
+        tracker.feed(b"\x1b]7501;state=done\x07");
+        assert_eq!(
+            tracker.snapshot().osc_7501_status,
+            Some(RemoteTerminalStatus::Done)
+        );
     }
 }

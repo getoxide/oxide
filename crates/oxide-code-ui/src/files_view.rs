@@ -1851,4 +1851,71 @@ mod tests {
             assert_eq!(payload.full_path, PathBuf::from("/home/test/sub/file.txt"));
         });
     }
+
+    #[gpui_kit::test]
+    async fn files_view_watch_poll_reloads_when_watcher_signals_remote_change(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let watched = tempfile::tempdir().expect("watched");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let view = {
+            use std::future::Future as _;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            size(px(320.0), px(600.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|cx| FilesView::new(Rc::new(|_, _, _, _| {}), cx)),
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open window").1,
+                std::task::Poll::Pending => panic!("window did not open"),
+            }
+        };
+
+        let watcher = core
+            .watch_folder_paths(&watched.path().to_string_lossy(), &[String::new()])
+            .expect("watch")
+            .expect("watcher");
+        let handle = cx.windows()[0];
+        handle
+            .update(cx, |_, _, cx| {
+                view.update(cx, |fv, _| {
+                    fv.watcher = Some(watcher);
+                });
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(watched.path().join("remote_edit.rs"), b"pub fn x() {}\n").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut changed = false;
+        while std::time::Instant::now() < deadline {
+            let saw = view.read_with(cx, |fv, _| {
+                fv.watcher.as_ref().is_some_and(FolderWatcher::take_changed)
+            });
+            if saw {
+                changed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(changed, "expected FolderWatcher to signal live change");
+    }
 }

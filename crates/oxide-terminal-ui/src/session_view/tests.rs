@@ -4683,3 +4683,48 @@ fn ssh_terminal_displays_remote_branch_chip_and_hides_outside_git(
     });
     assert!(!found_after);
 }
+
+#[gpui_kit::test]
+async fn oxide_remote_reattach_surfaces_offline_status_and_out_of_band_agent_without_probes(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let statuses = Rc::new(RefCell::new(Vec::<Option<TerminalStatus>>::new()));
+    let statuses_sub = Rc::clone(&statuses);
+    window.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &TerminalStatusChanged, _| {
+            statuses_sub.borrow_mut().push(event.0);
+        })
+        .detach();
+    });
+
+    let (tx, rx) = crossbeam_channel::unbounded::<oxide_core::RemoteTerminalEvent>();
+    tx.send(oxide_core::RemoteTerminalEvent::Status(Some(
+        oxide_core::RemoteTerminalStatus::Done,
+    )))
+    .unwrap();
+    tx.send(oxide_core::RemoteTerminalEvent::ForegroundPrograms(vec![
+        "node".to_owned(),
+        "claude".to_owned(),
+    ]))
+    .unwrap();
+
+    view.update(window, |v, cx| {
+        v.model.is_persistent_ssh = true;
+        let (_out_tx, out_rx) = crossbeam_channel::unbounded();
+        let (_place_tx, place_rx) = crossbeam_channel::unbounded();
+        let (_branch_tx, branch_rx) = crossbeam_channel::unbounded();
+        v.attach_shell_streams(42, out_rx, place_rx, branch_rx, Some(rx), cx);
+    });
+    window.run_until_parked();
+
+    assert!(
+        statuses.borrow().contains(&Some(TerminalStatus::Done)),
+        "expected replayed offline Done status on TerminalStatusChanged, got {:?}",
+        statuses.borrow()
+    );
+    view.read_with(window, |v, _| {
+        let running = v.model.running_program().expect("running agent");
+        assert_eq!(running.agent.map(|a| a.id), Some("claude"));
+    });
+}

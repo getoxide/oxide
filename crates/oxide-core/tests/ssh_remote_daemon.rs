@@ -235,6 +235,140 @@ fn core_connects_with_real_oxide_remote_and_survives_disconnect_reattach() {
 }
 
 #[test]
+fn core_receives_out_of_band_cwd_foreground_offline_osc_7501_and_live_watch_from_oxide_remote() {
+    let daemon = Arc::new(oxide_remote::daemon::RemoteDaemon::new());
+    let daemon_stdio = Arc::clone(&daemon);
+    let cfg = TestSshServerConfig::new("alice")
+        .with_password("pw")
+        .with_uname("Linux x86_64")
+        .with_in_process_remote_stdio(Arc::new(move |stream| {
+            let reader = stream.try_clone().unwrap();
+            oxide_core::diag::best_effort(
+                "serve test oxide-remote io",
+                daemon_stdio.handle_io(reader, stream),
+            );
+        }));
+    let server = TestSshServer::start(cfg);
+
+    let home = tempdir().unwrap();
+    let user_home = tempdir().unwrap();
+    let watched_dir = tempdir().unwrap();
+    let watched_path = watched_dir.path().to_string_lossy().into_owned();
+    let core = Core::open_with_user_home(home.path(), user_home.path()).unwrap();
+    core.set_system(Arc::new(MemorySecretsSystem::default()));
+    save_host(&core, "oob-box", server.port(), true);
+
+    let info = connect_trusting_host(&core, "oob-box");
+    assert_eq!(info.transport_mode, SshTransportMode::Persistent);
+
+    let term = core
+        .open_ssh_terminal(&info.connection_key, 80, 24)
+        .unwrap();
+    let remote_id = term.remote_session_id.clone().unwrap();
+    let out_rx = core.subscribe_terminal(term.id).unwrap();
+    let place_rx = core.subscribe_terminal_place(term.id).unwrap();
+    let remote_rx = core.subscribe_terminal_remote_events(term.id).unwrap();
+
+    // 1. Out-of-band cwd & foreground process tree push (without mutating PTY output).
+    daemon.push_session_inspection(
+        &remote_id,
+        Some("/tmp/remote-project".to_owned()),
+        vec!["node".to_owned(), "claude".to_owned()],
+    );
+
+    let mut saw_place = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(place) = place_rx.recv_timeout(Duration::from_millis(50))
+            && place.folder == "/tmp/remote-project"
+        {
+            saw_place = true;
+            break;
+        }
+    }
+    assert!(
+        saw_place,
+        "expected out-of-band cwd update to /tmp/remote-project"
+    );
+
+    let event = remote_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        event,
+        oxide_core::RemoteTerminalEvent::ForegroundPrograms(vec![
+            "node".to_owned(),
+            "claude".to_owned()
+        ])
+    );
+    assert_eq!(
+        core.terminal_running_programs(&[term.id]),
+        vec!["claude".to_owned(), "node".to_owned()]
+    );
+    // PTY output stream was never mutated with fake markers.
+    let mut pty_bytes = Vec::new();
+    while let Ok(chunk) = out_rx.try_recv() {
+        pty_bytes.extend_from_slice(&chunk);
+    }
+    assert!(
+        !pty_bytes
+            .windows(b"/tmp/remote-project".len())
+            .any(|w| w == b"/tmp/remote-project")
+    );
+
+    // 2. Live remote filesystem watching via oxide-remote.
+    let watcher = core
+        .watch_ssh_folders(&info.connection_key, &watched_path, &[String::new()])
+        .unwrap()
+        .expect("expected oxide-remote FolderWatcher");
+    std::thread::sleep(Duration::from_millis(100));
+    std::fs::write(watched_dir.path().join("edited.rs"), b"fn main() {}\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_change = false;
+    while Instant::now() < deadline {
+        if watcher.take_changed() {
+            saw_change = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_change, "expected live remote WatchChanged notification");
+    drop(watcher);
+
+    // 3. Offline OSC 7501 transition while disconnected is preserved and replayed on reattach.
+    core.disconnect_ssh_host(&info.connection_key).unwrap();
+    daemon.push_session_output(
+        &remote_id,
+        b"\x1b]7501;state=working\x07\x1b]7501;state=blocked:kind=permission\x07",
+    );
+
+    let reconnected = connect_trusting_host(&core, "oob-box");
+    let reattached = core
+        .attach_ssh_terminal(&reconnected.connection_key, &remote_id, 80, 24)
+        .unwrap();
+    let reattached_remote_rx = core
+        .subscribe_terminal_remote_events(reattached.id)
+        .unwrap();
+    let mut saw_needs_input = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(ev) = reattached_remote_rx.recv_timeout(Duration::from_millis(50))
+            && ev
+                == oxide_core::RemoteTerminalEvent::Status(Some(
+                    oxide_core::RemoteTerminalStatus::NeedsInput,
+                ))
+        {
+            saw_needs_input = true;
+            break;
+        }
+    }
+    assert!(
+        saw_needs_input,
+        "expected offline OSC 7501 NeedsInput status to be replayed on reattach"
+    );
+
+    core.close_terminal(reattached.id).unwrap();
+}
+
+#[test]
 fn core_rejects_corrupted_staged_oxide_remote_before_sftp_upload() {
     let cfg = TestSshServerConfig::new("alice")
         .with_password("pw")

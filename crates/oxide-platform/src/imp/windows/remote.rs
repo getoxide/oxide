@@ -1,6 +1,8 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use crate::remote::PtyInspection;
+
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
@@ -66,4 +68,11 @@ pub fn signal_winch_pgid(_pgid: i32) -> io::Result<()> {
 
 pub fn signal_master_winch(_master: &dyn portable_pty::MasterPty) -> io::Result<()> {
     Err(unsupported())
+}
+
+pub fn inspect_pty_session(
+    _shell_pid: u32,
+    _master: &dyn portable_pty::MasterPty,
+) -> PtyInspection {
+    PtyInspection::default()
 }
