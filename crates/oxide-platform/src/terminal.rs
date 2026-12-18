@@ -156,6 +156,70 @@ pub fn block_script(token: &str, command: &str) -> io::Result<String> {
     imp::block_script(block_token(token)?, command)
 }
 
+/// POSIX shell Command block wrapper, shared across all host OSes so managed SSH Terminals
+/// connecting to remote POSIX shells work identically from macOS, Linux, and Windows.
+pub fn posix_block_script(token: &str, command: &str) -> io::Result<String> {
+    let token = block_token(token)?;
+    let units = ansi_c_units(command);
+    let length: usize = units.iter().map(String::len).sum();
+    let (prelude, command) = if length + 3 <= POSIX_BLOCK_LINE_LIMIT - POSIX_BLOCK_WRAPPER_LENGTH {
+        (String::new(), format!("$'{}'", units.concat()))
+    } else {
+        let mut prelude = String::new();
+        let mut chunk = String::new();
+        let mut first = true;
+        let mut flush = |chunk: &mut String, prelude: &mut String| {
+            let operator = if first { "=" } else { "+=" };
+            first = false;
+            prelude.push_str(&format!("\x15 _oxide_cmd{operator}$'{chunk}'\n"));
+            chunk.clear();
+        };
+        for unit in &units {
+            if chunk.len() + unit.len() > POSIX_BLOCK_CHUNK {
+                flush(&mut chunk, &mut prelude);
+            }
+            chunk.push_str(unit);
+        }
+        flush(&mut chunk, &mut prelude);
+        (prelude, "\"$_oxide_cmd\"".to_string())
+    };
+    Ok(format!(
+        "{prelude}\x15 _oxide_token='{token}'; _oxide_exit=; {{ _oxide_rearm; }} 2>/dev/null; builtin printf '\\033]633;Oxide;%s;start\\007' \"$_oxide_token\"; eval -- {command}; _oxide_exit=$?; builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"$_oxide_exit\" \"$PWD\"; _oxide_token=; _oxide_cmd=; {{ _oxide_rearm; }} 2>/dev/null\n",
+    ))
+}
+
+pub(crate) const POSIX_BLOCK_LINE_LIMIT: usize = 900;
+const POSIX_BLOCK_WRAPPER_LENGTH: usize = 400;
+const POSIX_BLOCK_CHUNK: usize = 512;
+
+fn ansi_c_units(text: &str) -> Vec<String> {
+    text.chars()
+        .map(|character| match character {
+            '\\' => "\\\\".to_string(),
+            '\'' => "\\'".to_string(),
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            '\t' => "\\t".to_string(),
+            '!' => "\\041".to_string(),
+            c if c.is_ascii_control() => format!("\\{:03o}", c as u32),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// Non-invasive ephemeral POSIX shell integration hook injected into a managed SSH Terminal's
+/// PTY on session start. Never modifies remote user dotfiles; every line starts with a space so
+/// `hist_ignore_space` / `HISTCONTROL=ignorespace` omits it from shell history, and stays under
+/// the canonical 1024-byte PTY line limit.
+pub fn posix_remote_shell_hook() -> &'static str {
+    concat!(
+        " _oxide_tty=$(tty 2>/dev/null || true); _oxide_tty=${_oxide_tty#/dev/}; printf '\\033]633;Oxide;ssh-info;%s;%s\\007' \"$$\" \"$_oxide_tty\"; unset _oxide_tty\n",
+        " if [ -n \"${ZSH_VERSION-}\" ]; then setopt hist_ignore_space 2>/dev/null; unsetopt prompt_cr prompt_sp 2>/dev/null; _oxide_precmd() { local _s=$?; emulate -L zsh; if [[ -n ${_oxide_token-} ]]; then builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"${_oxide_exit:-$_s}\" \"$PWD\"; _oxide_token=; else builtin printf '\\033]633;Oxide;prompt;%s\\007' \"$PWD\"; fi; }; _oxide_quiet_prompt() { PROMPT= RPROMPT= PS2=; }; _oxide_rearm() { emulate -L zsh; precmd_functions=(_oxide_precmd ${precmd_functions:#(_oxide_precmd|_oxide_quiet_prompt)} _oxide_quiet_prompt); _oxide_quiet_prompt; }; _oxide_rearm\n",
+        " elif [ -n \"${BASH_VERSION-}\" ]; then case \":${HISTCONTROL-}:\" in *:ignorespace:*|*:ignoreboth:*) ;; *) HISTCONTROL=\"${HISTCONTROL:+$HISTCONTROL:}ignorespace\";; esac; export HISTCONTROL; _oxide_prompt_command() { local _s=$?; if [ -n \"${_oxide_token-}\" ]; then builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"${_oxide_exit:-$_s}\" \"$PWD\"; _oxide_token=; else builtin printf '\\033]633;Oxide;prompt;%s\\007' \"$PWD\"; fi; }; _oxide_quiet_prompt() { PS1= PS2=; }; _oxide_rearm() { PROMPT_COMMAND=\"_oxide_prompt_command; _oxide_quiet_prompt\"; _oxide_quiet_prompt; }; _oxide_rearm\n",
+        " else _oxide_rearm() { :; }; _oxide_ps1() { _s=$?; if [ -n \"${_oxide_token-}\" ]; then printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"${_oxide_exit:-$_s}\" \"$PWD\"; _oxide_token=; else printf '\\033]633;Oxide;prompt;%s\\007' \"$PWD\"; fi; }; PS1='$(_oxide_ps1)' PS2=; fi; stty isig echo 2>/dev/null || true\n",
+    )
+}
+
 /// A script that asks the shell itself for the completions of `line` at `cursor` and prints them
 /// in a marker tagged `token`, or `None` when the shell cannot (the caller then completes paths
 /// and commands without evaluating anything). Only PowerShell can.
@@ -231,7 +295,29 @@ mod tests {
     fn the_block_wrapper_refuses_a_token_that_could_break_out_of_it() {
         for token in ["", "a'b", "a;b", "a\"b", "a b", "$(x)"] {
             assert!(block_script(token, "echo hi").is_err(), "{token:?}");
+            assert!(posix_block_script(token, "echo hi").is_err(), "{token:?}");
         }
         assert!(block_script("ok-Token-1", "echo hi").is_ok());
+        assert!(posix_block_script("ok-Token-1", "echo hi").is_ok());
+    }
+
+    #[test]
+    fn posix_remote_shell_hook_lines_stay_under_tty_limit_and_ignore_history() {
+        let hook = posix_remote_shell_hook();
+        assert!(hook.ends_with('\n'));
+        for line in hook.lines() {
+            assert!(
+                line.starts_with(' '),
+                "every hook line must start with space for hist_ignore_space: {line:?}"
+            );
+            assert!(
+                line.len() < 900,
+                "hook line exceeds canonical PTY line limit: {} bytes",
+                line.len()
+            );
+        }
+        assert!(hook.contains("633;Oxide;ssh-info;"));
+        assert!(hook.contains("633;Oxide;prompt;"));
+        assert!(hook.contains("633;Oxide;%s;end;%s;%s"));
     }
 }

@@ -552,6 +552,61 @@ impl Core {
         })
     }
 
+    /// Runs a bounded non-interactive command over an existing multiplexed SSH connection's exec
+    /// channel, returning stdout capped at `max_bytes` within `timeout`.
+    pub(crate) fn exec_ssh_command_bounded(
+        &self,
+        connection_key: &str,
+        command: &str,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        let conn = self
+            .ssh
+            .connections
+            .lock_recover()
+            .get(connection_key)
+            .cloned()
+            .ok_or_else(|| {
+                Error::SshHost(format!("SSH host '{connection_key}' is not connected."))
+            })?;
+        self.ssh.runtime.block_on(async {
+            tokio::time::timeout(timeout, async {
+                let mut channel = conn
+                    .handle
+                    .channel_open_session()
+                    .await
+                    .map_err(|err| Error::SshHost(format!("Open SSH exec channel: {err}")))?;
+                channel
+                    .exec(true, command)
+                    .await
+                    .map_err(|err| Error::SshHost(format!("Exec SSH command: {err}")))?;
+                let mut stdout = Vec::new();
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        russh::ChannelMsg::Data { data } => {
+                            let remaining = max_bytes.saturating_sub(stdout.len());
+                            if remaining == 0 {
+                                break;
+                            }
+                            let take = data.len().min(remaining);
+                            stdout.extend_from_slice(&data[..take]);
+                            if stdout.len() >= max_bytes {
+                                break;
+                            }
+                        }
+                        russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+                diag::best_effort("ssh exec channel close", channel.close().await);
+                Ok::<_, Error>(String::from_utf8_lossy(&stdout).into_owned())
+            })
+            .await
+            .map_err(|_| Error::SshHost("SSH exec command timed out.".into()))?
+        })
+    }
+
     /// Disconnects a connected SSH host and removes it from the active pool.
     pub fn disconnect_ssh_host(&self, connection_key: &str) -> Result<()> {
         let Some(conn) = self.ssh.connections.lock_recover().remove(connection_key) else {
