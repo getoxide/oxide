@@ -3711,6 +3711,11 @@ async fn paste_dispatch_unifies_text_images_and_paths_across_all_three_oses(
     }
 
     // 6. Idle composer: unfocused inserts text; focused returns false so InputPaste handles it once.
+    view.update_in(window, |v, _window, cx| {
+        v.model.active_token = None;
+        v.set_running(false, String::new(), cx);
+        v.refocus_composer = false;
+    });
     for (os, ks) in [
         (TerminalOs::MacOs, &cmd_v),
         (TerminalOs::Linux, &bare_ctrl_v),
@@ -3720,8 +3725,10 @@ async fn paste_dispatch_unifies_text_images_and_paths_across_all_three_oses(
             v.composer.update(cx, |input, cx| {
                 input.set_value(String::new(), window, cx);
             });
+            v.refocus_composer = false;
             v.focus_handle.focus(window, cx);
         });
+        window.run_until_parked();
         window.update(|_, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string("echo hi".into()));
         });

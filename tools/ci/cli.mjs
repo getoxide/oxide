@@ -44,7 +44,7 @@ import { generateMinisignKeypair, signUpdaterPackage } from "./minisign.mjs";
 import {
   bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, dependabotDecision, evaluateGate, lanesFor,
   aptReleaseFile, buildWebsiteManifest, checkAptRepository, checkDnfRepository, dnfRepoFile, downloadsSection, prereleaseFeedUrl, previousReleaseTag, r2Deliverables, r2StaleReleaseKeys, releaseNotes, repositoryPlan, UPDATER_PLATFORMS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, extractUpdatePublicKey, feedUrls, missingPresent, missingSecrets, releaseChecksums, stagePlan, verifyUpdaterPackages,
-  cachePrunePlan,
+  cachePrunePlan, OXIDE_REMOTE_TARGETS, verifyRemotePackages,
 } from "./policy.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -155,6 +155,55 @@ const commands = {
       version,
     });
     writeFileSync(outFile, signature, "utf8");
+  },
+  "sign-remote"([file, target, version, outDir = "."]) {
+    const entry = OXIDE_REMOTE_TARGETS.find((candidate) => candidate.target === target);
+    if (!entry) throw new Error(`Unknown oxide-remote target "${target}".`);
+    const secretKey = process.env.OXIDE_UPDATE_SIGNING_KEY;
+    const password = process.env.OXIDE_UPDATE_SIGNING_KEY_PASSWORD;
+    if (!secretKey) throw new Error("OXIDE_UPDATE_SIGNING_KEY is required.");
+    const data = readFileSync(file);
+    const sha256 = createHash("sha256").update(data).digest("hex");
+    const signature = signUpdaterPackage({
+      secretKey,
+      password,
+      data,
+      fileName: entry.artifact,
+      version,
+    });
+    mkdirSync(outDir, { recursive: true });
+    copyFileSync(file, join(outDir, entry.artifact));
+    writeFileSync(join(outDir, `${entry.artifact}.minisig`), signature, "utf8");
+    writeFileSync(join(outDir, `${entry.artifact}.sha256`), `${sha256}\n`, "utf8");
+  },
+  "verify-remote"([dir, version, ...rest]) {
+    const pubkeyFlagIdx = rest.indexOf("--pubkey");
+    const pubkey = pubkeyFlagIdx >= 0
+      ? rest[pubkeyFlagIdx + 1]
+      : extractUpdatePublicKey(read("crates/oxide-core/src/updates/signature.rs")).pubkey;
+    const targetsFlagIdx = rest.indexOf("--targets");
+    const selectedTargets = targetsFlagIdx >= 0
+      ? rest[targetsFlagIdx + 1].split(",").filter(Boolean)
+      : OXIDE_REMOTE_TARGETS.map((t) => t.target);
+    const packages = selectedTargets.map((target) => {
+      const entry = OXIDE_REMOTE_TARGETS.find((candidate) => candidate.target === target);
+      if (!entry) throw new Error(`Unknown oxide-remote target "${target}".`);
+      const binPath = join(dir, entry.artifact);
+      const sigPath = join(dir, `${entry.artifact}.minisig`);
+      const shaPath = join(dir, `${entry.artifact}.sha256`);
+      if (!existsSync(binPath)) throw new Error(`Missing ${entry.artifact} in ${dir}.`);
+      if (!existsSync(sigPath)) throw new Error(`Missing ${entry.artifact}.minisig in ${dir}.`);
+      if (!existsSync(shaPath)) throw new Error(`Missing ${entry.artifact}.sha256 in ${dir}.`);
+      return {
+        target,
+        data: readFileSync(binPath),
+        signature: readFileSync(sigPath, "utf8"),
+        sha256: readFileSync(shaPath, "utf8"),
+      };
+    });
+    const check = verifyRemotePackages({ pubkey, version, packages });
+    if (!check.ok) throw new Error(check.message);
+    console.log(check.message);
   },
   stage([platform, version, bundleDir, stagedDir, ...rest]) {
     const pubkeyFlagIdx = rest.indexOf("--pubkey");

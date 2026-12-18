@@ -39,6 +39,13 @@ where
 fn daemon_preserves_raw_sequences_and_survives_detach_reattach_until_close() {
     let dir = tempdir().unwrap();
     let sock_path = dir.path().join("remote").join("daemon.sock");
+    if cfg!(windows) {
+        let Err(err) = bind_socket(&sock_path) else {
+            panic!("expected Unsupported on Windows");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        return;
+    }
     let listener = bind_socket(&sock_path).unwrap();
     let daemon = Arc::new(RemoteDaemon::new());
     let daemon_for_thread = Arc::clone(&daemon);

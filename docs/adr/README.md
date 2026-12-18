@@ -20,6 +20,7 @@ Read [docs/agents/domain.md](../agents/domain.md) for how ADRs fit the domain do
 | [ADR-0034](0034-the-footer-reads-the-machine.md) | Footer | Process, port and memory reads, Stop only for Oxide's own programs, idle sleep assertion, SSH hosts without secrets |
 | [ADR-0035](0035-new-pull-requests-open-themselves.md) | GitHub | One right dock per Terminal, which opens on a new pull request the Terminal shows |
 | [ADR-0036](0036-structure-the-workspace-by-capability.md) | Structure | Layered crates by capability, one-way dependencies, logic below the UI line |
+| [ADR-0037](0037-native-ssh-transport-and-oxide-remote.md) | SSH | Native multiplexed SSHv2/SFTP transport (`russh`) and signed `oxide-remote` persistent PTY sessions |
 
 ## Superseded ADRs (historical)
 

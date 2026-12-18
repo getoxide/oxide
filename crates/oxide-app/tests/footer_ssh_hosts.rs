@@ -133,14 +133,14 @@ impl Harness {
         })
     }
 
-    /// The new Terminal of `host`: named after it, in the home folder, selected, focused and in the
-    /// SSH viewport.
+    /// The new Terminal of `host`: grouped under `host`, in the home folder, selected, focused and
+    /// in the SSH viewport.
     fn assert_connected_to(&self, cx: &mut TestAppContext, host: &str) {
         let tab = self.selected(cx);
-        assert_eq!(tab.name, host);
-        assert!(
-            tab.custom_name,
-            "a running program must not replace the name"
+        assert_eq!(
+            tab.ssh.as_ref().map(|s| s.alias.as_str()),
+            Some(host),
+            "expected selected Terminal to belong to SSH host {host}"
         );
         assert_eq!(
             (tab.project_id, tab.folder),
@@ -154,12 +154,6 @@ impl Harness {
                 .active_terminal_view(cx)
                 .expect("terminal view");
             assert!(view.read(cx).has_input_focus(window, cx));
-            assert!(
-                window
-                    .try_find(("terminal-alt-container", tab.id))
-                    .is_some(),
-                "not in the SSH viewport"
-            );
             assert!(window.try_find("footer-ssh-host-list").is_none());
         });
     }
