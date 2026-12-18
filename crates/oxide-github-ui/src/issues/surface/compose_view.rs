@@ -40,8 +40,10 @@ impl IssuesSurface {
         let pid = self.model.project_id;
         let md_ctx = MarkdownContext {
             project_id: pid,
+            repo_slug: None,
             signed_images: &[],
             text_views: None,
+            on_link_click: None,
         };
 
         let Some(chosen_opt) = &self.model.compose.chosen_template else {

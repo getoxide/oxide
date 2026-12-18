@@ -46,7 +46,8 @@ use crate::widgets::search_field::render_search_field_with_id;
 use crate::widgets::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::widgets::state_badge::{self, CARD_ROW_HEIGHT};
 use crate::widgets::timeline::{
-    TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
+    TimelineCallbacks, TimelineItemProps, github_markdown_link_handler, render_timeline_item,
+    render_timeline_truncated_row,
 };
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core};
@@ -61,7 +62,7 @@ use oxide_ui::widgets::loading::{
 };
 use oxide_ui::widgets::markdown::{
     MarkdownBlock, MarkdownContext, MarkdownViewCache, format_opened_ago, format_relative_iso,
-    render_markdown_block,
+    github_repo_slug_from_url, render_markdown_block,
 };
 
 mod compose;
@@ -126,6 +127,8 @@ pub struct PullRequestsSurface {
     merge_menu_open: bool,
     comment_input: Entity<TextareaState>,
     comment_preview: bool,
+    edit_body_input: Entity<TextareaState>,
+    edit_body_preview: bool,
     editing_comment: Option<(String, Entity<TextareaState>)>,
     edit_comment_input: Entity<TextareaState>,
     edit_comment_preview: bool,
@@ -154,6 +157,11 @@ impl PullRequestsSurface {
             TextareaState::new(window, cx)
                 .auto_grow(3, 10)
                 .placeholder("Leave a comment")
+        });
+        let edit_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 16)
+                .placeholder("Add a description…")
         });
         let edit_comment_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -306,6 +314,8 @@ impl PullRequestsSurface {
             merge_menu_open: false,
             comment_input,
             comment_preview: false,
+            edit_body_input,
+            edit_body_preview: false,
             editing_comment: None,
             edit_comment_input,
             edit_comment_preview: false,
@@ -645,11 +655,23 @@ impl PullRequestsSurface {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
+                let in_body_edit = self.model.editing_body
+                    && self
+                        .edit_body_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
                 let in_edit = self
                     .editing_comment
                     .as_ref()
                     .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window));
-                if in_edit {
+                if in_body_edit {
+                    self.model.editing_body = false;
+                    self.sync_detail_slots();
+                    self.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if in_edit {
                     self.editing_comment = None;
                     self.focus_handle.focus(window, cx);
                     cx.stop_propagation();

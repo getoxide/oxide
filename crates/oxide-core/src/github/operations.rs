@@ -170,6 +170,11 @@ impl Core {
         github::edit_issue(&self.gh, &self.main_checkout(project_id)?, number, edit)
     }
 
+    /// Updates a pull request's description body.
+    pub fn edit_pull_request_body(&self, project_id: u32, number: u32, body: &str) -> Result<()> {
+        github::edit_pull_request_body(&self.gh, &self.main_checkout(project_id)?, number, body)
+    }
+
     /// Opens a GitHub link, such as a check's run, in the system browser.
     pub fn open_link(&self, url: &str) -> Result<()> {
         self.system().open_url(github::checked_url(url)?);
