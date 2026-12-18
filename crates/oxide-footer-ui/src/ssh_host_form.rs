@@ -7,15 +7,19 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Confirm, DialogId};
 use gpui_kit::component::form::{field, v_form};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme as _, IndexPath, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, div, px,
 };
-use oxide_core::{SshHost, SshHostDraft, SshKeyFile};
+use oxide_core::{
+    SshHost, SshHostDraft, SshKeyFile, parse_ssh_host_port, validate_ssh_host_address,
+    validate_ssh_host_alias,
+};
 
 use oxide_ui::bridge::run_core_in;
 
@@ -69,6 +73,36 @@ fn key_choices(files: Vec<SshKeyFile>, current: &str) -> SearchableVec<KeyChoice
     SearchableVec::new(choices)
 }
 
+fn alias_error(alias: &str) -> Option<SharedString> {
+    validate_ssh_host_alias(alias).err().map(Into::into)
+}
+
+fn address_error(address: &str) -> Option<SharedString> {
+    validate_ssh_host_address(address).err().map(Into::into)
+}
+
+fn port_error(port: &str) -> Option<SharedString> {
+    parse_ssh_host_port(port).err().map(Into::into)
+}
+
+fn clear_error_on_valid_change(
+    input: &Entity<InputState>,
+    validate: fn(&str) -> Option<SharedString>,
+    slot: fn(&mut HostForm) -> &mut Option<SharedString>,
+    cx: &mut Context<HostForm>,
+) {
+    cx.subscribe(input, move |this, input, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change)
+            && slot(this).is_some()
+            && validate(input.read(cx).value().as_ref()).is_none()
+        {
+            *slot(this) = None;
+            cx.notify();
+        }
+    })
+    .detach();
+}
+
 struct HostForm {
     /// The alias of the host being edited; `None` for a new one.
     previous: Option<String>,
@@ -77,6 +111,9 @@ struct HostForm {
     user: Entity<InputState>,
     port: Entity<InputState>,
     key_file: Entity<SelectState<SearchableVec<KeyChoice>>>,
+    alias_error: Option<SharedString>,
+    address_error: Option<SharedString>,
+    port_error: Option<SharedString>,
     error: Option<SharedString>,
     saving: bool,
     /// The alias of the host that was just added, which the form now offers to connect to.
@@ -141,6 +178,10 @@ impl HostForm {
         )
         .detach();
 
+        clear_error_on_valid_change(&alias, alias_error, |this| &mut this.alias_error, cx);
+        clear_error_on_valid_change(&address, address_error, |this| &mut this.address_error, cx);
+        clear_error_on_valid_change(&port, port_error, |this| &mut this.port_error, cx);
+
         Self {
             previous: host.map(|host| host.alias.clone()),
             alias,
@@ -148,6 +189,9 @@ impl HostForm {
             user,
             port,
             key_file,
+            alias_error: None,
+            address_error: None,
+            port_error: None,
             error: None,
             saving: false,
             added: None,
@@ -169,7 +213,6 @@ impl HostForm {
         if self.saving || self.dialog.get().is_none() {
             return;
         }
-        self.saving = true;
         let value = |input: &Entity<InputState>| input.read(cx).value().to_string();
         let draft = SshHostDraft {
             alias: value(&self.alias),
@@ -183,6 +226,15 @@ impl HostForm {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
         };
+        self.alias_error = alias_error(&draft.alias);
+        self.address_error = address_error(&draft.address);
+        self.port_error = port_error(&draft.port);
+        self.error = None;
+        if self.alias_error.is_some() || self.address_error.is_some() || self.port_error.is_some() {
+            cx.notify();
+            return;
+        }
+        self.saving = true;
         let previous = self.previous.clone();
         run_core_in(
             window,
@@ -273,11 +325,15 @@ impl Render for HostForm {
                     .child(
                         field()
                             .label("Alias")
+                            .when_some(self.alias_error.clone(), |field, error| field.error(error))
                             .child(input("ssh-host-alias", &self.alias)),
                     )
                     .child(
                         field()
                             .label("Address")
+                            .when_some(self.address_error.clone(), |field, error| {
+                                field.error(error)
+                            })
                             .child(input("ssh-host-address", &self.address)),
                     )
                     .child(
@@ -288,6 +344,7 @@ impl Render for HostForm {
                     .child(
                         field()
                             .label("Port")
+                            .when_some(self.port_error.clone(), |field, error| field.error(error))
                             .child(input("ssh-host-port", &self.port)),
                     )
                     .child(

@@ -6,10 +6,9 @@ fn main() {
         return;
     }
 
-    // `gpui-pre` already embeds a `1 24` manifest (`windows-manifest` feature),
-    // and `gpui-pre-windows` passes `/MANIFESTDEPENDENCY:...`, which would cause
-    // `link.exe` to generate a second `1 24` manifest and collide (CVT1100)
-    // unless `/MANIFEST:NO` is set.
+    // `gpui-fast` already embeds a `1 24` manifest when built without
+    // `windows-manifest-provided-by-host`, so `link.exe` would generate a
+    // second `1 24` manifest and collide (`CVT1100`) unless `/MANIFEST:NO` is set.
     println!("cargo:rustc-link-arg=/MANIFEST:NO");
 
     let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());

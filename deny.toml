@@ -40,6 +40,8 @@ allow = [
   "MPL-2.0",
   # Public-domain style licence.
   "Unlicense",
+  # Permissive data licence used by `webpki-root-certs` (Mozilla CA roots).
+  "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 # The list is a policy, not an inventory: keep allowances we don't use yet.

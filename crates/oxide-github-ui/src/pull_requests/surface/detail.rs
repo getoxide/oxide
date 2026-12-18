@@ -295,6 +295,9 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.model.submitting {
+            return;
+        }
         let Some(pid) = self.model.project_id else {
             return;
         };
@@ -304,8 +307,7 @@ impl PullRequestsSurface {
         }
         self.model.submitting = true;
         self.comment_preview = false;
-        self.comment_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        let window_handle = window.window_handle();
         cx.notify();
 
         run_core(
@@ -317,6 +319,7 @@ impl PullRequestsSurface {
                     this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
+                    crate::clear_textarea_in_window(window_handle, &this.comment_input, cx);
                     this.refetch_if_open(pid, number, cx);
                 }
             },
@@ -519,22 +522,29 @@ impl PullRequestsSurface {
             }),
             on_save_edit_comment: Arc::new(move |id, body, cx| {
                 let _updated = weak_save.update(cx, |this, cx| {
+                    if this.model.submitting {
+                        return;
+                    }
                     let Some(pid) = this.model.project_id else {
                         return;
                     };
                     let PrMode::Detail(number) = this.model.mode else {
                         return;
                     };
-                    this.remeasure_editing_comment_slot(&id);
-                    this.editing_comment = None;
+                    this.model.submitting = true;
+                    cx.notify();
                     run_core(
                         cx,
                         move |core| core.edit_comment(pid, &id, &body),
                         move |this, res, cx| {
+                            this.model.submitting = false;
                             if let Err(e) = res {
                                 this.model.error = Some(e.to_string());
                                 cx.notify();
                             } else {
+                                if let Some((cid, _)) = this.editing_comment.take() {
+                                    this.remeasure_editing_comment_slot(&cid);
+                                }
                                 this.refetch_if_open(pid, number, cx);
                             }
                         },

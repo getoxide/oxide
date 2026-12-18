@@ -362,4 +362,94 @@ mod tests {
         assert!((x - (-10.0 * HORIZONTAL_SENSITIVITY)).abs() < 1e-5);
         assert_eq!(y, 0.0);
     }
+
+    #[gpui_kit::test]
+    async fn code_scroll_filter_element_repaints_filtered_scroll_and_stays_retained_when_idle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        use gpui_kit::{
+            Context, InteractiveElement as _, Modifiers, Render, ScrollSource, Styled as _, div,
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+
+        struct Harness {
+            state: Rc<RefCell<CodeScrollFilterState>>,
+            renders: Rc<Cell<usize>>,
+            last_delta: Rc<Cell<(f32, f32)>>,
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let last_delta = Rc::clone(&self.last_delta);
+                let child = div()
+                    .id("code-scroll-filter-target")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .on_scroll(cx.listener(move |_, event: &ScrollEvent, _, cx| {
+                        if let ScrollDelta::Pixels(delta) = event.delta
+                            && (f32::from(delta.x) != 0.0 || f32::from(delta.y) != 0.0)
+                        {
+                            last_delta.set((f32::from(delta.x), f32::from(delta.y)));
+                            cx.notify();
+                        }
+                    }));
+                CodeScrollFilterElement::new(&self.state, child)
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let last_delta = Rc::new(Cell::new((0.0, 0.0)));
+        let (_, window) = cx.add_window_view(|_, _| Harness {
+            state: Rc::new(RefCell::new(CodeScrollFilterState::default())),
+            renders: Rc::clone(&renders),
+            last_delta: Rc::clone(&last_delta),
+        });
+        window.run_until_parked();
+        assert_eq!(renders.get(), 1);
+        let retained = window.update(|window, _| window.view_retention());
+
+        // Idle mouse moves and zero-pixel scroll events must not trigger repaints in retained mode.
+        window.simulate_mouse_move(point(px(100.), px(100.)), None, Modifiers::default());
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::default(),
+        });
+        window.run_until_parked();
+        if retained {
+            assert_eq!(renders.get(), 1);
+        }
+
+        // Diagonal vertical scroll is filtered to vertical-only and repaints the target.
+        let before_scroll = renders.get();
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(-2.), px(-10.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Started,
+            source: ScrollSource::default(),
+        });
+        window.run_until_parked();
+        assert!(
+            renders.get() > before_scroll,
+            "filtered trackpad scroll must repaint target"
+        );
+        assert_eq!(last_delta.get(), (0.0, -10.0));
+
+        // Subsequent idle mouse moves must stay retained.
+        let after_scroll = renders.get();
+        window.simulate_mouse_move(point(px(120.), px(120.)), None, Modifiers::default());
+        window.run_until_parked();
+        if retained {
+            assert_eq!(renders.get(), after_scroll);
+        }
+    }
 }

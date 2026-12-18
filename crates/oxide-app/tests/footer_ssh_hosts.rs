@@ -363,6 +363,14 @@ impl Harness {
             error.label().unwrap_or_default().to_string()
         })
     }
+
+    fn has_field_error(&self, cx: &mut TestAppContext, message: &str) -> bool {
+        self.update(cx, |window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .any(|snapshot| snapshot.visible() && snapshot.text() == message)
+        })
+    }
 }
 
 #[gpui_kit::test]
@@ -419,12 +427,15 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     harness.update(cx, |window, cx| window.click("footer-ssh-add-host", cx));
 
     harness.press(cx, "enter");
-    assert_eq!(harness.error(cx), "Alias is required.");
+    assert!(harness.has_field_error(cx, "Alias is required."));
+    assert!(harness.has_field_error(cx, "Address is required."));
     harness.type_text(cx, "prod");
+    assert!(!harness.has_field_error(cx, "Alias is required."));
     harness.press(cx, "enter");
-    assert_eq!(harness.error(cx), "Address is required.");
+    assert!(harness.has_field_error(cx, "Address is required."));
     harness.press(cx, "tab");
     harness.type_text(cx, "localhost");
+    assert!(!harness.has_field_error(cx, "Address is required."));
     harness.press(cx, "enter");
     assert_eq!(
         harness.error(cx),
@@ -459,7 +470,7 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     );
     harness.type_text(cx, "70000");
     harness.press(cx, "enter");
-    assert_eq!(harness.error(cx), "Port must be a number from 1 to 65535.");
+    assert!(harness.has_field_error(cx, "Port must be a number from 1 to 65535."));
     assert_eq!(harness.saved().len(), 1);
 
     harness.press(cx, "escape");

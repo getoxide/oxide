@@ -11,6 +11,7 @@ name = "oxide_app_lib"
 [features]
 default = ["x11"]
 x11 = ["gpui-kit/x11", "oxide-github-ui/x11", "oxide-terminal-ui/x11", "oxide-ui/x11", "oxide-code-ui/x11", "oxide-settings-ui/x11", "oxide-footer-ui/x11"]
+driver = ["gpui-kit/driver"]
 
 [dependencies]
 base64 = { workspace = true }
