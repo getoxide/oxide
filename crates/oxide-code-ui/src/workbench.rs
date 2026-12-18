@@ -218,6 +218,7 @@ impl Render for DragPreviewSplit {
 
 pub struct CodeWorkbenchView {
     project_id: Option<u32>,
+    ssh_host: Option<oxide_core::TerminalSshHost>,
     root_path: String,
     trust_state: ProjectTrustState,
     trust_prompt_open: bool,
@@ -257,6 +258,107 @@ pub struct CodeWorkbenchView {
     window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
 }
 
+#[derive(Clone)]
+pub(crate) enum WorkbenchSource {
+    Project(u32),
+    Folder(String),
+    Ssh {
+        connection_key: String,
+        root_path: String,
+    },
+}
+
+impl WorkbenchSource {
+    pub(crate) fn read_file(
+        &self,
+        core: &oxide_core::Core,
+        path: &str,
+    ) -> oxide_core::Result<oxide_core::FileContent> {
+        match self {
+            Self::Project(pid) => core.read_file(*pid, path),
+            Self::Folder(root) => core.read_folder_file(root, path),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => core.read_ssh_file(connection_key, root_path, path),
+        }
+    }
+
+    pub(crate) fn read_binary_file(
+        &self,
+        core: &oxide_core::Core,
+        path: &str,
+    ) -> oxide_core::Result<BinaryFileRead> {
+        match self {
+            Self::Project(pid) => core.read_binary_file(*pid, path),
+            Self::Folder(root) => core.read_folder_binary_file(root, path),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => core.read_ssh_binary_file(connection_key, root_path, path),
+        }
+    }
+
+    pub(crate) fn write_file(
+        &self,
+        core: &oxide_core::Core,
+        path: &str,
+        expected: &str,
+        content: &str,
+    ) -> oxide_core::Result<()> {
+        match self {
+            Self::Project(pid) => core.write_file(*pid, path, expected, content),
+            Self::Folder(root) => core.write_folder_file(root, path, expected, content),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => core.write_ssh_file(connection_key, root_path, path, expected, content),
+        }
+    }
+
+    pub(crate) fn list_files(
+        &self,
+        core: &oxide_core::Core,
+        limit: usize,
+    ) -> oxide_core::Result<(Vec<String>, bool)> {
+        match self {
+            Self::Project(pid) => core.list_project_files(*pid, limit),
+            Self::Folder(root) => core.list_folder_files(root, limit),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => core.list_ssh_files(connection_key, root_path, limit),
+        }
+    }
+
+    pub(crate) fn find_files(
+        &self,
+        core: &oxide_core::Core,
+        query: &str,
+    ) -> oxide_core::Result<Vec<String>> {
+        match self {
+            Self::Project(pid) => core.find_files(*pid, query),
+            Self::Folder(root) => core.find_folder_files(root, query),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => core.find_ssh_files(connection_key, root_path, query),
+        }
+    }
+
+    pub(crate) fn watch_folders(
+        &self,
+        core: &oxide_core::Core,
+        dirs: &[String],
+    ) -> oxide_core::Result<Option<FolderWatcher>> {
+        match self {
+            Self::Project(pid) => core.watch_project_folders(*pid, dirs),
+            Self::Folder(root) => core.watch_folder_paths(root, dirs),
+            Self::Ssh { .. } => Ok(None),
+        }
+    }
+}
+
 impl CodeWorkbenchView {
     pub fn new(
         project_id: u32,
@@ -264,7 +366,7 @@ impl CodeWorkbenchView {
         on_toggle_maximize: MaximizeCallback,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(Some(project_id), root_path, on_toggle_maximize, cx)
+        Self::build(Some(project_id), None, root_path, on_toggle_maximize, cx)
     }
 
     pub fn new_folder(
@@ -272,11 +374,71 @@ impl CodeWorkbenchView {
         on_toggle_maximize: MaximizeCallback,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(None, root_path, on_toggle_maximize, cx)
+        Self::build(None, None, root_path, on_toggle_maximize, cx)
+    }
+
+    pub fn new_ssh(
+        ssh_host: oxide_core::TerminalSshHost,
+        root_path: String,
+        on_toggle_maximize: MaximizeCallback,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(None, Some(ssh_host), root_path, on_toggle_maximize, cx)
+    }
+
+    pub fn ssh_host(&self) -> Option<&oxide_core::TerminalSshHost> {
+        self.ssh_host.as_ref()
+    }
+
+    pub fn set_root_path(&mut self, root_path: String, cx: &mut Context<Self>) {
+        if self.root_path != root_path {
+            self.root_path = root_path;
+            cx.notify();
+        }
+    }
+
+    pub fn set_active_editor_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.buffer.editor_state.update(cx, |ed, cx| {
+                ed.set_value(text, window, cx);
+            });
+        }
+    }
+
+    pub fn is_active_tab_loaded(&self) -> bool {
+        self.active_tab().is_some_and(|t| !t.loading)
+    }
+
+    pub fn saved_ssh_tabs(
+        storage: &oxide_ui::storage::UiStorage,
+        connection_key: &str,
+    ) -> Vec<String> {
+        storage
+            .read(&keys::code_tabs(&format!("ssh:{connection_key}")))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn source(&self) -> WorkbenchSource {
+        if let Some(pid) = self.project_id {
+            WorkbenchSource::Project(pid)
+        } else if let Some(ssh) = &self.ssh_host {
+            WorkbenchSource::Ssh {
+                connection_key: ssh.connection_key.clone(),
+                root_path: self.root_path.clone(),
+            }
+        } else {
+            WorkbenchSource::Folder(self.root_path.clone())
+        }
     }
 
     fn build(
         project_id: Option<u32>,
+        ssh_host: Option<oxide_core::TerminalSshHost>,
         root_path: String,
         on_toggle_maximize: MaximizeCallback,
         cx: &mut Context<Self>,
@@ -327,6 +489,7 @@ impl CodeWorkbenchView {
 
         Self {
             project_id,
+            ssh_host,
             root_path,
             trust_state,
             trust_prompt_open: false,

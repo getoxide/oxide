@@ -517,7 +517,14 @@ impl Core {
             alias: conn.info.alias.clone(),
             endpoint,
         };
-        Ok(self.register_ssh_terminal(ssh_host, "", channel, self.ssh.runtime.handle()))
+        let initial_cwd = self
+            .with_ssh_sftp(&conn.info.connection_key, |sftp| async move {
+                sftp.canonicalize(".")
+                    .await
+                    .map_err(|e| Error::SshHost(format!("resolve initial remote cwd: {e}")))
+            })
+            .unwrap_or_default();
+        Ok(self.register_ssh_terminal(ssh_host, &initial_cwd, channel, self.ssh.runtime.handle()))
     }
 
     /// Runs an async SFTP operation over an existing multiplexed SSH connection.
