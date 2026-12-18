@@ -4282,7 +4282,7 @@ async fn dropping_remote_sidebar_file_quotes_path_on_same_ssh_host_only(
     window.run_until_parked();
     assert!(writes.lock_recover().is_empty());
 
-    // Same SSH host: inserts POSIX-quoted remote path directly without uploading.
+    // Same SSH host: inserts POSIX-quoted remote path directly into composer without uploading.
     view.update_in(window, |v, window, cx| {
         v.model.ssh = Some(oxide_core::TerminalSshHost {
             connection_key: "oxide:prod".to_owned(),
@@ -4292,8 +4292,9 @@ async fn dropping_remote_sidebar_file_quotes_path_on_same_ssh_host_only(
         v.on_drop_sidebar_file(&remote_drag, window, cx);
     });
     window.run_until_parked();
-    let written = String::from_utf8_lossy(&writes.lock_recover().concat()).to_string();
-    assert_eq!(written, "'/home/test/my file.txt' ");
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "'/home/test/my file.txt' ");
+    });
 }
 
 #[gpui_kit::test]

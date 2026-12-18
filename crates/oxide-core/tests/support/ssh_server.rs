@@ -684,9 +684,7 @@ impl russh_sftp::server::Handler for MemorySftpHandler {
                     uid: 1000,
                 },
             );
-        } else if truncate
-            && let Some(SftpEntry::File { data: buf, .. }) = entries.get_mut(&key)
-        {
+        } else if truncate && let Some(SftpEntry::File { data: buf, .. }) = entries.get_mut(&key) {
             buf.clear();
         }
         Ok(Handle {
