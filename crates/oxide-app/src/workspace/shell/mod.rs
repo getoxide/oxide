@@ -1263,6 +1263,25 @@ impl WorkspaceShell {
             .items_center()
             .justify_center()
             .p_6()
+            .gap_8()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Icon::empty()
+                            .path("status-icons/oxide-mark.svg")
+                            .size(px(64.0))
+                            .text_color(palette.text_muted),
+                    )
+                    .child(
+                        gpui_kit::svg()
+                            .path("status-icons/oxide-wordmark.svg")
+                            .w(px(64.0 * 1138.7 / 576.0))
+                            .h(px(64.0))
+                            .text_color(palette.text_muted),
+                    ),
+            )
             .child(
                 v_flex()
                     .w_full()
