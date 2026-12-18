@@ -22,6 +22,8 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast};
 
+pub type ExecResponder = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TestSshServerConfig {
     pub host_key: PrivateKey,
@@ -29,6 +31,7 @@ pub struct TestSshServerConfig {
     pub expected_password: Option<String>,
     pub accepted_pubkeys: Vec<PublicKey>,
     pub allow_direct_tcpip: bool,
+    pub exec_responder: Option<ExecResponder>,
 }
 
 impl TestSshServerConfig {
@@ -40,6 +43,7 @@ impl TestSshServerConfig {
             expected_password: None,
             accepted_pubkeys: Vec::new(),
             allow_direct_tcpip: false,
+            exec_responder: None,
         }
     }
 
@@ -55,6 +59,14 @@ impl TestSshServerConfig {
 
     pub fn with_direct_tcpip(mut self, allow: bool) -> Self {
         self.allow_direct_tcpip = allow;
+        self
+    }
+
+    pub fn with_exec_responder(
+        mut self,
+        responder: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Self {
+        self.exec_responder = Some(Arc::new(responder));
         self
     }
 }
@@ -326,6 +338,25 @@ impl Handler for SshTestHandler {
             // alt-screen sequences can be verified end-to-end.
             session.data(channel, data.to_vec())?;
         }
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd = String::from_utf8_lossy(data);
+        session.channel_success(channel)?;
+        if let Some(responder) = &self.config.exec_responder {
+            let out = responder(&cmd);
+            if !out.is_empty() {
+                session.data(channel, out)?;
+            }
+        }
+        session.eof(channel)?;
+        session.close(channel)?;
         Ok(())
     }
 

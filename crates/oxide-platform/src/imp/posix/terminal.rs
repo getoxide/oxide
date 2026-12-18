@@ -383,67 +383,7 @@ pub fn shell_launch(
 /// stored in `_oxide_cmd` by lines of at most [`BLOCK_LINE_LIMIT`] bytes, each a complete
 /// statement, and the wrapper runs that variable.
 pub fn block_script(token: &str, command: &str) -> io::Result<String> {
-    let units = ansi_c_units(command);
-    let length: usize = units.iter().map(String::len).sum();
-    let (prelude, command) = if length + 3 <= BLOCK_LINE_LIMIT - BLOCK_WRAPPER_LENGTH {
-        (String::new(), format!("$'{}'", units.concat()))
-    } else {
-        let mut prelude = String::new();
-        let mut chunk = String::new();
-        let mut first = true;
-        let mut flush = |chunk: &mut String, prelude: &mut String| {
-            let operator = if first { "=" } else { "+=" };
-            first = false;
-            prelude.push_str(&format!("\x15 _oxide_cmd{operator}$'{chunk}'\n"));
-            chunk.clear();
-        };
-        for unit in &units {
-            if chunk.len() + unit.len() > BLOCK_CHUNK {
-                flush(&mut chunk, &mut prelude);
-            }
-            chunk.push_str(unit);
-        }
-        flush(&mut chunk, &mut prelude);
-        (prelude, "\"$_oxide_cmd\"".to_string())
-    };
-    Ok(format!(
-        concat!(
-            "{prelude}\x15 _oxide_token='{token}'; _oxide_exit=; {{ _oxide_rearm; }} 2>/dev/null; builtin printf '\\033]633;Oxide;%s;start\\007' \"$_oxide_token\"; eval -- {command}; _oxide_exit=$?; builtin printf ",
-            end_marker!(),
-            " \"$_oxide_token\" \"$_oxide_exit\" \"$PWD\"; _oxide_token=; _oxide_cmd=; {{ _oxide_rearm; }} 2>/dev/null\n"
-        ),
-        prelude = prelude,
-        token = token,
-        command = command,
-    ))
-}
-
-/// The longest line `block_script` types, end of line included: under the 1024 bytes a terminal
-/// holds per line before the line editor reads input.
-const BLOCK_LINE_LIMIT: usize = 900;
-/// The wrapper's own length around the command, with a token as long as a UUID.
-const BLOCK_WRAPPER_LENGTH: usize = 400;
-/// At most this many bytes of quoted command per `_oxide_cmd` line.
-const BLOCK_CHUNK: usize = 512;
-
-/// `text` as the pieces of one `$'...'` word (without its quotes), which bash and zsh both read
-/// back unchanged, with every line break and ASCII control character escaped so the word stays
-/// on one line. `!` is escaped too: bash before 4.4 (macOS's /bin/bash) expands history inside
-/// `$'...'` once a quote precedes it. A piece is one character, so the word can be split between
-/// any two pieces.
-fn ansi_c_units(text: &str) -> Vec<String> {
-    text.chars()
-        .map(|character| match character {
-            '\\' => "\\\\".to_string(),
-            '\'' => "\\'".to_string(),
-            '\n' => "\\n".to_string(),
-            '\r' => "\\r".to_string(),
-            '\t' => "\\t".to_string(),
-            '!' => "\\041".to_string(),
-            c if c.is_ascii_control() => format!("\\{:03o}", c as u32),
-            c => c.to_string(),
-        })
-        .collect()
+    crate::terminal::posix_block_script(token, command)
 }
 
 /// A script that asks the shell itself for completions, or `None` when the shell cannot (the
@@ -1038,7 +978,7 @@ mod tests {
         let script = block_script("tok", &command).expect("script");
         for line in script.split_inclusive('\n') {
             assert!(
-                line.len() <= BLOCK_LINE_LIMIT,
+                line.len() <= crate::terminal::POSIX_BLOCK_LINE_LIMIT,
                 "{} bytes: {line}",
                 line.len()
             );

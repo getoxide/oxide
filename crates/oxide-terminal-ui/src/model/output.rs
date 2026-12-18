@@ -76,7 +76,7 @@ impl TerminalModel {
     /// Tells of a pull request link the first time the running command shows it. What a remote
     /// shell shows says nothing about this machine's Projects.
     fn sight_link(&mut self, url: &str) {
-        if !self.running || self.ssh_session.is_some() {
+        if !self.running || self.ssh_session.is_some() || self.ssh.is_some() {
             return;
         }
         if let Some(url) = pull_request_link(url)
@@ -196,10 +196,6 @@ impl TerminalModel {
 
     /// Reads one chunk of the shell's output. `true` when what it showed must be drawn at once.
     fn feed(&mut self, bytes: &[u8], colors: TerminalColors) -> bool {
-        if self.ssh.is_some() {
-            self.feed_fullscreen_parser(bytes, colors);
-            return false;
-        }
         let mut force_notify = false;
 
         let decoded = String::from_utf8_lossy(bytes);
@@ -489,6 +485,7 @@ impl TerminalModel {
                     // What the turn showed is told before its end.
                     self.scan_links();
                     if self.ssh_session.is_none()
+                        && self.ssh.is_none()
                         && let Some(since) = self.turn_since
                     {
                         self.emit(Effect::PullRequest(PullRequestSighting::TurnEnded {
