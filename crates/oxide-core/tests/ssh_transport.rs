@@ -414,3 +414,59 @@ fn proxy_jump_connects_through_jump_host() {
     assert_eq!(jump_server.auth_count(), 1);
     assert_eq!(target_server.auth_count(), 1);
 }
+
+#[test]
+fn ssh_host_target_connection_key_roundtrips_and_tracks_connected_state() {
+    assert_eq!(
+        SshHostTarget::Oxide("prod".into()).connection_key(),
+        "oxide:prod"
+    );
+    assert_eq!(
+        SshHostTarget::Config("bastion".into()).connection_key(),
+        "config:bastion"
+    );
+    assert_eq!(
+        SshHostTarget::from_connection_key("oxide:prod"),
+        Some(SshHostTarget::Oxide("prod".into()))
+    );
+    assert_eq!(
+        SshHostTarget::from_connection_key("config:bastion"),
+        Some(SshHostTarget::Config("bastion".into()))
+    );
+    assert_eq!(SshHostTarget::from_connection_key("oxide:"), None);
+    assert_eq!(SshHostTarget::from_connection_key("unknown:prod"), None);
+
+    let server = TestSshServer::start(TestSshServerConfig::new("alice").with_password("pw"));
+    let home = tempdir().unwrap();
+    let user_home = tempdir().unwrap();
+    let core = Core::open_with_user_home(home.path(), user_home.path()).unwrap();
+    core.set_system(Arc::new(MemorySecretsSystem::default()));
+    save_password_host(&core, "prod", server.port(), "pw");
+
+    let target = SshHostTarget::Oxide("prod".into());
+    let key = target.connection_key();
+    assert!(!core.is_ssh_host_connected(&key));
+
+    let SshConnectOutcome::HostKeyUnknown {
+        host,
+        port,
+        algorithm,
+        key_base64,
+        ..
+    } = core
+        .connect_ssh_host(&target, SshConnectOptions::default())
+        .unwrap()
+    else {
+        panic!("expected HostKeyUnknown");
+    };
+    core.trust_ssh_host_key(&host, port, &algorithm, &key_base64)
+        .unwrap();
+    let outcome = core
+        .connect_ssh_host(&target, SshConnectOptions::default())
+        .unwrap();
+    assert!(matches!(outcome, SshConnectOutcome::Connected(_)));
+    assert!(core.is_ssh_host_connected(&key));
+
+    core.disconnect_ssh_host(&key).unwrap();
+    assert!(!core.is_ssh_host_connected(&key));
+}

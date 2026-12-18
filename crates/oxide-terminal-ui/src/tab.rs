@@ -5,6 +5,15 @@ use oxide_core::TerminalSshHost;
 use crate::agent_icons::CliAgent;
 use crate::status::TerminalStatus;
 
+/// Live connection state of a managed SSH host in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SshConnectionState {
+    #[default]
+    Connected,
+    Reconnecting,
+    Disconnected,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalTab {
     pub id: u32,
