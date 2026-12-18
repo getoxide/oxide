@@ -478,3 +478,161 @@ fn core_falls_back_to_pure_sshv2_when_disabled_or_unsupported_os() {
         SshTransportMode::DirectFallback { .. }
     ));
 }
+
+const TEST_REMOTE_PUBKEY: &str = "RWT1eSZ9iUVynhdPXaiIyltoK7NQYSFhuc/gNSxODbYkpS+SxYiGeNJq";
+const TEST_REMOTE_PAYLOAD: &[u8] = b"#!/bin/sh\necho oxide-remote 1.0.6-test\n";
+const TEST_REMOTE_SHA256: &str = "b4e90f0d61eb1d2666ac1929cb04f53dbafdddd10f8bfb7f3d5d93a81607a95a";
+const TEST_REMOTE_SIG: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG94aWRlIHNlY3JldCBrZXkKUlVUMWVTWjlpVVZ5bmpBemdxQm5ob0hzZGtDTWV5NnB0bnpmNTFBRE50cXVqRmkrYWsyYWVXVU1SOFNaMnIvZ05NYXNOUHJNYjZRN0hLU0FGU0ltd0VmeUdFRVZaa3dERHdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NjA4MDYzCWZpbGU6b3hpZGUtcmVtb3RlLWxpbnV4LXg4Nl82NAl2ZXJzaW9uOjEuMC42LXRlc3QKaFRmMGZEelU1U0hWMTc0RUJUVlNQSlZSZzJFa1I4K25qZ0txZTJtZlMrSEFKSHZnUXh0NHpRcUc1VlllTjVidERGenRmZDZQRW85cjZ2eWRKNEgrRGc9PQo=";
+const TEST_REMOTE_VERSION: &str = "1.0.6-test";
+
+fn spawn_test_http_server(
+    routes: Vec<(&'static str, Vec<u8>)>,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..routes.len() {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if let Some((_, body)) = routes.iter().find(|(route, _)| *route == path) {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            } else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn core_downloads_verifies_caches_and_uploads_oxide_remote_on_cache_miss() {
+    let daemon = Arc::new(oxide_remote::daemon::RemoteDaemon::new());
+    let daemon_stdio = Arc::clone(&daemon);
+    let cfg = TestSshServerConfig::new("alice")
+        .with_password("pw")
+        .with_uname("Linux x86_64")
+        .with_in_process_remote_stdio(Arc::new(move |stream| {
+            let reader = stream.try_clone().unwrap();
+            oxide_core::diag::best_effort(
+                "serve test oxide-remote io",
+                daemon_stdio.handle_io(reader, stream),
+            );
+        }));
+    let server = TestSshServer::start(cfg);
+
+    let (base_url, http_handle) = spawn_test_http_server(vec![
+        ("/oxide-remote-linux-x86_64", TEST_REMOTE_PAYLOAD.to_vec()),
+        (
+            "/oxide-remote-linux-x86_64.minisig",
+            TEST_REMOTE_SIG.as_bytes().to_vec(),
+        ),
+        (
+            "/oxide-remote-linux-x86_64.sha256",
+            format!("{TEST_REMOTE_SHA256}\n").into_bytes(),
+        ),
+    ]);
+
+    let home = tempdir().unwrap();
+    let user_home = tempdir().unwrap();
+    let core = Core::open_with_user_home(home.path(), user_home.path()).unwrap();
+    core.set_system(Arc::new(MemorySecretsSystem::default()));
+    core.set_remote_daemon_release_override(
+        Some(base_url),
+        Some(TEST_REMOTE_PUBKEY.to_owned()),
+        Some(TEST_REMOTE_VERSION.to_owned()),
+    );
+
+    save_host(&core, "dl-box", server.port(), true);
+    let info = connect_trusting_host(&core, "dl-box");
+    assert_eq!(info.transport_mode, SshTransportMode::Persistent);
+
+    let cached_dir = home
+        .path()
+        .join("remote")
+        .join(TEST_REMOTE_VERSION)
+        .join("linux-x86_64");
+    assert_eq!(
+        std::fs::read(cached_dir.join("oxide-remote")).unwrap(),
+        TEST_REMOTE_PAYLOAD
+    );
+    assert!(cached_dir.join("oxide-remote.minisig").is_file());
+    assert!(cached_dir.join("oxide-remote.sha256").is_file());
+    assert_eq!(
+        server
+            .sftp_file_bytes("/home/test/.oxide/remote/oxide-remote")
+            .as_deref(),
+        Some(TEST_REMOTE_PAYLOAD)
+    );
+    http_handle.join().unwrap();
+}
+
+#[test]
+fn core_falls_back_to_direct_when_remote_daemon_download_fails_verification() {
+    let cfg = TestSshServerConfig::new("alice")
+        .with_password("pw")
+        .with_uname("Linux x86_64");
+    let server = TestSshServer::start(cfg);
+
+    let (base_url, http_handle) = spawn_test_http_server(vec![
+        ("/oxide-remote-linux-x86_64", b"tampered-binary".to_vec()),
+        (
+            "/oxide-remote-linux-x86_64.minisig",
+            TEST_REMOTE_SIG.as_bytes().to_vec(),
+        ),
+        (
+            "/oxide-remote-linux-x86_64.sha256",
+            format!("{TEST_REMOTE_SHA256}\n").into_bytes(),
+        ),
+    ]);
+
+    let home = tempdir().unwrap();
+    let user_home = tempdir().unwrap();
+    let core = Core::open_with_user_home(home.path(), user_home.path()).unwrap();
+    core.set_system(Arc::new(MemorySecretsSystem::default()));
+    core.set_remote_daemon_release_override(
+        Some(base_url),
+        Some(TEST_REMOTE_PUBKEY.to_owned()),
+        Some(TEST_REMOTE_VERSION.to_owned()),
+    );
+
+    save_host(&core, "bad-dl", server.port(), true);
+    let info = connect_trusting_host(&core, "bad-dl");
+    assert!(matches!(
+        info.transport_mode,
+        SshTransportMode::DirectFallback { .. }
+    ));
+
+    let cached_bin = home
+        .path()
+        .join("remote")
+        .join(TEST_REMOTE_VERSION)
+        .join("linux-x86_64")
+        .join("oxide-remote");
+    assert!(!cached_bin.exists(), "tampered download must not be cached");
+    assert!(
+        server
+            .sftp_file_bytes("/home/test/.oxide/remote/oxide-remote")
+            .is_none(),
+        "tampered download must never be uploaded over SFTP"
+    );
+    http_handle.join().unwrap();
+}

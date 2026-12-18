@@ -465,8 +465,9 @@ impl WorkspaceShell {
                 .w(px(440.0))
                 .button_props(DialogButtonProps::default().ok_text("Trust & Connect"))
                 .on_ok(move |_, window, cx| {
-                    let _ = shell
-                        .update(cx, |this, cx| {
+                    oxide_core::diag::best_effort(
+                        "connect ssh host after trusting host key",
+                        shell.update(cx, |this, cx| {
                             this.connect_ssh_host_with_options(
                                 target.clone(),
                                 SshConnectOptions {
@@ -476,8 +477,8 @@ impl WorkspaceShell {
                                 window,
                                 cx,
                             );
-                        })
-                        .ok();
+                        }),
+                    );
                     true
                 })
                 .child(div().text_sm().child(format!(
@@ -538,8 +539,9 @@ impl WorkspaceShell {
                 .button_props(DialogButtonProps::default().ok_text("Unlock & Connect"))
                 .on_ok(move |_, window, cx| {
                     let passphrase = Zeroizing::new(input_submit.read(cx).value().to_string());
-                    let _ = shell
-                        .update(cx, |this, cx| {
+                    oxide_core::diag::best_effort(
+                        "connect ssh host with key passphrase",
+                        shell.update(cx, |this, cx| {
                             this.connect_ssh_host_with_options(
                                 target.clone(),
                                 SshConnectOptions {
@@ -549,8 +551,8 @@ impl WorkspaceShell {
                                 window,
                                 cx,
                             );
-                        })
-                        .ok();
+                        }),
+                    );
                     true
                 })
                 .child(
