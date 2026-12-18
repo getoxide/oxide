@@ -3,6 +3,8 @@
 Status: Accepted. Date: 2026-12-16.
 
 > Amends [ADR-0016](0016-security-boundaries.md) (Oxide reads its user's process, port and memory tables, interrupts programs in its own Terminals, holds a sleep assertion and types one command it built itself: the `ssh` of an SSH host).
+>
+> Amended by [ADR-0037](0037-native-ssh-transport-and-oxide-remote.md) (SSH hosts connect natively via `russh`/SFTP and `oxide-remote` with password, key, agent, and `ProxyJump` authentication instead of typing `ssh` into a local shell).
 
 ## Context
 

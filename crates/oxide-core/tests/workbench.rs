@@ -233,8 +233,12 @@ fn stray_input_before_a_block_cannot_leave_it_running() {
             b"stray'\x1b[1;1R"
         };
         core.write_terminal(terminal, stray).unwrap();
-        core.run_terminal_block(terminal, "printf 'AFTER_%s\\n' STRAY", "after")
-            .unwrap();
+        let command = if cfg!(windows) {
+            "Write-Output ('AFTER_' + 'STRAY')"
+        } else {
+            "printf 'AFTER_%s\\n' STRAY"
+        };
+        core.run_terminal_block(terminal, command, "after").unwrap();
         let (code, _) = block_end(&view, "after");
         assert_eq!(code, "0", "{shell:?}");
         assert!(view.text().contains("AFTER_STRAY"), "{shell:?}");

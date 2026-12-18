@@ -152,6 +152,12 @@ fn wait_for_bytes(
 
 #[test]
 fn core_connects_with_real_oxide_remote_and_survives_disconnect_reattach() {
+    // `oxide-remote` is a Unix-domain-socket daemon targeting Linux and macOS remote hosts;
+    // `core_receives_out_of_band_cwd_foreground_offline_osc_7501_and_live_watch_from_oxide_remote`
+    // exercises `RemoteDaemon` over in-process stdio across all three client OSes.
+    if cfg!(windows) {
+        return;
+    }
     let sock_dir = tempdir().unwrap();
     let sock_path = sock_dir.path().join("daemon.sock");
     let cfg = TestSshServerConfig::new("alice")

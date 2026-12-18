@@ -132,6 +132,10 @@ impl TerminalSessionView {
         self.model.ssh_upload_snapshot()
     }
 
+    pub fn ssh_upload_error(&self) -> Option<&str> {
+        self.model.ssh_upload_error.as_deref()
+    }
+
     pub(super) fn dismiss_ssh_upload_error(&mut self, cx: &mut Context<Self>) {
         self.model.ssh_upload_error = None;
         cx.notify();
