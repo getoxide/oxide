@@ -117,9 +117,18 @@ impl Render for PullRequestsSurface {
             .font_family(FontRole::Surfaces)
             .to_string()
             .into();
-        let pid = self.model.project_id;
-
-        if pid.is_none() {
+        if self.model.target.is_none() {
+            let (title, message) = if self.model.remote_unlinked {
+                (
+                    "No GitHub repository linked",
+                    "This remote folder is outside Git or has no GitHub remote.",
+                )
+            } else {
+                (
+                    "No Project selected",
+                    "Select a Project terminal to view and manage pull requests.",
+                )
+            };
             return v_flex()
                 .id("prs-surface")
                 .test_support()
@@ -140,13 +149,13 @@ impl Render for PullRequestsSurface {
                         .text_sm()
                         .font_semibold()
                         .text_color(palette.text_bright)
-                        .child("No Project selected"),
+                        .child(title),
                 )
                 .child(
                     div()
                         .text_sm()
                         .text_color(palette.text_muted)
-                        .child("Select a Project terminal to view and manage pull requests."),
+                        .child(message),
                 )
                 .into_any_element();
         }

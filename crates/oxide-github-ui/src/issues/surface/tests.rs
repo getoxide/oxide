@@ -239,8 +239,9 @@ fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issu
         assert_ne!(req_1, req_2);
 
         // Simulate a late response for Issue 1 arriving while Issue 2 is selected.
+        let p1 = oxide_core::GithubTarget::Project(1);
         surface.update(cx, |s, cx| {
-            s.apply_detail_result(req_1, 1, 1, Ok((d1, None)), cx);
+            s.apply_detail_result(req_1, &p1, 1, Ok((d1, None)), cx);
         });
         window.render_frame(cx);
 
@@ -253,7 +254,7 @@ fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issu
 
         // Now deliver Issue 2's response.
         surface.update(cx, |s, cx| {
-            s.apply_detail_result(req_2, 1, 2, Ok((d2, None)), cx);
+            s.apply_detail_result(req_2, &p1, 2, Ok((d2, None)), cx);
         });
         window.render_frame(cx);
 
@@ -621,8 +622,9 @@ fn collapsing_comment_hides_body_and_persists_across_refresh_but_resets_on_switc
             s.fetch_detail(1, cx);
         });
         let req_id = surface.read(cx).model.open.request_id;
+        let p1 = oxide_core::GithubTarget::Project(1);
         surface.update(cx, |s, cx| {
-            s.apply_detail_result(req_id, 1, 1, Ok((d1_refreshed, None)), cx);
+            s.apply_detail_result(req_id, &p1, 1, Ok((d1_refreshed, None)), cx);
         });
         window.render_frame(cx);
         assert!(
@@ -844,6 +846,55 @@ fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppCont
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, IssuesMode::List);
         assert!(window.try_find("back-swipe-indicator").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn remote_repo_context_loads_cached_issues_and_unlinked_shows_empty_state(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    let remote_target = oxide_core::GithubTarget::RemoteRepo("octo/remote-app".to_string());
+
+    cx.update_window(handle, |_, window, cx| {
+        GithubProjectCache::try_entity(cx)
+            .expect("cache global")
+            .update(cx, |cache, _| {
+                cache.put_state_for_target(
+                    remote_target.clone(),
+                    IssuesState {
+                        availability: GithubAvailability::Ready,
+                        guidance: None,
+                    },
+                );
+                cache.put_issues_list_for_target(
+                    remote_target.clone(),
+                    (false, false, String::new()),
+                    vec![sample_summary(42, "Remote issue")],
+                );
+            });
+
+        surface.update(cx, |s, cx| {
+            s.set_github_context(
+                Some(7),
+                &crate::GithubContext::RemoteRepo("octo/remote-app".to_string()),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert!(window.try_find("issue-row-42").is_some());
+        assert!(!surface.read(cx).model.remote_unlinked);
+
+        surface.update(cx, |s, cx| {
+            s.set_github_context(Some(7), &crate::GithubContext::RemoteUnlinked, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(window.try_find("issue-row-42").is_none());
+        assert!(surface.read(cx).model.remote_unlinked);
+        assert!(surface.read(cx).model.target.is_none());
     })
     .unwrap();
 }

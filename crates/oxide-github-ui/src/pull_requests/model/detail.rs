@@ -168,11 +168,11 @@ impl PullRequestsModel {
     pub(in crate::pull_requests) fn is_current_fetch(
         &self,
         request_id: u64,
-        pid: u32,
+        target: &GithubTarget,
         number: u32,
     ) -> bool {
         request_id == self.detail_request_id
-            && self.project_id == Some(pid)
+            && self.target.as_ref() == Some(target)
             && self.mode == PrMode::Detail(number)
     }
 
@@ -338,14 +338,14 @@ impl PullRequestsModel {
         &mut self,
         take_current: impl FnOnce() -> UnsentText,
     ) -> Option<UnsentText> {
-        let (Some(pid), PrMode::Detail(number)) = (self.project_id, self.mode) else {
+        let (Some(target), PrMode::Detail(number)) = (self.target.clone(), self.mode) else {
             return None;
         };
-        let key = (pid, number);
-        if self.inputs_for == Some(key) {
+        let key = (target, number);
+        if self.inputs_for.as_ref() == Some(&key) {
             return None;
         }
-        if let Some(previous) = self.inputs_for.replace(key) {
+        if let Some(previous) = self.inputs_for.replace(key.clone()) {
             self.unsent.insert(previous, take_current());
         }
         Some(self.unsent.remove(&key).unwrap_or_default())

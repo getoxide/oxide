@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use super::IssuesSurface;
 use super::look::{issue_phase, render_blocked_badge, render_issue_state_badge, render_labels_row};
-use crate::widgets::avatar::render_avatar;
+use crate::widgets::avatar::render_avatar_for_target;
 use crate::widgets::github_link_drag::GithubLinkDragExt as _;
 use crate::widgets::search_field::render_search_field;
 use crate::widgets::state_badge::CARD_ROW_HEIGHT;
@@ -382,7 +382,7 @@ impl IssuesSurface {
         let palette = OxideTheme::read(cx).palette;
         let radius = cx.theme().radius;
         let mono_font = cx.theme().mono_font_family.clone();
-        let pid = self.model.project_id;
+        let target = self.model.target.as_ref();
         let number = issue.number;
         let is_highlighted = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && list_active
@@ -392,151 +392,150 @@ impl IssuesSurface {
         let is_last = ix + 1 >= total_rows;
 
         // State, number, author and age, then the title, then the labels.
-        let row_body = v_flex()
-            .w_full()
-            .p_3()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .h(px(CARD_ROW_HEIGHT))
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(render_issue_state_badge(
-                        format!("issue-row-{number}-state").into(),
-                        phase,
-                        issue.status.as_ref(),
-                        false,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("issue-row-{number}-number")))
-                            .test_support()
-                            .flex_shrink_0()
-                            .font_family(mono_font)
-                            .text_color(palette.text_disabled)
-                            .child(format!("#{number}")),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_1p5()
-                            .items_center()
-                            .child(render_avatar(&issue.author, 16.0, pid, cx))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child(issue.author.clone()),
-                            )
-                            .when(!issue.created_at.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .child(format_relative_iso(&issue.created_at)),
-                                )
-                            }),
-                    )
-                    .when(issue.comments_count > 0, |row| {
-                        row.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap(px(3.0))
-                                .items_center()
-                                .text_color(palette.text_disabled)
-                                .child(Icon::new(LucideIcon::MessageSquare).size(px(12.0)))
-                                .child(issue.comments_count.to_string()),
-                        )
-                    })
-                    .when(!issue.assignees.is_empty(), |row| {
-                        row.child(
-                            h_flex().flex_shrink_0().children(
-                                issue
-                                    .assignees
-                                    .iter()
-                                    .take(3)
-                                    .map(|login| render_avatar(login, 18.0, pid, cx)),
-                            ),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("issue-row-{number}-title")))
-                    .test_support()
-                    .w_full()
-                    .text_base()
-                    .font_semibold()
-                    .text_color(palette.text_bright)
-                    .child(issue.title.clone()),
-            )
-            // One line, which scrolls sideways when it does not fit. A vertical wheel over it
-            // still scrolls the list.
-            .child(
-                h_flex()
-                    // Per Project, so one never inherits another's sideways scroll.
-                    .id(SharedString::from(format!(
-                        "issue-row-{number}-labels-{pid:?}"
-                    )))
-                    .w_full()
-                    .min_w_0()
-                    .h(px(CARD_ROW_HEIGHT))
-                    .gap_1()
-                    .items_center()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .when(issue.blocked_by_count > 0, |row| {
-                        row.child(render_blocked_badge(issue.blocked_by_count, cx))
-                    })
-                    .when(issue.sub_issues_total > 0, |row| {
-                        row.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .h(px(20.0))
-                                .px(px(7.0))
-                                .gap(px(4.0))
-                                .items_center()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(palette.element_border)
-                                .bg(palette.element)
-                                .text_size(px(11.0))
-                                .font_medium()
-                                .text_color(palette.text_muted)
-                                .child(Icon::new(LucideIcon::ListChecks).size(px(11.0)))
-                                .child(format!(
-                                    "{}/{}",
-                                    issue.sub_issues_completed, issue.sub_issues_total
-                                )),
-                        )
-                    })
-                    .when_some(issue.parent.as_ref(), |row, p| {
-                        row.child(
+        let row_body =
+            v_flex()
+                .w_full()
+                .p_3()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(CARD_ROW_HEIGHT))
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(render_issue_state_badge(
+                            format!("issue-row-{number}-state").into(),
+                            phase,
+                            issue.status.as_ref(),
+                            false,
+                            cx,
+                        ))
+                        .child(
                             div()
+                                .id(SharedString::from(format!("issue-row-{number}-number")))
+                                .test_support()
                                 .flex_shrink_0()
-                                .h(px(20.0))
-                                .px(px(7.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(palette.border)
-                                .bg(palette.elevated)
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.0))
-                                .text_color(palette.text_muted)
-                                .child(format!("Parent #{}", p.number)),
+                                .font_family(mono_font)
+                                .text_color(palette.text_disabled)
+                                .child(format!("#{number}")),
                         )
-                    })
-                    .children(render_labels_row(&issue.labels, cx)),
-            );
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_1p5()
+                                .items_center()
+                                .child(render_avatar_for_target(&issue.author, 16.0, target, cx))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_semibold()
+                                        .text_color(palette.text_bright)
+                                        .child(issue.author.clone()),
+                                )
+                                .when(!issue.created_at.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(format_relative_iso(&issue.created_at)),
+                                    )
+                                }),
+                        )
+                        .when(issue.comments_count > 0, |row| {
+                            row.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(px(3.0))
+                                    .items_center()
+                                    .text_color(palette.text_disabled)
+                                    .child(Icon::new(LucideIcon::MessageSquare).size(px(12.0)))
+                                    .child(issue.comments_count.to_string()),
+                            )
+                        })
+                        .when(!issue.assignees.is_empty(), |row| {
+                            row.child(
+                                h_flex().flex_shrink_0().children(
+                                    issue.assignees.iter().take(3).map(|login| {
+                                        render_avatar_for_target(login, 18.0, target, cx)
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("issue-row-{number}-title")))
+                        .test_support()
+                        .w_full()
+                        .text_base()
+                        .font_semibold()
+                        .text_color(palette.text_bright)
+                        .child(issue.title.clone()),
+                )
+                // One line, which scrolls sideways when it does not fit. A vertical wheel over it
+                // still scrolls the list.
+                .child(
+                    h_flex()
+                        // Per Project, so one never inherits another's sideways scroll.
+                        .id(SharedString::from(format!(
+                            "issue-row-{number}-labels-{target:?}"
+                        )))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(CARD_ROW_HEIGHT))
+                        .gap_1()
+                        .items_center()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .when(issue.blocked_by_count > 0, |row| {
+                            row.child(render_blocked_badge(issue.blocked_by_count, cx))
+                        })
+                        .when(issue.sub_issues_total > 0, |row| {
+                            row.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .h(px(20.0))
+                                    .px(px(7.0))
+                                    .gap(px(4.0))
+                                    .items_center()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.element_border)
+                                    .bg(palette.element)
+                                    .text_size(px(11.0))
+                                    .font_medium()
+                                    .text_color(palette.text_muted)
+                                    .child(Icon::new(LucideIcon::ListChecks).size(px(11.0)))
+                                    .child(format!(
+                                        "{}/{}",
+                                        issue.sub_issues_completed, issue.sub_issues_total
+                                    )),
+                            )
+                        })
+                        .when_some(issue.parent.as_ref(), |row, p| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .h(px(20.0))
+                                    .px(px(7.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.elevated)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(palette.text_muted)
+                                    .child(format!("Parent #{}", p.number)),
+                            )
+                        })
+                        .children(render_labels_row(&issue.labels, cx)),
+                );
 
         div()
             .id(("issue-list-slot", number as usize))

@@ -36,7 +36,7 @@ use super::logic::{
     merge_action_label, merge_method_help, merge_method_label,
 };
 use crate::github_cache::GithubProjectCache;
-use crate::widgets::avatar::render_avatar;
+use crate::widgets::avatar::render_avatar_for_target;
 use crate::widgets::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
 use crate::widgets::github_link_drag::GithubLinkDragExt as _;
 use crate::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
@@ -226,11 +226,11 @@ impl PullRequestsSurface {
         }
         if let Some(gh_cache) = GithubProjectCache::try_entity(cx) {
             subs.push(cx.observe(&gh_cache, |this, cache, cx| {
-                let Some(pid) = this.model.project_id else {
+                let Some(target) = this.model.target.clone() else {
                     return;
                 };
-                if cache.read(cx).last_updated_project() == Some(pid) {
-                    this.hydrate_from_cache(pid, cx);
+                if cache.read(cx).last_updated_target() == Some(&target) {
+                    this.hydrate_from_cache(&target, cx);
                     cx.notify();
                 }
             }));
@@ -249,7 +249,7 @@ impl PullRequestsSurface {
                     .timer(Duration::from_secs(AUTO_REFRESH_SECS))
                     .await;
                 let _updated = weak.update(cx, |this, cx| {
-                    if this.active && this.model.project_id.is_some() {
+                    if this.active && this.model.target.is_some() {
                         this.silent_poll(cx);
                     }
                 });
@@ -262,7 +262,7 @@ impl PullRequestsSurface {
                     .timer(Duration::from_secs(CHECKS_FAST_POLL_SECS))
                     .await;
                 let _updated = weak.update(cx, |this, cx| {
-                    if !this.active || this.model.project_id.is_none() {
+                    if !this.active || this.model.target.is_none() {
                         return;
                     }
                     if this.model.mode == PrMode::List {
@@ -346,10 +346,10 @@ impl PullRequestsSurface {
             return;
         }
         self.active = active;
-        if active && let Some(pid) = self.model.project_id {
+        if active && let Some(target) = self.model.target.clone() {
             let needs_poll = match self.model.mode {
                 PrMode::List => GithubProjectCache::try_entity(cx)
-                    .is_none_or(|c| !c.read(cx).is_prefetching(pid)),
+                    .is_none_or(|c| !c.read(cx).is_prefetching_target(&target)),
                 PrMode::Detail(_) => true,
                 PrMode::Create => false,
             };
@@ -361,7 +361,7 @@ impl PullRequestsSurface {
 
     /// Triggers a background refresh if this surface is currently active and bound to a project.
     pub fn poll_if_active(&mut self, cx: &mut Context<Self>) {
-        if self.active && self.model.project_id.is_some() {
+        if self.active && self.model.target.is_some() {
             self.silent_poll(cx);
         }
     }
@@ -369,13 +369,14 @@ impl PullRequestsSurface {
     /// Invalidates cached PR lists after an external `gh pr` mutation (e.g. from a terminal)
     /// and refreshes immediately if this surface is active on the matching project.
     pub fn on_external_pr_mutation(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
-        let target_pid = project_id.or(self.model.project_id);
-        if let Some(pid) = target_pid
+        let req_target = project_id.map(oxide_core::GithubTarget::Project);
+        let target_ref = req_target.as_ref().or(self.model.target.as_ref());
+        if let Some(target) = target_ref
             && let Some(cache) = GithubProjectCache::try_entity(cx)
         {
-            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+            cache.update(cx, |c, _| c.invalidate_prs_lists_for_target(target));
         }
-        if self.active && (project_id.is_none() || project_id == self.model.project_id) {
+        if self.active && (req_target.is_none() || req_target == self.model.target) {
             self.silent_poll(cx);
         }
     }
@@ -426,10 +427,11 @@ impl PullRequestsSurface {
         number: u32,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .model
-            .show_pull_request(terminal_id, project_id, number)
-        {
+        if self.model.show_pull_request(
+            terminal_id,
+            oxide_core::GithubTarget::Project(project_id),
+            number,
+        ) {
             if let Some(typed) = self.typed_create(cx) {
                 self.model.park_create(typed);
             }
@@ -449,8 +451,27 @@ impl PullRequestsSurface {
         project_id: Option<u32>,
         cx: &mut Context<Self>,
     ) {
+        let context = match project_id {
+            Some(pid) => crate::GithubContext::Project(pid),
+            None => crate::GithubContext::None,
+        };
+        self.set_github_context(terminal_id, &context, cx);
+    }
+
+    /// Shows what `terminal_id`'s dock had open in `context` (local Project, remote GitHub
+    /// repository, or unlinked remote folder).
+    pub fn set_github_context(
+        &mut self,
+        terminal_id: Option<u32>,
+        context: &crate::GithubContext,
+        cx: &mut Context<Self>,
+    ) {
         let typed = self.typed_create(cx);
-        let number = match self.model.switch_context(terminal_id, project_id, typed) {
+        let next_target = context.target();
+        let number = match self
+            .model
+            .switch_github_context(terminal_id, context, typed)
+        {
             ContextSwitch::Unchanged => return,
             ContextSwitch::SameProject(number) => {
                 match number {
@@ -465,8 +486,8 @@ impl PullRequestsSurface {
         self._detail_fetch_task = None;
         self._list_fetch_task = None;
         self._outcome_task = None;
-        if let Some(pid) = project_id {
-            let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
+        if let Some(target) = next_target {
+            let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(&target, cx);
             if let Some(number) = number {
                 self.model.loading = false;
                 self.model.awaiting_prefetch = false;
@@ -503,7 +524,7 @@ impl PullRequestsSurface {
     }
 
     fn silent_poll(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         match self.model.mode {
@@ -515,20 +536,22 @@ impl PullRequestsSurface {
                 let mine = self.model.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
                 let key = (mine, search.clone());
-                let list_key = (Some(pid), mine, search.clone());
+                let list_key = (Some(target.clone()), mine, search.clone());
+                let target_bg = target.clone();
                 run_core(
                     cx,
-                    move |core| core.list_pull_requests(pid, mine, &search),
+                    move |core| core.list_pull_requests_for_target(&target_bg, mine, &search),
                     move |this, result, cx| {
                         this.model.list_poll_in_flight = false;
                         if let Ok(mut list) = result {
                             list.retain(|pr| !this.model.is_recently_merged(pr.number));
                             if let Some(cache) = GithubProjectCache::try_entity(cx) {
                                 cache.update(cx, |c, _| {
-                                    c.put_prs_list(pid, key, list.clone());
+                                    c.put_prs_list_for_target(target.clone(), key, list.clone());
                                 });
                             }
-                            if this.model.project_id == Some(pid) && this.model.mode == PrMode::List
+                            if this.model.target.as_ref() == Some(&target)
+                                && this.model.mode == PrMode::List
                             {
                                 let now = cx.background_executor().now();
                                 this.model.replace_list(list, list_key, now);
@@ -540,17 +563,22 @@ impl PullRequestsSurface {
                 .detach();
             }
             PrMode::Detail(number) => {
+                let target_bg = target.clone();
                 run_core(
                     cx,
-                    move |core| core.poll_pull_request_detail(pid, number),
+                    move |core| core.poll_pull_request_detail_for_target(&target_bg, number),
                     move |this, result, cx| {
                         if let Ok(detail) = result {
                             if let Some(cache) = GithubProjectCache::try_entity(cx) {
                                 cache.update(cx, |c, _| {
-                                    c.put_pr_detail(pid, number, detail.clone());
+                                    c.put_pr_detail_for_target(
+                                        target.clone(),
+                                        number,
+                                        detail.clone(),
+                                    );
                                 });
                             }
-                            if this.model.project_id == Some(pid)
+                            if this.model.target.as_ref() == Some(&target)
                                 && this.model.mode == PrMode::Detail(number)
                             {
                                 this.set_detail(detail);
@@ -567,7 +595,7 @@ impl PullRequestsSurface {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         self.model.loading = true;
@@ -577,18 +605,23 @@ impl PullRequestsSurface {
         let req_id = self.model.list_request_id;
         cx.notify();
 
+        let target_bg = target.clone();
         self._list_fetch_task = Some(run_core(
             cx,
-            move |core| core.issues_state(pid),
+            move |core| core.issues_state_for_target(&target_bg),
             move |this, result, cx| {
-                if req_id != this.model.list_request_id || this.model.project_id != Some(pid) {
+                if req_id != this.model.list_request_id
+                    || this.model.target.as_ref() != Some(&target)
+                {
                     return;
                 }
                 match result {
                     Ok(st) => {
                         let ready = st.availability == GithubAvailability::Ready;
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| c.put_state(pid, st.clone()));
+                            cache.update(cx, |c, _| {
+                                c.put_state_for_target(target.clone(), st.clone())
+                            });
                         }
                         this.model.state = Some(st);
                         if ready {

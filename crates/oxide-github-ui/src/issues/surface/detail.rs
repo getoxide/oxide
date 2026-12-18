@@ -210,14 +210,19 @@ impl IssuesSurface {
     }
 
     /// Reads an item again after a change to it, unless the dock has moved on since.
-    pub(super) fn refetch_if_open(&mut self, project_id: u32, number: u32, cx: &mut Context<Self>) {
-        if self.model.shows(project_id, number) {
+    pub(super) fn refetch_if_open(
+        &mut self,
+        target: &oxide_core::GithubTarget,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.shows(target, number) {
             self.fetch_detail(number, cx);
         }
     }
 
     pub(super) fn fetch_detail(&mut self, number: u32, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         let request = self.model.begin_detail(number);
@@ -230,8 +235,11 @@ impl IssuesSurface {
         }
         let req_id = request.id;
 
-        let cached_detail = GithubProjectCache::try_entity(cx)
-            .and_then(|c| c.read(cx).get_issue_detail(pid, number).cloned());
+        let cached_detail = GithubProjectCache::try_entity(cx).and_then(|c| {
+            c.read(cx)
+                .get_issue_detail_for_target(&target, number)
+                .cloned()
+        });
         if let Some((detail, _)) = cached_detail {
             self.set_detail(detail);
             self.model.open.loading = false;
@@ -250,15 +258,16 @@ impl IssuesSurface {
         }
         cx.notify();
 
+        let target_bg = target.clone();
         self._detail_fetch_task = Some(run_core(
             cx,
             move |core| {
-                let detail = core.issue_detail(pid, number)?;
-                let candidates = core.pull_request_candidates(pid).ok();
+                let detail = core.issue_detail_for_target(&target_bg, number)?;
+                let candidates = core.pull_request_candidates_for_target(&target_bg).ok();
                 Ok::<_, oxide_core::Error>((detail, candidates))
             },
             move |this, result, cx| {
-                this.apply_detail_result(req_id, pid, number, result, cx);
+                this.apply_detail_result(req_id, &target, number, result, cx);
             },
         ));
     }
@@ -266,7 +275,7 @@ impl IssuesSurface {
     pub(super) fn apply_detail_result(
         &mut self,
         req_id: u64,
-        pid: u32,
+        target: &oxide_core::GithubTarget,
         number: u32,
         result: oxide_core::Result<(IssueDetail, Option<PullRequestCandidates>)>,
         cx: &mut Context<Self>,
@@ -275,13 +284,13 @@ impl IssuesSurface {
             && let Some(cache) = GithubProjectCache::try_entity(cx)
         {
             cache.update(cx, |c, _| {
-                c.put_issue_detail(pid, number, detail.clone());
+                c.put_issue_detail_for_target(target.clone(), number, detail.clone());
                 if let Some(cands) = candidates {
-                    c.put_candidates(pid, cands.clone());
+                    c.put_candidates_for_target(target.clone(), cands.clone());
                 }
             });
         }
-        if !self.model.open.is_current(req_id) || !self.model.shows(pid, number) {
+        if !self.model.open.is_current(req_id) || !self.model.shows(target, number) {
             return;
         }
         self.model.open.loading = false;

@@ -12,29 +12,33 @@ impl PullRequestsSurface {
 
     /// Hydrates state, PR list, and candidates from [`GithubProjectCache`].
     /// Returns `(has_data, is_fresh, is_prefetching)`.
-    pub(super) fn hydrate_from_cache(&mut self, pid: u32, cx: &App) -> (bool, bool, bool) {
+    pub(super) fn hydrate_from_cache(
+        &mut self,
+        target: &oxide_core::GithubTarget,
+        cx: &App,
+    ) -> (bool, bool, bool) {
         let Some(cache_entity) = GithubProjectCache::try_entity(cx) else {
             return (false, false, false);
         };
         let key = self.list_cache_key(cx);
         let cache = cache_entity.read(cx);
-        let prefetching = cache.is_prefetching(pid);
+        let prefetching = cache.is_prefetching_target(target);
 
         let mut has_data = false;
         let mut fresh = false;
-        if let Some((st, st_at)) = cache.get_state(pid) {
+        if let Some((st, st_at)) = cache.get_state_for_target(target) {
             self.model.state = Some(st.clone());
             if st.availability != GithubAvailability::Ready {
                 has_data = true;
                 fresh = GithubProjectCache::is_fresh(*st_at);
-            } else if let Some((list, list_at)) = cache.get_prs_list(pid, &key) {
+            } else if let Some((list, list_at)) = cache.get_prs_list_for_target(target, &key) {
                 self.model.hydrate_list(list.clone());
                 has_data = true;
                 fresh =
                     GithubProjectCache::is_fresh(*st_at) && GithubProjectCache::is_fresh(*list_at);
             }
         }
-        if let Some((cands, _)) = cache.get_candidates(pid) {
+        if let Some((cands, _)) = cache.get_candidates_for_target(target) {
             self.model.candidates = Some(Arc::new(cands.clone()));
         }
         if has_data && !prefetching {
@@ -56,19 +60,22 @@ impl PullRequestsSurface {
     }
 
     pub fn load_list(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         let mine = self.model.mine_filter;
         let search = self.search_input.read(cx).value().trim().to_string();
         let key = (mine, search.clone());
-        let list_key = (Some(pid), mine, search.clone());
+        let list_key = (Some(target.clone()), mine, search.clone());
         self.model.list_request_id = self.model.list_request_id.wrapping_add(1);
         let req_id = self.model.list_request_id;
         self._list_fetch_task = None;
 
         if let Some(cache) = GithubProjectCache::try_entity(cx)
-            && let Some((cached, at)) = cache.read(cx).get_prs_list(pid, &key).cloned()
+            && let Some((cached, at)) = cache
+                .read(cx)
+                .get_prs_list_for_target(&target, &key)
+                .cloned()
         {
             self.model.prs = cached;
             self.model.list_key = Some(list_key.clone());
@@ -87,9 +94,10 @@ impl PullRequestsSurface {
             cx.notify();
         }
 
+        let target_bg = target.clone();
         self._list_fetch_task = Some(run_core(
             cx,
-            move |core| core.list_pull_requests(pid, mine, &search),
+            move |core| core.list_pull_requests_for_target(&target_bg, mine, &search),
             move |this, result, cx| {
                 let result = result.map(|mut list| {
                     list.retain(|pr| !this.model.is_recently_merged(pr.number));
@@ -98,9 +106,13 @@ impl PullRequestsSurface {
                 if let Ok(ref list) = result
                     && let Some(cache) = GithubProjectCache::try_entity(cx)
                 {
-                    cache.update(cx, |c, _| c.put_prs_list(pid, key, list.clone()));
+                    cache.update(cx, |c, _| {
+                        c.put_prs_list_for_target(target.clone(), key, list.clone())
+                    });
                 }
-                if req_id != this.model.list_request_id || this.model.project_id != Some(pid) {
+                if req_id != this.model.list_request_id
+                    || this.model.target.as_ref() != Some(&target)
+                {
                     return;
                 }
                 let was_loading = this.model.loading;

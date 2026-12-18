@@ -7,7 +7,7 @@ use super::{CheckState, Gh, LinkedIssue, PullRequestLabel, ReviewState, review_s
 use oxide_platform::sync::LockExt;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -323,17 +323,17 @@ pub(super) const ISSUE_LIST_RELATIONSHIP_FIELDS: &str = concat!(
 /// only the entries after `cursor`.
 fn timeline_page(
     gh: &Gh,
-    cwd: &Path,
+    loc: super::RepoLocation<'_>,
     subject: Subject,
     number: u32,
     cursor: Option<&str>,
 ) -> Option<serde_json::Value> {
     let relationships = matches!(subject, Subject::Issue) && cursor.is_none();
-    let parsed = run_timeline_page(gh, cwd, subject, number, cursor, relationships);
+    let parsed = run_timeline_page(gh, loc, subject, number, cursor, relationships);
     // Older GitHub Enterprise servers may lack sub-issue or dependency GraphQL fields: fall back
     // to the timeline-only query so comments, reactions, and attachments still load.
     let parsed = if parsed.is_err() && relationships {
-        run_timeline_page(gh, cwd, subject, number, cursor, false)
+        run_timeline_page(gh, loc, subject, number, cursor, false)
     } else {
         parsed
     };
@@ -348,7 +348,7 @@ fn timeline_page(
 
 fn run_timeline_page(
     gh: &Gh,
-    cwd: &Path,
+    loc: super::RepoLocation<'_>,
     subject: Subject,
     number: u32,
     cursor: Option<&str>,
@@ -402,7 +402,7 @@ fn run_timeline_page(
         args.extend(["-f", cursor.as_str()]);
     }
     args.extend(["--jq", &jq]);
-    gh.run(cwd, &args)
+    gh.run_loc(loc, &args)
         .map_err(crate::Error::from)
         .and_then(|out| super::parse(&out))
 }
@@ -420,14 +420,14 @@ fn next_cursor(info: &serde_json::Value) -> Option<&str> {
 /// GitHub refuses the query, so the detail view still shows what `gh` gave.
 pub(super) fn timeline(
     gh: &Gh,
-    cwd: &Path,
+    loc: super::RepoLocation<'_>,
     subject: Subject,
     number: u32,
     poll: bool,
 ) -> Option<Timeline> {
-    let mut node = timeline_page(gh, cwd, subject, number, None)?;
+    let mut node = timeline_page(gh, loc, subject, number, None)?;
     let mut items = list(&node["timelineItems"]["nodes"]).to_vec();
-    let key = (cwd.to_path_buf(), subject, number);
+    let key = (PathBuf::from(loc.cache_key()), subject, number);
     let mut truncated = false;
     if let Some(after) = next_cursor(&node["timelineItems"]["pageInfo"]).map(str::to_string) {
         let reused = if poll {
@@ -436,7 +436,7 @@ pub(super) fn timeline(
             None
         };
         let (later, more) = reused.unwrap_or_else(|| {
-            let (later, more, complete) = later_pages(gh, cwd, subject, number, &after);
+            let (later, more, complete) = later_pages(gh, loc, subject, number, &after);
             gh.timeline_pages.keep(
                 key,
                 complete.then(|| Later {
@@ -464,7 +464,7 @@ pub(super) fn timeline(
 /// holds more still, and whether every page asked for was read.
 fn later_pages(
     gh: &Gh,
-    cwd: &Path,
+    loc: super::RepoLocation<'_>,
     subject: Subject,
     number: u32,
     cursor: &str,
@@ -472,7 +472,7 @@ fn later_pages(
     let mut items = Vec::new();
     let mut cursor = cursor.to_string();
     for _ in 1..MAX_PAGES {
-        let Some(page) = timeline_page(gh, cwd, subject, number, Some(&cursor)) else {
+        let Some(page) = timeline_page(gh, loc, subject, number, Some(&cursor)) else {
             return (items, true, false);
         };
         items.extend(list(&page["timelineItems"]["nodes"]).iter().cloned());

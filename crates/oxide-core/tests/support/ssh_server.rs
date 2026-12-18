@@ -25,6 +25,15 @@ use tokio::sync::{Mutex, broadcast};
 
 pub type ExecResponder = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
 
+#[derive(Clone, Debug, Default)]
+pub struct ExecStatusResponse {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_status: u32,
+}
+
+pub type ExecStatusResponder = Arc<dyn Fn(&str) -> ExecStatusResponse + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TestSshServerConfig {
     pub host_key: PrivateKey,
@@ -35,6 +44,7 @@ pub struct TestSshServerConfig {
     pub uname_output: Option<String>,
     pub remote_daemon: Option<(PathBuf, PathBuf)>,
     pub exec_responder: Option<ExecResponder>,
+    pub exec_status_responder: Option<ExecStatusResponder>,
 }
 
 impl TestSshServerConfig {
@@ -49,6 +59,7 @@ impl TestSshServerConfig {
             uname_output: None,
             remote_daemon: None,
             exec_responder: None,
+            exec_status_responder: None,
         }
     }
 
@@ -82,6 +93,14 @@ impl TestSshServerConfig {
         responder: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
     ) -> Self {
         self.exec_responder = Some(Arc::new(responder));
+        self
+    }
+
+    pub fn with_exec_status_responder(
+        mut self,
+        responder: impl Fn(&str) -> ExecStatusResponse + Send + Sync + 'static,
+    ) -> Self {
+        self.exec_status_responder = Some(Arc::new(responder));
         self
     }
 }
@@ -654,6 +673,21 @@ impl Handler for SshTestHandler {
                 return Ok(());
             }
             session.channel_failure(channel_id)?;
+            return Ok(());
+        }
+        if let Some(responder) = &self.config.exec_status_responder {
+            session.channel_success(channel_id)?;
+            let raw = String::from_utf8_lossy(data);
+            let res = responder(&raw);
+            if !res.stdout.is_empty() {
+                session.data(channel_id, res.stdout)?;
+            }
+            if !res.stderr.is_empty() {
+                session.extended_data(channel_id, 1, res.stderr)?;
+            }
+            session.exit_status_request(channel_id, res.exit_status)?;
+            session.eof(channel_id)?;
+            session.close(channel_id)?;
             return Ok(());
         }
         if let Some(responder) = &self.config.exec_responder {

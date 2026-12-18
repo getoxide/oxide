@@ -112,6 +112,13 @@ struct ActiveSshConnection {
     default_remote_folder: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_status: Option<u32>,
+}
+
 pub(crate) struct SshManager {
     runtime: tokio::runtime::Runtime,
     connections: Mutex<HashMap<String, Arc<ActiveSshConnection>>>,
@@ -128,6 +135,101 @@ impl SshManager {
             runtime,
             connections: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Runs a bounded non-interactive command over an existing multiplexed SSH connection's exec
+    /// channel, returning stdout, stderr, and exit status capped at `max_bytes` within `timeout`.
+    pub(crate) fn exec_command_with_status(
+        &self,
+        connection_key: &str,
+        command: &str,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<SshExecOutput> {
+        let conn = self
+            .connections
+            .lock_recover()
+            .get(connection_key)
+            .cloned()
+            .ok_or_else(|| {
+                Error::SshHost(format!("SSH host '{connection_key}' is not connected."))
+            })?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(timeout, async {
+                let mut channel = conn
+                    .handle
+                    .channel_open_session()
+                    .await
+                    .map_err(|err| Error::SshHost(format!("Open SSH exec channel: {err}")))?;
+                channel
+                    .exec(true, command)
+                    .await
+                    .map_err(|err| Error::SshHost(format!("Exec SSH command: {err}")))?;
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let mut exit_status = None;
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        russh::ChannelMsg::Data { data } => {
+                            let remaining = max_bytes.saturating_sub(stdout.len());
+                            let take = data.len().min(remaining);
+                            if take > 0 {
+                                stdout.extend_from_slice(&data[..take]);
+                            }
+                            if stdout.len() >= max_bytes {
+                                break;
+                            }
+                        }
+                        russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
+                            let remaining = max_bytes.saturating_sub(stderr.len());
+                            let take = data.len().min(remaining);
+                            if take > 0 {
+                                stderr.extend_from_slice(&data[..take]);
+                            }
+                        }
+                        russh::ChannelMsg::ExitStatus { exit_status: code } => {
+                            exit_status = Some(code);
+                        }
+                        russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+                diag::best_effort("ssh exec channel close", channel.close().await);
+                Ok::<_, Error>(SshExecOutput {
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: crate::redact::redact_url_credentials(&String::from_utf8_lossy(
+                        &stderr,
+                    )),
+                    exit_status,
+                })
+            })
+            .await
+            .map_err(|_| Error::SshHost("SSH exec command timed out.".into()))?
+        })
+    }
+
+    /// Runs a bounded non-interactive command over an existing multiplexed SSH connection's exec
+    /// channel, returning stdout capped at `max_bytes` within `timeout`.
+    pub(crate) fn exec_command_bounded(
+        &self,
+        connection_key: &str,
+        command: &str,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        let out = self.exec_command_with_status(connection_key, command, max_bytes, timeout)?;
+        if out.exit_status.unwrap_or(0) != 0 {
+            let msg = out.stderr.trim();
+            return Err(Error::SshHost(if msg.is_empty() {
+                format!(
+                    "Remote command exited with status {}",
+                    out.exit_status.unwrap_or(1)
+                )
+            } else {
+                msg.to_string()
+            }));
+        }
+        Ok(out.stdout)
     }
 }
 
@@ -524,6 +626,7 @@ impl Core {
                 sink_rx,
                 replay,
                 self.ssh.runtime.handle(),
+                Arc::clone(&self.ssh),
             ));
         }
 
@@ -559,7 +662,13 @@ impl Core {
                     .map_err(|e| Error::SshHost(format!("resolve initial remote cwd: {e}")))
             })
             .unwrap_or_default();
-        Ok(self.register_ssh_terminal(ssh_host, &initial_cwd, channel, self.ssh.runtime.handle()))
+        Ok(self.register_ssh_terminal(
+            ssh_host,
+            &initial_cwd,
+            channel,
+            self.ssh.runtime.handle(),
+            Arc::clone(&self.ssh),
+        ))
     }
 
     /// Lists live persistent PTY sessions on a connected host backed by `oxide-remote`.
@@ -602,6 +711,7 @@ impl Core {
             sink_rx,
             replay,
             self.ssh.runtime.handle(),
+            Arc::clone(&self.ssh),
         ))
     }
 
@@ -665,50 +775,8 @@ impl Core {
         max_bytes: usize,
         timeout: std::time::Duration,
     ) -> Result<String> {
-        let conn = self
-            .ssh
-            .connections
-            .lock_recover()
-            .get(connection_key)
-            .cloned()
-            .ok_or_else(|| {
-                Error::SshHost(format!("SSH host '{connection_key}' is not connected."))
-            })?;
-        self.ssh.runtime.block_on(async {
-            tokio::time::timeout(timeout, async {
-                let mut channel = conn
-                    .handle
-                    .channel_open_session()
-                    .await
-                    .map_err(|err| Error::SshHost(format!("Open SSH exec channel: {err}")))?;
-                channel
-                    .exec(true, command)
-                    .await
-                    .map_err(|err| Error::SshHost(format!("Exec SSH command: {err}")))?;
-                let mut stdout = Vec::new();
-                while let Some(msg) = channel.wait().await {
-                    match msg {
-                        russh::ChannelMsg::Data { data } => {
-                            let remaining = max_bytes.saturating_sub(stdout.len());
-                            if remaining == 0 {
-                                break;
-                            }
-                            let take = data.len().min(remaining);
-                            stdout.extend_from_slice(&data[..take]);
-                            if stdout.len() >= max_bytes {
-                                break;
-                            }
-                        }
-                        russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
-                        _ => {}
-                    }
-                }
-                diag::best_effort("ssh exec channel close", channel.close().await);
-                Ok::<_, Error>(String::from_utf8_lossy(&stdout).into_owned())
-            })
-            .await
-            .map_err(|_| Error::SshHost("SSH exec command timed out.".into()))?
-        })
+        self.ssh
+            .exec_command_bounded(connection_key, command, max_bytes, timeout)
     }
 
     /// Disconnects a connected SSH host and removes it from the active pool.

@@ -1,7 +1,7 @@
 //! Single authoritative [`WorkspaceModel`] entity owning projects, terminal tabs,
 //! active selection, panel visibility, split layouts, and session persistence.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -122,6 +122,8 @@ pub struct WorkspaceModel {
     closing_tabs: BTreeSet<u32>,
     /// Repositories already queued for automatic registration from a Terminal cwd.
     auto_discovered_repos: HashSet<String>,
+    /// Last reported remote POSIX folder per managed SSH tab id.
+    remote_folders: HashMap<u32, String>,
     _layout_save_task: Option<Task<()>>,
 }
 
@@ -240,6 +242,7 @@ impl WorkspaceModel {
             quit_prompt_open: false,
             closing_tabs: BTreeSet::new(),
             auto_discovered_repos: HashSet::new(),
+            remote_folders: HashMap::new(),
             _layout_save_task: None,
         };
 
@@ -712,6 +715,7 @@ impl WorkspaceModel {
         let removed = self.tabs.remove(pos);
         self.docks.remove(&Some(tab_id));
         self.opened_by_terminal.remove(&tab_id);
+        self.remote_folders.remove(&tab_id);
         if let Some(shell_id) = removed.shell_id {
             run_core(
                 cx,
@@ -1097,12 +1101,18 @@ impl WorkspaceModel {
         true
     }
 
+    /// Returns the last reported remote POSIX folder for an SSH Terminal tab, if known.
+    pub fn remote_folder(&self, tab_id: u32) -> Option<&str> {
+        self.remote_folders.get(&tab_id).map(String::as_str)
+    }
+
     pub fn update_terminal_place(
         &mut self,
         tab_id: u32,
         place: TerminalPlace,
         cx: &mut Context<Self>,
     ) {
+        let mut ssh_remote_folder = None;
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             let changed_pid = tab.project_id != place.project_id;
             let discover_repo = if place.project_id.is_none() {
@@ -1110,7 +1120,14 @@ impl WorkspaceModel {
             } else {
                 None
             };
-            if tab.ssh.is_some() || place.folder.is_empty() {
+            if tab.ssh.is_some() {
+                tab.folder = None;
+                ssh_remote_folder = Some(if place.folder.is_empty() {
+                    None
+                } else {
+                    Some(place.folder)
+                });
+            } else if place.folder.is_empty() {
                 tab.folder = None;
             } else {
                 tab.folder = Some(place.folder);
@@ -1135,6 +1152,16 @@ impl WorkspaceModel {
                     },
                 )
                 .detach();
+            }
+            if let Some(folder_opt) = ssh_remote_folder {
+                match folder_opt {
+                    Some(folder) => {
+                        self.remote_folders.insert(tab_id, folder);
+                    }
+                    None => {
+                        self.remote_folders.remove(&tab_id);
+                    }
+                }
             }
             cx.notify();
         }
