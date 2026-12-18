@@ -542,6 +542,7 @@ impl TerminalSession {
             subscribers,
             live_cwd,
             block_token,
+            remote_info,
             place,
             branch,
             closed: AtomicBool::new(false),
@@ -569,7 +570,8 @@ impl TerminalSession {
         let output_subscribers = Arc::clone(&subscribers);
         let live_cwd = Arc::new(Mutex::new(cwd.to_owned()));
         let block_token = Arc::new(Mutex::new(None::<String>));
-        let place = Arc::new(PlaceTracker::new(cwd, projects));
+        let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
+        let place = Arc::new(PlaceTracker::new_remote(cwd, projects));
         let branch = Arc::new(BranchTracker::new(cwd));
         let (commands, receiver) = unbounded::<SessionCommand>();
         let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<SessionCommand>();
