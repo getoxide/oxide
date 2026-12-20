@@ -647,7 +647,14 @@ fn the_key_file_is_picked_from_dot_ssh(cx: &mut TestAppContext) {
     harness.press(cx, "tab");
     harness.type_text(cx, "alice");
     harness.press(cx, "tab");
-    harness.press(cx, "ctrl-a");
+    harness.press(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        },
+    );
     harness.type_text(cx, &harness.server.port().to_string());
     // Authentication -> select Key File.
     harness.press(cx, "tab");
@@ -695,7 +702,14 @@ fn the_palette_adds_a_host_while_the_footer_is_hidden(cx: &mut TestAppContext) {
     harness.press(cx, "tab");
     harness.type_text(cx, "alice");
     harness.press(cx, "tab");
-    harness.press(cx, "ctrl-a");
+    harness.press(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        },
+    );
     harness.type_text(cx, &harness.server.port().to_string());
     harness.press(cx, "enter");
     let key_file = harness

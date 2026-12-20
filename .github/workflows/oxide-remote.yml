@@ -93,13 +93,11 @@ jobs:
         run: |
           version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
           mkdir -p staged
-          tmp_key=$(mktemp -d)
-          node tools/ci/cli.mjs generate-key "$tmp_key/ci"
-          secret_key=$(cat "$tmp_key/ci.key")
-          public_key=$(cat "$tmp_key/ci.pub")
+          keys_json=$(node tools/ci/cli.mjs keygen)
+          secret_key=$(printf '%s' "$keys_json" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).secretKey)")
+          public_key=$(printf '%s' "$keys_json" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).publicKey)")
           OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-remote "target/${RUST_TARGET}/release/oxide-remote" "$TARGET" "$version" staged
           node tools/ci/cli.mjs verify-remote staged "$version" --targets "$TARGET" --pubkey "$public_key"
-          rm -rf "$tmp_key"
 
       - name: Sign and verify oxide-remote (release key)
         if: inputs.release
