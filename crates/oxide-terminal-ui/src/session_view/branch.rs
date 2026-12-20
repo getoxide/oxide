@@ -244,6 +244,34 @@ impl TerminalSessionView {
                             .child(self.model.cwd.clone()),
                     ),
             )
+            .when_some(self.model.ssh.as_ref(), |row, ssh| {
+                let connection_key = ssh.connection_key.clone();
+                let endpoint = ssh.endpoint.clone();
+                row.child(
+                    div()
+                        .id(("terminal-ssh-host-chip", self.model.tab_id))
+                        .test_support()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(px(20.))
+                        .px(px(7.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .font_family(mono.clone())
+                        .text_size(px(11.))
+                        .text_color(palette.text_muted)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(cb) = &this.on_ssh_host_click {
+                                cb(connection_key.clone(), window, cx);
+                            }
+                        }))
+                        .child(endpoint),
+                )
+            })
             .when_some(chip, |row, chip| {
                 let tone = branch_tone_color(chip.state.tone, &palette);
                 let border = tone.map_or(palette.border, |t| mix_hsla(palette.border, t, 0.6));

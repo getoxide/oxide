@@ -36,6 +36,11 @@ impl TerminalSessionView {
             cx.notify();
             return;
         }
+        let managed_connection_key = self
+            .model
+            .ssh
+            .as_ref()
+            .map(|ssh| ssh.connection_key.clone());
         let ssh_command = self.model.running_command.clone();
         let core = CoreGlobal::read(cx).core.clone();
         let file_count = items.len();
@@ -57,9 +62,15 @@ impl TerminalSessionView {
         let done_ui = Arc::clone(&done);
 
         let bg_task = cx.background_executor().spawn(async move {
-            let res = core.upload_ssh_files(&ssh_command, &items, &cancel_bg, |progress| {
-                *progress_bg.lock_recover() = Some(progress);
-            });
+            let res = if let Some(connection_key) = managed_connection_key {
+                core.upload_ssh_files_sftp(&connection_key, &items, &cancel_bg, |progress| {
+                    *progress_bg.lock_recover() = Some(progress);
+                })
+            } else {
+                core.upload_ssh_files(&ssh_command, &items, &cancel_bg, |progress| {
+                    *progress_bg.lock_recover() = Some(progress);
+                })
+            };
             done_bg.store(true, std::sync::atomic::Ordering::Release);
             res
         });
@@ -83,7 +94,9 @@ impl TerminalSessionView {
             let _updated = this.update(cx, |this, cx| {
                 this.model.finish_ssh_upload();
                 this.apply_effects(cx);
-                if cancel_ui.is_cancelled() || this.model.ssh_session.is_none() {
+                if cancel_ui.is_cancelled()
+                    || (this.model.ssh.is_none() && this.model.ssh_session.is_none())
+                {
                     cx.notify();
                     return;
                 }
@@ -117,6 +130,10 @@ impl TerminalSessionView {
 
     pub fn ssh_upload_snapshot(&self) -> Option<SshUploadStatusSnapshot> {
         self.model.ssh_upload_snapshot()
+    }
+
+    pub fn ssh_upload_error(&self) -> Option<&str> {
+        self.model.ssh_upload_error.as_deref()
     }
 
     pub(super) fn dismiss_ssh_upload_error(&mut self, cx: &mut Context<Self>) {

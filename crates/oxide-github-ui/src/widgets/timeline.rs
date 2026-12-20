@@ -18,9 +18,9 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     px,
 };
-use oxide_core::{CheckState, ReviewState, SignedImage, TimelineItem};
+use oxide_core::{CheckState, GithubTarget, ReviewState, SignedImage, TimelineItem};
 
-use super::avatar::render_avatar;
+use super::avatar::render_avatar_for_target;
 use super::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use super::people::render_review_state_icon;
 use super::reactions::{ReactionToggleCallback, render_reaction_bar};
@@ -76,7 +76,7 @@ pub struct TimelineCallbacks {
 
 pub struct TimelineRenderProps<'a> {
     pub id_prefix: &'a str,
-    pub project_id: Option<u32>,
+    pub target: Option<GithubTarget>,
     pub items: &'a [TimelineItem],
     pub truncated: bool,
     pub root_url: &'a str,
@@ -111,7 +111,7 @@ fn close_reason_suffix(reason: &str) -> &'static str {
 
 pub struct TimelineItemProps<'a> {
     pub id_prefix: &'a str,
-    pub project_id: Option<u32>,
+    pub target: Option<GithubTarget>,
     pub repo_slug: Option<&'a str>,
     pub root_author: &'a str,
     pub viewer: &'a str,
@@ -196,9 +196,12 @@ pub fn render_timeline_item(
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let id_prefix = props.id_prefix;
-    let pid = props.project_id;
+    let pid = props.target.as_ref();
     let md_ctx = MarkdownContext {
-        project_id: pid,
+        project_id: pid.and_then(|t| match t {
+            GithubTarget::Project(id) => Some(*id),
+            GithubTarget::RemoteRepo(_) => None,
+        }),
         repo_slug: props.repo_slug,
         signed_images: props.signed_images,
         text_views: props.text_views.clone(),
@@ -595,7 +598,7 @@ pub fn render_timeline_item(
                             .gap_1p5()
                             .items_center()
                             .when(!commit.author.is_empty(), |row| {
-                                row.child(render_avatar(&commit.author, 16.0, pid, cx))
+                                row.child(render_avatar_for_target(&commit.author, 16.0, pid, cx))
                             })
                             .child(
                                 div()
@@ -929,12 +932,13 @@ pub fn render_timeline_item(
                             .gap_1()
                             .items_center()
                             .when(!xref.actor.is_empty(), |row| {
-                                row.child(render_avatar(&xref.actor, 16.0, pid, cx)).child(
-                                    div()
-                                        .font_semibold()
-                                        .text_color(palette.text_bright)
-                                        .child(xref.actor.clone()),
-                                )
+                                row.child(render_avatar_for_target(&xref.actor, 16.0, pid, cx))
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_color(palette.text_bright)
+                                            .child(xref.actor.clone()),
+                                    )
                             })
                             .child("mentioned this")
                             .child(
@@ -1047,7 +1051,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
     }
     let item_props = TimelineItemProps {
         id_prefix: props.id_prefix,
-        project_id: props.project_id,
+        target: props.target.clone(),
         repo_slug: github_repo_slug_from_url(props.root_url),
         root_author: props.root_author,
         viewer: props.viewer,
@@ -1111,7 +1115,7 @@ fn mono_chip(text: &str, cx: &App) -> AnyElement {
 
 fn entry_row(
     author: &str,
-    project_id: Option<u32>,
+    project_id: Option<&GithubTarget>,
     border_color: Hsla,
     header: AnyElement,
     body: Option<AnyElement>,
@@ -1132,7 +1136,7 @@ fn entry_row(
                 .border_color(palette.background)
                 .bg(palette.background)
                 .flex_shrink_0()
-                .child(render_avatar(author, 24.0, project_id, cx)),
+                .child(render_avatar_for_target(author, 24.0, project_id, cx)),
         )
         .child(
             v_flex()
@@ -1202,7 +1206,7 @@ fn activity_actor_row(
     tone: ActivityTone,
     actor: &str,
     created_at: &str,
-    project_id: Option<u32>,
+    project_id: Option<&GithubTarget>,
     detail: AnyElement,
     cx: &mut App,
 ) -> AnyElement {
@@ -1215,12 +1219,13 @@ fn activity_actor_row(
             .gap_1()
             .items_center()
             .when(!actor.is_empty(), |row| {
-                row.child(render_avatar(actor, 16.0, project_id, cx)).child(
-                    div()
-                        .font_semibold()
-                        .text_color(palette.text_bright)
-                        .child(actor.to_string()),
-                )
+                row.child(render_avatar_for_target(actor, 16.0, project_id, cx))
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child(actor.to_string()),
+                    )
             })
             .child(detail)
             .when(!created_at.is_empty(), |row| {

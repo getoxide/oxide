@@ -92,22 +92,22 @@ fn git_dirs(folder: &Path) -> Option<GitDirs> {
     })
 }
 
-/// The branch of the repository `folder` is in, with its Git folders, or `None` outside every
-/// repository.
-fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
-    let dirs = git_dirs(folder)?;
-    let root = dirs.root.as_path();
-    let porcelain = run(
-        root,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-        ],
-    )
-    .ok()?;
+/// Quotes a single argument for a remote POSIX shell, rejecting NUL bytes.
+pub(crate) fn posix_shell_quote(arg: &str) -> crate::Result<String> {
+    if arg.contains('\0') {
+        return Err(crate::Error::Git(
+            "Invalid NUL byte in remote argument.".into(),
+        ));
+    }
+    Ok(format!("'{}'", arg.replace('\'', r"'\''")))
+}
+
+/// Parses `git status --porcelain=v2 -z --branch` output into a [`TerminalBranch`] and
+/// returns the list of untracked file/directory entries for line counting.
+fn parse_porcelain_v2_z(
+    porcelain: &str,
+    operation: Option<GitOperation>,
+) -> (TerminalBranch, Vec<String>) {
     let mut branch = TerminalBranch {
         name: None,
         commit: None,
@@ -120,7 +120,7 @@ fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
         dirty: false,
         added: 0,
         removed: 0,
-        operation: operation(&dirs.own),
+        operation,
     };
     let mut has_counts = false;
     let mut untracked = Vec::new();
@@ -152,6 +152,47 @@ fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
             _ => {}
         }
     }
+    // Git prints no counts for an upstream whose remote-tracking branch does not exist.
+    branch.upstream_gone = branch.upstream.is_some() && !has_counts;
+    (branch, untracked)
+}
+
+/// Parses `git diff --numstat` output into `(added, removed)` line totals.
+fn parse_numstat_totals(numstat: &str) -> (u32, u32) {
+    let (mut added, mut removed) = (0u32, 0u32);
+    for line in numstat.lines() {
+        let mut fields = line.split('\t');
+        let a = fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let r = fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        added = added.saturating_add(a);
+        removed = removed.saturating_add(r);
+    }
+    (added, removed)
+}
+
+/// The branch of the repository `folder` is in, with its Git folders, or `None` outside every
+/// repository.
+fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
+    let dirs = git_dirs(folder)?;
+    let root = dirs.root.as_path();
+    let porcelain = run(
+        root,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+        ],
+    )
+    .ok()?;
+    let (mut branch, untracked) = parse_porcelain_v2_z(&porcelain, operation(&dirs.own));
     if branch.dirty {
         (branch.added, branch.removed) = crate::git::uncommitted_lines(
             root,
@@ -160,8 +201,6 @@ fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
         )
         .unwrap_or((0, 0));
     }
-    // Git prints no counts for an upstream whose remote-tracking branch does not exist.
-    branch.upstream_gone = branch.upstream.is_some() && !has_counts;
     branch.default_branch = default_branch(root);
     if let Some(default) = &branch.default_branch
         && branch.commit.is_some()
@@ -225,18 +264,7 @@ fn untracked_files(root: &Path, entries: Vec<String>) -> Vec<String> {
 }
 
 /// `origin/HEAD`'s target, else `main` or `master` when `origin` has one.
-fn default_branch(root: &Path) -> Option<String> {
-    let refs = run(
-        root,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%09%(symref)",
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/origin/main",
-            "refs/remotes/origin/master",
-        ],
-    )
-    .ok()?;
+fn parse_default_branch(refs: &str) -> Option<String> {
     let mut found = Vec::new();
     for line in refs.lines() {
         let (name, target) = line.split_once('\t').unwrap_or((line, ""));
@@ -252,6 +280,22 @@ fn default_branch(root: &Path) -> Option<String> {
         .into_iter()
         .find(|name| found.iter().any(|f| f == name))
         .map(str::to_owned)
+}
+
+/// `origin/HEAD`'s target, else `main` or `master` when `origin` has one.
+fn default_branch(root: &Path) -> Option<String> {
+    let refs = run(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(symref)",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+        ],
+    )
+    .ok()?;
+    parse_default_branch(&refs)
 }
 
 /// The operation a Git folder shows to be under way, by the files Git leaves while it waits.
@@ -375,19 +419,14 @@ fn branch_sort_key<'a>(
     )
 }
 
-/// The branches a checkout can switch to, ordered by importance and activity: the default
-/// branch first, then the current branch, then active branches (both local and remote-only on
-/// `origin`) by most recent commit, then branches open in another folder, then branches whose
-/// upstream is gone.
-pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
-    let local = run(
-        root,
-        &[
-            "for-each-ref",
-            "--format=%(refname:lstrip=2)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(worktreepath)%09%(HEAD)%09%(committerdate:unix)",
-            "refs/heads/",
-        ],
-    )?;
+/// Parses `git for-each-ref` local branch lines and `refs/remotes/origin/` lines into sorted
+/// [`BranchChoice`] entries.
+fn build_switchable_choices(
+    local: &str,
+    remote: &str,
+    default: Option<String>,
+    same_checkout: impl Fn(&str) -> bool,
+) -> Vec<BranchChoice> {
     let mut entries: Vec<BranchEntry> = local
         .lines()
         .filter_map(|line| {
@@ -401,8 +440,7 @@ pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
                 .next()
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(0);
-            let checked_out_at =
-                (!at.is_empty() && !same_folder(Path::new(at), root)).then(|| at.to_string());
+            let checked_out_at = (!at.is_empty() && !same_checkout(at)).then(|| at.to_string());
             (!name.is_empty()).then(|| BranchEntry {
                 choice: BranchChoice {
                     checked_out_at,
@@ -419,14 +457,6 @@ pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
         })
         .collect();
     let seen: HashSet<String> = entries.iter().map(|e| e.choice.name.clone()).collect();
-    let remote = run(
-        root,
-        &[
-            "for-each-ref",
-            "--format=%(refname:lstrip=3)%09%(committerdate:unix)",
-            "refs/remotes/origin/",
-        ],
-    )?;
     for line in remote.lines() {
         let mut fields = line.split('\t');
         let name = fields.next().unwrap_or_default();
@@ -450,7 +480,7 @@ pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
             });
         }
     }
-    let default = default_branch(root).or_else(|| {
+    let default = default.or_else(|| {
         ["main", "master"]
             .into_iter()
             .find(|name| entries.iter().any(|e| e.choice.name == *name))
@@ -459,7 +489,36 @@ pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
     entries.sort_by(|a, b| {
         branch_sort_key(a, default.as_deref()).cmp(&branch_sort_key(b, default.as_deref()))
     });
-    Ok(entries.into_iter().map(|e| e.choice).collect())
+    entries.into_iter().map(|e| e.choice).collect()
+}
+
+/// The branches a checkout can switch to, ordered by importance and activity: the default
+/// branch first, then the current branch, then active branches (both local and remote-only on
+/// `origin`) by most recent commit, then branches open in another folder, then branches whose
+/// upstream is gone.
+pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
+    let local = run(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(worktreepath)%09%(HEAD)%09%(committerdate:unix)",
+            "refs/heads/",
+        ],
+    )?;
+    let remote = run(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:lstrip=3)%09%(committerdate:unix)",
+            "refs/remotes/origin/",
+        ],
+    )?;
+    Ok(build_switchable_choices(
+        &local,
+        &remote,
+        default_branch(root),
+        |at| same_folder(Path::new(at), root),
+    ))
 }
 
 /// Whether two paths name the same folder, links resolved; equal paths when either is gone.
@@ -533,6 +592,159 @@ pub(crate) fn switch(root: &Path, name: &str) -> crate::Result<()> {
     Ok(())
 }
 
+/// Callback used by a remote [`BranchTracker`] to read the repository root and branch state
+/// for a remote POSIX folder over an SSH exec channel.
+pub(crate) type RemoteBranchReader =
+    Arc<dyn Fn(&str) -> Option<(PathBuf, TerminalBranch)> + Send + Sync>;
+
+/// Reads the branch of a remote POSIX folder using bounded `git` commands over SSH.
+pub(crate) fn read_remote_with_dirs(
+    folder: &str,
+    exec: &dyn Fn(&str) -> crate::Result<String>,
+) -> Option<(PathBuf, TerminalBranch)> {
+    if !folder.starts_with('/') || folder.contains('\0') {
+        return None;
+    }
+    let quoted_folder = posix_shell_quote(folder).ok()?;
+    let dirs_out = exec(&format!(
+        "git -C {quoted_folder} rev-parse --show-toplevel --git-dir --git-common-dir"
+    ))
+    .ok()?;
+    let mut lines = dirs_out.lines().map(str::trim).filter(|l| !l.is_empty());
+    let root_str = lines.next()?;
+    let quoted_root = posix_shell_quote(root_str).ok()?;
+    let root = PathBuf::from(root_str);
+
+    let porcelain = exec(&format!(
+        "git -C {quoted_root} --no-optional-locks status --porcelain=v2 -z --branch"
+    ))
+    .ok()?;
+    if porcelain.is_empty() {
+        return None;
+    }
+    // Check for in-progress merge/rebase/cherry-pick/revert/bisect via git-path.
+    let op_out = exec(&format!(
+        "git -C {quoted_root} rev-parse -q --verify REBASE_HEAD MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_HEAD 2>/dev/null || true"
+    ))
+    .unwrap_or_default();
+    let operation = if !op_out.trim().is_empty() {
+        let which = exec(&format!(
+            "for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do p=$(git -C {quoted_root} rev-parse --git-path \"$f\" 2>/dev/null); [ -e \"$p\" ] && echo \"$f\" && break; done"
+        ))
+        .unwrap_or_default();
+        match which.trim() {
+            "rebase-merge" | "rebase-apply" => Some(GitOperation::Rebase),
+            "MERGE_HEAD" => Some(GitOperation::Merge),
+            "CHERRY_PICK_HEAD" => Some(GitOperation::CherryPick),
+            "REVERT_HEAD" => Some(GitOperation::Revert),
+            "BISECT_LOG" => Some(GitOperation::Bisect),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let (mut branch, _untracked) = parse_porcelain_v2_z(&porcelain, operation);
+    if branch.dirty {
+        let diff_cmd = if branch.commit.is_some() {
+            format!("git -C {quoted_root} --no-optional-locks diff --numstat HEAD --")
+        } else {
+            format!("git -C {quoted_root} --no-optional-locks diff --numstat --cached --")
+        };
+        if let Ok(numstat) = exec(&diff_cmd) {
+            (branch.added, branch.removed) = parse_numstat_totals(&numstat);
+        }
+    }
+
+    let refs = exec(&format!(
+        "git -C {quoted_root} for-each-ref --format='%(refname)\t%(symref)' refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master"
+    ))
+    .unwrap_or_default();
+    branch.default_branch = parse_default_branch(&refs);
+    if let Some(default) = &branch.default_branch
+        && branch.commit.is_some()
+        && branch.name.as_deref() != Some(default.as_str())
+        && let Ok(quoted_ref) = posix_shell_quote(&format!("HEAD..refs/remotes/origin/{default}"))
+    {
+        branch.behind_default = exec(&format!(
+            "git -C {quoted_root} rev-list --count {quoted_ref} --"
+        ))
+        .ok()
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0);
+    }
+
+    Some((root, branch))
+}
+
+/// Lists switchable branches in a remote repository over SSH.
+pub(crate) fn remote_switchable(
+    root: &str,
+    exec: &dyn Fn(&str) -> crate::Result<String>,
+) -> crate::Result<Vec<BranchChoice>> {
+    let quoted_root = posix_shell_quote(root)?;
+    let local = exec(&format!(
+        "git -C {quoted_root} for-each-ref --format='%(refname:lstrip=2)\t%(upstream:short)\t%(upstream:track,nobracket)\t%(worktreepath)\t%(HEAD)\t%(committerdate:unix)' refs/heads/"
+    ))?;
+    let remote = exec(&format!(
+        "git -C {quoted_root} for-each-ref --format='%(refname:lstrip=3)\t%(committerdate:unix)' refs/remotes/origin/"
+    ))?;
+    let refs = exec(&format!(
+        "git -C {quoted_root} for-each-ref --format='%(refname)\t%(symref)' refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master"
+    ))
+    .unwrap_or_default();
+    Ok(build_switchable_choices(
+        &local,
+        &remote,
+        parse_default_branch(&refs),
+        |at| at == root,
+    ))
+}
+
+/// Switches to `name` in a remote repository over SSH, returning a user-facing error on refusal.
+pub(crate) fn remote_switch(
+    root: &str,
+    name: &str,
+    exec: &dyn Fn(&str) -> crate::Result<String>,
+) -> crate::Result<()> {
+    let name = crate::git::valid_branch_name(name)?;
+    let quoted_root = posix_shell_quote(root)?;
+    let quoted_local_ref = posix_shell_quote(&format!("refs/heads/{name}"))?;
+    let quoted_remote_ref = posix_shell_quote(&format!("refs/remotes/origin/{name}"))?;
+
+    let local_exists = exec(&format!(
+        "git -C {quoted_root} show-ref --verify --quiet {quoted_local_ref} && echo yes || true"
+    ))?
+    .trim()
+        == "yes";
+    let remote_exists = if local_exists {
+        false
+    } else {
+        exec(&format!(
+            "git -C {quoted_root} show-ref --verify --quiet {quoted_remote_ref} && echo yes || true"
+        ))?
+        .trim()
+            == "yes"
+    };
+    if !local_exists && !remote_exists {
+        return Err(crate::Error::Git(format!("There is no branch `{name}`.")));
+    }
+
+    let cmd = if local_exists {
+        let quoted_name = posix_shell_quote(name)?;
+        format!("git -C {quoted_root} switch {quoted_name}")
+    } else {
+        let quoted_tracked = posix_shell_quote(&format!("origin/{name}"))?;
+        format!("git -C {quoted_root} switch --track {quoted_tracked}")
+    };
+    exec(&cmd).map_err(|error| match error {
+        crate::Error::Git(message) => crate::Error::Git(explain_switch_error(name, &message)),
+        crate::Error::SshHost(message) => crate::Error::Git(explain_switch_error(name, &message)),
+        other => other,
+    })?;
+    Ok(())
+}
+
 enum Signal {
     /// The shell is in this folder now, or ran a command there.
     Look(String),
@@ -557,11 +769,20 @@ struct Shared {
 impl BranchTracker {
     /// Starts tracking `folder`; the first look happens on the tracker's own thread.
     pub fn new(folder: &str) -> Self {
+        Self::spawn_tracker(folder, None)
+    }
+
+    /// Starts tracking a remote POSIX `folder` using `reader` over SSH.
+    pub(crate) fn new_remote(folder: &str, reader: RemoteBranchReader) -> Self {
+        Self::spawn_tracker(folder, Some(reader))
+    }
+
+    fn spawn_tracker(folder: &str, remote: Option<RemoteBranchReader>) -> Self {
         let (signals, receiver) = unbounded();
         let shared = Arc::new(Shared::default());
         *shared.folder.lock_recover() = folder.to_string();
         let thread_shared = Arc::clone(&shared);
-        std::thread::spawn(move || track(&receiver, &thread_shared));
+        std::thread::spawn(move || track(&receiver, &thread_shared, remote.as_ref()));
         let tracker = Self { signals, shared };
         tracker.look(folder);
         tracker
@@ -604,7 +825,7 @@ impl BranchTracker {
 
 /// The tracker's thread: until every `Sender<Signal>` is gone, waits for a folder report or a
 /// change in the watched Git folder, lets the burst settle, and works the branch out again.
-fn track(signals: &Receiver<Signal>, shared: &Shared) {
+fn track(signals: &Receiver<Signal>, shared: &Shared, remote: Option<&RemoteBranchReader>) {
     let (changes, changed) = unbounded::<()>();
     let mut watched: Option<(GitDirs, RecommendedWatcher)> = None;
     loop {
@@ -627,14 +848,24 @@ fn track(signals: &Receiver<Signal>, shared: &Shared) {
             }
         }
         let folder = shared.folder.lock_recover().clone();
-        let read = read_with_dirs(Path::new(&folder));
-        let dirs = read.as_ref().map(|(dirs, _)| dirs.clone());
-        if watched.as_ref().map(|(d, _)| d) != dirs.as_ref() {
-            // Dropping the old watcher stops it.
-            watched = dirs.and_then(|dirs| watch(&dirs, &changes).map(|w| (dirs, w)));
-        }
-        *shared.root.lock_recover() = read.as_ref().map(|(dirs, _)| dirs.root.clone());
-        let branch = read.map(|(_, branch)| branch);
+        let (next_root, branch) = if let Some(reader) = remote {
+            match reader(&folder) {
+                Some((root, branch)) => (Some(root), Some(branch)),
+                None => (None, None),
+            }
+        } else {
+            let read = read_with_dirs(Path::new(&folder));
+            let dirs = read.as_ref().map(|(dirs, _)| dirs.clone());
+            if watched.as_ref().map(|(d, _)| d) != dirs.as_ref() {
+                // Dropping the old watcher stops it.
+                watched = dirs.and_then(|dirs| watch(&dirs, &changes).map(|w| (dirs, w)));
+            }
+            (
+                read.as_ref().map(|(dirs, _)| dirs.root.clone()),
+                read.map(|(_, branch)| branch),
+            )
+        };
+        *shared.root.lock_recover() = next_root;
         let mut current = shared.current.lock_recover();
         if *current == branch {
             continue;

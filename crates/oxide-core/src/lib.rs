@@ -39,8 +39,12 @@ mod private;
 mod project_setup;
 mod projects;
 mod redact;
+mod remote_daemon;
+mod sftp_files;
 mod ssh_config;
 mod ssh_hosts;
+mod ssh_known_hosts;
+mod ssh_transport;
 mod ssh_upload;
 mod system;
 mod terminal;
@@ -62,16 +66,16 @@ pub use db::MIGRATIONS;
 pub use error::{Error, Result};
 pub use files::{
     BinaryFileContent, BinaryFileRead, FileContent, FileEntry, FolderListing, FolderWatcher,
-    MAX_MEDIA_BYTES, TerminalFileTarget,
+    MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget,
 };
 pub use git::FETCH_INTERVAL;
 pub use github::{
     CheckState, CheckboxOption, ContactLink, FormAnswer, FormAnswers, FormElement,
-    GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason, IssueDetail,
-    IssueEdit, IssueStatus, IssueSummary, IssueTemplateFile, IssueTemplateSet, IssuesState,
-    LinkedIssue, MergeMethod, MergeState, NewPullRequest, ParsedIssueTemplate, PullRequest,
-    PullRequestCandidates, PullRequestCheck, PullRequestDetail, PullRequestDraft, PullRequestEdit,
-    PullRequestInput, PullRequestLabel, PullRequestListStatus, PullRequestPhase,
+    GithubAccountStatus, GithubAvailability, GithubRepository, GithubTarget, IssueCloseReason,
+    IssueDetail, IssueEdit, IssueStatus, IssueSummary, IssueTemplateFile, IssueTemplateSet,
+    IssuesState, LinkedIssue, MergeMethod, MergeState, NewPullRequest, ParsedIssueTemplate,
+    PullRequest, PullRequestCandidates, PullRequestCheck, PullRequestDetail, PullRequestDraft,
+    PullRequestEdit, PullRequestInput, PullRequestLabel, PullRequestListStatus, PullRequestPhase,
     PullRequestReviewer, ReactionContent, ReactionGroup, ReviewDecision, ReviewState, SignedImage,
     TimelineAction, TimelineClosed, TimelineComment, TimelineCommit, TimelineForcePush,
     TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson, TimelineReference, TimelineRename,
@@ -81,21 +85,35 @@ pub use github::{
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
 pub use local_servers::{LocalProgram, LocalServers, TerminalPrograms, local_server_url};
 pub use memory::{MemoryUsage, TerminalMemory};
+pub use oxide_platform::secrets::SecretError;
 pub use oxide_platform::{AvailableShell, ShellKind};
 pub use oxide_platform::{ListeningPort, ProcessRow};
+pub use oxide_remote::protocol::{RemoteSessionInfo, RemoteTerminalStatus};
 pub use place::TerminalPlace;
 pub use projects::{ProjectSummary, ProjectTrustState};
-pub use ssh_hosts::{SshHost, SshHostDraft, SshKeyFile};
+pub use remote_daemon::{
+    RemoteTarget, SshTransportMode, verify_remote_binary, verify_remote_binary_with_key,
+};
+pub use ssh_config::SshConfigHost;
+pub use ssh_hosts::{
+    SSH_SECRET_SERVICE, SshAuthMode, SshHost, SshHostDraft, SshHostValidation, SshKeyFile,
+};
+pub use ssh_known_hosts::HostKeyVerification;
+pub use ssh_transport::{
+    RemoteDaemonInstallPolicy, RemoteProject, SshConnectOptions, SshConnectOutcome,
+    SshConnectionInfo, SshHostTarget, SshTrustedHostKey,
+};
 pub use ssh_upload::{
     SSH_VALUE_FLAGS, SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress,
     SshUploadTarget, normalize_command_token, parse_ssh_upload_target, remote_upload_command,
     safe_remote_filename, strip_command_wrappers, tokenize_first_segment,
 };
 pub use system::{SleepAssertion, System, system_fonts};
+pub use terminal::RemoteTerminalEvent;
 pub use terminal::{
     AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, DEFAULT_SSH_UPLOAD_MAX_MB,
-    MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, TerminalSettings, TerminalSummary,
-    normalize_vt_sequences, validate_terminal_url,
+    MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, TerminalSettings, TerminalSshHost,
+    TerminalSummary, normalize_vt_sequences, validate_terminal_url,
 };
 pub use updates::{
     AvailableUpdate, CHECK_INTERVAL, InstallChannel, InstallLocation, LastCheck, UpdateError,
@@ -137,6 +155,8 @@ pub struct Core {
     system: Mutex<Arc<dyn System>>,
     real_ssh_transfer_runner: Arc<ssh_upload::RealSshTransferRunner>,
     ssh_transfer_runner: Mutex<Arc<dyn SshTransferRunner>>,
+    known_hosts_lock: Mutex<()>,
+    ssh: Arc<ssh_transport::SshManager>,
     updates: updates::UpdateTracker,
 }
 
@@ -214,6 +234,8 @@ impl Core {
             system: Mutex::new(Arc::new(NoSystem)),
             real_ssh_transfer_runner,
             ssh_transfer_runner: Mutex::new(ssh_transfer_runner),
+            known_hosts_lock: Mutex::new(()),
+            ssh: Arc::new(ssh_transport::SshManager::new()?),
             updates: updates::UpdateTracker::new(),
         })
     }
@@ -223,6 +245,7 @@ impl Core {
     pub fn shutdown(&self) {
         self.language_servers.shutdown();
         self.close_all_terminals();
+        self.disconnect_all_ssh_hosts();
         let closing: Vec<_> = self.closing_terminals.lock_recover().drain(..).collect();
         for handle in closing {
             diag::best_effort(

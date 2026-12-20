@@ -108,6 +108,14 @@ jobs:
   # job reads the key, and it runs before the draft exists, so the checksums and attestations cover the
   # signed .rpm files and publishing needs no second approval. It names the `release` environment, so a
   # Release Manager approves it, as for the builds.
+  remote:
+    name: oxide-remote
+    needs: [verify, audit-rust]
+    uses: ./.github/workflows/oxide-remote.yml
+    with:
+      release: true
+    secrets: inherit
+
   repositories:
     name: repositories
     needs: build
@@ -163,7 +171,7 @@ jobs:
 
   publish:
     name: publish
-    needs: [build, repositories]
+    needs: [build, remote, repositories]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # The job holds no signing secrets, only the token that writes the draft.
@@ -207,6 +215,8 @@ jobs:
           node tools/ci/cli.mjs r2-stage "$TAG" release deliverables
           # The signed .rpm files overwrite the unsigned ones; the APT index, key, and DNF archive come with them.
           cp staged-repository/* deliverables/
+          find staged -maxdepth 1 -type f -name 'oxide-remote-*' -exec cp {} deliverables/ \;
+          node tools/ci/cli.mjs verify-remote deliverables "${TAG#v}"
           gh api "repos/${GITHUB_REPOSITORY}/dependency-graph/sbom" --jq .sbom > "metadata/Oxide_${TAG#v}.spdx.json"
           (cd deliverables && sha256sum -- * > ../metadata/SHA256SUMS.txt)
           ls -l release deliverables metadata
@@ -256,5 +266,5 @@ jobs:
         run: |
           flags=()
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
-          # Only lightweight verification files are attached to GitHub Releases; installers are hosted on R2.
-          gh release create "$TAG" metadata/SHA256SUMS.txt "metadata/Oxide_${TAG#v}.spdx.json" --draft --verify-tag --title "Oxide ${TAG#v}" --notes-file notes.md "${flags[@]}"
+          # Only lightweight verification files and oxide-remote daemon artifacts are attached to GitHub Releases; installers are hosted on R2.
+          gh release create "$TAG" metadata/SHA256SUMS.txt "metadata/Oxide_${TAG#v}.spdx.json" deliverables/oxide-remote-* --draft --verify-tag --title "Oxide ${TAG#v}" --notes-file notes.md "${flags[@]}"

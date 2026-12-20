@@ -19,6 +19,39 @@ use oxide_ui::drag::DraggedGithubLink;
 pub(super) const PTY_PASTE_CHUNK_BYTES: usize = 4096;
 static NEXT_CLIPBOARD_DROP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TerminalOs {
+    MacOs,
+    Linux,
+    Windows,
+}
+
+impl TerminalOs {
+    pub(super) const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+
+    pub(super) const fn is_windows(self) -> bool {
+        matches!(self, Self::Windows)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasteShortcut {
+    /// `Cmd+V` on macOS.
+    PlatformV,
+    /// `Ctrl+Shift+V` or `Shift+Insert`.
+    Explicit,
+    /// Bare `Ctrl+V` on Windows and Linux.
+    BareCtrlV,
+}
+
 pub(super) fn image_extension(format: ImageFormat) -> &'static str {
     match format {
         ImageFormat::Png => "png",
@@ -108,19 +141,32 @@ pub(super) fn is_bare_ctrl_v(keystroke: &gpui_kit::Keystroke) -> bool {
     m.control && !m.shift && !m.alt && !m.platform && keystroke.key.eq_ignore_ascii_case("v")
 }
 
-/// Returns the clipboard text only when the clipboard holds plain text without any image or
-/// external file entries alongside it.
-pub(super) fn clipboard_text_only(item: &ClipboardItem) -> Option<String> {
-    let has_non_text = item.entries().iter().any(|entry| {
-        matches!(
-            entry,
-            ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)
-        )
-    });
-    if has_non_text {
+pub(super) fn classify_paste_keystroke(
+    os: TerminalOs,
+    keystroke: &gpui_kit::Keystroke,
+) -> Option<PasteShortcut> {
+    let m = &keystroke.modifiers;
+    let key = keystroke.key.as_str();
+    if m.alt {
         return None;
     }
-    item.text().filter(|text| !text.is_empty())
+    if os == TerminalOs::MacOs
+        && m.platform
+        && !m.control
+        && !m.shift
+        && key.eq_ignore_ascii_case("v")
+    {
+        return Some(PasteShortcut::PlatformV);
+    }
+    if (m.control && m.shift && !m.platform && key.eq_ignore_ascii_case("v"))
+        || (m.shift && !m.control && !m.platform && key == "insert")
+    {
+        return Some(PasteShortcut::Explicit);
+    }
+    if os != TerminalOs::MacOs && is_bare_ctrl_v(keystroke) {
+        return Some(PasteShortcut::BareCtrlV);
+    }
+    None
 }
 
 pub(super) fn quote_shell_path(path: &std::path::Path, windows: bool) -> String {
@@ -154,8 +200,18 @@ pub(super) fn drop_target_style(style: StyleRefinement, cx: &App) -> StyleRefine
 }
 
 impl TerminalSessionView {
-    pub(super) fn paste_from_clipboard(
+    pub fn paste_from_clipboard(
         &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        allow_composer_text: bool,
+    ) -> bool {
+        self.paste_from_clipboard_for_os(TerminalOs::current(), window, cx, allow_composer_text)
+    }
+
+    pub(super) fn paste_from_clipboard_for_os(
+        &mut self,
+        os: TerminalOs,
         window: &mut Window,
         cx: &mut Context<Self>,
         allow_composer_text: bool,
@@ -163,7 +219,7 @@ impl TerminalSessionView {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        if self.model.ssh_session.is_some() {
+        if self.model.ssh.is_some() || self.model.ssh_session.is_some() {
             let items = clipboard_upload_items_from_entries(item.entries());
             if !items.is_empty() {
                 self.start_ssh_upload(items, window, cx);
@@ -172,12 +228,12 @@ impl TerminalSessionView {
         } else {
             let paths = clipboard_paths_from_entries(item.entries());
             if !paths.is_empty() {
-                self.insert_dropped_paths(&paths, window, cx);
+                self.insert_dropped_paths_for_os(&paths, os, window, cx);
                 return true;
             }
         }
         let pty_active = self.model.running || self.model.fullscreen_parser_active();
-        if let Some(text) = item.text() {
+        if let Some(text) = item.text().filter(|text| !text.is_empty()) {
             if pty_active {
                 self.paste_to_pty(&text, cx);
                 return true;
@@ -193,38 +249,37 @@ impl TerminalSessionView {
         false
     }
 
-    /// On Windows, pastes a text-only clipboard on bare `Ctrl+V` instead of letting `0x16` go to
-    /// the PTY (while still passing `0x16` through when the clipboard has an image, file paths, or
-    /// is empty). When idle and the composer is already focused, returns `false` so `Textarea`'s
-    /// own `InputPaste` binding handles it once without double-pasting.
-    pub(super) fn handle_windows_ctrl_v(
+    /// Dispatches a Terminal paste shortcut (`Cmd+V` on macOS, `Ctrl+V` / `Ctrl+Shift+V` on
+    /// Windows and Linux, `Shift+Insert`) using one OS-parameterized priority pipeline:
+    /// external file paths -> clipboard images -> plain text.
+    ///
+    /// On Windows and Linux, bare `Ctrl+V` returns `false` when the clipboard is empty so `0x16`
+    /// reaches the PTY, and returns `false` when idle with the composer already focused so
+    /// `Textarea`'s `InputPaste` binding handles it once without double-pasting.
+    pub(super) fn handle_paste_keystroke_for_os(
         &mut self,
-        windows: bool,
+        os: TerminalOs,
         keystroke: &gpui_kit::Keystroke,
         pty_active: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !windows || !is_bare_ctrl_v(keystroke) {
-            return false;
-        }
-        let Some(item) = cx.read_from_clipboard() else {
+        let Some(shortcut) = classify_paste_keystroke(os, keystroke) else {
             return false;
         };
-        let Some(text) = clipboard_text_only(&item) else {
-            return false;
+        let allow_composer_text = match shortcut {
+            PasteShortcut::Explicit => true,
+            PasteShortcut::PlatformV | PasteShortcut::BareCtrlV => {
+                !self.composer.read(cx).focus_handle(cx).is_focused(window)
+            }
         };
-        if pty_active {
-            self.paste_to_pty(&text, cx);
+        if self.paste_from_clipboard_for_os(os, window, cx, allow_composer_text) {
             return true;
         }
-        if !self.composer.read(cx).focus_handle(cx).is_focused(window) {
-            self.composer.update(cx, |input, cx| {
-                input.insert(&text, window, cx);
-            });
-            return true;
+        match shortcut {
+            PasteShortcut::PlatformV | PasteShortcut::Explicit => pty_active,
+            PasteShortcut::BareCtrlV => false,
         }
-        false
     }
 
     pub fn insert_dropped_paths(
@@ -233,7 +288,17 @@ impl TerminalSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.model.ssh_session.is_some() {
+        self.insert_dropped_paths_for_os(paths, TerminalOs::current(), window, cx);
+    }
+
+    pub(super) fn insert_dropped_paths_for_os(
+        &mut self,
+        paths: &[PathBuf],
+        os: TerminalOs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.ssh.is_some() || self.model.ssh_session.is_some() {
             let items: Vec<SshUploadItem> = paths
                 .iter()
                 .cloned()
@@ -245,7 +310,7 @@ impl TerminalSessionView {
             self.start_ssh_upload(items, window, cx);
             return;
         }
-        let Some(text) = format_dropped_paths_text(paths, cfg!(windows)) else {
+        let Some(text) = format_dropped_paths_text(paths, os.is_windows()) else {
             return;
         };
         self.insert_dropped_text(&text, window, cx);
@@ -286,6 +351,22 @@ impl TerminalSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(conn_key) = dragged.ssh_connection_key.as_deref() {
+            let same_host = self
+                .model
+                .ssh
+                .as_ref()
+                .is_some_and(|ssh| ssh.connection_key == conn_key);
+            if !same_host {
+                return;
+            }
+            if let Some(text) =
+                format_dropped_paths_text(std::slice::from_ref(&dragged.full_path), false)
+            {
+                self.insert_dropped_text(&text, window, cx);
+            }
+            return;
+        }
         self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
     }
 

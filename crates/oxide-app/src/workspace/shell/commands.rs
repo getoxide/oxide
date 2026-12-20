@@ -15,11 +15,11 @@ use oxide_terminal_ui::sidebar_entries::{sidebar_entries, sidebar_order};
 use oxide_ui::preferences::OxygenMode;
 use oxide_ui::shortcuts::{
     CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,
-    FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion, FocusPreviousRegion,
-    FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument, GoToDefinition, GoToLine,
-    GoToSymbol, JumpToMatchingBracket, NavigateBack, NavigateForward, NewTerminal,
-    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab, NextProblem,
-    NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
+    DetachTerminal, FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion,
+    FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument,
+    GoToDefinition, GoToLine, GoToSymbol, JumpToMatchingBracket, NavigateBack, NavigateForward,
+    NewTerminal, NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab,
+    NextProblem, NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
     OpenPullRequests, OpenSettings, PinFileTab, PreviousFileTab, PreviousProblem, PreviousTerminal,
     QuickFix, QuickOpen, RenameSymbol, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal,
     ShowHover, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
@@ -276,6 +276,13 @@ impl WorkspaceShell {
             "Close Terminal",
             hint(ShortcutActionId::CloseTerminal),
             Rc::new(|s, w, cx| s.on_close_terminal(&CloseTerminal, w, cx)),
+        ));
+        entries.push(shell_cmd(
+            "detach-terminal",
+            "Terminal",
+            "Detach Session",
+            hint(ShortcutActionId::DetachTerminal),
+            Rc::new(|s, w, cx| s.on_detach_terminal(&DetachTerminal, w, cx)),
         ));
         entries.push(shell_cmd(
             "previous-terminal",

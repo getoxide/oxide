@@ -40,7 +40,7 @@ impl PrDetailTab {
 
 #[derive(Clone, Copy)]
 pub(super) struct PrHeaderProps<'a> {
-    pub(super) pid: Option<u32>,
+    pub(super) pid: Option<&'a oxide_core::GithubTarget>,
     pub(super) phase: PullRequestPhase,
     pub(super) title: &'a str,
     pub(super) author: &'a str,
@@ -96,7 +96,7 @@ impl PullRequestsSurface {
                             .items_center()
                             .text_xs()
                             .text_color(palette.text_muted)
-                            .child(render_avatar(author, 16.0, pid, cx))
+                            .child(render_avatar_for_target(author, 16.0, pid, cx))
                             .child(
                                 div()
                                     .min_w_0()
@@ -219,7 +219,7 @@ impl PullRequestsSurface {
     ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
         // Strictly gate detail rendering so a previous PR's detail can never render here.
         let detail = self
             .model
@@ -466,14 +466,17 @@ impl PullRequestsSurface {
         else {
             return div().id(("pr-slot-empty", ix)).into_any_element();
         };
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
         let pr = &d.pull_request;
 
         match slot {
             PrDetailSlot::DescriptionEditor => {
                 let repo_slug = github_repo_slug_from_url(&pr.url);
                 let md_ctx = MarkdownContext {
-                    project_id: pid,
+                    project_id: pid.and_then(|t| match t {
+                        oxide_core::GithubTarget::Project(id) => Some(*id),
+                        oxide_core::GithubTarget::RemoteRepo(_) => None,
+                    }),
                     repo_slug,
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
@@ -592,7 +595,10 @@ impl PullRequestsSurface {
                 };
                 let repo_slug = github_repo_slug_from_url(&pr.url);
                 let md_ctx = MarkdownContext {
-                    project_id: pid,
+                    project_id: pid.and_then(|t| match t {
+                        oxide_core::GithubTarget::Project(id) => Some(*id),
+                        oxide_core::GithubTarget::RemoteRepo(_) => None,
+                    }),
                     repo_slug,
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
@@ -675,7 +681,7 @@ impl PullRequestsSurface {
                     .child(render_people_card(
                         PeopleCardProps {
                             id_prefix: "pr-detail",
-                            project_id: pid,
+                            target: pid.cloned(),
                             editable: live,
                             busy: self.model.submitting,
                             viewer: &d.viewer,
@@ -745,7 +751,7 @@ impl PullRequestsSurface {
                 let repo_slug = github_repo_slug_from_url(&pr.url);
                 let item_props = TimelineItemProps {
                     id_prefix: "pr-tl",
-                    project_id: pid,
+                    target: pid.cloned(),
                     repo_slug,
                     root_author: &pr.author,
                     viewer: &d.viewer,
@@ -798,11 +804,14 @@ impl PullRequestsSurface {
         let Some(d) = self.model.detail.as_ref() else {
             return div().into_any_element();
         };
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
         let repo_slug = github_repo_slug_from_url(&d.pull_request.url);
         let callbacks = self.timeline_callbacks(cx);
         let md_ctx = MarkdownContext {
-            project_id: pid,
+            project_id: pid.and_then(|t| match t {
+                oxide_core::GithubTarget::Project(id) => Some(*id),
+                oxide_core::GithubTarget::RemoteRepo(_) => None,
+            }),
             repo_slug,
             signed_images: &d.signed_images,
             text_views: Some(Rc::clone(&self.markdown_views)),
@@ -828,7 +837,7 @@ impl PullRequestsSurface {
                     div()
                         .mt(px(4.0))
                         .flex_shrink_0()
-                        .child(render_avatar(&d.viewer, 24.0, pid, cx)),
+                        .child(render_avatar_for_target(&d.viewer, 24.0, pid, cx)),
                 )
             })
             .child(

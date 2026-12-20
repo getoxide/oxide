@@ -4,13 +4,15 @@ use super::*;
 
 impl CodeWorkbenchView {
     fn persist_open_tabs(&self, cx: &App) {
-        let Some(pid) = self.project_id else {
+        let key = if let Some(pid) = self.project_id {
+            keys::code_tabs(&pid.to_string())
+        } else if let Some(ssh) = &self.ssh_host {
+            keys::code_tabs(&format!("ssh:{}", ssh.connection_key))
+        } else {
             return;
         };
         let paths: Vec<String> = self.model.tabs().iter().map(|t| t.path.clone()).collect();
-        CoreGlobal::read(cx)
-            .storage
-            .write(&keys::code_tabs(&pid.to_string()), &paths);
+        CoreGlobal::read(cx).storage.write(&key, &paths);
     }
 
     pub fn open_file(
@@ -140,16 +142,12 @@ impl CodeWorkbenchView {
             return;
         }
 
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source();
         let path_for_work = rel_path.clone();
         let window_handle = window.window_handle();
         run_core(
             cx,
-            move |core| match project_id {
-                Some(pid) => core.read_file(pid, &path_for_work),
-                None => core.read_folder_file(&root_path, &path_for_work),
-            },
+            move |core| source.read_file(&core, &path_for_work),
             move |this, result, cx| {
                 let Some(tab) = this.model.tab_mut(&rel_path) else {
                     return;
@@ -187,7 +185,7 @@ impl CodeWorkbenchView {
                         });
                         this.sync_tab_visuals(&rel_path, true, true, cx);
                         if !fc.binary {
-                            this.trust_state = match project_id {
+                            this.trust_state = match this.project_id {
                                 Some(pid) => CoreGlobal::read(cx)
                                     .core
                                     .project_trust_state(pid)
@@ -235,16 +233,12 @@ impl CodeWorkbenchView {
     }
 
     fn load_raster_file(&mut self, rel_path: String, format: ImageFormat, cx: &mut Context<Self>) {
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source();
         let path_for_work = rel_path.clone();
         run_core(
             cx,
             move |core| {
-                let read = match project_id {
-                    Some(pid) => core.read_binary_file(pid, &path_for_work),
-                    None => core.read_folder_binary_file(&root_path, &path_for_work),
-                };
+                let read = source.read_binary_file(&core, &path_for_work);
                 match read {
                     Ok(BinaryFileRead::Loaded(content)) => {
                         let size = content.size();
@@ -381,20 +375,14 @@ impl CodeWorkbenchView {
         close_after_save: bool,
         cx: &mut Context<Self>,
     ) {
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source();
         let path_owned = rel_path.to_string();
         let path_for_work = path_owned.clone();
         let current_for_work = current.clone();
 
         run_core(
             cx,
-            move |core| match project_id {
-                Some(pid) => core.write_file(pid, &path_for_work, &expected, &current_for_work),
-                None => {
-                    core.write_folder_file(&root_path, &path_for_work, &expected, &current_for_work)
-                }
-            },
+            move |core| source.write_file(&core, &path_for_work, &expected, &current_for_work),
             move |this, result, cx| match result {
                 Ok(()) => {
                     let key = this.dirty_key(&path_owned);
@@ -521,14 +509,10 @@ impl CodeWorkbenchView {
             return;
         }
         let generation = self.watch_generation;
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source();
         run_core(
             cx,
-            move |core| match project_id {
-                Some(pid) => core.watch_project_folders(pid, &dirs),
-                None => core.watch_folder_paths(&root_path, &dirs),
-            },
+            move |core| source.watch_folders(&core, &dirs),
             move |this, result, _| {
                 if this.watch_generation == generation {
                     this.watcher = result.ok().flatten();
@@ -545,17 +529,13 @@ impl CodeWorkbenchView {
         }
         self.disk_check_generation += 1;
         let generation = self.disk_check_generation;
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source();
         run_core(
             cx,
             move |core| {
                 let mut results = Vec::with_capacity(tabs_to_check.len());
                 for (path, saved_content) in tabs_to_check {
-                    let read_res = match project_id {
-                        Some(pid) => core.read_file(pid, &path),
-                        None => core.read_folder_file(&root_path, &path),
-                    };
+                    let read_res = source.read_file(&core, &path);
                     if let Ok(fc) = read_res {
                         let modified = !fc.binary && fc.content != saved_content;
                         results.push((path, saved_content, modified));
@@ -598,15 +578,11 @@ impl CodeWorkbenchView {
 
         let rel_path = rel_path.to_string();
         let path_for_work = rel_path.clone();
-        let project_id = self.project_id;
-        let root_path = self.root_path.clone();
+        let source = self.source();
         let window_handle = window.window_handle();
         run_core(
             cx,
-            move |core| match project_id {
-                Some(pid) => core.read_file(pid, &path_for_work),
-                None => core.read_folder_file(&root_path, &path_for_work),
-            },
+            move |core| source.read_file(&core, &path_for_work),
             move |this, result, cx| {
                 let key = this.dirty_key(&rel_path);
                 let Some(tab) = this.model.tab_mut(&rel_path) else {
@@ -852,6 +828,75 @@ mod tests {
         cx.update_window(handle, |_, win, cx| {
             win.render_frame(cx);
             assert!(win.try_find("code-reload-modified-btn").is_none());
+        })
+        .expect("update window");
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_code_workbench_shows_ssh_badges_in_breadcrumb_and_status_bar(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let ssh = oxide_core::TerminalSshHost {
+            connection_key: "oxide:prod".to_owned(),
+            alias: "prod".to_owned(),
+            endpoint: "alice@prod".to_owned(),
+        };
+        let (handle, view) = {
+            use std::future::Future as _;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| {
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new_ssh(
+                                ssh,
+                                "/home/test".to_owned(),
+                                Rc::new(|_, _| {}),
+                                cx,
+                            )
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("test window task did not complete"),
+            }
+        };
+
+        cx.update_window(handle, |_, win, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.ssh_host().map(|s| s.alias.as_str()), Some("prod"));
+                v.open_file("src/main.rs".to_owned(), true, win, cx);
+            });
+        })
+        .expect("update window");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-breadcrumb-ssh-badge").is_some());
+            assert!(win.try_find("code-status-ssh-badge").is_some());
         })
         .expect("update window");
     }

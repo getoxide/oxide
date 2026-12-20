@@ -82,6 +82,22 @@ impl Render for TerminalSessionView {
                         this.handle_scroll_jump_key(key, fullscreen, window, cx);
                         cx.stop_propagation();
                     }
+                } else if !this.branch_popover_open
+                    && this.history_modal.is_none()
+                    && this.has_input_focus(window, cx)
+                    && m.control
+                    && !m.platform
+                    && !m.alt
+                    && !m.shift
+                    && key.eq_ignore_ascii_case("d")
+                    && this.model.ssh.is_some()
+                    && !this.model.running
+                    && !this.model.fullscreen_parser_active()
+                    && this.composer.read(cx).value().is_empty()
+                {
+                    // Send EOF to the remote shell so Ctrl-D disconnects like plain `ssh` / tmux.
+                    this.write_bytes(vec![0x04], cx);
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -334,8 +350,14 @@ impl Render for TerminalSessionView {
                                 .small()
                                 .outline()
                                 .label("Start a new shell")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_shell(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(ssh) = this.model.ssh.clone()
+                                        && let Some(cb) = this.on_restart_ssh_shell.clone()
+                                    {
+                                        cb(ssh.connection_key, window, cx);
+                                    } else {
+                                        this.start_shell(cx);
+                                    }
                                 })),
                         ),
                 )

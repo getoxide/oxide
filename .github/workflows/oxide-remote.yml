@@ -1,0 +1,128 @@
+name: oxide-remote
+
+# Dedicated workflow for building, signing, and verifying the lightweight `oxide-remote` daemon
+# binary without waiting for the full desktop app bundle (ADR-0038).
+on:
+  pull_request:
+    paths:
+      - "crates/oxide-remote/**"
+      - "crates/oxide-platform/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/ci/**"
+      - ".github/workflows/oxide-remote.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/oxide-remote/**"
+      - "crates/oxide-platform/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/ci/**"
+      - ".github/workflows/oxide-remote.yml"
+  workflow_call:
+    inputs:
+      release:
+        description: Sign with the release update key instead of a throwaway CI key
+        type: boolean
+        default: false
+    secrets:
+      OXIDE_UPDATE_SIGNING_KEY:
+        required: false
+      OXIDE_UPDATE_SIGNING_KEY_PASSWORD:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oxide-remote-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !inputs.release }}
+
+jobs:
+  build:
+    name: oxide-remote (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    environment: ${{ inputs.release && 'release' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+          - target: macos-x86_64
+            runner: macos-15
+            rust_target: x86_64-apple-darwin
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: oxide-remote-${{ matrix.target }}
+
+      - name: Add Rust target
+        if: matrix.target == 'macos-x86_64'
+        run: rustup target add "${{ matrix.rust_target }}"
+
+      - name: Build oxide-remote
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: cargo build --release --locked -p oxide-remote --bin oxide-remote --target "$RUST_TARGET"
+
+      - name: Sign and verify oxide-remote (CI throwaway key)
+        if: "!inputs.release"
+        env:
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
+          mkdir -p staged
+          keys_json=$(node tools/ci/cli.mjs keygen)
+          secret_key=$(printf '%s' "$keys_json" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).secretKey)")
+          public_key=$(printf '%s' "$keys_json" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).publicKey)")
+          OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-remote "target/${RUST_TARGET}/release/oxide-remote" "$TARGET" "$version" staged
+          node tools/ci/cli.mjs verify-remote staged "$version" --targets "$TARGET" --pubkey "$public_key"
+
+      - name: Sign and verify oxide-remote (release key)
+        if: inputs.release
+        env:
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          OXIDE_UPDATE_SIGNING_KEY: ${{ secrets.OXIDE_UPDATE_SIGNING_KEY }}
+          OXIDE_UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.OXIDE_UPDATE_SIGNING_KEY_PASSWORD }}
+        run: |
+          version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
+          mkdir -p staged
+          node tools/ci/cli.mjs sign-remote "target/${RUST_TARGET}/release/oxide-remote" "$TARGET" "$version" staged
+          node tools/ci/cli.mjs verify-remote staged "$version" --targets "$TARGET"
+
+      - name: Name the artifact
+        id: name
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE: ${{ inputs.release }}
+        run: echo "artifact=oxide-remote-${TARGET}$([ "$RELEASE" = "true" ] && echo -release || echo -ci)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload oxide-remote artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: staged/oxide-remote-*
+          if-no-files-found: error
+          retention-days: ${{ inputs.release && 90 || 14 }}

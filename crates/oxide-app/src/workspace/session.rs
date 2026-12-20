@@ -11,9 +11,21 @@ use oxide_ui::storage::{UiStorage, keys};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PersistedSshHost {
+    pub connection_key: String,
+    pub alias: String,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PersistedTerminalTab {
     pub id: u32,
     pub project_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<PersistedSshHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_session_id: Option<String>,
     pub name: String,
     pub custom_name: bool,
 }
@@ -36,6 +48,8 @@ pub struct SessionSnapshot {
     pub last_half: BTreeMap<u32, Half>,
     #[serde(default)]
     pub folded: Vec<u32>,
+    #[serde(default)]
+    pub folded_ssh: Vec<String>,
 }
 
 pub fn read_session(storage: &UiStorage) -> Option<SessionSnapshot> {
@@ -85,6 +99,8 @@ mod tests {
                 tabs: vec![PersistedTerminalTab {
                     id: 1,
                     project_id: None,
+                    ssh: None,
+                    remote_session_id: None,
                     name: "Terminal 1".into(),
                     custom_name: false,
                 }],
@@ -94,6 +110,7 @@ mod tests {
             code: vec![],
             last_half: BTreeMap::new(),
             folded: vec![],
+            folded_ssh: vec![],
         };
         write_session(&storage, &snap);
         storage.write(&keys::terminal_session("1"), &"session".to_string());
@@ -112,5 +129,48 @@ mod tests {
             storage.read::<Vec<String>>(keys::TERMINAL_HISTORY),
             Some(vec!["echo global".to_string()])
         );
+    }
+
+    #[test]
+    fn session_snapshot_roundtrips_ssh_host_groups_and_folded_ssh_hosts() {
+        let storage = UiStorage::in_memory();
+        let snap = SessionSnapshot {
+            terminals: PersistedTerminals {
+                tabs: vec![
+                    PersistedTerminalTab {
+                        id: 1,
+                        project_id: None,
+                        ssh: Some(PersistedSshHost {
+                            connection_key: "oxide:prod".into(),
+                            alias: "prod".into(),
+                            endpoint: "alice@10.0.0.1".into(),
+                        }),
+                        remote_session_id: Some("oxide-pty-1".into()),
+                        name: "API logs".into(),
+                        custom_name: true,
+                    },
+                    PersistedTerminalTab {
+                        id: 2,
+                        project_id: None,
+                        ssh: Some(PersistedSshHost {
+                            connection_key: "oxide:prod".into(),
+                            alias: "prod".into(),
+                            endpoint: "alice@10.0.0.1".into(),
+                        }),
+                        remote_session_id: None,
+                        name: "Terminal 2".into(),
+                        custom_name: false,
+                    },
+                ],
+                selected_id: Some(1),
+                next_id: 3,
+            },
+            code: vec![],
+            last_half: BTreeMap::new(),
+            folded: vec![],
+            folded_ssh: vec!["oxide:prod".into()],
+        };
+        write_session(&storage, &snap);
+        assert_eq!(read_session(&storage), Some(snap));
     }
 }

@@ -29,6 +29,7 @@ pub const FADE_SPRING: SpringConfig = SpringConfig::new(420.0, 36.0, 1.0);
 pub enum SidebarDragItem {
     TopLevel(SidebarTopKey),
     ProjectTerminal { project_id: u32, tab_id: u32 },
+    SshTerminal { host_key: u64, tab_id: u32 },
 }
 
 /// Drag payload carried by GPUI's active drag session.
@@ -39,6 +40,7 @@ pub struct SidebarDragPayload {
     pub subtitle: Option<SharedString>,
     pub agent: Option<CliAgent>,
     pub group_count: Option<usize>,
+    pub is_ssh: bool,
 }
 
 /// Active sidebar drag tracking state owned by `WorkspaceShell`.
@@ -64,6 +66,7 @@ pub struct SidebarDropFlash {
 pub struct SidebarLayoutCache {
     pub top_spans: Vec<SlotSpan>,
     pub group_spans: HashMap<u32, Vec<SlotSpan>>,
+    pub ssh_group_spans: HashMap<u64, Vec<SlotSpan>>,
 }
 
 /// Converts prepainted child bounds into container-local [`SlotSpan`]s relative to `bounds[0].top()`.
@@ -111,15 +114,25 @@ impl Render for SidebarDragGhost {
         let is_group = self.payload.group_count.is_some();
 
         let leading = if is_group {
-            Icon::new(LucideIcon::FolderGit2)
-                .size(px(16.0))
-                .flex_shrink_0()
-                .text_color(palette.text_accent)
-                .into_any_element()
+            Icon::new(if self.payload.is_ssh {
+                LucideIcon::Server
+            } else {
+                LucideIcon::FolderGit2
+            })
+            .size(px(16.0))
+            .flex_shrink_0()
+            .text_color(palette.text_accent)
+            .into_any_element()
         } else if let Some(agent) = self.payload.agent {
             img(agent.asset_path)
                 .size(px(16.0))
                 .flex_shrink_0()
+                .into_any_element()
+        } else if self.payload.is_ssh {
+            Icon::new(LucideIcon::Server)
+                .size(px(16.0))
+                .flex_shrink_0()
+                .text_color(palette.text_accent)
                 .into_any_element()
         } else {
             Icon::new(IconName::SquareTerminal)

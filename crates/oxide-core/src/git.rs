@@ -382,6 +382,18 @@ impl Core {
     /// unknown Terminal or one outside every repository.
     pub fn terminal_branches(&self, terminal_id: u32) -> Result<Vec<BranchChoice>> {
         let root = self.terminal_repository(terminal_id)?;
+        let session = self.terminal(terminal_id)?;
+        if let Some(ssh) = session.summary.ssh.clone() {
+            let root_str = root.to_string_lossy();
+            return branch::remote_switchable(&root_str, &|cmd| {
+                self.exec_ssh_command_bounded(
+                    &ssh.connection_key,
+                    cmd,
+                    256 * 1024,
+                    Duration::from_secs(3),
+                )
+            });
+        }
         branch::switchable(&root)
     }
 
@@ -398,6 +410,19 @@ impl Core {
             return Err(Error::Git(
                 "A command is running in this Terminal. Switch branch once it ends.".into(),
             ));
+        }
+        if let Some(ssh) = session.summary.ssh.clone() {
+            let root_str = root.to_string_lossy();
+            let result = branch::remote_switch(&root_str, name, &|cmd| {
+                self.exec_ssh_command_bounded(
+                    &ssh.connection_key,
+                    cmd,
+                    64 * 1024,
+                    Duration::from_secs(10),
+                )
+            });
+            session.branch.refresh();
+            return result;
         }
         if let Some(project_id) = session.place.current().project_id {
             self.mark_project_acted_upon(project_id)?;

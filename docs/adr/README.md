@@ -20,6 +20,7 @@ Read [docs/agents/domain.md](../agents/domain.md) for how ADRs fit the domain do
 | [ADR-0035](0035-new-pull-requests-open-themselves.md) | GitHub | One right dock per Terminal, which opens on a new pull request the Terminal shows |
 | [ADR-0036](0036-structure-the-workspace-by-capability.md) | Structure | Layered crates by capability, one-way dependencies, logic below the UI line |
 | [ADR-0037](0037-sign-and-notarize-macos-builds.md) | Release | Sign macOS builds with a Developer ID and notarize them; the identity is a secret, so changing Apple account is replacing secrets |
+| [ADR-0038](0038-native-ssh-transport-and-oxide-remote.md) | SSH | Native multiplexed SSHv2/SFTP transport (`russh`) and signed `oxide-remote` persistent PTY sessions |
 
 ## Superseded ADRs (historical)
 

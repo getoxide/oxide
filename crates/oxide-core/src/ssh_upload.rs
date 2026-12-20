@@ -6,6 +6,9 @@ use oxide_platform::command::{find_in, resolved_command};
 use oxide_platform::diag;
 use oxide_platform::process::hide_console;
 use oxide_platform::sync::LockExt;
+use russh_sftp::client::SftpSession;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -15,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt as _;
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_STDOUT_BYTES: usize = 4 * 1024;
@@ -501,8 +505,39 @@ fn upload_files_real(
     }
     let target = parse_ssh_upload_target(ssh_command)?;
     let ssh_exe = resolve_ssh_executable_in(search_path)?;
+    let validated = validate_upload_items(items, max_bytes)?;
 
-    let mut validated: Vec<(PathBuf, u64, String)> = Vec::with_capacity(items.len());
+    let file_count = validated.len();
+    let mut remote_paths = Vec::with_capacity(file_count);
+    for (file_index, (path, total_bytes, file_name)) in validated.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(Error::Terminal("SSH upload cancelled.".into()));
+        }
+        let remote_path = upload_single_file(
+            &SingleFileUpload {
+                ssh_exe: &ssh_exe,
+                target: &target,
+                control_dir,
+                local_path: &path,
+                file_name: &file_name,
+                file_index,
+                file_count,
+                total_bytes,
+                max_bytes,
+                cancel,
+            },
+            on_progress,
+        )?;
+        remote_paths.push(remote_path);
+    }
+    Ok(remote_paths)
+}
+
+fn validate_upload_items(
+    items: &[SshUploadItem],
+    max_bytes: u64,
+) -> Result<Vec<(PathBuf, u64, String)>> {
+    let mut validated = Vec::with_capacity(items.len());
     let limit_mb = (max_bytes / (1024 * 1024)).max(1);
     for item in items {
         let meta = std::fs::metadata(&item.path).map_err(|source| Error::Io {
@@ -535,31 +570,208 @@ fn upload_files_real(
             .to_string();
         validated.push((item.path.clone(), size, file_name));
     }
+    Ok(validated)
+}
 
-    let file_count = validated.len();
-    let mut remote_paths = Vec::with_capacity(file_count);
-    for (file_index, (path, total_bytes, file_name)) in validated.into_iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(Error::Terminal("SSH upload cancelled.".into()));
+async fn ensure_private_sftp_drop_dir(sftp: &SftpSession) -> Result<String> {
+    let home_raw = sftp
+        .canonicalize(".")
+        .await
+        .map_err(|err| Error::Terminal(format!("Resolve remote home over SFTP: {err}")))?;
+    let home_meta = sftp
+        .symlink_metadata(&home_raw)
+        .await
+        .map_err(|err| Error::Terminal(format!("Stat remote home over SFTP: {err}")))?;
+    if home_meta.is_symlink() || !home_meta.is_dir() {
+        return Err(Error::Terminal(
+            "Remote home directory is not a regular directory.".into(),
+        ));
+    }
+    let home_trimmed = home_raw.trim_end_matches('/');
+    let drop_dir = if home_trimmed.is_empty() {
+        "/.oxide-drops".to_owned()
+    } else {
+        format!("{home_trimmed}/.oxide-drops")
+    };
+
+    let meta = match sftp.symlink_metadata(&drop_dir).await {
+        Ok(meta) => meta,
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            sftp.create_dir(&drop_dir).await.map_err(|err| {
+                Error::Terminal(format!("Create remote drop directory `{drop_dir}`: {err}"))
+            })?;
+            let attrs = FileAttributes {
+                permissions: Some(0o700),
+                ..Default::default()
+            };
+            sftp.set_metadata(&drop_dir, attrs).await.map_err(|err| {
+                Error::Terminal(format!(
+                    "Set 0700 permissions on remote drop directory `{drop_dir}`: {err}"
+                ))
+            })?;
+            sftp.symlink_metadata(&drop_dir).await.map_err(|err| {
+                Error::Terminal(format!("Verify remote drop directory `{drop_dir}`: {err}"))
+            })?
         }
-        let remote_path = upload_single_file(
-            &SingleFileUpload {
-                ssh_exe: &ssh_exe,
-                target: &target,
-                control_dir,
-                local_path: &path,
-                file_name: &file_name,
+        Err(err) => {
+            return Err(Error::Terminal(format!(
+                "Stat remote drop directory `{drop_dir}`: {err}"
+            )));
+        }
+    };
+
+    if meta.is_symlink() {
+        return Err(Error::Terminal(format!(
+            "Remote drop directory `{drop_dir}` cannot be a symbolic link."
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(Error::Terminal(format!(
+            "Remote drop directory `{drop_dir}` is not a directory."
+        )));
+    }
+    if let (Some(home_uid), Some(dir_uid)) = (home_meta.uid, meta.uid)
+        && home_uid != dir_uid
+    {
+        return Err(Error::Terminal(format!(
+            "Remote drop directory `{drop_dir}` is not owned by the current SSH user."
+        )));
+    }
+    if let Some(perms) = meta.permissions
+        && (perms & 0o077) != 0
+    {
+        let attrs = FileAttributes {
+            permissions: Some(0o700),
+            ..Default::default()
+        };
+        sftp.set_metadata(&drop_dir, attrs).await.map_err(|err| {
+            Error::Terminal(format!(
+                "Restrict remote drop directory `{drop_dir}` to 0700: {err}"
+            ))
+        })?;
+        let verified = sftp.symlink_metadata(&drop_dir).await.map_err(|err| {
+            Error::Terminal(format!(
+                "Verify remote drop directory `{drop_dir}` permissions: {err}"
+            ))
+        })?;
+        if verified.is_symlink()
+            || !verified.is_dir()
+            || verified.permissions.is_some_and(|p| (p & 0o077) != 0)
+        {
+            return Err(Error::Terminal(format!(
+                "Remote drop directory `{drop_dir}` permissions could not be restricted to 0700."
+            )));
+        }
+    }
+    Ok(drop_dir)
+}
+
+struct SftpSingleFileUpload<'a> {
+    sftp: &'a SftpSession,
+    drop_dir: &'a str,
+    local_path: &'a Path,
+    file_name: &'a str,
+    file_index: usize,
+    file_count: usize,
+    total_bytes: u64,
+    max_bytes: u64,
+    cancel: &'a SshUploadCancel,
+}
+
+async fn upload_single_file_sftp(
+    upload: &SftpSingleFileUpload<'_>,
+    on_progress: &mut dyn FnMut(SshUploadProgress),
+) -> Result<String> {
+    let SftpSingleFileUpload {
+        sftp,
+        drop_dir,
+        local_path,
+        file_name,
+        file_index,
+        file_count,
+        total_bytes,
+        max_bytes,
+        cancel,
+    } = *upload;
+    let safe_name = safe_remote_filename(local_path);
+    let remote_path = format!("{drop_dir}/{safe_name}");
+    let mut local_file = File::open(local_path).map_err(|source| Error::Io {
+        path: local_path.to_path_buf(),
+        source,
+    })?;
+    let mut remote_file = sftp
+        .open_with_flags_and_attributes(
+            &remote_path,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            FileAttributes {
+                permissions: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|err| {
+            Error::Terminal(format!("Open remote upload file `{remote_path}`: {err}"))
+        })?;
+
+    on_progress(SshUploadProgress {
+        file_index,
+        file_count,
+        file_name: file_name.to_owned(),
+        bytes_sent: 0,
+        total_bytes,
+    });
+
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut bytes_sent = 0u64;
+    let limit_mb = (max_bytes / (1024 * 1024)).max(1);
+
+    let stream_res: Result<()> = async {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Terminal("SSH upload cancelled.".into()));
+            }
+            let n = local_file.read(&mut buf).map_err(|source| Error::Io {
+                path: local_path.to_path_buf(),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            bytes_sent = bytes_sent.saturating_add(n as u64);
+            if bytes_sent > max_bytes {
+                return Err(Error::Terminal(format!(
+                    "`{file_name}` exceeds the {limit_mb} MiB SSH upload limit."
+                )));
+            }
+            remote_file
+                .write_all(&buf[..n])
+                .await
+                .map_err(|err| Error::Terminal(format!("Write remote upload over SFTP: {err}")))?;
+            on_progress(SshUploadProgress {
                 file_index,
                 file_count,
-                total_bytes,
-                max_bytes,
-                cancel,
-            },
-            on_progress,
-        )?;
-        remote_paths.push(remote_path);
+                file_name: file_name.to_owned(),
+                bytes_sent,
+                total_bytes: total_bytes.max(bytes_sent),
+            });
+        }
+        remote_file
+            .shutdown()
+            .await
+            .map_err(|err| Error::Terminal(format!("Close remote upload over SFTP: {err}")))?;
+        Ok(())
     }
-    Ok(remote_paths)
+    .await;
+
+    if let Err(err) = stream_res {
+        drop(remote_file);
+        diag::best_effort(
+            "ssh_upload.sftp: remove partial remote file",
+            sftp.remove_file(&remote_path).await,
+        );
+        return Err(err);
+    }
+    Ok(remote_path)
 }
 
 struct SingleFileUpload<'a> {
@@ -969,5 +1181,57 @@ impl Core {
         let max_bytes = u64::from(max_mb) * 1024 * 1024;
         let runner = Arc::clone(&self.ssh_transfer_runner.lock_recover());
         runner.upload_files(ssh_command, items, max_bytes, cancel, &mut on_progress)
+    }
+
+    /// Streams local files over the active SSH connection's SFTP channel into a verified private
+    /// `0700` remote drop directory, enforcing `TerminalSettings::ssh_upload_max_mb` and cleaning
+    /// up any temporary local files.
+    pub fn upload_ssh_files_sftp(
+        &self,
+        connection_key: &str,
+        items: &[SshUploadItem],
+        cancel: &SshUploadCancel,
+        mut on_progress: impl FnMut(SshUploadProgress),
+    ) -> Result<Vec<String>> {
+        let _cleanup = TempFileCleanupGuard(items);
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::Terminal("SSH upload cancelled.".into()));
+        }
+        let max_mb = self.terminal_settings()?.ssh_upload_max_mb;
+        let max_bytes = u64::from(max_mb) * 1024 * 1024;
+        let validated = validate_upload_items(items, max_bytes)?;
+        let file_count = validated.len();
+
+        self.with_ssh_sftp(connection_key, |sftp| async move {
+            let drop_dir = ensure_private_sftp_drop_dir(&sftp).await?;
+            let mut remote_paths = Vec::with_capacity(file_count);
+            for (file_index, (local_path, total_bytes, file_name)) in
+                validated.into_iter().enumerate()
+            {
+                if cancel.is_cancelled() {
+                    return Err(Error::Terminal("SSH upload cancelled.".into()));
+                }
+                let remote_path = upload_single_file_sftp(
+                    &SftpSingleFileUpload {
+                        sftp: &sftp,
+                        drop_dir: &drop_dir,
+                        local_path: &local_path,
+                        file_name: &file_name,
+                        file_index,
+                        file_count,
+                        total_bytes,
+                        max_bytes,
+                        cancel,
+                    },
+                    &mut on_progress,
+                )
+                .await?;
+                remote_paths.push(remote_path);
+            }
+            Ok(remote_paths)
+        })
     }
 }

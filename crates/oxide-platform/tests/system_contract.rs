@@ -64,3 +64,12 @@ fn system_fonts_returns_sorted_deduplicated_non_empty_names() {
     });
     assert_eq!(fonts, expected, "fonts must be sorted case-insensitively");
 }
+
+#[test]
+fn subscribe_dropped_files_returns_live_channel() {
+    let rx = oxide_platform::system::subscribe_dropped_files();
+    assert!(
+        matches!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)),
+        "subscribe_dropped_files must return a live channel, not a disconnected no-op"
+    );
+}

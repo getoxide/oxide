@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/oxide-platform", "crates/oxide-core", "crates/oxide-code", "crates/oxide-ui", "crates/oxide-github-ui", "crates/oxide-terminal-ui", "crates/oxide-code-ui", "crates/oxide-settings-ui", "crates/oxide-footer-ui", "crates/oxide-app"]
+members = ["crates/oxide-platform", "crates/oxide-remote", "crates/oxide-core", "crates/oxide-code", "crates/oxide-ui", "crates/oxide-github-ui", "crates/oxide-terminal-ui", "crates/oxide-code-ui", "crates/oxide-settings-ui", "crates/oxide-footer-ui", "crates/oxide-app"]
 
 [workspace.package]
 version = "1.0.7"
@@ -62,11 +62,30 @@ gpui-kit = { version = "0.13.0", default-features = false, features = [
 ] }
 libc = "0.2.191"
 lsp-types = { version = "0.97.0", features = ["proposed"] }
+russh = { version = "0.66.2", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["net", "io-util", "sync", "time", "rt-multi-thread", "macros"] }
 windows-sys = "0.101.0"
+zeroize = "1.9.2"
 
 # Integration tests link large GPUI binaries. Omit debug symbols to keep the
 # persistent cache small, and reuse incremental work when workspace code changes.
