@@ -254,11 +254,15 @@ async fn exec_capture(
     }
     let mut stdout = Vec::new();
     let mut exit_status = None;
-    let deadline = tokio::time::Instant::now() + EXEC_TIMEOUT;
+    let mut saw_eof = false;
+    let mut deadline = tokio::time::Instant::now() + EXEC_TIMEOUT;
     loop {
         let msg = match tokio::time::timeout_at(deadline, channel.wait()).await {
             Ok(msg) => msg,
             Err(_) => {
+                if saw_eof {
+                    break;
+                }
                 diag::best_effort(
                     "wait for SSH exec command for remote daemon",
                     Err::<(), _>(format!("timed out running `{command}`")),
@@ -269,10 +273,16 @@ async fn exec_capture(
         match msg {
             Some(russh::ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
             Some(russh::ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
-            // Wait past EOF so OpenSSH's trailing ExitStatus is received before closing out.
+            // Wait briefly past EOF so OpenSSH's trailing ExitStatus arrives without stalling on
+            // servers that close after EOF or omit ExitStatus.
             Some(russh::ChannelMsg::Eof) => {
                 if exit_status.is_some() {
                     break;
+                }
+                saw_eof = true;
+                let eof_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                if eof_deadline < deadline {
+                    deadline = eof_deadline;
                 }
             }
             Some(russh::ChannelMsg::Close) | None => break,

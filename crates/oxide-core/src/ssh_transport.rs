@@ -690,7 +690,10 @@ impl Core {
     ) -> Result<TerminalSummary> {
         let conn = self.active_ssh_connection(connection_key)?;
         let ssh_host = terminal_ssh_host(&conn.info);
-        let target_cwd = cwd.or_else(|| conn.default_remote_folder.clone());
+        let explicit_cwd = cwd;
+        let target_cwd = explicit_cwd
+            .clone()
+            .or_else(|| conn.default_remote_folder.clone());
         if let Some(client) = &conn.remote_client {
             let (session_info, sink_rx, replay, state) = self.ssh.runtime.block_on(async {
                 let created = client.create_session(cols, rows, target_cwd).await?;
@@ -714,7 +717,7 @@ impl Core {
             ));
         }
 
-        let fallback_cwd = target_cwd.clone();
+        let fallback_cwd = explicit_cwd.clone();
         let channel = self.ssh.runtime.block_on(async {
             let channel = conn
                 .handle
@@ -762,7 +765,7 @@ impl Core {
             }
             Ok::<_, Error>(channel)
         })?;
-        let initial_cwd = target_cwd.unwrap_or_else(|| {
+        let initial_cwd = explicit_cwd.unwrap_or_else(|| {
             self.with_ssh_sftp(&conn.info.connection_key, |sftp| async move {
                 sftp.canonicalize(".")
                     .await
