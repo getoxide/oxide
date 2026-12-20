@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 use oxide_remote::protocol::RemoteSessionInfo;
 
 use crate::remote_daemon::{
-    RemoteDaemonReleaseOverride, RemoteSshClient, SessionSinkEvent, SshTransportMode,
-    prepare_remote_daemon,
+    PrepareRemoteDaemonOutcome, RemoteDaemonReleaseOverride, RemoteSshClient, SessionSinkEvent,
+    SshTransportMode, prepare_remote_daemon,
 };
 use crate::ssh_known_hosts::{HostKeyVerification, check_known_hosts};
 use crate::terminal::TerminalSshHost;
@@ -63,6 +63,18 @@ pub struct SshTrustedHostKey {
     pub key_base64: String,
 }
 
+/// How [`Core::connect_ssh_host`] handles a missing `oxide-remote` binary on a persistent host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteDaemonInstallPolicy {
+    /// Download, verify, and install `oxide-remote` automatically when missing (default).
+    #[default]
+    Auto,
+    /// Return [`SshConnectOutcome::NeedsRemoteDaemonInstall`] so the UI can ask the user first.
+    Prompt,
+    /// Skip `oxide-remote` installation and connect with direct SSHv2 fallback.
+    Skip,
+}
+
 /// Options for [`Core::connect_ssh_host`].
 #[derive(Clone, Default)]
 pub struct SshConnectOptions {
@@ -70,6 +82,8 @@ pub struct SshConnectOptions {
     pub trust_host_key: Option<SshTrustedHostKey>,
     /// Passphrase for an encrypted private key file (zeroized on drop).
     pub key_passphrase: Option<Zeroizing<String>>,
+    /// Policy for installing `oxide-remote` when it is not yet present on the remote host.
+    pub remote_daemon_install: RemoteDaemonInstallPolicy,
 }
 
 /// Summary of an active multiplexed SSHv2 connection.
@@ -103,6 +117,11 @@ pub enum SshConnectOutcome {
     },
     PassphraseRequired {
         key_path: String,
+    },
+    /// The host supports persistent sessions, `oxide-remote` is not installed yet, and the caller
+    /// passed [`RemoteDaemonInstallPolicy::Prompt`].
+    NeedsRemoteDaemonInstall {
+        version: String,
     },
 }
 
@@ -424,34 +443,47 @@ impl Core {
             }
         };
 
+        let install_policy = options.remote_daemon_install;
         if let Some(outcome) = self.authenticate_handle(&mut handle, &spec, options)? {
             return Ok(outcome);
         }
 
         let release_override = self.ssh.remote_daemon_override.lock_recover().clone();
-        let (transport_mode, remote_client) = self.ssh.runtime.block_on(async {
-            let mode = prepare_remote_daemon(
+        let outcome = self.ssh.runtime.block_on(async {
+            let prep = prepare_remote_daemon(
                 &handle,
                 &self.home,
                 spec.persistent_session,
+                install_policy,
                 release_override,
             )
             .await?;
-            match mode {
-                SshTransportMode::Persistent => match RemoteSshClient::connect(&handle).await {
-                    Ok(client) => {
-                        Ok::<_, Error>((SshTransportMode::Persistent, Some(Arc::new(client))))
+            match prep {
+                PrepareRemoteDaemonOutcome::NeedsInstall { version } => {
+                    Ok::<_, Error>(Err(version))
+                }
+                PrepareRemoteDaemonOutcome::Ready(SshTransportMode::Persistent) => {
+                    match RemoteSshClient::connect(&handle).await {
+                        Ok(client) => {
+                            Ok(Ok((SshTransportMode::Persistent, Some(Arc::new(client)))))
+                        }
+                        Err(err) => Ok(Ok((
+                            SshTransportMode::DirectFallback {
+                                reason: Some(format!("oxide-remote unavailable ({err})")),
+                            },
+                            None,
+                        ))),
                     }
-                    Err(err) => Ok((
-                        SshTransportMode::DirectFallback {
-                            reason: Some(format!("oxide-remote unavailable ({err})")),
-                        },
-                        None,
-                    )),
-                },
-                fallback @ SshTransportMode::DirectFallback { .. } => Ok((fallback, None)),
+                }
+                PrepareRemoteDaemonOutcome::Ready(
+                    fallback @ SshTransportMode::DirectFallback { .. },
+                ) => Ok(Ok((fallback, None))),
             }
         })?;
+        let (transport_mode, remote_client) = match outcome {
+            Ok(pair) => pair,
+            Err(version) => return Ok(SshConnectOutcome::NeedsRemoteDaemonInstall { version }),
+        };
 
         let info = SshConnectionInfo {
             connection_key: spec.connection_key.clone(),
@@ -683,6 +715,14 @@ impl Core {
                 )
                 .await
                 .map_err(|err| Error::SshHost(format!("Request SSH PTY: {err}")))?;
+            // Match plain OpenSSH `SendEnv` behavior best-effort without failing the channel if
+            // the remote sshd does not list a variable in `AcceptEnv`.
+            let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+            for (key, value) in std::env::vars() {
+                if key == "LANG" || key.starts_with("LC_") {
+                    let _ = channel.set_env(false, key, value).await;
+                }
+            }
             channel
                 .request_shell(true)
                 .await

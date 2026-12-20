@@ -264,10 +264,22 @@ impl RemoteDaemon {
                 }
             });
         let mut cmd = CommandBuilder::new(&shell_program);
+        // Spawn POSIX shells as login shells so they match plain `ssh` (loading `.profile`,
+        // `.zprofile`, `.bash_profile`, etc.).
+        if !cfg!(windows) {
+            let base = Path::new(&shell_program)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if matches!(base, "bash" | "zsh" | "fish" | "sh" | "dash" | "ksh") {
+                cmd.arg("-l");
+            }
+        }
         if let Some(dir) = cwd.as_deref().filter(|d| !d.is_empty()) {
             cmd.cwd(dir);
         }
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
 
         let child = pair
             .slave

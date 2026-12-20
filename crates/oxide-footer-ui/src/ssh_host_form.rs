@@ -547,6 +547,8 @@ impl Render for HostForm {
                     .id("ssh-host-password-warning")
                     .test_support()
                     .role(Role::Alert)
+                    .w_full()
+                    .min_w_0()
                     .p_2()
                     .rounded(px(6.0))
                     .border_1()
@@ -554,16 +556,21 @@ impl Render for HostForm {
                     .bg(palette.tint(palette.warning, 0.12))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_2()
                             .items_start()
                             .child(
                                 Icon::new(LucideIcon::TriangleAlert)
                                     .small()
+                                    .flex_shrink_0()
+                                    .mt(px(1.0))
                                     .text_color(palette.warning),
                             )
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(palette.text_bright)
                                     .child(
@@ -576,6 +583,8 @@ impl Render for HostForm {
                         .label("Password")
                         .child(
                             v_flex()
+                                .w_full()
+                                .min_w_0()
                                 .gap_2()
                                 .child(warning)
                                 .child(input("ssh-host-password", &self.password)),

@@ -94,6 +94,7 @@ enum SessionCommand {
     Prompt,
     Interrupt(Sender<std::io::Result<()>>),
     Resize(PtySize, Sender<std::result::Result<(), String>>),
+    Detach(Sender<()>),
     Close(Sender<()>),
 }
 
@@ -340,7 +341,7 @@ impl TerminalSession {
                         reply.tell(result);
                         false
                     }
-                    SessionCommand::Close(reply) => {
+                    SessionCommand::Detach(reply) | SessionCommand::Close(reply) => {
                         os::close_session(
                             process_group,
                             SHUTDOWN_GRACE,
@@ -525,7 +526,7 @@ impl TerminalSession {
                                 reply.tell(res);
                                 false
                             }
-                            SessionCommand::Close(reply) => {
+                            SessionCommand::Detach(reply) | SessionCommand::Close(reply) => {
                                 diag::best_effort("ssh channel eof", channel.eof().await);
                                 diag::best_effort("ssh channel close", channel.close().await);
                                 output_subscribers.lock_recover().end();
@@ -675,6 +676,13 @@ impl TerminalSession {
                                     .send_resize(&session_id, size.cols, size.rows)
                                     .map_err(|err| err.to_string());
                                 reply.tell(res);
+                            }
+                            SessionCommand::Detach(reply) => {
+                                // Detach leaves the remote PTY running inside oxide-remote.
+                                remote_client.send_detach(&session_id);
+                                output_subscribers.lock_recover().end();
+                                reply.tell(());
+                                break;
                             }
                             SessionCommand::Close(reply) => {
                                 // Explicit close terminates the remote PTY session inside oxide-remote.
@@ -862,6 +870,22 @@ impl TerminalSession {
             }
         }
         self.closed.store(true, Ordering::Release);
+    }
+
+    /// Detaches from a persistent `oxide-remote` SSH session without killing the remote PTY.
+    /// Returns `false` if this terminal is not backed by a persistent remote session.
+    pub fn detach(&self) -> bool {
+        if self.summary.remote_session_id.is_none() || self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (reply, result) = bounded(1);
+        if self.commands.send(SessionCommand::Detach(reply)).is_ok() {
+            match result.recv() {
+                Ok(()) | Err(_) => {}
+            }
+        }
+        self.closed.store(true, Ordering::Release);
+        true
     }
 }
 
@@ -1613,6 +1637,31 @@ impl Core {
             .retain(|(terminal, _)| *terminal != terminal_id);
         session.close();
         Ok(())
+    }
+
+    /// Detaches a persistent `oxide-remote` SSH terminal without stopping its remote process.
+    /// Returns `Ok(true)` if detached, or `Ok(false)` if the terminal is not a persistent session.
+    pub fn detach_terminal(&self, terminal_id: u32) -> Result<bool> {
+        let is_persistent = self
+            .terminals
+            .lock_recover()
+            .get(&terminal_id)
+            .ok_or_else(|| Error::Terminal(format!("unknown terminal {terminal_id}")))?
+            .summary
+            .remote_session_id
+            .is_some();
+        if !is_persistent {
+            return Ok(false);
+        }
+        let session = self
+            .terminals
+            .lock_recover()
+            .remove(&terminal_id)
+            .ok_or_else(|| Error::Terminal(format!("unknown terminal {terminal_id}")))?;
+        self.acted_terminals
+            .lock_recover()
+            .retain(|(terminal, _)| *terminal != terminal_id);
+        Ok(session.detach())
     }
 
     /// Opens an `http` or `https` link explicitly clicked by the user in a Terminal.

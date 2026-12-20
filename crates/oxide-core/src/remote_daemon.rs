@@ -426,35 +426,59 @@ async fn download_verify_and_cache_remote_binary(
     Ok(bytes)
 }
 
+/// Result of preparing the remote daemon before entering persistent or fallback mode.
+pub(crate) enum PrepareRemoteDaemonOutcome {
+    Ready(SshTransportMode),
+    NeedsInstall { version: String },
+}
+
 /// Ensures `oxide-remote` is available on the remote host (or returns `DirectFallback` when
 /// disabled/unsupported/download-failed). Fails hard if a staged local binary fails signature/hash check.
 pub(crate) async fn prepare_remote_daemon(
     handle: &Handle<crate::ssh_transport::OxideClientHandler>,
     oxide_home: &Path,
     persistent_enabled: bool,
+    install_policy: crate::ssh_transport::RemoteDaemonInstallPolicy,
     release_override: Option<RemoteDaemonReleaseOverride>,
-) -> Result<SshTransportMode> {
+) -> Result<PrepareRemoteDaemonOutcome> {
+    use crate::ssh_transport::RemoteDaemonInstallPolicy;
+
     if !persistent_enabled {
-        return Ok(SshTransportMode::DirectFallback {
-            reason: Some("Persistent sessions disabled for host".to_owned()),
-        });
+        return Ok(PrepareRemoteDaemonOutcome::Ready(
+            SshTransportMode::DirectFallback {
+                reason: Some("Persistent sessions disabled for host".to_owned()),
+            },
+        ));
+    }
+    if install_policy == RemoteDaemonInstallPolicy::Skip {
+        return Ok(PrepareRemoteDaemonOutcome::Ready(
+            SshTransportMode::DirectFallback {
+                reason: Some("Skipped oxide-remote installation".to_owned()),
+            },
+        ));
     }
 
     let Some((Some(0), uname_out)) = exec_capture(handle, "uname -s -m").await else {
-        return Ok(SshTransportMode::DirectFallback {
-            reason: Some("Remote host did not respond to uname".to_owned()),
-        });
+        return Ok(PrepareRemoteDaemonOutcome::Ready(
+            SshTransportMode::DirectFallback {
+                reason: Some("Remote host did not respond to uname".to_owned()),
+            },
+        ));
     };
     let mut parts = uname_out.split_whitespace();
     let (Some(sysname), Some(machine)) = (parts.next(), parts.next()) else {
-        return Ok(SshTransportMode::DirectFallback {
-            reason: Some(format!("Unrecognized remote uname output: {uname_out}")),
-        });
+        return Ok(PrepareRemoteDaemonOutcome::Ready(
+            SshTransportMode::DirectFallback {
+                reason: Some(format!("Unrecognized remote uname output: {uname_out}")),
+            },
+        ));
     };
     let Some(target) = RemoteTarget::from_uname(sysname, machine) else {
-        return Ok(SshTransportMode::DirectFallback {
-            reason: Some(format!("Unsupported remote platform {sysname} {machine}")),
-        });
+        return Ok(PrepareRemoteDaemonOutcome::Ready(
+            SshTransportMode::DirectFallback {
+                reason: Some(format!("Unsupported remote platform {sysname} {machine}")),
+            },
+        ));
     };
 
     let release_override = release_override.unwrap_or_default();
@@ -467,7 +491,15 @@ pub(crate) async fn prepare_remote_daemon(
         exec_capture(handle, &format!("{REMOTE_BIN_PATH} version")).await
         && ver_out == expected_banner
     {
-        return Ok(SshTransportMode::Persistent);
+        return Ok(PrepareRemoteDaemonOutcome::Ready(
+            SshTransportMode::Persistent,
+        ));
+    }
+
+    if install_policy == RemoteDaemonInstallPolicy::Prompt {
+        return Ok(PrepareRemoteDaemonOutcome::NeedsInstall {
+            version: expected_version.to_owned(),
+        });
     }
 
     // Verify local staged binary BEFORE attempting any SFTP upload; on cache miss, download from
@@ -490,24 +522,39 @@ pub(crate) async fn prepare_remote_daemon(
             {
                 Ok(bytes) => bytes,
                 Err(err) => {
+                    if err.contains("HTTP 404") {
+                        return Ok(PrepareRemoteDaemonOutcome::Ready(
+                            SshTransportMode::DirectFallback {
+                                reason: Some(format!(
+                                    "oxide-remote not published for v{expected_version}"
+                                )),
+                            },
+                        ));
+                    }
                     diag::best_effort(
                         "download and verify oxide-remote",
                         Err::<(), _>(err.as_str()),
                     );
-                    return Ok(SshTransportMode::DirectFallback {
-                        reason: Some(format!("oxide-remote unavailable ({err})")),
-                    });
+                    return Ok(PrepareRemoteDaemonOutcome::Ready(
+                        SshTransportMode::DirectFallback {
+                            reason: Some(format!("oxide-remote unavailable ({err})")),
+                        },
+                    ));
                 }
             }
         }
     };
 
     if let Err(err) = upload_remote_binary_atomic(handle, &bin_bytes).await {
-        return Ok(SshTransportMode::DirectFallback {
-            reason: Some(format!("Remote upload unavailable ({err})")),
-        });
+        return Ok(PrepareRemoteDaemonOutcome::Ready(
+            SshTransportMode::DirectFallback {
+                reason: Some(format!("Remote upload unavailable ({err})")),
+            },
+        ));
     }
-    Ok(SshTransportMode::Persistent)
+    Ok(PrepareRemoteDaemonOutcome::Ready(
+        SshTransportMode::Persistent,
+    ))
 }
 
 pub(crate) enum SessionSinkEvent {
@@ -934,6 +981,16 @@ impl RemoteSshClient {
         diag::best_effort(
             "close oxide-remote session",
             self.cmd_tx.send(ClientMessage::CloseSession {
+                session_id: session_id.to_owned(),
+            }),
+        );
+    }
+
+    pub(crate) fn send_detach(&self, session_id: &str) {
+        self.sinks.lock_recover().remove(session_id);
+        diag::best_effort(
+            "detach oxide-remote session",
+            self.cmd_tx.send(ClientMessage::DetachSession {
                 session_id: session_id.to_owned(),
             }),
         );

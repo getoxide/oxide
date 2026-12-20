@@ -1263,27 +1263,14 @@ impl WorkspaceShell {
                             palette.text_disabled
                         };
                         col.child(
-                            h_flex()
-                                .gap(px(4.0))
-                                .items_center()
-                                .when(tab.ssh.is_some(), |row| {
-                                    row.child(
-                                        Icon::new(LucideIcon::Server)
-                                            .size(px(11.0))
-                                            .flex_shrink_0()
-                                            .text_color(sub_color),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .line_height(px(16.0))
-                                        .when(is_group_sub, |d| d.font_semibold())
-                                        .when(!is_group_sub, |d| d.font_medium())
-                                        .truncate()
-                                        .text_color(sub_color)
-                                        .child(sub),
-                                ),
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .when(is_group_sub, |d| d.font_semibold())
+                                .when(!is_group_sub, |d| d.font_medium())
+                                .truncate()
+                                .text_color(sub_color)
+                                .child(sub),
                         )
                     })
                     .child(rename_input_el.unwrap_or_else(|| {
@@ -1324,20 +1311,15 @@ impl WorkspaceShell {
             .when_some(tab.ssh.as_ref().filter(|_| !indented), |row, ssh| {
                 let shell_click = cx.entity().downgrade();
                 let key = ssh.connection_key.clone();
-                let alias = ssh.alias.clone();
                 let is_fallback = matches!(
                     self.model.read(cx).ssh_transport_mode(&key),
                     Some(oxide_core::SshTransportMode::DirectFallback { .. })
                 );
                 let (chip_label, chip_color) = match ssh_state {
-                    SshConnectionState::Connected if is_fallback => {
-                        (format!("SSHv2 · {alias}"), palette.accent)
-                    }
-                    SshConnectionState::Connected => (format!("SSH · {alias}"), palette.accent),
-                    SshConnectionState::Reconnecting => {
-                        ("Reconnecting…".to_string(), palette.text_muted)
-                    }
-                    SshConnectionState::Disconnected => ("Reconnect".to_string(), palette.warning),
+                    SshConnectionState::Connected if is_fallback => ("SSHv2", palette.accent),
+                    SshConnectionState::Connected => ("SSH", palette.accent),
+                    SshConnectionState::Reconnecting => ("Reconnecting…", palette.text_muted),
+                    SshConnectionState::Disconnected => ("Reconnect", palette.warning),
                 };
                 row.child(
                     div()

@@ -62,12 +62,13 @@ use oxide_ui::links::open_external_link;
 use oxide_ui::paths::readable_path;
 use oxide_ui::preferences::{FooterShown, footer_shown};
 use oxide_ui::shortcuts::{
-    CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
-    NextAttentionTerminal, NextTerminal, OpenSettings, PreviousTerminal, QuickOpen, Quit,
-    SaveAllFiles, SaveFile, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
-    SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9,
-    ShortcutsGlobal, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
-    ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
+    CheckForUpdates, CloseTerminal, DetachTerminal, NewTerminal,
+    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextTerminal,
+    OpenSettings, PreviousTerminal, QuickOpen, Quit, SaveAllFiles, SaveFile, SelectTerminal1,
+    SelectTerminal2, SelectTerminal3, SelectTerminal4, SelectTerminal5, SelectTerminal6,
+    SelectTerminal7, SelectTerminal8, SelectTerminal9, ShortcutsGlobal, SwitchTerminalBranch,
+    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar,
+    ToggleTools, WORKSPACE_CONTEXT,
 };
 use oxide_ui::theme::{OxidePalette, OxideTheme};
 use oxide_ui::updates::{self, UpdatesGlobal};
@@ -1346,6 +1347,52 @@ impl WorkspaceShell {
         });
     }
 
+    fn on_detach_terminal(
+        &mut self,
+        _: &DetachTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.model.read(cx).selected_tab_id else {
+            return;
+        };
+        let Some(shell_id) = self
+            .terminal_views
+            .get(&tab_id)
+            .and_then(|view| view.read(cx).shell_id())
+        else {
+            window.push_notification("This terminal is not a persistent remote session.", cx);
+            return;
+        };
+        let model = self.model.clone();
+        oxide_ui::bridge::run_core_in(
+            window,
+            cx,
+            move |core| core.detach_terminal(shell_id),
+            move |this: &mut Self, result, window, cx| match result {
+                Ok(true) => {
+                    this.terminal_views.remove(&tab_id);
+                    model.update(cx, |m, cx| {
+                        m.tabs.retain(|t| t.id != tab_id);
+                        if m.selected_tab_id == Some(tab_id) {
+                            m.selected_tab_id = m.tabs.first().map(|t| t.id);
+                        }
+                        cx.notify();
+                    });
+                    window.push_notification("Detached from SSH session.", cx);
+                }
+                Ok(false) => {
+                    window.push_notification(
+                        "Cannot detach: this terminal is not running under oxide-remote.",
+                        cx,
+                    );
+                }
+                Err(err) => window.push_notification(err.to_string(), cx),
+            },
+        )
+        .detach();
+    }
+
     fn on_previous_terminal(
         &mut self,
         _: &PreviousTerminal,
@@ -2132,6 +2179,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_new_terminal_picker))
             .on_action(cx.listener(Self::on_close_terminal))
+            .on_action(cx.listener(Self::on_detach_terminal))
             .on_action(cx.listener(Self::on_previous_terminal))
             .on_action(cx.listener(Self::on_next_terminal))
             .on_action(cx.listener(Self::on_next_attention_terminal))

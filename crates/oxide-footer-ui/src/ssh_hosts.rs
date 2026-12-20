@@ -761,13 +761,7 @@ impl Render for SshHostsItem {
         let palette = OxideTheme::read(cx).palette;
         let hosts_read = &self.list.read(cx).hosts;
         let count = hosts_read.len();
-        let connected = hosts_read.connected.clone();
-        let has_connected = !connected.is_empty();
-        let connected_label = match connected.as_slice() {
-            [] => None,
-            [single] => Some(single.clone()),
-            [first, rest @ ..] => Some(format!("{first} +{}", rest.len())),
-        };
+        let has_connected = !hosts_read.connected.is_empty();
         let list_focus = self.list.read(cx).focus_handle.clone();
         let list = self.list.clone();
         let item = cx.entity();
@@ -807,21 +801,6 @@ impl Render for SshHostsItem {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text)
                                 .child("SSH"),
-                        )
-                    })
-                    .when_some(connected_label, |button, label| {
-                        button.child(
-                            div()
-                                .id("footer-ssh-connected-chip")
-                                .test_support()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(palette.accent.opacity(0.16))
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent)
-                                .child(label),
                         )
                     })
                     .tooltip("SSH hosts")

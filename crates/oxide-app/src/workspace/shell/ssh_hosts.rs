@@ -1,18 +1,21 @@
 //! Connecting to an SSH host (ADR-0034): native multiplexed SSHv2 with host-key verification.
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
 };
 use oxide_core::{
-    SshConnectOptions, SshConnectOutcome, SshConnectionInfo, SshHostTarget, SshTrustedHostKey,
-    TerminalSshHost,
+    RemoteDaemonInstallPolicy, SshConnectOptions, SshConnectOutcome, SshConnectionInfo,
+    SshHostTarget, SshTrustedHostKey, TerminalSshHost,
 };
 use oxide_footer_ui::SshHostRef;
 use oxide_terminal_ui::tab::SshConnectionState;
 use oxide_ui::bridge::run_core_in;
+use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::MaterialSpinner;
 use zeroize::Zeroizing;
 
 use super::WorkspaceShell;
@@ -30,7 +33,15 @@ impl WorkspaceShell {
             SshHostRef::Config(alias) => SshHostTarget::Config(alias),
             SshHostRef::Oxide(alias) => SshHostTarget::Oxide(alias),
         };
-        self.connect_ssh_host_with_options(target, SshConnectOptions::default(), window, cx);
+        self.connect_ssh_host_with_options(
+            target,
+            SshConnectOptions {
+                remote_daemon_install: RemoteDaemonInstallPolicy::Prompt,
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
     }
 
     pub(super) fn connect_ssh_host_with_options(
@@ -51,90 +62,110 @@ impl WorkspaceShell {
             }
         });
         let retry_target = target.clone();
+        let installing_dialog = options.remote_daemon_install == RemoteDaemonInstallPolicy::Auto;
         run_core_in(
             window,
             cx,
             move |core| core.connect_ssh_host(&target, options),
-            move |this, outcome, window, cx| match outcome {
-                Ok(SshConnectOutcome::Connected(info)) => {
-                    this.model.update(cx, |model, cx| {
-                        model.set_ssh_host_state(
-                            &info.connection_key,
-                            SshConnectionState::Connected,
-                            cx,
-                        );
-                        model.set_ssh_transport_mode(
-                            &info.connection_key,
-                            info.transport_mode.clone(),
-                            cx,
-                        );
-                    });
-                    this.open_ssh_terminal_for_connection(info, window, cx);
+            move |this, outcome, window, cx| {
+                if installing_dialog && window.has_active_dialog(cx) {
+                    window.close_dialog(cx);
                 }
-                Ok(SshConnectOutcome::HostKeyUnknown {
-                    host,
-                    port,
-                    algorithm,
-                    fingerprint_sha256,
-                    key_base64,
-                }) => {
-                    this.model.update(cx, |model, cx| {
-                        model.set_ssh_host_state(
-                            &connection_key,
-                            SshConnectionState::Disconnected,
-                            cx,
-                        );
-                    });
-                    this.prompt_trust_ssh_host_key(
-                        retry_target,
+                match outcome {
+                    Ok(SshConnectOutcome::Connected(info)) => {
+                        this.model.update(cx, |model, cx| {
+                            model.set_ssh_host_state(
+                                &info.connection_key,
+                                SshConnectionState::Connected,
+                                cx,
+                            );
+                            model.set_ssh_transport_mode(
+                                &info.connection_key,
+                                info.transport_mode.clone(),
+                                cx,
+                            );
+                        });
+                        this.open_ssh_terminal_for_connection(info, window, cx);
+                    }
+                    Ok(SshConnectOutcome::HostKeyUnknown {
                         host,
                         port,
                         algorithm,
                         fingerprint_sha256,
                         key_base64,
-                        window,
-                        cx,
-                    );
-                }
-                Ok(SshConnectOutcome::HostKeyMismatch {
-                    host,
-                    port,
-                    algorithm,
-                    expected_fingerprint,
-                    actual_fingerprint,
-                }) => {
-                    this.model.update(cx, |model, cx| {
-                        model.set_ssh_host_state(
-                            &connection_key,
-                            SshConnectionState::Disconnected,
+                    }) => {
+                        this.model.update(cx, |model, cx| {
+                            model.set_ssh_host_state(
+                                &connection_key,
+                                SshConnectionState::Disconnected,
+                                cx,
+                            );
+                        });
+                        this.prompt_trust_ssh_host_key(
+                            retry_target,
+                            host,
+                            port,
+                            algorithm,
+                            fingerprint_sha256,
+                            key_base64,
+                            window,
                             cx,
                         );
-                    });
-                    this.show_ssh_host_key_mismatch(
+                    }
+                    Ok(SshConnectOutcome::HostKeyMismatch {
                         host,
                         port,
                         algorithm,
                         expected_fingerprint,
                         actual_fingerprint,
-                        window,
-                        cx,
-                    );
-                }
-                Ok(SshConnectOutcome::PassphraseRequired { key_path }) => {
-                    this.model.update(cx, |model, cx| {
+                    }) => {
+                        this.model.update(cx, |model, cx| {
+                            model.set_ssh_host_state(
+                                &connection_key,
+                                SshConnectionState::Disconnected,
+                                cx,
+                            );
+                        });
+                        this.show_ssh_host_key_mismatch(
+                            host,
+                            port,
+                            algorithm,
+                            expected_fingerprint,
+                            actual_fingerprint,
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(SshConnectOutcome::PassphraseRequired { key_path }) => {
+                        this.model.update(cx, |model, cx| {
+                            model.set_ssh_host_state(
+                                &connection_key,
+                                SshConnectionState::Disconnected,
+                                cx,
+                            );
+                        });
+                        this.prompt_ssh_key_passphrase(retry_target, key_path, window, cx);
+                    }
+                    Ok(SshConnectOutcome::NeedsRemoteDaemonInstall { version }) => {
+                        this.model.update(cx, |model, cx| {
+                            model.set_ssh_host_state(
+                                &connection_key,
+                                SshConnectionState::Disconnected,
+                                cx,
+                            );
+                        });
+                        this.prompt_install_oxide_remote(retry_target, version, window, cx);
+                    }
+                    Err(error) => this.model.update(cx, |model, cx| {
                         model.set_ssh_host_state(
                             &connection_key,
                             SshConnectionState::Disconnected,
                             cx,
                         );
-                    });
-                    this.prompt_ssh_key_passphrase(retry_target, key_path, window, cx);
+                        model.open_error = Some(error.to_string());
+                        cx.notify();
+                    }),
                 }
-                Err(error) => this.model.update(cx, |model, cx| {
-                    model.set_ssh_host_state(&connection_key, SshConnectionState::Disconnected, cx);
-                    model.open_error = Some(error.to_string());
-                    cx.notify();
-                }),
             },
         )
         .detach();
@@ -150,7 +181,15 @@ impl WorkspaceShell {
         let Some(target) = SshHostTarget::from_connection_key(connection_key) else {
             return;
         };
-        self.connect_ssh_host_with_options(target, SshConnectOptions::default(), window, cx);
+        self.connect_ssh_host_with_options(
+            target,
+            SshConnectOptions {
+                remote_daemon_install: RemoteDaemonInstallPolicy::Prompt,
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
     }
 
     /// Reconnects `connection_key` and attaches SSH PTY channels for any disconnected tabs on it.
@@ -244,6 +283,14 @@ impl WorkspaceShell {
                     });
                     if interactive {
                         this.prompt_ssh_key_passphrase(retry_target, key_path, window, cx);
+                    }
+                }
+                Ok(SshConnectOutcome::NeedsRemoteDaemonInstall { version }) => {
+                    this.model.update(cx, |model, cx| {
+                        model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
+                    });
+                    if interactive {
+                        this.prompt_install_oxide_remote(retry_target, version, window, cx);
                     }
                 }
                 Err(error) => {
@@ -451,7 +498,7 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         let shell = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
             let shell = shell.clone();
             let target = target.clone();
             let trust = SshTrustedHostKey {
@@ -462,8 +509,9 @@ impl WorkspaceShell {
             };
             dialog
                 .title("Trust SSH host key?")
-                .w(px(440.0))
-                .button_props(DialogButtonProps::default().ok_text("Trust & Connect"))
+                .width(px(440.0))
+                .confirm()
+                .ok_text("Trust & Connect")
                 .on_ok(move |_, window, cx| {
                     oxide_core::diag::best_effort(
                         "connect ssh host after trusting host key",
@@ -472,6 +520,7 @@ impl WorkspaceShell {
                                 target.clone(),
                                 SshConnectOptions {
                                     trust_host_key: Some(trust.clone()),
+                                    remote_daemon_install: RemoteDaemonInstallPolicy::Prompt,
                                     ..Default::default()
                                 },
                                 window,
@@ -481,11 +530,11 @@ impl WorkspaceShell {
                     );
                     true
                 })
-                .child(div().text_sm().child(format!(
+                .description(format!(
                     "The authenticity of host '{host}:{port}' cannot be established.\n\
-                             {algorithm} key fingerprint is {fingerprint_sha256}.\n\
-                             Trusting will save this key to Oxide's private known_hosts store."
-                )))
+                     {algorithm} key fingerprint is {fingerprint_sha256}.\n\
+                     Trusting will save this key to Oxide's private known_hosts store."
+                ))
         });
     }
 
@@ -500,17 +549,18 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("SSH host key mismatch")
-                .w(px(460.0))
-                .button_props(DialogButtonProps::default().show_cancel(false).ok_text("Close"))
-                .child(div().text_sm().child(format!(
+                .width(px(460.0))
+                .show_cancel(false)
+                .ok_text("Close")
+                .description(format!(
                     "WARNING: Remote host identification has changed for '{host}:{port}' ({algorithm})!\n\
                      Expected: {expected_fingerprint}\n\
                      Actual:   {actual_fingerprint}\n\
                      Connection aborted."
-                )))
+                ))
         });
     }
 
@@ -528,15 +578,16 @@ impl WorkspaceShell {
         });
         let focus = input.read(cx).focus_handle(cx);
         let shell = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
             let shell = shell.clone();
             let target = target.clone();
             let input_submit = input.clone();
             let key_path = key_path.clone();
             dialog
                 .title("SSH key passphrase")
-                .w(px(420.0))
-                .button_props(DialogButtonProps::default().ok_text("Unlock & Connect"))
+                .width(px(420.0))
+                .confirm()
+                .ok_text("Unlock & Connect")
                 .on_ok(move |_, window, cx| {
                     let passphrase = Zeroizing::new(input_submit.read(cx).value().to_string());
                     oxide_core::diag::best_effort(
@@ -546,6 +597,7 @@ impl WorkspaceShell {
                                 target.clone(),
                                 SshConnectOptions {
                                     key_passphrase: Some(passphrase.clone()),
+                                    remote_daemon_install: RemoteDaemonInstallPolicy::Prompt,
                                     ..Default::default()
                                 },
                                 window,
@@ -569,6 +621,129 @@ impl WorkspaceShell {
                 )
         });
         focus.focus(window, cx);
+    }
+
+    fn prompt_install_oxide_remote(
+        &mut self,
+        target: SshHostTarget,
+        version: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shell_ok = cx.entity().downgrade();
+        let shell_cancel = cx.entity().downgrade();
+        let target_ok = target.clone();
+        let target_cancel = target;
+        let version_body = version.clone();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let shell_ok = shell_ok.clone();
+            let shell_cancel = shell_cancel.clone();
+            let target_ok = target_ok.clone();
+            let target_cancel = target_cancel.clone();
+            let version_ok = version.clone();
+            dialog
+                .title("Would you like to install oxide-remote?")
+                .width(px(460.0))
+                .confirm()
+                .ok_text("Install & Connect")
+                .cancel_text("Continue without it")
+                .on_ok(move |_, window, cx| {
+                    let shell_ok = shell_ok.clone();
+                    let target_ok = target_ok.clone();
+                    let version_ok = version_ok.clone();
+                    window.defer(cx, move |window, cx| {
+                        oxide_core::diag::best_effort(
+                            "install oxide-remote and connect",
+                            shell_ok.update(cx, |this, cx| {
+                                this.open_installing_oxide_remote_dialog(&version_ok, window, cx);
+                                this.connect_ssh_host_with_options(
+                                    target_ok,
+                                    SshConnectOptions {
+                                        remote_daemon_install: RemoteDaemonInstallPolicy::Auto,
+                                        ..Default::default()
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        );
+                    });
+                    true
+                })
+                .on_cancel(move |_, window, cx| {
+                    let shell_cancel = shell_cancel.clone();
+                    let target_cancel = target_cancel.clone();
+                    window.defer(cx, move |window, cx| {
+                        oxide_core::diag::best_effort(
+                            "connect ssh host without oxide-remote",
+                            shell_cancel.update(cx, |this, cx| {
+                                this.connect_ssh_host_with_options(
+                                    target_cancel,
+                                    SshConnectOptions {
+                                        remote_daemon_install: RemoteDaemonInstallPolicy::Skip,
+                                        ..Default::default()
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        );
+                    });
+                    true
+                })
+                .description(format!(
+                    "oxide-remote (v{version_body}) is not installed on this host yet.\n\n\
+                     Installing it enables:\n\
+                     • Persistent sessions that survive disconnects, sleep, and app restarts\n\
+                     • Detach & reattach (like tmux) without stopping running programs\n\
+                     • Real-time foreground process and status tracking without polling\n\
+                     • Faster remote file watching for Files and Code\n\n\
+                     Oxide downloads the signed binary from GitHub Releases, verifies its \
+                     signature and SHA-256, and installs it to ~/.oxide/bin/oxide-remote (0700). \
+                     You can also continue normally using direct SSHv2 fallback."
+                ))
+        });
+    }
+
+    fn open_installing_oxide_remote_dialog(
+        &mut self,
+        version: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let version = version.to_owned();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let palette = OxideTheme::read(cx).palette;
+            dialog
+                .title("Installing oxide-remote…")
+                .w(px(400.0))
+                .close_button(false)
+                .overlay_closable(false)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    MaterialSpinner::new("oxide-remote-install-spinner")
+                                        .small()
+                                        .color(palette.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "Downloading, verifying, and installing oxide-remote v{version}…"
+                                        )),
+                                ),
+                        )
+                        .child(Progress::new("oxide-remote-install-progress").value(60.0)),
+                )
+        });
     }
 
     /// Opens the list of SSH hosts, from the command palette.

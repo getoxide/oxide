@@ -169,8 +169,8 @@ fn trust_prompt_multiplexing_and_ssh_indicators(cx: &mut TestAppContext) {
             "missing sidebar row SSH chip"
         );
         assert!(
-            window.try_find("footer-ssh-connected-chip").is_some(),
-            "missing Footer connected SSH chip"
+            window.try_find("footer-ssh-connected-chip").is_none(),
+            "Footer SSH button must not show a clipped connected host alias chip"
         );
     });
 
