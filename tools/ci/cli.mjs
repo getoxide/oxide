@@ -258,6 +258,11 @@ const commands = {
       const from = existsSync(join(inDir, r2Name)) ? join(inDir, r2Name) : join(inDir, stagedName);
       if (existsSync(from)) copyFileSync(from, join(outDir, r2Name));
     }
+    for (const name of readdirSync(inDir)) {
+      if (name.startsWith("oxide-remote-")) {
+        copyFileSync(join(inDir, name), join(outDir, name));
+      }
+    }
   },
   "website-manifest"([tag, dir]) {
     const sizes = {};

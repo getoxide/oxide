@@ -63,6 +63,13 @@ pub struct SshTrustedHostKey {
     pub key_base64: String,
 }
 
+/// A Git repository discovered on a connected SSH host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteProject {
+    pub name: String,
+    pub path: String,
+}
+
 /// How [`Core::connect_ssh_host`] handles a missing `oxide-remote` binary on a persistent host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RemoteDaemonInstallPolicy {
@@ -662,6 +669,7 @@ impl Core {
     }
 
     /// Opens a new remote Terminal on an already-connected host (via `oxide-remote` when in
+    /// Opens a new SSH remote Terminal on `connection_key` (backed by `oxide-remote` when in
     /// persistent mode, or pure multiplexed SSHv2 PTY channel in fallback mode).
     pub fn open_ssh_terminal(
         &self,
@@ -669,13 +677,23 @@ impl Core {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalSummary> {
+        self.open_ssh_terminal_in_cwd(connection_key, cols, rows, None)
+    }
+
+    /// Opens a new SSH remote Terminal on `connection_key`, starting in `cwd` when given.
+    pub fn open_ssh_terminal_in_cwd(
+        &self,
+        connection_key: &str,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+    ) -> Result<TerminalSummary> {
         let conn = self.active_ssh_connection(connection_key)?;
         let ssh_host = terminal_ssh_host(&conn.info);
+        let target_cwd = cwd.or_else(|| conn.default_remote_folder.clone());
         if let Some(client) = &conn.remote_client {
             let (session_info, sink_rx, replay, state) = self.ssh.runtime.block_on(async {
-                let created = client
-                    .create_session(cols, rows, conn.default_remote_folder.clone())
-                    .await?;
+                let created = client.create_session(cols, rows, target_cwd).await?;
                 let (sink_tx, sink_rx) = tokio::sync::mpsc::unbounded_channel::<SessionSinkEvent>();
                 let (attached, replay, state) = client
                     .attach_session(&created.session_id, cols, rows, sink_tx)
@@ -696,6 +714,7 @@ impl Core {
             ));
         }
 
+        let fallback_cwd = target_cwd.clone();
         let channel = self.ssh.runtime.block_on(async {
             let channel = conn
                 .handle
@@ -733,15 +752,24 @@ impl Core {
                 .request_shell(true)
                 .await
                 .map_err(|err| Error::SshHost(format!("Request SSH shell: {err}")))?;
+            if let Some(dir) = fallback_cwd.as_deref().filter(|d| !d.is_empty()) {
+                let escaped = dir.replace('\'', "'\\''");
+                let cmd = format!("cd '{escaped}' && clear\n");
+                diag::best_effort(
+                    "cd into remote project directory",
+                    channel.data(cmd.as_bytes()).await,
+                );
+            }
             Ok::<_, Error>(channel)
         })?;
-        let initial_cwd = self
-            .with_ssh_sftp(&conn.info.connection_key, |sftp| async move {
+        let initial_cwd = target_cwd.unwrap_or_else(|| {
+            self.with_ssh_sftp(&conn.info.connection_key, |sftp| async move {
                 sftp.canonicalize(".")
                     .await
                     .map_err(|e| Error::SshHost(format!("resolve initial remote cwd: {e}")))
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+        });
         Ok(self.register_ssh_terminal(
             ssh_host,
             &initial_cwd,
@@ -749,6 +777,45 @@ impl Core {
             self.ssh.runtime.handle(),
             Arc::clone(&self.ssh),
         ))
+    }
+
+    /// Scans the remote user's `$HOME` on `connection_key` for Git repositories (up to depth 4).
+    pub fn list_remote_ssh_projects(&self, connection_key: &str) -> Result<Vec<RemoteProject>> {
+        const FIND_CMD: &str = "find \"$HOME\" -maxdepth 4 -type d \\( -name node_modules -o -name target -o -name .cache -o -name .local -o -name .cargo -o -name .rustup -o -name .npm -o -name .bun -o -name .nvm -o -name vendor -o -name .venv -o -name venv \\) -prune -o -name .git \\( -type d -o -type f \\) -prune -print 2>/dev/null";
+        let output = self.ssh.exec_command_bounded(
+            connection_key,
+            FIND_CMD,
+            256 * 1024,
+            std::time::Duration::from_secs(6),
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        let mut projects = Vec::new();
+        for line in output.lines() {
+            let trimmed = line.trim();
+            let Some(repo_path) = trimmed.strip_suffix("/.git") else {
+                continue;
+            };
+            if repo_path.is_empty() || !seen.insert(repo_path.to_owned()) {
+                continue;
+            }
+            let name = repo_path
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(repo_path)
+                .to_owned();
+            projects.push(RemoteProject {
+                name,
+                path: repo_path.to_owned(),
+            });
+        }
+        projects.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        Ok(projects)
     }
 
     /// Lists live persistent PTY sessions on a connected host backed by `oxide-remote`.
@@ -819,6 +886,65 @@ impl Core {
             .get(connection_key)
             .filter(|conn| !conn.handle.is_closed())
             .map(|conn| conn.info.transport_mode.clone())
+    }
+
+    /// Installs (or verifies) `oxide-remote` on an already-connected SSH host without dropping
+    /// the active SSHv2 transport, then switches the connection to persistent mode when ready.
+    pub fn install_remote_daemon(&self, connection_key: &str) -> Result<SshConnectionInfo> {
+        let existing = self.active_ssh_connection(connection_key)?;
+        if existing.handle.is_closed() {
+            return Err(Error::SshHost(format!(
+                "SSH host '{connection_key}' is not connected."
+            )));
+        }
+        let release_override = self.ssh.remote_daemon_override.lock_recover().clone();
+        let (transport_mode, remote_client) = self.ssh.runtime.block_on(async {
+            let prep = prepare_remote_daemon(
+                &existing.handle,
+                &self.home,
+                true,
+                RemoteDaemonInstallPolicy::Auto,
+                release_override,
+            )
+            .await?;
+            match prep {
+                PrepareRemoteDaemonOutcome::Ready(SshTransportMode::Persistent) => {
+                    match RemoteSshClient::connect(&existing.handle).await {
+                        Ok(client) => {
+                            Ok::<_, Error>((SshTransportMode::Persistent, Some(Arc::new(client))))
+                        }
+                        Err(err) => Ok((
+                            SshTransportMode::DirectFallback {
+                                reason: Some(format!("oxide-remote unavailable ({err})")),
+                            },
+                            None,
+                        )),
+                    }
+                }
+                PrepareRemoteDaemonOutcome::Ready(
+                    fallback @ SshTransportMode::DirectFallback { .. },
+                ) => Ok((fallback, None)),
+                PrepareRemoteDaemonOutcome::NeedsInstall { version } => Ok((
+                    SshTransportMode::DirectFallback {
+                        reason: Some(format!("oxide-remote v{version} was not installed")),
+                    },
+                    None,
+                )),
+            }
+        })?;
+        let mut info = existing.info.clone();
+        info.transport_mode = transport_mode;
+        let updated = Arc::new(ActiveSshConnection {
+            info: info.clone(),
+            handle: Arc::clone(&existing.handle),
+            remote_client,
+            default_remote_folder: existing.default_remote_folder.clone(),
+        });
+        self.ssh
+            .connections
+            .lock_recover()
+            .insert(connection_key.to_owned(), updated);
+        Ok(info)
     }
 
     fn active_ssh_connection(&self, connection_key: &str) -> Result<Arc<ActiveSshConnection>> {

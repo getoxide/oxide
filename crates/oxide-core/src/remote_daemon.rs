@@ -26,7 +26,7 @@ use crate::{Error, LockExt as _, Result, diag};
 pub(crate) const REMOTE_DIR: &str = ".oxide";
 pub(crate) const REMOTE_SUBDIR: &str = ".oxide/remote";
 pub(crate) const REMOTE_BIN_PATH: &str = ".oxide/remote/oxide-remote";
-const REMOTE_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/getoxide/oxide/releases/download";
+const REMOTE_RELEASE_DOWNLOAD_BASE: &str = "https://dl.getoxide.dev/releases";
 const EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -241,23 +241,41 @@ async fn exec_capture(
     handle: &Handle<crate::ssh_transport::OxideClientHandler>,
     command: &str,
 ) -> Option<(Option<u32>, String)> {
-    let Ok(mut channel) = handle.channel_open_session().await else {
-        return None;
+    let mut channel = match handle.channel_open_session().await {
+        Ok(ch) => ch,
+        Err(err) => {
+            diag::best_effort("open SSH exec channel for remote daemon", Err::<(), _>(err));
+            return None;
+        }
     };
-    if channel.exec(true, command).await.is_err() {
+    if let Err(err) = channel.exec(true, command).await {
+        diag::best_effort("exec SSH command for remote daemon", Err::<(), _>(err));
         return None;
     }
     let mut stdout = Vec::new();
     let mut exit_status = None;
     let deadline = tokio::time::Instant::now() + EXEC_TIMEOUT;
     loop {
-        let msg = tokio::time::timeout_at(deadline, channel.wait())
-            .await
-            .ok()?;
+        let msg = match tokio::time::timeout_at(deadline, channel.wait()).await {
+            Ok(msg) => msg,
+            Err(_) => {
+                diag::best_effort(
+                    "wait for SSH exec command for remote daemon",
+                    Err::<(), _>(format!("timed out running `{command}`")),
+                );
+                return None;
+            }
+        };
         match msg {
             Some(russh::ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
             Some(russh::ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
-            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => break,
+            // Wait past EOF so OpenSSH's trailing ExitStatus is received before closing out.
+            Some(russh::ChannelMsg::Eof) => {
+                if exit_status.is_some() {
+                    break;
+                }
+            }
+            Some(russh::ChannelMsg::Close) | None => break,
             Some(_) => {}
         }
     }
@@ -450,20 +468,25 @@ pub(crate) async fn prepare_remote_daemon(
             },
         ));
     }
-    if install_policy == RemoteDaemonInstallPolicy::Skip {
-        return Ok(PrepareRemoteDaemonOutcome::Ready(
-            SshTransportMode::DirectFallback {
-                reason: Some("Skipped oxide-remote installation".to_owned()),
-            },
-        ));
-    }
 
-    let Some((Some(0), uname_out)) = exec_capture(handle, "uname -s -m").await else {
-        return Ok(PrepareRemoteDaemonOutcome::Ready(
-            SshTransportMode::DirectFallback {
-                reason: Some("Remote host did not respond to uname".to_owned()),
-            },
-        ));
+    let uname_out = match exec_capture(handle, "uname -s -m").await {
+        Some((Some(0), out)) => out,
+        Some((code, out)) => {
+            return Ok(PrepareRemoteDaemonOutcome::Ready(
+                SshTransportMode::DirectFallback {
+                    reason: Some(format!(
+                        "Remote host uname failed (exit {code:?}, output: {out:?})"
+                    )),
+                },
+            ));
+        }
+        None => {
+            return Ok(PrepareRemoteDaemonOutcome::Ready(
+                SshTransportMode::DirectFallback {
+                    reason: Some("Remote host did not respond to uname".to_owned()),
+                },
+            ));
+        }
     };
     let mut parts = uname_out.split_whitespace();
     let (Some(sysname), Some(machine)) = (parts.next(), parts.next()) else {
@@ -500,6 +523,13 @@ pub(crate) async fn prepare_remote_daemon(
         return Ok(PrepareRemoteDaemonOutcome::NeedsInstall {
             version: expected_version.to_owned(),
         });
+    }
+    if install_policy == RemoteDaemonInstallPolicy::Skip {
+        return Ok(PrepareRemoteDaemonOutcome::Ready(
+            SshTransportMode::DirectFallback {
+                reason: Some("oxide-remote not installed on remote host".to_owned()),
+            },
+        ));
     }
 
     // Verify local staged binary BEFORE attempting any SFTP upload; on cache miss, download from

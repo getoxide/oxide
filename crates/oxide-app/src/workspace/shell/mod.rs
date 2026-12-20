@@ -62,7 +62,8 @@ use oxide_ui::links::open_external_link;
 use oxide_ui::paths::readable_path;
 use oxide_ui::preferences::{FooterShown, footer_shown};
 use oxide_ui::shortcuts::{
-    CheckForUpdates, CloseTerminal, DetachTerminal, NewTerminal,
+    CheckForUpdates, CloseTerminal, DetachTerminal,
+    NewRemoteTerminalPicker as NewRemoteTerminalPickerAction, NewTerminal,
     NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextTerminal,
     OpenSettings, PreviousTerminal, QuickOpen, Quit, SaveAllFiles, SaveFile, SelectTerminal1,
     SelectTerminal2, SelectTerminal3, SelectTerminal4, SelectTerminal5, SelectTerminal6,
@@ -769,11 +770,20 @@ impl WorkspaceShell {
             if tab_ssh.is_some() {
                 view.set_ssh(tab_ssh, cx);
             }
+            let shell_for_ssh_restart = shell_for_ssh_click.clone();
             view.set_on_ssh_host_click(move |_, window, cx| {
                 oxide_core::diag::best_effort(
                     "open ssh hosts from terminal",
                     shell_for_ssh_click.update(cx, |shell, cx| {
                         shell.open_ssh_hosts(window, cx);
+                    }),
+                );
+            });
+            view.set_on_restart_ssh_shell(move |connection_key, window, cx| {
+                oxide_core::diag::best_effort(
+                    "restart ssh shell from terminal",
+                    shell_for_ssh_restart.update(cx, |shell, cx| {
+                        shell.reconnect_ssh_host(&connection_key, true, window, cx);
                     }),
                 );
             });
@@ -813,7 +823,7 @@ impl WorkspaceShell {
             &entity,
             window,
             move |this, _, event: &SshShellEnded, window, cx| {
-                this.handle_unexpected_ssh_drop(&event.connection_key, window, cx);
+                this.handle_unexpected_ssh_drop(tab_id, &event.connection_key, window, cx);
             },
         )
         .detach();
@@ -860,14 +870,24 @@ impl WorkspaceShell {
     /// Points the Files view at the selected Terminal's folder. Cheap when nothing changed, so it
     /// runs on every model change: a command ending is what reloads the listing.
     fn sync_files_view(&mut self, cx: &mut Context<Self>) {
-        let (terminal_id, folder, ssh_host, busy) = match self.model.read(cx).selected_tab() {
-            Some(tab) => (
-                tab.shell_id,
-                tab.shell_id.and(tab.folder.clone()),
-                tab.ssh.clone(),
-                tab.running.is_some(),
-            ),
-            None => (None, None, None, false),
+        let (terminal_id, folder, ssh_host, busy) = {
+            let model = self.model.read(cx);
+            match model.selected_tab() {
+                Some(tab) => {
+                    let folder = if tab.ssh.is_some() {
+                        model.remote_folder(tab.id).map(str::to_owned)
+                    } else {
+                        tab.folder.clone()
+                    };
+                    (
+                        tab.shell_id,
+                        tab.shell_id.and(folder),
+                        tab.ssh.clone(),
+                        tab.running.is_some(),
+                    )
+                }
+                None => (None, None, None, false),
+            }
         };
         self.files_view.update(cx, |fv, cx| {
             fv.set_terminal(terminal_id, folder, ssh_host, busy, cx);
@@ -1062,11 +1082,32 @@ impl WorkspaceShell {
     }
 
     fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_terminal_picker_with_mode(false, window, cx);
+    }
+
+    fn open_new_remote_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_terminal_picker_with_mode(true, window, cx);
+    }
+
+    fn open_terminal_picker_with_mode(
+        &mut self,
+        remote_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let prior_focus = window.focused(cx).filter(|fh| fh != &self.focus_handle);
         let confirmed = Arc::new(AtomicBool::new(false));
         let model = self.model.read(cx);
-        let projects = model.projects.clone();
-        let current_project = model.selected_project().map(|p| p.id);
+        let projects = if remote_only {
+            Vec::new()
+        } else {
+            model.projects.clone()
+        };
+        let current_project = if remote_only {
+            None
+        } else {
+            model.selected_project().map(|p| p.id)
+        };
         let current_ssh_key = model
             .selected_tab()
             .and_then(|t| t.ssh.as_ref().map(|s| s.connection_key.clone()));
@@ -1117,9 +1158,23 @@ impl WorkspaceShell {
                 detail,
             });
         }
+        let current_ssh_info = if remote_only {
+            self.model.read(cx).selected_tab().and_then(|t| {
+                t.ssh.as_ref().and_then(|s| {
+                    connected_keys
+                        .contains(&s.connection_key)
+                        .then(|| (s.connection_key.clone(), s.alias.clone()))
+                })
+            })
+        } else {
+            None
+        };
         let model_home = self.model.clone();
         let model_proj = self.model.clone();
+        let shell_home_ssh = cx.entity().downgrade();
+        let shell_remote_proj = cx.entity().downgrade();
         let shell_ssh = cx.entity().downgrade();
+        let home_ssh_key = current_ssh_info.as_ref().map(|(k, _)| k.clone());
         let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
         let restore_on_cancel: FocusCallback = {
             let confirmed = Arc::clone(&confirmed);
@@ -1136,11 +1191,18 @@ impl WorkspaceShell {
         };
         let confirmed_home = Arc::clone(&confirmed);
         let confirmed_proj = Arc::clone(&confirmed);
+        let confirmed_remote_proj = Arc::clone(&confirmed);
         let confirmed_ssh = Arc::clone(&confirmed);
         let callbacks = PickerCallbacks {
-            on_open_home: Rc::new(move |_, cx| {
+            on_open_home: Rc::new(move |window, cx| {
                 confirmed_home.store(true, Ordering::Relaxed);
-                model_home.update(cx, |m, cx| m.open_terminal(None, cx));
+                if let Some(ref key) = home_ssh_key {
+                    let _updated = shell_home_ssh.update(cx, |shell, cx| {
+                        shell.open_ssh_terminal_in_folder(key, None, window, cx);
+                    });
+                } else {
+                    model_home.update(cx, |m, cx| m.open_terminal(None, cx));
+                }
             }),
             on_open_project: Rc::new(move |project, _, cx| {
                 confirmed_proj.store(true, Ordering::Relaxed);
@@ -1151,7 +1213,10 @@ impl WorkspaceShell {
                 let _updated = shell_ssh.update(cx, |shell, cx| {
                     shell.connect_ssh_host_with_options(
                         target,
-                        oxide_core::SshConnectOptions::default(),
+                        oxide_core::SshConnectOptions {
+                            remote_daemon_install: oxide_core::RemoteDaemonInstallPolicy::Prompt,
+                            ..Default::default()
+                        },
                         window,
                         cx,
                     );
@@ -1160,7 +1225,7 @@ impl WorkspaceShell {
             on_cancel: Rc::clone(&restore_on_cancel),
         };
         let picker = cx.new(|cx| {
-            NewTerminalPicker::new(
+            let mut p = NewTerminalPicker::new(
                 projects,
                 ssh_hosts,
                 current_project,
@@ -1168,8 +1233,42 @@ impl WorkspaceShell {
                 callbacks,
                 window,
                 cx,
-            )
+            );
+            if let Some((ref key, ref alias)) = current_ssh_info {
+                let key_cb = key.clone();
+                p.set_remote_mode(
+                    alias.clone(),
+                    true,
+                    move |project, window, cx| {
+                        confirmed_remote_proj.store(true, Ordering::Relaxed);
+                        let _updated = shell_remote_proj.update(cx, |shell, cx| {
+                            shell.open_ssh_terminal_in_folder(
+                                &key_cb,
+                                Some(project.path),
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                    cx,
+                );
+            }
+            p
         });
+        if let Some((key, _)) = current_ssh_info {
+            let picker_weak = picker.downgrade();
+            run_core(
+                cx,
+                move |core| core.list_remote_ssh_projects(&key),
+                move |_, result, cx| {
+                    let projects = result.unwrap_or_default();
+                    let _updated = picker_weak.update(cx, |p, cx| {
+                        p.set_remote_projects(projects, cx);
+                    });
+                },
+            )
+            .detach();
+        }
         let picker_for_dialog = picker.clone();
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
             let on_close_restore = Rc::clone(&restore_on_cancel);
@@ -1332,6 +1431,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.open_new_terminal_picker(window, cx);
+    }
+
+    fn on_new_remote_terminal_picker(
+        &mut self,
+        _: &NewRemoteTerminalPickerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_remote_terminal_picker(window, cx);
     }
 
     fn on_close_terminal(
@@ -2178,6 +2286,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_command_palette))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_new_terminal_picker))
+            .on_action(cx.listener(Self::on_new_remote_terminal_picker))
             .on_action(cx.listener(Self::on_close_terminal))
             .on_action(cx.listener(Self::on_detach_terminal))
             .on_action(cx.listener(Self::on_previous_terminal))

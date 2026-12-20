@@ -100,8 +100,8 @@ pub use ssh_hosts::{
 };
 pub use ssh_known_hosts::HostKeyVerification;
 pub use ssh_transport::{
-    RemoteDaemonInstallPolicy, SshConnectOptions, SshConnectOutcome, SshConnectionInfo,
-    SshHostTarget, SshTrustedHostKey,
+    RemoteDaemonInstallPolicy, RemoteProject, SshConnectOptions, SshConnectOutcome,
+    SshConnectionInfo, SshHostTarget, SshTrustedHostKey,
 };
 pub use ssh_upload::{
     SSH_VALUE_FLAGS, SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress,

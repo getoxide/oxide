@@ -350,8 +350,14 @@ impl Render for TerminalSessionView {
                                 .small()
                                 .outline()
                                 .label("Start a new shell")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_shell(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(ssh) = this.model.ssh.clone()
+                                        && let Some(cb) = this.on_restart_ssh_shell.clone()
+                                    {
+                                        cb(ssh.connection_key, window, cx);
+                                    } else {
+                                        this.start_shell(cx);
+                                    }
                                 })),
                         ),
                 )

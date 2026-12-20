@@ -107,6 +107,7 @@ pub struct TerminalSessionView {
     pty_resize_sink: Option<PtyResizeSink>,
     on_open_file: Option<OpenLocalFileCallback>,
     on_ssh_host_click: Option<SshHostClickCallback>,
+    on_restart_ssh_shell: Option<SshHostClickCallback>,
     /// The command line is being set from the history, which is not typing.
     navigating_history: bool,
     history_modal: Option<Entity<TerminalHistoryModal>>,
@@ -276,6 +277,7 @@ impl TerminalSessionView {
             pty_resize_sink: None,
             on_open_file: None,
             on_ssh_host_click: None,
+            on_restart_ssh_shell: None,
             navigating_history: false,
             history_modal: None,
             refocus_composer: false,
@@ -354,6 +356,10 @@ impl TerminalSessionView {
         self.model.shell_id
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.model.closed
+    }
+
     pub fn is_branch_popover_open(&self) -> bool {
         self.branch_popover_open
     }
@@ -377,19 +383,36 @@ impl TerminalSessionView {
         self.on_ssh_host_click = Some(Rc::new(callback));
     }
 
+    pub fn set_on_restart_ssh_shell(
+        &mut self,
+        callback: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_restart_ssh_shell = Some(Rc::new(callback));
+    }
+
     pub fn set_ssh(&mut self, ssh: Option<oxide_core::TerminalSshHost>, cx: &mut Context<Self>) {
         self.model.ssh = ssh;
         cx.notify();
     }
 
     pub fn start_ssh_shell(&mut self, connection_key: String, cx: &mut Context<Self>) {
-        self.attach_ssh_shell(connection_key, None, cx);
+        self.attach_ssh_shell_in_cwd(connection_key, None, None, cx);
     }
 
     pub fn attach_ssh_shell(
         &mut self,
         connection_key: String,
         remote_session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_ssh_shell_in_cwd(connection_key, remote_session_id, None, cx);
+    }
+
+    pub fn attach_ssh_shell_in_cwd(
+        &mut self,
+        connection_key: String,
+        remote_session_id: Option<String>,
+        initial_cwd: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if let Some(old_id) = self.forget_shell(cx) {
@@ -409,8 +432,17 @@ impl TerminalSessionView {
                 let summary = match remote_session_id {
                     Some(sid) => core
                         .attach_ssh_terminal(&connection_key, &sid, cols, rows)
-                        .or_else(|_| core.open_ssh_terminal(&connection_key, cols, rows))?,
-                    None => core.open_ssh_terminal(&connection_key, cols, rows)?,
+                        .or_else(|_| {
+                            core.open_ssh_terminal_in_cwd(
+                                &connection_key,
+                                cols,
+                                rows,
+                                initial_cwd.clone(),
+                            )
+                        })?,
+                    None => {
+                        core.open_ssh_terminal_in_cwd(&connection_key, cols, rows, initial_cwd)?
+                    }
                 };
                 let out_rx = core.subscribe_terminal(summary.id)?;
                 let place_rx = core.subscribe_terminal_place(summary.id)?;

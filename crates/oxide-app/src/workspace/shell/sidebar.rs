@@ -1076,9 +1076,10 @@ impl WorkspaceShell {
                     });
                 })
             })
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, _, cx| {
                 let weak_rename = shell_weak.clone();
                 let m_new = model_ctx_new.clone();
+                let m_mode = model_ctx_new.clone();
                 let m_add = model_ctx_add.clone();
                 let m_close = model_ctx_close.clone();
                 let f_copy = folder_ctx.clone();
@@ -1098,6 +1099,7 @@ impl WorkspaceShell {
                     let ssh_key_new = ssh_connection_key.clone();
                     let weak_reconn = shell_weak.clone();
                     let ssh_key_reconn = ssh_connection_key.clone();
+                    let weak_install = shell_weak.clone();
                     let weak_edit = shell_weak.clone();
                     m.item(context_menu_item(
                         ("ctx-term-new", tab_id),
@@ -1117,23 +1119,71 @@ impl WorkspaceShell {
                         },
                     ))
                     .when_some(ssh_key_reconn, |m2, key| {
-                        let conn_action_label = if ssh_state == SshConnectionState::Disconnected {
-                            "Reconnect"
+                        let key_install = key.clone();
+                        let key_detach = key.clone();
+                        let weak_detach = weak_reconn.clone();
+                        let is_persistent = matches!(
+                            m_mode.read(cx).ssh_transport_mode(&key),
+                            Some(oxide_core::SshTransportMode::Persistent)
+                        );
+                        let install_label = if is_persistent {
+                            "Reinstall oxide-remote"
                         } else {
-                            "Disconnect (keep running)"
+                            "Install oxide-remote"
                         };
-                        m2.item(context_menu_item(
-                            ("ctx-term-ssh-conn", tab_id),
-                            conn_action_label,
+                        let is_disconnected = ssh_state == SshConnectionState::Disconnected;
+                        let is_reconnecting = ssh_state == SshConnectionState::Reconnecting;
+                        m2.when(is_disconnected, |m3| {
+                            let k = key.clone();
+                            let w = weak_reconn.clone();
+                            m3.item(context_menu_item(
+                                ("ctx-term-ssh-conn", tab_id),
+                                "Reconnect",
+                                None,
+                                true,
+                                move |_, window, cx| {
+                                    let _updated = w.update(cx, |shell, cx| {
+                                        shell.reconnect_ssh_host(&k, true, window, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .when(!is_disconnected && is_persistent, |m3| {
+                            m3.item(context_menu_item(
+                                ("ctx-term-ssh-detach", tab_id),
+                                "Detach",
+                                None,
+                                !is_reconnecting,
+                                move |_, _, cx| {
+                                    let _updated = weak_detach.update(cx, |shell, cx| {
+                                        shell.disconnect_ssh_host(&key_detach, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .when(!is_disconnected, |m3| {
+                            let k = key.clone();
+                            let w = weak_reconn.clone();
+                            m3.item(context_menu_item(
+                                ("ctx-term-ssh-conn", tab_id),
+                                "Disconnect",
+                                None,
+                                !is_reconnecting,
+                                move |_, _, cx| {
+                                    let _updated = w.update(cx, |shell, cx| {
+                                        shell.disconnect_ssh_host_full(&k, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .item(context_menu_item(
+                            ("ctx-term-ssh-install-remote", tab_id),
+                            install_label,
                             None,
-                            ssh_state != SshConnectionState::Reconnecting,
+                            !is_reconnecting,
                             move |_, window, cx| {
-                                let _updated = weak_reconn.update(cx, |shell, cx| {
-                                    if ssh_state == SshConnectionState::Disconnected {
-                                        shell.reconnect_ssh_host(&key, true, window, cx);
-                                    } else {
-                                        shell.disconnect_ssh_host(&key, cx);
-                                    }
+                                let _updated = weak_install.update(cx, |shell, cx| {
+                                    shell.install_oxide_remote_on_host(&key_install, window, cx);
                                 });
                             },
                         ))
@@ -1311,11 +1361,14 @@ impl WorkspaceShell {
             .when_some(tab.ssh.as_ref().filter(|_| !indented), |row, ssh| {
                 let shell_click = cx.entity().downgrade();
                 let key = ssh.connection_key.clone();
+                let mode = self.model.read(cx).ssh_transport_mode(&key);
                 let is_fallback = matches!(
-                    self.model.read(cx).ssh_transport_mode(&key),
+                    mode,
                     Some(oxide_core::SshTransportMode::DirectFallback { .. })
                 );
+                let is_persistent = matches!(mode, Some(oxide_core::SshTransportMode::Persistent));
                 let (chip_label, chip_color) = match ssh_state {
+                    SshConnectionState::Connected if is_persistent => ("Remote", palette.success),
                     SshConnectionState::Connected if is_fallback => ("SSHv2", palette.accent),
                     SshConnectionState::Connected => ("SSH", palette.accent),
                     SshConnectionState::Reconnecting => ("Reconnecting…", palette.text_muted),
@@ -2032,20 +2085,31 @@ impl WorkspaceShell {
                                                 m.toggle_ssh_host_fold(&key_fold, cx);
                                             });
                                         })
-                                        .context_menu(move |menu, _, _| {
+                                        .context_menu(move |menu, _, cx| {
                                             let s_new = shell_ctx_new.clone();
                                             let s_conn = shell_ctx_conn.clone();
+                                            let s_install = shell_ctx_edit.clone();
                                             let s_edit = shell_ctx_edit.clone();
                                             let m_close = model_ctx_close_all.clone();
                                             let k_new = key_ctx_new.clone();
                                             let k_conn = key_ctx_conn.clone();
+                                            let k_install = key_ctx_conn.clone();
                                             let k_close = key_ctx_close.clone();
-                                            let conn_label =
-                                                if ssh_state == SshConnectionState::Disconnected {
-                                                    "Reconnect"
-                                                } else {
-                                                    "Disconnect (keep running)"
-                                                };
+                                            let is_persistent = matches!(
+                                                m_close.read(cx).ssh_transport_mode(&k_install),
+                                                Some(oxide_core::SshTransportMode::Persistent)
+                                            );
+                                            let install_label = if is_persistent {
+                                                "Reinstall oxide-remote"
+                                            } else {
+                                                "Install oxide-remote"
+                                            };
+                                            let is_disconnected =
+                                                ssh_state == SshConnectionState::Disconnected;
+                                            let is_reconnecting =
+                                                ssh_state == SshConnectionState::Reconnecting;
+                                            let s_detach = s_conn.clone();
+                                            let k_detach = k_conn.clone();
                                             menu.item(context_menu_item(
                                                 ("ctx-ssh-new", host_key),
                                                 "New terminal here",
@@ -2059,25 +2123,65 @@ impl WorkspaceShell {
                                                     });
                                                 },
                                             ))
+                                            .when(is_disconnected, |m3| {
+                                                let s = s_conn.clone();
+                                                let k = k_conn.clone();
+                                                m3.item(context_menu_item(
+                                                    ("ctx-ssh-conn", host_key),
+                                                    "Reconnect",
+                                                    None,
+                                                    true,
+                                                    move |_, window, cx| {
+                                                        let _updated = s.update(cx, |shell, cx| {
+                                                            shell.reconnect_ssh_host(
+                                                                &k, true, window, cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                            })
+                                            .when(!is_disconnected && is_persistent, |m3| {
+                                                m3.item(context_menu_item(
+                                                    ("ctx-ssh-detach", host_key),
+                                                    "Detach",
+                                                    None,
+                                                    !is_reconnecting,
+                                                    move |_, _, cx| {
+                                                        let _updated =
+                                                            s_detach.update(cx, |shell, cx| {
+                                                                shell.disconnect_ssh_host(
+                                                                    &k_detach, cx,
+                                                                );
+                                                            });
+                                                    },
+                                                ))
+                                            })
+                                            .when(!is_disconnected, |m3| {
+                                                let s = s_conn.clone();
+                                                let k = k_conn.clone();
+                                                m3.item(context_menu_item(
+                                                    ("ctx-ssh-conn", host_key),
+                                                    "Disconnect",
+                                                    None,
+                                                    !is_reconnecting,
+                                                    move |_, _, cx| {
+                                                        let _updated = s.update(cx, |shell, cx| {
+                                                            shell.disconnect_ssh_host_full(&k, cx);
+                                                        });
+                                                    },
+                                                ))
+                                            })
                                             .item(context_menu_item(
-                                                ("ctx-ssh-conn", host_key),
-                                                conn_label,
+                                                ("ctx-ssh-install-remote", host_key),
+                                                install_label,
                                                 None,
-                                                ssh_state != SshConnectionState::Reconnecting,
+                                                !is_reconnecting,
                                                 move |_, window, cx| {
                                                     let _updated =
-                                                        s_conn.update(cx, |shell, cx| {
-                                                            if ssh_state
-                                                                == SshConnectionState::Disconnected
-                                                            {
-                                                                shell.reconnect_ssh_host(
-                                                                    &k_conn, true, window, cx,
-                                                                );
-                                                            } else {
-                                                                shell.disconnect_ssh_host(
-                                                                    &k_conn, cx,
-                                                                );
-                                                            }
+                                                        s_install.update(cx, |shell, cx| {
+                                                            shell.install_oxide_remote_on_host(
+                                                                &k_install, window, cx,
+                                                            );
                                                         });
                                                 },
                                             ))
@@ -2156,11 +2260,17 @@ impl WorkspaceShell {
                                                 )
                                                 .child(match ssh_state {
                                                     SshConnectionState::Connected => {
+                                                        let mode = self
+                                                            .model
+                                                            .read(cx)
+                                                            .ssh_transport_mode(&key_reconn);
                                                         let is_fallback = matches!(
-                                                            self.model
-                                                                .read(cx)
-                                                                .ssh_transport_mode(&key_reconn),
+                                                            mode,
                                                             Some(oxide_core::SshTransportMode::DirectFallback { .. })
+                                                        );
+                                                        let is_persistent = matches!(
+                                                            mode,
+                                                            Some(oxide_core::SshTransportMode::Persistent)
                                                         );
                                                         h_flex()
                                                             .gap_1()
@@ -2177,6 +2287,29 @@ impl WorkspaceShell {
                                                                     .rounded_full()
                                                                     .bg(palette.success),
                                                             )
+                                                            .when(is_persistent, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .id((
+                                                                            "ssh-state-persistent",
+                                                                            host_key,
+                                                                        ))
+                                                                        .test_support()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(4.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(palette.tint(
+                                                                            palette.success,
+                                                                            0.14,
+                                                                        ))
+                                                                        .text_size(px(9.0))
+                                                                        .text_color(
+                                                                            palette.success,
+                                                                        )
+                                                                        .child("Remote"),
+                                                                )
+                                                            })
                                                             .when(is_fallback, |row| {
                                                                 row.child(
                                                                     div()

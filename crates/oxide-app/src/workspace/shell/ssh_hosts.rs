@@ -73,6 +73,12 @@ impl WorkspaceShell {
                 }
                 match outcome {
                     Ok(SshConnectOutcome::Connected(info)) => {
+                        let show_installed = installing_dialog
+                            && matches!(
+                                info.transport_mode,
+                                oxide_core::SshTransportMode::Persistent
+                            );
+                        let installed_alias = info.alias.clone();
                         this.model.update(cx, |model, cx| {
                             model.set_ssh_host_state(
                                 &info.connection_key,
@@ -86,6 +92,9 @@ impl WorkspaceShell {
                             );
                         });
                         this.open_ssh_terminal_for_connection(info, window, cx);
+                        if show_installed {
+                            this.show_oxide_remote_installed_dialog(&installed_alias, window, cx);
+                        }
                     }
                     Ok(SshConnectOutcome::HostKeyUnknown {
                         host,
@@ -192,6 +201,57 @@ impl WorkspaceShell {
         );
     }
 
+    /// Opens a new remote Terminal on `connection_key`, optionally starting inside `folder`
+    /// (for remote project selection in the New Terminal picker).
+    pub fn open_ssh_terminal_in_folder(
+        &mut self,
+        connection_key: &str,
+        folder: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = std::sync::Arc::clone(&oxide_ui::bridge::CoreGlobal::read(cx).core);
+        let Some(info) = core
+            .connected_ssh_hosts()
+            .into_iter()
+            .find(|c| c.connection_key == connection_key)
+        else {
+            self.open_ssh_terminal_on_host(connection_key, window, cx);
+            return;
+        };
+        let endpoint = match &info.user {
+            Some(user) if info.port != 22 => format!("{user}@{}:{}", info.host, info.port),
+            Some(user) => format!("{user}@{}", info.host),
+            None if info.port != 22 => format!("{}:{}", info.host, info.port),
+            None => info.host.clone(),
+        };
+        let ssh = TerminalSshHost {
+            connection_key: info.connection_key.clone(),
+            alias: info.alias,
+            endpoint,
+        };
+        let tab = self.model.update(cx, |model, cx| {
+            let tab = model.open_ssh_terminal(ssh, cx);
+            if let Some(ref path) = folder {
+                let name = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(path.as_str())
+                    .to_owned();
+                model.rename_terminal(tab.id, &name, cx);
+            }
+            tab
+        });
+        let view = self.ensure_terminal_view(&tab, window, cx);
+        if self.auto_start_terminals {
+            view.update(cx, |view, cx| {
+                view.attach_ssh_shell_in_cwd(info.connection_key, None, folder, cx);
+            });
+        }
+        self.focus_active_terminal(window, cx);
+    }
+
     /// Reconnects `connection_key` and attaches SSH PTY channels for any disconnected tabs on it.
     ///
     /// When `interactive` is `false` (used during Session restore), hosts that require host-key
@@ -212,10 +272,23 @@ impl WorkspaceShell {
         });
         let retry_target = target.clone();
         let key_cb = key.clone();
+        let install_policy = if interactive {
+            RemoteDaemonInstallPolicy::Prompt
+        } else {
+            RemoteDaemonInstallPolicy::Skip
+        };
         run_core_in(
             window,
             cx,
-            move |core| core.connect_ssh_host(&target, SshConnectOptions::default()),
+            move |core| {
+                core.connect_ssh_host(
+                    &target,
+                    SshConnectOptions {
+                        remote_daemon_install: install_policy,
+                        ..Default::default()
+                    },
+                )
+            },
             move |this, outcome, window, cx| match outcome {
                 Ok(SshConnectOutcome::Connected(info)) => {
                     this.model.update(cx, |model, cx| {
@@ -320,13 +393,18 @@ impl WorkspaceShell {
             .tabs
             .iter()
             .filter(|t| {
-                t.shell_id.is_none()
-                    && t.ssh
-                        .as_ref()
-                        .is_some_and(|s| s.connection_key == connection_key)
+                t.ssh
+                    .as_ref()
+                    .is_some_and(|s| s.connection_key == connection_key)
+                    && (t.shell_id.is_none()
+                        || self
+                            .terminal_views
+                            .get(&t.id)
+                            .is_some_and(|v| v.read(cx).is_closed()))
             })
             .cloned()
             .collect();
+        let attached = !tabs.is_empty();
         for tab in tabs {
             let view = self.ensure_terminal_view(&tab, window, cx);
             if self.auto_start_terminals {
@@ -336,16 +414,49 @@ impl WorkspaceShell {
                 });
             }
         }
+        if attached {
+            self.focus_active_terminal(window, cx);
+        }
     }
 
     /// Triggers automatic reconnect with exponential backoff after an unexpected connection drop.
+    ///
+    /// If the underlying SSH connection is still open, the remote shell exited normally (e.g.
+    /// `Ctrl-D` / `exit`), so we clear its remote session ID and do not reconnect.
     pub(super) fn handle_unexpected_ssh_drop(
         &mut self,
+        tab_id: u32,
         connection_key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.model.read(cx).ssh_host_state(connection_key) != SshConnectionState::Connected {
+            return;
+        }
+        let still_connected = oxide_ui::bridge::CoreGlobal::read(cx)
+            .core
+            .is_ssh_host_connected(connection_key);
+        if still_connected {
+            let has_other_live_shell = {
+                let model = self.model.read(cx);
+                model.tabs.iter().any(|t| {
+                    t.id != tab_id
+                        && t.ssh
+                            .as_ref()
+                            .is_some_and(|s| s.connection_key == connection_key)
+                        && (t.remote_session_id.is_some()
+                            || self.terminal_views.get(&t.id).is_some_and(|v| {
+                                let view = v.read(cx);
+                                view.shell_id().is_some() && !view.is_closed()
+                            }))
+                })
+            };
+            self.model.update(cx, |model, cx| {
+                model.set_tab_remote_session_id(tab_id, None, cx);
+            });
+            if !has_other_live_shell {
+                self.disconnect_ssh_host(connection_key, cx);
+            }
             return;
         }
         let key = connection_key.to_string();
@@ -440,6 +551,24 @@ impl WorkspaceShell {
                 );
             })
             .detach();
+    }
+
+    /// Fully disconnects `connection_key`, clearing saved `remote_session_id`s so reconnecting
+    /// starts fresh shells instead of reattaching detached ones.
+    pub fn disconnect_ssh_host_full(&mut self, connection_key: &str, cx: &mut Context<Self>) {
+        let key = connection_key.to_string();
+        self.model.update(cx, |model, cx| {
+            let ids: Vec<u32> = model
+                .tabs
+                .iter()
+                .filter(|t| t.ssh.as_ref().is_some_and(|s| s.connection_key == key))
+                .map(|t| t.id)
+                .collect();
+            for id in ids {
+                model.set_tab_remote_session_id(id, None, cx);
+            }
+        });
+        self.disconnect_ssh_host(connection_key, cx);
     }
 
     /// Restores SSH connections for tabs loaded from Session restore (non-interactively).
@@ -623,6 +752,80 @@ impl WorkspaceShell {
         focus.focus(window, cx);
     }
 
+    /// Installs `oxide-remote` on `connection_key` (either over the live SSH connection or by
+    /// reconnecting with [`RemoteDaemonInstallPolicy::Auto`]).
+    pub fn install_oxide_remote_on_host(
+        &mut self,
+        connection_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = SshHostTarget::from_connection_key(connection_key) else {
+            return;
+        };
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        self.open_installing_oxide_remote_dialog(&version, window, cx);
+        let is_connected =
+            self.model.read(cx).ssh_host_state(connection_key) == SshConnectionState::Connected;
+        if !is_connected {
+            self.connect_ssh_host_with_options(
+                target,
+                SshConnectOptions {
+                    remote_daemon_install: RemoteDaemonInstallPolicy::Auto,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        let key = connection_key.to_owned();
+        run_core_in(
+            window,
+            cx,
+            move |core| core.install_remote_daemon(&key),
+            move |this, result, window, cx| {
+                if window.has_active_dialog(cx) {
+                    window.close_dialog(cx);
+                }
+                match result {
+                    Ok(info) => {
+                        let is_persistent = matches!(
+                            info.transport_mode,
+                            oxide_core::SshTransportMode::Persistent
+                        );
+                        let fallback_reason = match &info.transport_mode {
+                            oxide_core::SshTransportMode::DirectFallback { reason } => {
+                                reason.clone()
+                            }
+                            oxide_core::SshTransportMode::Persistent => None,
+                        };
+                        let alias = info.alias.clone();
+                        this.model.update(cx, |model, cx| {
+                            model.set_ssh_transport_mode(
+                                &info.connection_key,
+                                info.transport_mode.clone(),
+                                cx,
+                            );
+                            if let Some(reason) = fallback_reason {
+                                model.open_error = Some(reason);
+                                cx.notify();
+                            }
+                        });
+                        if is_persistent {
+                            this.show_oxide_remote_installed_dialog(&alias, window, cx);
+                        }
+                    }
+                    Err(error) => this.model.update(cx, |model, cx| {
+                        model.open_error = Some(error.to_string());
+                        cx.notify();
+                    }),
+                }
+            },
+        )
+        .detach();
+    }
+
     fn prompt_install_oxide_remote(
         &mut self,
         target: SshHostTarget,
@@ -699,8 +902,30 @@ impl WorkspaceShell {
                      • Real-time foreground process and status tracking without polling\n\
                      • Faster remote file watching for Files and Code\n\n\
                      Oxide downloads the signed binary from GitHub Releases, verifies its \
-                     signature and SHA-256, and installs it to ~/.oxide/bin/oxide-remote (0700). \
+                     signature and SHA-256, and installs it to ~/.oxide/remote/oxide-remote (0700). \
                      You can also continue normally using direct SSHv2 fallback."
+                ))
+        });
+    }
+
+    fn show_oxide_remote_installed_dialog(
+        &mut self,
+        alias: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let alias = alias.to_owned();
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("oxide-remote installed")
+                .width(px(420.0))
+                .show_cancel(false)
+                .ok_text("OK")
+                .description(format!(
+                    "oxide-remote v{version} is installed and active on '{alias}'.\n\n\
+                     Persistent sessions, detach/reattach, real-time status tracking, \
+                     and remote file watching are now enabled."
                 ))
         });
     }

@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use oxide_core::{ProjectSummary, SshHostTarget};
+use oxide_core::{ProjectSummary, RemoteProject, SshHostTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteActionId {
@@ -49,6 +49,7 @@ pub struct PickerSshHost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerRow {
     Home,
+    RemoteProject(RemoteProject),
     Project(ProjectSummary),
     SshHost(PickerSshHost),
 }
@@ -94,6 +95,17 @@ pub fn picker_rows_with_ssh(
     ssh_hosts: &[PickerSshHost],
     query: &str,
 ) -> Vec<PickerRow> {
+    picker_rows_with_remote(projects, &[], ssh_hosts, query)
+}
+
+/// Returns picker rows including discovered remote SSH projects. When `remote_projects` is
+/// non-empty, they appear right after Home (before local Projects and SSH hosts).
+pub fn picker_rows_with_remote(
+    projects: &[ProjectSummary],
+    remote_projects: &[RemoteProject],
+    ssh_hosts: &[PickerSshHost],
+    query: &str,
+) -> Vec<PickerRow> {
     let q = query.trim().to_ascii_lowercase();
     let mut candidates: Vec<&ProjectSummary> = projects
         .iter()
@@ -114,8 +126,15 @@ pub fn picker_rows_with_ssh(
     });
 
     if q.is_empty() {
-        let mut rows = Vec::with_capacity(1 + candidates.len() + ssh_candidates.len());
+        let mut rows =
+            Vec::with_capacity(1 + remote_projects.len() + candidates.len() + ssh_candidates.len());
         rows.push(PickerRow::Home);
+        rows.extend(
+            remote_projects
+                .iter()
+                .cloned()
+                .map(PickerRow::RemoteProject),
+        );
         rows.extend(candidates.into_iter().cloned().map(PickerRow::Project));
         rows.extend(ssh_candidates.into_iter().cloned().map(PickerRow::SshHost));
         return rows;
@@ -123,14 +142,26 @@ pub fn picker_rows_with_ssh(
 
     let home_match = score("home", &q).or_else(|| score("~", &q));
     let mut matched: Vec<(usize, usize, PickerRow)> = Vec::new();
+    for (index, project) in remote_projects.iter().enumerate() {
+        let by_name = score(&project.name, &q);
+        let by_path = score(&project.path, &q);
+        if let Some(rank) = by_name.or_else(|| by_path.map(|r| 10 + r)) {
+            matched.push((rank, index, PickerRow::RemoteProject(project.clone())));
+        }
+    }
+    let local_offset = remote_projects.len() + 500;
     for (index, project) in candidates.into_iter().enumerate() {
         let by_name = score(&project.name, &q);
         let by_path = score(&project.path, &q);
         if let Some(rank) = by_name.or_else(|| by_path.map(|r| 10 + r)) {
-            matched.push((rank, index, PickerRow::Project(project.clone())));
+            matched.push((
+                rank,
+                local_offset + index,
+                PickerRow::Project(project.clone()),
+            ));
         }
     }
-    let ssh_offset = matched.len() + 1000;
+    let ssh_offset = local_offset + candidates_len_hint(projects) + 1000;
     for (index, host) in ssh_candidates.into_iter().enumerate() {
         let by_alias = score(&host.alias, &q);
         let by_detail = score(&host.detail, &q);
@@ -146,6 +177,10 @@ pub fn picker_rows_with_ssh(
     }
     rows.extend(matched.into_iter().map(|(_, _, row)| row));
     rows
+}
+
+fn candidates_len_hint(projects: &[ProjectSummary]) -> usize {
+    projects.len()
 }
 
 /// Projects shown in the empty-terminal centre state: recently opened visible/present Projects

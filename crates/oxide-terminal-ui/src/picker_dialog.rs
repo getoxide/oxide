@@ -18,11 +18,11 @@ use gpui_kit::{
     Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use oxide_core::{GithubRepository, ProjectSummary, SshHostTarget};
+use oxide_core::{GithubRepository, ProjectSummary, RemoteProject, SshHostTarget};
 
 use super::picker_search::{
     PaletteActionId, PickerRow, PickerSshHost, initial_highlight_with_ssh, match_actions,
-    move_highlight, picker_rows_with_ssh,
+    move_highlight, picker_rows_with_remote,
 };
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core, run_core_in};
@@ -39,6 +39,7 @@ enum PickerStep {
 
 type HomeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type ProjectCallback = Rc<dyn Fn(ProjectSummary, &mut Window, &mut App)>;
+type RemoteProjectCallback = Rc<dyn Fn(RemoteProject, &mut Window, &mut App)>;
 type SshHostCallback = Rc<dyn Fn(SshHostTarget, &mut Window, &mut App)>;
 type CancelCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -53,6 +54,10 @@ pub struct PickerCallbacks {
 /// Modal picker opened by New terminal (`Mod+N`).
 pub struct NewTerminalPicker {
     projects: Vec<ProjectSummary>,
+    remote_projects: Vec<RemoteProject>,
+    remote_host_alias: Option<String>,
+    remote_loading: bool,
+    on_open_remote_project: Option<RemoteProjectCallback>,
     ssh_hosts: Vec<PickerSshHost>,
     /// The Project of the selected Terminal, highlighted while the filter is empty.
     current_project: Option<u32>,
@@ -130,7 +135,12 @@ impl NewTerminalPicker {
                         // An emptied filter shows the opening list again, highlighted as it opened.
                         this.highlight_ix = if state.read(cx).value().trim().is_empty() {
                             initial_highlight_with_ssh(
-                                &picker_rows_with_ssh(&this.projects, &this.ssh_hosts, ""),
+                                &picker_rows_with_remote(
+                                    &this.projects,
+                                    &this.remote_projects,
+                                    &this.ssh_hosts,
+                                    "",
+                                ),
                                 this.current_project,
                                 this.current_ssh_key.as_deref(),
                             )
@@ -187,13 +197,17 @@ impl NewTerminalPicker {
         ];
 
         let highlight_ix = initial_highlight_with_ssh(
-            &picker_rows_with_ssh(&projects, &ssh_hosts, ""),
+            &picker_rows_with_remote(&projects, &[], &ssh_hosts, ""),
             current_project,
             current_ssh_key.as_deref(),
         );
         let scroll_handle = ScrollHandle::new();
         Self {
             projects,
+            remote_projects: Vec::new(),
+            remote_host_alias: None,
+            remote_loading: false,
+            on_open_remote_project: None,
             ssh_hosts,
             current_project,
             current_ssh_key,
@@ -242,9 +256,51 @@ impl NewTerminalPicker {
         (self.callbacks.on_cancel)(window, cx);
     }
 
+    pub fn set_remote_mode(
+        &mut self,
+        host_alias: String,
+        loading: bool,
+        on_open_remote_project: impl Fn(RemoteProject, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_host_alias = Some(host_alias);
+        self.remote_loading = loading;
+        self.on_open_remote_project = Some(Rc::new(on_open_remote_project));
+        cx.notify();
+    }
+
+    pub fn set_remote_projects(&mut self, projects: Vec<RemoteProject>, cx: &mut Context<Self>) {
+        self.remote_projects = projects;
+        self.remote_loading = false;
+        if self.search_input.read(cx).value().trim().is_empty() && !self.remote_projects.is_empty()
+        {
+            // Highlight the first remote project right after Home for fast Enter selection.
+            self.highlight_ix = 1;
+        }
+        cx.notify();
+    }
+
     fn current_rows(&self, cx: &App) -> Vec<PickerRow> {
         let query = self.search_input.read(cx).value();
-        picker_rows_with_ssh(&self.projects, &self.ssh_hosts, &query)
+        picker_rows_with_remote(
+            &self.projects,
+            &self.remote_projects,
+            &self.ssh_hosts,
+            &query,
+        )
+    }
+
+    fn activate_remote_project(
+        &mut self,
+        project: RemoteProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cb) = self.on_open_remote_project.clone() {
+            self.activated = true;
+            close_dialog_slot(&self.dialog_id, window, cx);
+            cb(project, window, cx);
+        }
     }
 
     fn scroll_to_highlighted(&self, cx: &App) {
@@ -309,6 +365,9 @@ impl NewTerminalPicker {
         if ix < rows.len() {
             match &rows[ix] {
                 PickerRow::Home => self.activate_home(window, cx),
+                PickerRow::RemoteProject(project) => {
+                    self.activate_remote_project(project.clone(), window, cx)
+                }
                 PickerRow::Project(project) => self.activate_project(project.clone(), window, cx),
                 PickerRow::SshHost(host) => self.activate_ssh_host(host.target.clone(), window, cx),
             }
@@ -743,18 +802,31 @@ impl NewTerminalPicker {
 impl Render for NewTerminalPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search_input.read(cx).value();
-        let rows = picker_rows_with_ssh(&self.projects, &self.ssh_hosts, &query);
+        let rows = picker_rows_with_remote(
+            &self.projects,
+            &self.remote_projects,
+            &self.ssh_hosts,
+            &query,
+        );
         let actions = match_actions(&query);
         let total = rows.len() + actions.len();
 
         let row_focus_handles: Vec<FocusHandle> = if self.step == PickerStep::Browse {
             let mut handles = Vec::with_capacity(total);
-            for row in &rows {
+            for (row_ix, row) in rows.iter().enumerate() {
                 let fh = match row {
                     PickerRow::Home => window
                         .use_keyed_state("picker-focus-home", cx, |_, cx| {
                             cx.focus_handle().tab_stop(true)
                         })
+                        .read(cx)
+                        .clone(),
+                    PickerRow::RemoteProject(_) => window
+                        .use_keyed_state(
+                            ("picker-focus-remote-proj", row_ix as u64),
+                            cx,
+                            |_, cx| cx.focus_handle().tab_stop(true),
+                        )
                         .read(cx)
                         .clone(),
                     PickerRow::Project(p) => window
@@ -844,6 +916,25 @@ impl Render for NewTerminalPicker {
                                 ),
                         )
                     })
+                    .when(self.remote_loading, |col| {
+                        let host = self.remote_host_alias.as_deref().unwrap_or("SSH host");
+                        col.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    MaterialSpinner::new("picker-remote-spinner")
+                                        .small()
+                                        .color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("Scanning projects on {host}…")),
+                                ),
+                        )
+                    })
                     .child(
                         v_flex()
                             .id("picker-browse-list")
@@ -897,6 +988,78 @@ impl Render for NewTerminalPicker {
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child("~"),
                                         ),
+                                    PickerRow::RemoteProject(project) => {
+                                        let palette = oxide_ui::theme::OxideTheme::read(cx).palette;
+                                        let project_click = project.clone();
+                                        let host_tag = self
+                                            .remote_host_alias
+                                            .clone()
+                                            .unwrap_or_else(|| "SSH".to_owned());
+                                        h_flex()
+                                            .id(("picker-row-remote-project", ix as u64))
+                                            .test_support()
+                                            .track_focus(row_focus)
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(cx.theme().radius)
+                                            .border_1()
+                                            .border_color(if row_focused {
+                                                cx.theme().ring
+                                            } else {
+                                                cx.theme().transparent
+                                            })
+                                            .justify_between()
+                                            .gap_2()
+                                            .cursor_pointer()
+                                            .when(selected, |el| el.bg(cx.theme().list_active))
+                                            .when(!selected, |el| {
+                                                el.hover(|s| s.bg(cx.theme().list_hover))
+                                            })
+                                            .active(|s| s.bg(cx.theme().list_active))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.activate_remote_project(
+                                                    project_click.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .min_w_0()
+                                                    .child(
+                                                        Icon::new(LucideIcon::FolderGit2)
+                                                            .small()
+                                                            .text_color(palette.text_accent),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .truncate()
+                                                            .child(project.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(palette.tint(palette.accent, 0.22))
+                                                            .text_size(px(10.0))
+                                                            .text_color(palette.text_accent)
+                                                            .child(host_tag),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .truncate()
+                                                    .child(project.path.clone()),
+                                            )
+                                    }
                                     PickerRow::Project(project) => {
                                         let project_click = project.clone();
                                         h_flex()
