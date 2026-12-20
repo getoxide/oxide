@@ -935,7 +935,7 @@ describe("the repository pipeline", () => {
     assert.ok(job.indexOf("require-secrets") > 0 && job.indexOf("require-secrets") < job.indexOf("sign-repositories.sh"), "the secrets are checked before anything is signed");
     for (const secret of REPOSITORY_SECRETS) assert.ok(job.includes(`secrets.${secret}`), secret);
     const publish = release.slice(release.indexOf("\n  publish:"));
-    assert.match(publish, /needs: \[build, repositories\]/);
+    assert.match(publish, /needs: \[build, remote, repositories\]/);
     for (const secret of REPOSITORY_SECRETS) assert.ok(!publish.includes(secret), `${secret} reaches the publish job`);
     assert.ok(publish.indexOf("gh release create") > publish.indexOf("repository-release"), "the signed files are in the draft");
     for (const secret of REPOSITORY_SECRETS) assert.ok(!read("verify-release.yml").includes(secret), `${secret} reaches verify-release.yml`);
@@ -1636,16 +1636,15 @@ describe("oxide-remote release pipeline", () => {
     );
   });
 
-  test("build.yml, release.yml, and docs/devops.md wire oxide-remote build, minisign signing, and verification", () => {
-    const build = readRepo(".github/workflows/build.yml");
+  test("oxide-remote.yml, release.yml, and docs/devops.md wire oxide-remote build, minisign signing, and verification", () => {
+    const oxideRemote = readRepo(".github/workflows/oxide-remote.yml");
     const release = readRepo(".github/workflows/release.yml");
     const devops = readRepo("docs/devops.md");
-    assert.match(build, /sign-remote/);
-    assert.match(build, /verify-remote/);
-    assert.match(build, /sign-remote.*macos-x86_64/);
-    assert.match(build, /sign-remote.*macos-arm64/);
-    assert.match(build, /sign-remote.*linux-x86_64/);
-    assert.match(build, /sign-remote.*linux-aarch64/);
+    assert.match(oxideRemote, /sign-remote/);
+    assert.match(oxideRemote, /verify-remote/);
+    for (const target of ["macos-x86_64", "macos-arm64", "linux-x86_64", "linux-aarch64"]) {
+      assert.match(oxideRemote, new RegExp(`target: ${target}`));
+    }
     assert.match(release, /verify-remote/);
     assert.match(release, /oxide-remote-/);
     assert.match(devops, /oxide-remote/);
