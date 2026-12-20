@@ -108,6 +108,14 @@ jobs:
   # job reads the key, and it runs before the draft exists, so the checksums and attestations cover the
   # signed .rpm files and publishing needs no second approval. It names the `release` environment, so a
   # Release Manager approves it, as for the builds.
+  remote:
+    name: oxide-remote
+    needs: [verify, audit-rust]
+    uses: ./.github/workflows/oxide-remote.yml
+    with:
+      release: true
+    secrets: inherit
+
   repositories:
     name: repositories
     needs: build
@@ -163,7 +171,7 @@ jobs:
 
   publish:
     name: publish
-    needs: [build, repositories]
+    needs: [build, remote, repositories]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # The job holds no signing secrets, only the token that writes the draft.

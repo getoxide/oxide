@@ -153,22 +153,6 @@ jobs:
       - name: Build the native GPUI app
         run: cargo build --release --locked -p oxide-app
 
-      - name: Build oxide-remote binaries
-        if: inputs.platform == 'macos-aarch64' || startsWith(inputs.platform, 'linux-')
-        env:
-          PLATFORM: ${{ inputs.platform }}
-        run: |
-          case "$PLATFORM" in
-            macos-aarch64)
-              rustup target add x86_64-apple-darwin
-              cargo build --release --locked -p oxide-remote --bin oxide-remote --target aarch64-apple-darwin
-              cargo build --release --locked -p oxide-remote --bin oxide-remote --target x86_64-apple-darwin
-              ;;
-            linux-x64|linux-aarch64)
-              cargo build --release --locked -p oxide-remote --bin oxide-remote
-              ;;
-          esac
-
       - name: Install dmgbuild (pinned, hash-checked)
         if: inputs.platform == 'macos-aarch64'
         timeout-minutes: 2
@@ -270,21 +254,6 @@ jobs:
               ;;
           esac
           node tools/ci/cli.mjs stage "$PLATFORM" "$version" target/release/bundle staged --pubkey "$public_key"
-          case "$PLATFORM" in
-            macos-aarch64)
-              OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-remote target/aarch64-apple-darwin/release/oxide-remote macos-arm64 "$version" staged
-              OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-remote target/x86_64-apple-darwin/release/oxide-remote macos-x86_64 "$version" staged
-              node tools/ci/cli.mjs verify-remote staged "$version" --targets macos-arm64,macos-x86_64 --pubkey "$public_key"
-              ;;
-            linux-x64)
-              OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-remote target/release/oxide-remote linux-x86_64 "$version" staged
-              node tools/ci/cli.mjs verify-remote staged "$version" --targets linux-x86_64 --pubkey "$public_key"
-              ;;
-            linux-aarch64)
-              OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-remote target/release/oxide-remote linux-aarch64 "$version" staged
-              node tools/ci/cli.mjs verify-remote staged "$version" --targets linux-aarch64 --pubkey "$public_key"
-              ;;
-          esac
 
       - name: Name the artifact
         id: name
@@ -320,21 +289,6 @@ jobs:
               ;;
           esac
           node tools/ci/cli.mjs stage "$PLATFORM" "$version" target/release/bundle staged
-          case "$PLATFORM" in
-            macos-aarch64)
-              node tools/ci/cli.mjs sign-remote target/aarch64-apple-darwin/release/oxide-remote macos-arm64 "$version" staged
-              node tools/ci/cli.mjs sign-remote target/x86_64-apple-darwin/release/oxide-remote macos-x86_64 "$version" staged
-              node tools/ci/cli.mjs verify-remote staged "$version" --targets macos-arm64,macos-x86_64
-              ;;
-            linux-x64)
-              node tools/ci/cli.mjs sign-remote target/release/oxide-remote linux-x86_64 "$version" staged
-              node tools/ci/cli.mjs verify-remote staged "$version" --targets linux-x86_64
-              ;;
-            linux-aarch64)
-              node tools/ci/cli.mjs sign-remote target/release/oxide-remote linux-aarch64 "$version" staged
-              node tools/ci/cli.mjs verify-remote staged "$version" --targets linux-aarch64
-              ;;
-          esac
           case "$PLATFORM" in
             macos-aarch64)
               if [ "$NOTARIZED" = "true" ]; then

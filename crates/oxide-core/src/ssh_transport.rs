@@ -717,10 +717,16 @@ impl Core {
                 .map_err(|err| Error::SshHost(format!("Request SSH PTY: {err}")))?;
             // Match plain OpenSSH `SendEnv` behavior best-effort without failing the channel if
             // the remote sshd does not list a variable in `AcceptEnv`.
-            let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+            diag::best_effort(
+                "send COLORTERM over SSH",
+                channel.set_env(false, "COLORTERM", "truecolor").await,
+            );
             for (key, value) in std::env::vars() {
                 if key == "LANG" || key.starts_with("LC_") {
-                    let _ = channel.set_env(false, key, value).await;
+                    diag::best_effort(
+                        "send locale env over SSH",
+                        channel.set_env(false, key, value).await,
+                    );
                 }
             }
             channel

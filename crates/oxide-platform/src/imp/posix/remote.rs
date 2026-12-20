@@ -74,6 +74,10 @@ pub fn connect_socket(path: &Path) -> io::Result<RemoteStream> {
     UnixStream::connect(path).map(RemoteStream)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "spawns the oxide-remote daemon binary itself from its explicit path (ADR-0016)"
+)]
 pub fn spawn_detached_daemon(exe: &Path, socket_path: &Path) -> io::Result<()> {
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
