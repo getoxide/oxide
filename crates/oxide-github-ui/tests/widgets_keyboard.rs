@@ -363,6 +363,8 @@ fn people_picker_popover_keyboard_arrow_and_enter_activation(cx: &mut TestAppCon
             assignee_filter: cx.new(|cx| InputState::new(window, cx)),
             label_filter: cx.new(|cx| InputState::new(window, cx)),
             candidates: Arc::new(PullRequestCandidates {
+                repository: "acme/app".to_string(),
+                viewer: "me".to_string(),
                 users: vec!["alice".to_string()],
                 labels: vec![PullRequestLabel {
                     name: "bug".to_string(),
@@ -499,6 +501,7 @@ fn markdown_editor_preserves_undo_across_failed_submit_and_guards_duplicate_subm
             div().size_full().p_4().child(render_markdown_editor(
                 MarkdownEditorProps {
                     id_prefix: "test-md",
+                    label: "Comment",
                     textarea: &self.textarea,
                     preview_active: self.preview,
                     disabled: self.disabled,
@@ -667,6 +670,7 @@ fn markdown_editor_write_preview_toggle_group_switches_and_exposes_a11y_label(
                 .child(render_markdown_editor(
                     MarkdownEditorProps {
                         id_prefix: "test-tg",
+                        label: "Comment",
                         textarea: &self.textarea,
                         preview_active: self.preview,
                         disabled: false,

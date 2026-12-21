@@ -343,6 +343,7 @@ pub fn render_timeline_item(
                         .child(render_markdown_editor(
                             MarkdownEditorProps {
                                 id_prefix: &edit_prefix,
+                                label: "Comment",
                                 textarea: edit_input,
                                 preview_active: preview,
                                 disabled: false,

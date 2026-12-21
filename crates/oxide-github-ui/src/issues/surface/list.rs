@@ -7,6 +7,7 @@ use oxide_core::GithubAvailability;
 
 use super::IssuesSurface;
 use crate::github_cache::GithubProjectCache;
+use crate::issues::model::IssuesMode;
 use oxide_ui::bridge::run_core;
 
 impl IssuesSurface {
@@ -152,7 +153,12 @@ impl IssuesSurface {
             self.model.candidates = Some(Arc::new(cands.clone()));
         }
         if let Some((tpls, _)) = cache.get_issue_templates_for_target(target) {
-            self.model.compose.templates = Some(tpls.clone());
+            let tpls = tpls.clone();
+            if self.model.mode == IssuesMode::Create {
+                self.model.compose.templates_loaded(tpls);
+            } else {
+                self.model.compose.templates = Some(tpls);
+            }
         }
         if has_data && !prefetching {
             self.model.list.loading = false;

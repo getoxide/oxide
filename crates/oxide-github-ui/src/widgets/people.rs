@@ -8,7 +8,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -117,6 +117,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             let selected: Vec<String> = reviewers.iter().map(|r| r.login.clone()).collect();
             Some(render_user_picker_popover(
                 format!("{id_prefix}-reviewers"),
+                "Edit reviewers",
                 "Request review from",
                 pid.cloned(),
                 busy,
@@ -213,6 +214,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
         let selected = props.assignees.to_vec();
         Some(render_user_picker_popover(
             format!("{id_prefix}-assignees"),
+            "Edit assignees",
             "Assign up to 10 people",
             pid.cloned(),
             busy,
@@ -240,20 +242,23 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             .when(editable && !viewer.is_empty(), |row| {
                 let v = viewer.clone();
                 row.child("–").child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-assign-self")))
-                        .text_color(palette.text_accent)
-                        .when(busy, |el| el.opacity(0.55))
-                        .when(!busy, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.underline())
-                                .active(|s| s.opacity(0.7))
-                                .on_click(move |_, _, cx| on_assign_self(v.clone(), true, cx))
-                        })
-                        .child(if busy {
+                    Button::new(SharedString::from(format!("{id_prefix}-assign-self")))
+                        .link()
+                        .xsmall()
+                        .compact()
+                        .p_0()
+                        .disabled(busy)
+                        .label(if busy {
                             "Assigning…"
                         } else {
                             "assign yourself"
+                        })
+                        .on_click(move |event, window, cx| {
+                            // The link goes away: the keyboard stays on the picker before it.
+                            if matches!(event, gpui_kit::ClickEvent::Keyboard(_)) {
+                                window.focus_prev(cx);
+                            }
+                            on_assign_self(v.clone(), true, cx);
                         }),
                 )
             })
@@ -400,6 +405,7 @@ fn render_picker_header(title: &'static str, busy: bool, cx: &App) -> AnyElement
 #[allow(clippy::too_many_arguments)]
 fn render_user_picker_popover(
     id_prefix: String,
+    name: &'static str,
     title: &'static str,
     project_id: Option<GithubTarget>,
     busy: bool,
@@ -415,7 +421,8 @@ fn render_user_picker_popover(
         .ghost()
         .xsmall()
         .icon(LucideIcon::Settings)
-        .tooltip(format!("Edit {}", title.to_lowercase()));
+        .accessibility_label(name)
+        .tooltip(name);
 
     let filter_focus = filter_input.focus_handle(cx);
     Popover::new(SharedString::from(format!("{id_prefix}-popover")))
@@ -533,6 +540,7 @@ fn render_label_picker_popover(
         .ghost()
         .xsmall()
         .icon(LucideIcon::Settings)
+        .accessibility_label("Edit labels")
         .tooltip("Edit labels");
 
     let filter_focus = filter_input.focus_handle(cx);

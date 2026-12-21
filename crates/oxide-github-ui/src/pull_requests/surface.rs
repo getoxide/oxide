@@ -1,13 +1,13 @@
 //! Retained [`PullRequestsSurface`] entity for browsing, creating, reviewing, and merging PRs.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
@@ -21,13 +21,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
     Entity, FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    bounce, canvas, div, ease_in_out, fill, list, px, size,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, bounce, canvas, div, ease_in_out, fill, list, px, size,
 };
 use oxide_core::{
     CheckState, GithubAvailability, MergeMethod, MergeState, PullRequest, PullRequestCandidates,
-    PullRequestDetail, PullRequestEdit, PullRequestPhase, ReactionContent,
+    PullRequestDetail, PullRequestEdit, PullRequestLabel, PullRequestPhase, PullRequestReviewer,
+    ReactionContent, ReviewState,
 };
 
 use super::card_status;
@@ -37,6 +38,12 @@ use super::logic::{
 };
 use crate::github_cache::GithubProjectCache;
 use crate::widgets::avatar::render_avatar_for_target;
+use crate::widgets::create_form::{
+    CreateFooterProps, CreateHeaderProps, CreateNavProps, FieldProps, SurfaceFocus,
+    confirm_text_loss, fill as fill_input, keep_on_one_line, known_repository, new_title_state,
+    render_card, render_create_fields, render_create_footer, render_create_header,
+    render_create_nav, render_field,
+};
 use crate::widgets::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
 use crate::widgets::github_link_drag::GithubLinkDragExt as _;
 use crate::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
@@ -57,8 +64,8 @@ use oxide_ui::preferences;
 use oxide_ui::theme::{FontRole, OxideTheme};
 use oxide_ui::widgets::images::GithubImageCache;
 use oxide_ui::widgets::loading::{
-    ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_compact_spinner,
-    render_github_list_skeleton, render_pr_detail_skeleton,
+    ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_bars_skeleton,
+    render_compact_spinner, render_github_list_skeleton, render_pr_detail_skeleton,
 };
 use oxide_ui::widgets::markdown::{
     MarkdownBlock, MarkdownContext, MarkdownViewCache, format_opened_ago, format_relative_iso,
@@ -78,9 +85,11 @@ mod render;
 mod tests;
 
 use super::model::{
-    ConflictsTick, ContextSwitch, CreateFields, MergeActionInFlight, NewCreate, ParkedCreate,
-    PrDetailCache, PrDetailSlot, PrDetailTab, PrListEntry, PrMode, PullRequestsModel, UnsentText,
+    Blocked, ConflictsTick, ContextSwitch, CreateForm, FormKey, LoadedBranches,
+    MergeActionInFlight, NotSent, PrDetailCache, PrDetailSlot, PrDetailTab, PrListEntry, PrMode,
+    PullRequestsModel, Suggestion, UnsentText,
 };
+use compose::{CreateInputs, ParkedCreate};
 
 pub(super) use render::tone_color;
 use render::{apply_refresh_opacity, render_state_badge};
@@ -137,11 +146,13 @@ pub struct PullRequestsSurface {
     assignee_filter_input: Entity<InputState>,
     search_debounce: Option<Task<()>>,
 
-    head_select: Entity<SelectState<SearchableVec<String>>>,
-    base_select: Entity<SelectState<SearchableVec<String>>>,
-    create_title_input: Entity<InputState>,
-    create_body_input: Entity<TextareaState>,
-    create_body_preview: bool,
+    /// The inputs of the new pull request form, while it is open.
+    create: Option<CreateInputs>,
+    create_scroll: ScrollHandle,
+    create_menu_open: bool,
+    /// The forms left before sending them, per Terminal and repository.
+    parked_create: HashMap<FormKey, ParkedCreate>,
+    pending_surface_focus: Option<SurfaceFocus>,
 
     on_open_issue: Option<OpenIssueCallback>,
     _poll_task: Option<Task<()>>,
@@ -168,24 +179,9 @@ impl PullRequestsSurface {
                 .auto_grow(3, 10)
                 .placeholder("Edit comment…")
         });
-        let create_title_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("What does this change?"));
-        let create_body_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(6, 16)
-                .placeholder("Describe the change and how you tested it.")
-        });
         let label_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let reviewer_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let assignee_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
-        let head_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
-                .searchable(true)
-        });
-        let base_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
-                .searchable(true)
-        });
 
         let sub = cx.subscribe(&search_input, |this, _, ev: &InputEvent, cx| match ev {
             InputEvent::PressEnter { .. } => {
@@ -206,25 +202,7 @@ impl PullRequestsSurface {
             _ => {}
         });
 
-        let sub_head = cx.subscribe_in(
-            &head_select,
-            window,
-            |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
-                if let SelectEvent::Confirm(Some(head)) = ev {
-                    this.select_head_branch(head.to_string(), window, cx);
-                }
-            },
-        );
-        let sub_base = cx.subscribe(
-            &base_select,
-            |this, _, ev: &SelectEvent<SearchableVec<String>>, cx| {
-                if let SelectEvent::Confirm(Some(base)) = ev {
-                    this.select_base_branch(base.to_string(), cx);
-                }
-            },
-        );
-
-        let mut subs = vec![sub, sub_head, sub_base];
+        let mut subs = vec![sub];
         if let Some(cache) = GithubImageCache::try_entity(cx) {
             subs.push(cx.observe(&cache, |this, _, cx| {
                 if this.active {
@@ -323,11 +301,11 @@ impl PullRequestsSurface {
             reviewer_filter_input,
             assignee_filter_input,
             search_debounce: None,
-            head_select,
-            base_select,
-            create_title_input,
-            create_body_input,
-            create_body_preview: false,
+            create: None,
+            create_scroll: ScrollHandle::new(),
+            create_menu_open: false,
+            parked_create: HashMap::new(),
+            pending_surface_focus: None,
             on_open_issue: None,
             _poll_task: Some(poll_task),
             _fast_poll_task: Some(fast_poll_task),
@@ -399,19 +377,17 @@ impl PullRequestsSurface {
                 self.focus_handle.focus(window, cx);
                 self.scroll_highlighted_into_view();
             }
-            PrMode::Create => {
-                if self.model.submitting {
-                    return;
-                }
-                self.model.mode = PrMode::List;
-                self.focus_handle.focus(window, cx);
-                self.scroll_highlighted_into_view();
-                cx.notify();
-            }
+            PrMode::Create => self.leave_create(window, cx),
         }
     }
 
+    /// Shows the list; a form being filled in is there when it opens again. Nothing happens while
+    /// it is being sent.
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
+        if self.is_sending_create() {
+            return;
+        }
+        self.park_create();
         self.model.forget_open();
         if !matches!(self.model.mode, PrMode::List) {
             self.model.close_detail();
@@ -442,8 +418,9 @@ impl PullRequestsSurface {
             oxide_core::GithubTarget::Project(project_id),
             number,
         ) {
-            if let Some(typed) = self.typed_create(cx) {
-                self.model.park_create(typed);
+            // A form being sent stays, and opens what it creates.
+            if self.is_sending_create() {
+                return;
             }
             self.release_input_focus = true;
             self.open_detail(number, cx);
@@ -476,12 +453,14 @@ impl PullRequestsSurface {
         context: &crate::GithubContext,
         cx: &mut Context<Self>,
     ) {
-        let typed = self.typed_create(cx);
         let next_target = context.target();
-        let number = match self
-            .model
-            .switch_github_context(terminal_id, context, typed)
+        if self.model.terminal_id != terminal_id
+            || self.model.target != next_target
+            || self.model.remote_unlinked != context.is_remote_unlinked()
         {
+            self.park_create();
+        }
+        let number = match self.model.switch_github_context(terminal_id, context) {
             ContextSwitch::Unchanged => return,
             ContextSwitch::SameProject(number) => {
                 match number {
@@ -675,12 +654,13 @@ impl PullRequestsSurface {
                     cx.notify();
                 }
             }
+            // An open menu closes on its own Escape; only a field of the form leaves it here.
             PrMode::Create => {
-                self.model.mode = PrMode::List;
-                self.focus_handle.focus(window, cx);
-                self.scroll_highlighted_into_view();
-                cx.stop_propagation();
-                cx.notify();
+                if self.is_create_text_focused(window, cx) {
+                    self.leave_create(window, cx);
+                } else {
+                    cx.propagate();
+                }
             }
             PrMode::Detail(_) => {
                 let in_comment = self

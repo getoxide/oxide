@@ -17,6 +17,7 @@ oxide-ui = { path = "../oxide-ui", default-features = false }
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 oxide-ui = { path = "../oxide-ui", default-features = false, features = ["test-support"] }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

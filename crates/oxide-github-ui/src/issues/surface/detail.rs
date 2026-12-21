@@ -7,7 +7,7 @@ use gpui_kit::{ClipboardItem, Context, KeyDownEvent, Window, px};
 use oxide_core::{IssueDetail, LinkedIssue, PullRequestCandidates};
 
 use super::IssuesSurface;
-use crate::issues::model::Back;
+use crate::issues::model::{Back, IssuesMode};
 use oxide_ui::bridge::run_core;
 
 use crate::github_cache::GithubProjectCache;
@@ -186,7 +186,14 @@ impl IssuesSurface {
         }
     }
 
+    /// Opens an issue. A form being filled in is there when it opens again.
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
+        if self.model.mode == IssuesMode::Create {
+            if self.model.is_creating() {
+                return;
+            }
+            self.park_create(cx);
+        }
         self.model.open(number);
         self.fetch_detail(number, cx);
     }

@@ -50,7 +50,12 @@ impl PullRequestsSurface {
         self.merge_menu_open = false;
     }
 
+    /// Opens a pull request. A form being filled in is there when it opens again.
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
+        if self.is_sending_create() {
+            return;
+        }
+        self.park_create();
         self.model.highlighted_pr = Some(number);
         self.model.reset_detail_choices();
         self.reset_detail_disclosures();
@@ -653,6 +658,10 @@ impl PullRequestsSurface {
             }),
             on_open_reference: Arc::new(move |num, is_pr, cx| {
                 let _updated = weak_ref.update(cx, |this, cx| {
+                    // A form being sent stays open until GitHub answers.
+                    if this.model.mode == PrMode::Create && this.model.is_creating() {
+                        return;
+                    }
                     if is_pr || this.model.prs.iter().any(|pr| pr.number == num) {
                         this.open_detail(num, cx);
                     } else if let Some(cb) = &this.on_open_issue {

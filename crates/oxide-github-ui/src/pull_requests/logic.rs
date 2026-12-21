@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use oxide_core::{
     CheckState, MergeMethod, MergeState, PullRequest, PullRequestCheck, PullRequestPhase,
-    PullRequestReviewer, ReviewDecision, ReviewState,
+    PullRequestReviewer, PullRequestSetting, ReviewDecision, ReviewState, UnsetPullRequestSetting,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +445,23 @@ pub fn review_summary(
             }
         }
     }
+}
+
+/// Says what a pull request just created is missing, and why.
+pub fn describe_not_set(not_set: &[UnsetPullRequestSetting]) -> String {
+    let name = |setting: PullRequestSetting| match setting {
+        PullRequestSetting::Reviewers => "reviewers",
+        PullRequestSetting::Assignees => "assignees",
+        PullRequestSetting::Labels => "labels",
+    };
+    let missing: Vec<String> = not_set
+        .iter()
+        .map(|unset| format!("{} ({})", name(unset.setting), unset.reason.trim()))
+        .collect();
+    format!(
+        "The pull request was created, but GitHub did not set its {}.",
+        missing.join(", nor its ")
+    )
 }
 
 pub fn format_create_pr_error(err: &str) -> String {

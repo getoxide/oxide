@@ -76,6 +76,8 @@ pub type SubmitCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 
 pub struct MarkdownEditorProps<'a> {
     pub id_prefix: &'a str,
+    /// What is written in it, for a screen reader.
+    pub label: &'static str,
     pub textarea: &'a Entity<TextareaState>,
     pub preview_active: bool,
     pub disabled: bool,
@@ -219,7 +221,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                 // Do not toggle `Textarea::disabled(disabled)`: in GPUI Kit 1.0,
                 // disabling an input clears its undo/redo history, which would wipe
                 // recoverable edits if a submission fails.
-                .child(Textarea::new(&textarea).small())
+                .child(Textarea::new(&textarea).small().aria_label(props.label))
                 .into_any_element()
         })
         .into_any_element()

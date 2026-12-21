@@ -896,7 +896,7 @@ fn collapsing_pr_comment_and_review_hides_body_and_resets_on_switch(
             author: "bob".to_string(),
             body: "Review body".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
-            state: oxide_core::ReviewState::Approved,
+            state: ReviewState::Approved,
             reactions: None,
         }),
     ];

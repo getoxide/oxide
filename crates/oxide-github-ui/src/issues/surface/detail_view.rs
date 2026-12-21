@@ -1178,6 +1178,7 @@ impl IssuesSurface {
                             .child(render_markdown_editor(
                                 MarkdownEditorProps {
                                     id_prefix: "issue-body-edit-md",
+                                    label: "Description",
                                     textarea: &self.edit_body_input,
                                     preview_active: self.edit_body_preview,
                                     disabled: self.model.submitting,
@@ -1568,6 +1569,7 @@ impl IssuesSurface {
                     .child(render_markdown_editor(
                         MarkdownEditorProps {
                             id_prefix: "issue-comment-md",
+                            label: "Comment",
                             textarea: &self.comment_input,
                             preview_active: self.comment_preview,
                             disabled: self.model.submitting,

@@ -421,6 +421,10 @@ impl IssuesSurface {
             }),
             on_open_reference: Arc::new(move |num, is_pr, cx| {
                 let _updated = weak_ref.update(cx, |this, cx| {
+                    // A form being sent stays open until GitHub answers.
+                    if this.model.mode == IssuesMode::Create && this.model.is_creating() {
+                        return;
+                    }
                     if is_pr {
                         if let Some(cb) = &this.on_open_pr {
                             cb(num, cx);

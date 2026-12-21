@@ -2,125 +2,300 @@
 
 use super::*;
 
+type BranchSelect = Entity<SelectState<SearchableVec<String>>>;
+
+/// What the user types or picks in the form, with the undo history of each input.
+pub(super) struct CreateInputs {
+    pub(super) title: Entity<TextareaState>,
+    pub(super) body: Entity<TextareaState>,
+    pub(super) preview: bool,
+    pub(super) head: BranchSelect,
+    pub(super) base: BranchSelect,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// A new pull request form left before sending it.
+pub(super) struct ParkedCreate {
+    form: CreateForm,
+    inputs: CreateInputs,
+}
+
+impl CreateInputs {
+    fn new(window: &mut Window, cx: &mut Context<PullRequestsSurface>) -> Self {
+        let title = new_title_state(window, cx);
+        let body = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(6, 16)
+                .placeholder("Describe the change and how you tested it.")
+        });
+        let mut branches = || {
+            cx.new(|cx| {
+                SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
+                    .searchable(true)
+            })
+        };
+        let (head, base) = (branches(), branches());
+        let subscriptions = vec![
+            cx.subscribe_in(&title, window, |_, title, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    keep_on_one_line(title, window, cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(
+                &head,
+                window,
+                |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(head)) = ev {
+                        this.select_head_branch(head.clone(), window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &base,
+                window,
+                |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(base)) = ev {
+                        this.select_base_branch(base.clone(), window, cx);
+                    }
+                },
+            ),
+        ];
+        Self {
+            title,
+            body,
+            preview: false,
+            head,
+            base,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn text(&self, cx: &App) -> (String, String) {
+        (
+            self.title.read(cx).value().to_string(),
+            self.body.read(cx).value().to_string(),
+        )
+    }
+
+    fn is_text_focused(&self, window: &Window, cx: &App) -> bool {
+        [&self.title, &self.body]
+            .iter()
+            .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+}
+
+fn show_branches(
+    select: &BranchSelect,
+    names: &[String],
+    chosen: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let row = names.iter().position(|name| name == chosen);
+    select.update(cx, |s, cx| {
+        s.set_items(SearchableVec::new(names.to_vec()), window, cx);
+        s.set_selected_index(row.map(IndexPath::new), window, cx);
+    });
+}
+
 impl PullRequestsSurface {
     pub fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_create(window, cx);
     }
 
-    pub fn create_first_field_focused(&self, window: &Window, cx: &App) -> bool {
-        let has_heads = self
-            .model
-            .draft
+    pub fn is_create_title_focused(&self, window: &Window, cx: &App) -> bool {
+        self.create
             .as_ref()
-            .is_some_and(|d| !d.heads.is_empty());
-        if has_heads {
-            self.head_select
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-        } else {
-            self.create_title_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-        }
+            .is_some_and(|form| form.title.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub fn create_title(&self, cx: &App) -> String {
-        self.create_title_input.read(cx).value().to_string()
+        self.create
+            .as_ref()
+            .map(|form| form.title.read(cx).value().to_string())
+            .unwrap_or_default()
     }
 
     pub fn focus_create_title(&self, window: &mut Window, cx: &mut App) {
-        self.create_title_input
-            .update(cx, |input, cx| input.focus(window, cx));
+        if let Some(form) = &self.create {
+            form.title.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
-    /// The new pull request form as typed, when it is shown.
-    pub(super) fn typed_create(&self, cx: &App) -> Option<ParkedCreate> {
-        (self.model.mode == PrMode::Create).then(|| ParkedCreate {
-            title: self.create_title_input.read(cx).value().to_string(),
-            body: self.create_body_input.read(cx).value().to_string(),
-            head: self.model.create_head.clone(),
-            base: self.model.create_base.clone(),
-            draft: self.model.create_draft_flag,
-        })
+    /// Whether the form shows and is being sent, so nothing may take its place.
+    pub(super) fn is_sending_create(&self) -> bool {
+        self.model.mode == PrMode::Create && self.model.is_creating()
     }
 
-    pub(super) fn handle_create_key_down(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mods = &ev.keystroke.modifiers;
-        let is_mod = oxide_ui::widgets::is_mod_key(mods);
-        if ev.keystroke.key == "enter" && is_mod && !mods.alt {
-            self.submit_create(cx);
-            cx.stop_propagation();
+    /// Whether the user types in a field of the form itself, not in a picker's filter.
+    pub(super) fn is_create_text_focused(&self, window: &Window, cx: &App) -> bool {
+        self.create
+            .as_ref()
+            .is_some_and(|form| form.is_text_focused(window, cx))
+    }
+
+    pub(super) fn is_parked_text_focused(&self, window: &Window, cx: &App) -> bool {
+        self.parked_create
+            .values()
+            .any(|parked| parked.inputs.is_text_focused(window, cx))
+    }
+
+    /// Sets the form aside, if one is open, to be there when it is opened again.
+    pub(super) fn park_create(&mut self) {
+        if let (Some(key), Some(form), Some(inputs)) = (
+            self.model.form_key(),
+            self.model.create.take(),
+            self.create.take(),
+        ) {
+            self.parked_create
+                .insert(key, ParkedCreate { form, inputs });
+        }
+        self.create_menu_open = false;
+    }
+
+    /// Goes back to the list, keeping what was entered.
+    pub(super) fn leave_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.is_creating() {
             return;
         }
-        if ev.keystroke.key == "escape"
-            && !mods.control
-            && !mods.platform
-            && !mods.alt
-            && !mods.shift
-        {
-            self.reset_to_list(cx);
-            self.focus_handle.focus(window, cx);
-            self.scroll_highlighted_into_view();
-            cx.stop_propagation();
+        self.park_create();
+        self.model.mode = PrMode::List;
+        self.focus_handle.focus(window, cx);
+        self.scroll_highlighted_into_view();
+        cx.notify();
+    }
+
+    /// Empties the form and goes back to the list, asking first when that loses something.
+    pub(super) fn discard_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.is_creating() {
+            return;
         }
+        let changed = self.create.as_ref().is_some_and(|inputs| {
+            let (title, body) = inputs.text(cx);
+            self.model
+                .create
+                .as_ref()
+                .is_some_and(|form| form.changed(&title, &body))
+        });
+        if !changed {
+            self.forget_create(cx);
+            return;
+        }
+        let surface = cx.entity();
+        confirm_text_loss(
+            "Discard this new pull request?",
+            "The title, description and everything else you entered will be lost.",
+            "Discard",
+            move |_, cx| surface.update(cx, |this, cx| this.forget_create(cx)),
+            window,
+            cx,
+        );
+    }
+
+    fn forget_create(&mut self, cx: &mut Context<Self>) {
+        self.create = None;
+        self.model.create = None;
+        self.model.mode = PrMode::List;
+        self.pending_surface_focus = Some(SurfaceFocus::Take);
+        cx.notify();
     }
 
     pub(super) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(NewCreate {
-            target: pid,
-            parked,
-        }) = self.model.begin_create()
-        else {
+        if self.model.mode == PrMode::Create {
+            self.focus_create_title(window, cx);
+            return;
+        }
+        let Some(key) = self.model.form_key() else {
             return;
         };
+        let (form, inputs) = match self.parked_create.remove(&key) {
+            Some(parked) => (Some(parked.form), parked.inputs),
+            None => (None, CreateInputs::new(window, cx)),
+        };
+        if !self.model.begin_create(form) {
+            return;
+        }
         self._detail_fetch_task = None;
-        self.create_body_preview = false;
-        let (title, body) = parked
-            .as_ref()
-            .map(|p| (p.title.clone(), p.body.clone()))
-            .unwrap_or_default();
-        self.create_title_input.update(cx, |s, cx| {
-            s.set_value(title, window, cx);
-            s.focus(window, cx);
-        });
-        self.create_body_input
-            .update(cx, |s, cx| s.set_value(body, window, cx));
+        self.create = Some(inputs);
+        self.create_scroll = ScrollHandle::new();
+        self.focus_create_title(window, cx);
+        self.load_branches(window, cx);
+        self.load_create_candidates(cx);
         cx.notify();
+    }
 
+    fn load_create_candidates(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.model.target.clone() else {
+            return;
+        };
+        let target_bg = target.clone();
+        run_core(
+            cx,
+            move |core| core.pull_request_candidates_for_target(&target_bg),
+            move |this, result, cx| {
+                let Ok(candidates) = result else {
+                    return;
+                };
+                if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                    cache.update(cx, |c, _| {
+                        c.put_candidates_for_target(target.clone(), candidates.clone());
+                    });
+                }
+                if this.model.target.as_ref() == Some(&target) {
+                    this.model.candidates = Some(Arc::new(candidates));
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Reads the branches, the suggested text and what the chosen branches allow.
+    pub(super) fn load_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.model.target.clone() else {
+            return;
+        };
+        let Some((request, head)) = self.model.begin_branches() else {
+            return;
+        };
+        let base = self.model.create.as_ref().map(|form| form.base.clone());
         let window_handle = window.window_handle();
-        let head = parked
-            .as_ref()
-            .map(|p| p.head.clone())
-            .filter(|h| !h.is_empty());
-        let pid_bg = pid.clone();
+        cx.notify();
         run_core(
             cx,
             move |core| {
-                let draft = core.pull_request_draft_for_target(&pid_bg, head.as_deref())?;
-                let bases = core
-                    .pull_request_base_branches_for_target(&pid_bg)
-                    .unwrap_or_default();
-                Ok::<_, oxide_core::Error>((draft, bases))
+                let draft = core.pull_request_draft_for_target(&target, head.as_deref())?;
+                let mut bases = core.pull_request_base_branches_for_target(&target)?;
+                if !bases.contains(&draft.base) {
+                    bases.insert(0, draft.base.clone());
+                }
+                // A base chosen before stays unless it is gone.
+                let base = base
+                    .filter(|base| bases.contains(base))
+                    .unwrap_or_else(|| draft.base.clone());
+                let readiness = if base == draft.base {
+                    draft.readiness.clone()
+                } else {
+                    core.pull_request_readiness_for_target(&target, &draft.head, &base)?
+                };
+                Ok::<_, oxide_core::Error>(LoadedBranches {
+                    draft,
+                    bases,
+                    base,
+                    readiness,
+                })
             },
             move |this, result, cx| {
-                if this.model.target.as_ref() != Some(&pid) || this.model.mode != PrMode::Create {
-                    return;
-                }
                 match result {
-                    Ok((draft, bases)) => {
-                        let fields = this.model.load_draft(draft, bases, parked.as_ref());
+                    Ok(loaded) => {
                         let _updated = window_handle.update(cx, |_, window, cx| {
-                            this.show_create_fields(fields, window, cx);
+                            this.show_branches_loaded(request, loaded, window, cx);
                         });
                     }
-                    Err(err) => this.model.error = Some(err.to_string()),
+                    Err(err) => {
+                        this.model.branches_failed(request, err.to_string());
+                    }
                 }
                 cx.notify();
             },
@@ -128,36 +303,35 @@ impl PullRequestsSurface {
         .detach();
     }
 
-    /// Fills the branch pickers and inputs of the form and focuses its first field.
-    fn show_create_fields(&mut self, fields: CreateFields, window: &mut Window, cx: &mut App) {
-        let CreateFields {
-            title,
-            body,
-            heads,
-            head_index,
-            base_index,
-        } = fields;
-        let has_heads = !heads.is_empty();
-        self.head_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(heads), window, cx);
-            s.set_selected_index(head_index.map(|i| IndexPath::default().row(i)), window, cx);
-        });
-        let bases = self.model.base_branches.clone();
-        self.base_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(bases), window, cx);
-            s.set_selected_index(base_index.map(|i| IndexPath::default().row(i)), window, cx);
-        });
-        self.create_title_input.update(cx, |s, cx| {
-            s.set_value(title, window, cx);
-        });
-        self.create_body_input.update(cx, |s, cx| {
-            s.set_value(body, window, cx);
-        });
-        if has_heads {
-            self.head_select.read(cx).focus_handle(cx).focus(window, cx);
-        } else {
-            self.create_title_input
-                .update(cx, |s, cx| s.focus(window, cx));
+    fn show_branches_loaded(
+        &mut self,
+        request: u64,
+        loaded: LoadedBranches,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(inputs) = &self.create else {
+            return;
+        };
+        let (title, body) = inputs.text(cx);
+        let Some(Suggestion {
+            title: new_title,
+            body: new_body,
+        }) = self.model.branches_loaded(request, loaded, &title, &body)
+        else {
+            return;
+        };
+        if let Some(title) = new_title {
+            fill_input(&inputs.title, title, window, cx);
+        }
+        if let Some(body) = new_body {
+            fill_input(&inputs.body, body, window, cx);
+        }
+        if let Some(form) = &self.model.create {
+            let heads = form.draft.as_ref().map(|d| d.heads.clone());
+            let heads = heads.unwrap_or_default();
+            show_branches(&inputs.head, &heads, &form.head, window, cx);
+            show_branches(&inputs.base, &form.bases, &form.base, window, cx);
         }
     }
 
@@ -167,47 +341,44 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.model.target.clone() else {
-            return;
-        };
-        self.model.create_head = head.clone();
-        let window_handle = window.window_handle();
-        run_core(
-            cx,
-            move |core| core.pull_request_draft_for_target(&pid, Some(&head)),
-            move |this, result, cx| {
-                if let Ok(draft) = result {
-                    this.model.commits_beyond = draft.commits_beyond;
-                    let title = draft.title.clone();
-                    let body = draft.body.clone();
-                    this.model.draft = Some(draft);
-                    let _updated = window_handle.update(cx, |_, window, cx| {
-                        this.create_title_input
-                            .update(cx, |s, cx| s.set_value(title, window, cx));
-                        this.create_body_input
-                            .update(cx, |s, cx| s.set_value(body, window, cx));
-                    });
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
+        self.model.choose_head(head);
+        self.load_branches(window, cx);
     }
 
-    pub(super) fn select_base_branch(&mut self, base: String, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.target.clone() else {
+    pub(super) fn select_base_branch(
+        &mut self,
+        base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.model.choose_base(base) {
+            Some(request) => self.load_readiness(Some(request), cx),
+            // An answer on its way is for the base chosen before.
+            None => self.load_branches(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn load_readiness(&mut self, request: Option<u64>, cx: &mut Context<Self>) {
+        let (Some(request), Some(target), Some(form)) =
+            (request, self.model.target.clone(), &self.model.create)
+        else {
             return;
         };
-        self.model.create_base = base.clone();
-        let head = self.model.create_head.clone();
+        let (head, base) = (form.head.clone(), form.base.clone());
         run_core(
             cx,
-            move |core| core.pull_request_commits_beyond_for_target(&pid, &head, &base),
-            |this, result, cx| {
-                if let Ok(beyond) = result {
-                    this.model.commits_beyond = beyond;
-                    cx.notify();
+            move |core| core.pull_request_readiness_for_target(&target, &head, &base),
+            move |this, result, cx| {
+                match result {
+                    Ok(readiness) => {
+                        this.model.readiness_loaded(request, readiness);
+                    }
+                    Err(err) => {
+                        this.model.branches_failed(request, err.to_string());
+                    }
                 }
+                cx.notify();
             },
         )
         .detach();
@@ -242,44 +413,60 @@ impl PullRequestsSurface {
         }
     }
 
-    pub(super) fn submit_create(&mut self, cx: &mut Context<Self>) {
-        if self.model.submitting {
-            return;
-        }
-        let Some(pid) = self.model.target.clone() else {
+    pub(super) fn submit_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inputs) = &self.create else {
             return;
         };
-        let title = self.create_title_input.read(cx).value();
-        let body = self.create_body_input.read(cx).value();
-        let input = self.model.submit_create(&title, &body);
+        let (title, body) = inputs.text(cx);
+        let (key, input) = match self.model.submit_create(&title, &body) {
+            Ok(sent) => sent,
+            Err(NotSent::MissingTitle) => {
+                self.focus_create_title(window, cx);
+                cx.notify();
+                return;
+            }
+            Err(NotSent::Blocked) => return,
+        };
+        self.create_menu_open = false;
         cx.notify();
-        let Some(input) = input else {
-            return;
-        };
-        let terminal_id = self.model.terminal_id;
-        let pid_bg = pid.clone();
+        let target_bg = key.1.clone();
 
         run_core(
             cx,
-            move |core| core.create_pull_request_for_target(&pid_bg, &input),
+            move |core| core.create_pull_request_for_target(&target_bg, &input),
             move |this, result, cx| {
-                this.model.submitting = false;
+                let shows = this.model.end_creating(&key);
                 match result {
-                    Ok(pr) => {
-                        if this.model.target.as_ref() == Some(&pid) {
-                            this.insert_created_pr(&pid, &pr, cx);
+                    Ok(created) => {
+                        let pr = created.pull_request;
+                        if this.model.target.as_ref() == Some(&key.1) {
+                            this.insert_created_pr(&key.1, &pr, cx);
                         } else if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| c.invalidate_prs_lists_for_target(&pid));
+                            cache.update(cx, |c, _| c.invalidate_prs_lists_for_target(&key.1));
                         }
-                        if this.model.settle_created(terminal_id, pid, pr.number) {
+                        // A form set aside while it was being sent is done with.
+                        this.parked_create.remove(&key);
+                        if this.model.settle_created(key, pr.number, &created.not_set) {
+                            this.create = None;
                             this.open_detail(pr.number, cx);
+                            this.pending_surface_focus = Some(SurfaceFocus::KeepInside);
                         }
                     }
                     Err(err) => {
-                        this.model.error = Some(format_create_pr_error(&err.to_string()));
-                        cx.notify();
+                        let error = Some(format_create_pr_error(&err.to_string()));
+                        if shows {
+                            if let Some(form) = &mut this.model.create {
+                                form.send_error = error;
+                            }
+                            // The branch may be pushed, or its pull request open, by now.
+                            let request = this.model.begin_readiness();
+                            this.load_readiness(request, cx);
+                        } else if let Some(parked) = this.parked_create.get_mut(&key) {
+                            parked.form.send_error = error;
+                        }
                     }
                 }
+                cx.notify();
             },
         )
         .detach();

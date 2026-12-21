@@ -3,7 +3,7 @@ use oxide_core::{
     ReactionContent, TimelineComment, TimelineItem, parse_issue_templates,
 };
 
-use super::compose::{Compose, NewIssue};
+use super::compose::{Compose, IssueField, NewIssue};
 use super::detail::{IssueDetailSlot, IssueDetailTab, OpenIssue, SlotChange};
 use super::list::IssueList;
 use super::{Back, ContextSwitch, IssuesMode, IssuesModel, UnsentText};
@@ -340,60 +340,110 @@ fn unsent_comment_text_stays_with_its_issue() {
     assert_eq!(model.open.editing_comment.as_deref(), Some("c1"));
 }
 
-#[test]
-fn a_new_issue_needs_a_title_and_only_offers_labels_the_repository_has() {
-    let compose = Compose {
-        labels: vec!["bug".to_string(), "gone".to_string()],
-        assignees: vec!["octocat".to_string()],
-        ..Compose::default()
-    };
-    assert_eq!(
-        compose.new_issue("  ", "body", None),
-        Err("Enter an issue title.".to_string())
-    );
-    let candidates = PullRequestCandidates {
+fn labelled(names: &[&str]) -> PullRequestCandidates {
+    PullRequestCandidates {
         users: vec![],
-        labels: vec![PullRequestLabel {
-            name: "bug".to_string(),
-            color: "d73a4a".to_string(),
-        }],
-    };
+        labels: names
+            .iter()
+            .map(|name| PullRequestLabel {
+                name: name.to_string(),
+                color: "d73a4a".to_string(),
+            })
+            .collect(),
+        repository: "acme/app".to_string(),
+        viewer: "me".to_string(),
+    }
+}
+
+fn bug_form() -> oxide_core::IssueTemplateSet {
+    parse_issue_templates(&[oxide_core::IssueTemplateFile {
+        name: "bug.yml".to_string(),
+        content: "name: Bug\ndescription: d\ntitle: \"[Bug] \"\nlabels: [bug, gone]\nbody:\n  - type: input\n    id: version\n    attributes:\n      label: Version\n    validations:\n      required: true\n"
+            .to_string(),
+    }])
+}
+
+#[test]
+fn a_new_issue_needs_a_title_and_says_so_until_it_has_one() {
+    let mut compose = Compose::default();
+    compose.choose(None, None);
+    assert!(
+        !compose.is_flagged(&IssueField::Title, ""),
+        "not before trying"
+    );
+    assert_eq!(compose.new_issue("  ", "body"), Err(IssueField::Title));
+    assert!(compose.is_flagged(&IssueField::Title, ""));
+    assert!(!compose.is_flagged(&IssueField::Title, "T"));
+
+    compose.assignees.push("octocat".to_string());
     assert_eq!(
-        compose.new_issue(" Title ", " body ", Some(&candidates)),
+        compose.new_issue(" Title ", " body "),
         Ok(NewIssue {
             title: "Title".to_string(),
             body: "body".to_string(),
-            labels: vec!["bug".to_string()],
+            labels: vec![],
             assignees: vec!["octocat".to_string()],
         })
     );
 }
 
 #[test]
-fn a_form_template_fills_the_issue_and_names_its_missing_fields() {
-    let set = parse_issue_templates(&[oxide_core::IssueTemplateFile {
-        name: "bug.yml".to_string(),
-        content: "name: Bug\ndescription: d\nlabels: [bug]\nbody:\n  - type: input\n    id: version\n    attributes:\n      label: Version\n    validations:\n      required: true\n"
-            .to_string(),
-    }]);
+fn a_form_template_fills_the_issue_and_names_the_first_missing_answer() {
     let mut compose = Compose::default();
+    let set = bug_form();
     compose.templates_loaded(set.clone());
-    assert!(compose.chosen_template.is_none(), "the chooser is shown");
-    assert!(!compose.back_to_chooser());
+    assert!(compose.shows_chooser());
 
-    compose.choose(Some(set.templates[0].clone()));
-    assert_eq!(compose.labels, ["bug"]);
-    assert_eq!(
-        compose.new_issue("Title", "ignored", None),
-        Err("Fill in required fields: Version".to_string())
-    );
+    compose.choose(Some(set.templates[0].clone()), Some(&labelled(&["bug"])));
+    assert!(!compose.shows_chooser());
+    assert_eq!(compose.labels, ["bug"], "only labels the repository has");
+    let version = IssueField::Answer("version".to_string());
+    assert_eq!(compose.new_issue("Title", "ignored"), Err(version.clone()));
+    assert!(compose.is_flagged(&version, "Title"));
+
     compose
         .answers
         .insert("version".to_string(), FormAnswer::Text("1.0".to_string()));
-    let issue = compose.new_issue("Title", "ignored", None).expect("valid");
+    assert!(!compose.is_flagged(&version, "Title"));
+    let issue = compose.new_issue("Title", "ignored").expect("valid");
     assert!(issue.body.contains("1.0"), "{}", issue.body);
-    assert!(compose.back_to_chooser());
-    assert!(compose.chosen_template.is_none());
+}
+
+#[test]
+fn a_template_counts_as_changed_only_once_the_user_edits_it() {
+    let mut compose = Compose::default();
+    let set = bug_form();
+    compose.templates_loaded(set.clone());
+    assert!(!compose.changed("", ""), "nothing was started");
+
+    compose.choose(Some(set.templates[0].clone()), Some(&labelled(&["bug"])));
+    assert!(!compose.changed("[Bug] ", ""));
+    assert!(compose.changed("[Bug] Crash", ""));
+    compose
+        .answers
+        .insert("version".to_string(), FormAnswer::Text("1.0".to_string()));
+    assert!(compose.changed("[Bug]", ""));
+}
+
+#[test]
+fn looking_at_the_templates_again_keeps_the_form_until_another_is_chosen() {
+    let mut compose = Compose::default();
+    let set = bug_form();
+    compose.templates_loaded(set.clone());
+    assert!(!compose.keep_template(), "there is no form to go back to");
+
+    compose.choose(Some(set.templates[0].clone()), None);
+    compose.labels.push("ui".to_string());
+    compose.change_template();
+    assert!(compose.shows_chooser());
+    assert!(compose.keep_template());
+    assert!(!compose.shows_chooser());
+    assert_eq!(compose.labels, ["bug", "gone", "ui"]);
+
+    compose.change_template();
+    compose.choose(None, None);
+    assert!(!compose.shows_chooser());
+    assert!(compose.labels.is_empty());
 }
 
 #[test]
@@ -401,25 +451,46 @@ fn a_repository_without_templates_opens_the_blank_form() {
     let mut compose = Compose::default();
     compose.templates_loaded(parse_issue_templates(&[]));
     assert_eq!(compose.chosen_template, Some(None));
-    assert!(!compose.back_to_chooser());
+    assert!(!compose.has_choice());
+    compose.restart();
+    assert_eq!(
+        compose.chosen_template,
+        Some(None),
+        "known before asking again"
+    );
+}
 
-    let mut failed = Compose::default();
-    failed.templates_failed();
-    assert_eq!(failed.chosen_template, Some(None));
-    assert!(failed.templates.is_some_and(|set| set.blank_issues_enabled));
+#[test]
+fn templates_that_cannot_be_read_leave_the_blank_form_until_they_can() {
+    let mut compose = Compose::default();
+    compose.templates_failed("offline".to_string());
+    assert_eq!(compose.chosen_template, Some(None));
+    assert_eq!(compose.templates_error.as_deref(), Some("offline"));
+
+    compose.templates_recovered(bug_form(), "Typed", "");
+    assert_eq!(compose.templates_error, None);
+    assert!(!compose.shows_chooser(), "what was typed stays");
+    assert!(compose.has_choice());
+
+    let mut untouched = Compose::default();
+    untouched.templates_failed("offline".to_string());
+    untouched.templates_recovered(bug_form(), "", "");
+    assert!(untouched.shows_chooser());
 }
 
 #[test]
 fn a_form_set_aside_keeps_its_choices_until_the_form_opens_again() {
     let mut compose = Compose::default();
-    compose.templates_loaded(parse_issue_templates(&[]));
-    compose.labels.push("bug".to_string());
-    let aside = compose.set_aside();
-    assert_eq!(aside.labels, ["bug"]);
-    assert!(compose.labels.is_empty());
+    compose.templates_loaded(bug_form());
+    assert!(compose.set_aside().is_none(), "no form was started");
 
-    compose.restart();
-    assert_eq!(compose.chosen_template, None);
+    compose.choose(None, None);
+    compose.labels.push("bug".to_string());
+    compose.change_template();
+    let aside = compose.set_aside().expect("a started form");
+    assert_eq!(aside.labels, ["bug"]);
+    assert!(!aside.shows_chooser());
+    assert!(compose.labels.is_empty());
     assert!(
         compose.templates.is_some(),
         "the last templates show at once"
