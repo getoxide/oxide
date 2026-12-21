@@ -691,8 +691,10 @@ impl CodeWorkbenchView {
             if let Some(diag_set) = s.diagnostics_mut() {
                 diag_set.reset(&rope);
                 for diag in &normalized {
-                    let gpui_diag: gpui_kit::component::highlighter::Diagnostic =
+                    let mut gpui_diag: gpui_kit::component::highlighter::Diagnostic =
                         diag.clone().into();
+                    gpui_diag.message =
+                        crate::diagnostics::format_hover_diagnostic_message(diag).into();
                     diag_set.push(gpui_diag);
                 }
             }
@@ -702,7 +704,7 @@ impl CodeWorkbenchView {
             (rope, normalized)
         });
 
-        let (_gutter, overview) = build_line_decorations(&normalized, &rope, |sev| match sev {
+        let (gutter, overview) = build_line_decorations(&normalized, &rope, |sev| match sev {
             LspSeverity::ERROR => danger,
             LspSeverity::WARNING => warning,
             _ => info,
@@ -710,6 +712,8 @@ impl CodeWorkbenchView {
         // Diagnostics live in `GutterColumn::Icons` so they never obscure Git gutter bars
         // (`GutterColumn::Decorations`), while keeping `OverviewRulerLane::Right`.
         tab.buffer.gutter_decorations.set(Vec::new(), cx);
+        *tab.buffer.diag_gutter_ranges.borrow_mut() =
+            gutter.iter().map(|d| d.range().clone()).collect();
         tab.buffer.diag_gutter_icons.set_provider(
             Rc::new(git::DiagnosticsGutterProvider::from_diagnostics(
                 &normalized,

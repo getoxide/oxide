@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use gpui_kit::TestAppContext;
 use oxide_code::test_support::write_inline_intelligence_fixture_lsp;
+use oxide_code_ui::lsp::LanguageServerStatus;
 use oxide_code_ui::workbench::CodeWorkbenchView;
 use oxide_core::Core;
 use oxide_ui::preferences::CodeEditorSettings;
@@ -61,11 +62,20 @@ async fn lsp_inline_intelligence_inlay_hints_highlights_and_format_selection(
     workbench.update_in(window, |view, window, cx| {
         view.open_file("main.py".to_string(), true, window, cx);
     });
-    window
-        .background_executor
-        .timer(Duration::from_millis(250))
-        .await;
-    window.run_until_parked();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        window
+            .background_executor
+            .advance_clock(Duration::from_millis(15));
+        window.run_until_parked();
+        let ready = workbench.read_with(window, |view, _| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 
     // 1. Inlay hint provider is wired when Settings › Code › Inlay Hints is enabled (default true).
     workbench.read_with(window, |view, cx| {

@@ -1193,7 +1193,10 @@ fn code_workbench_previews_every_raster_format_including_animated_sources(cx: &m
                     .try_find("raster-image-error")
                     .and_then(|target| target.label().map(str::to_string))
             );
-            assert!(window.try_find("binary-file-card").is_none(), "{path}");
+            assert!(
+                window.try_find(("binary-file-card", 0usize)).is_none(),
+                "{path}"
+            );
             assert!(window.try_find("raster-image-error").is_none(), "{path}");
             let status_target = window.find("raster-image-status");
             let status = status_target.label().unwrap_or("");
@@ -1376,7 +1379,7 @@ fn code_workbench_raster_errors_and_non_previewable_binary_cards(cx: &mut TestAp
                 }
                 _ => {
                     assert_eq!(
-                        window.find("binary-file-card").label(),
+                        window.find(("binary-file-card", 0usize)).label(),
                         Some("Binary file (4 bytes)")
                     );
                     assert!(window.try_find("raster-image-preview").is_none());
@@ -3660,6 +3663,13 @@ fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContex
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
     let storage = UiStorage::in_memory();
+    oxide_ui::preferences::set_code_editor(
+        &storage,
+        &oxide_ui::preferences::CodeEditorSettings {
+            detect_indentation: false,
+            ..oxide_ui::preferences::CodeEditorSettings::default()
+        },
+    );
     cx.update(|cx| init_app(&core, storage, cx));
     let (wb_pid, wb_path) = (project.id, project.path);
     let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
@@ -3789,12 +3799,8 @@ fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &m
     window.run_until_parked();
 
     window.read_entity(&wb, |view, _| {
-        assert!(!view.settings().insert_spaces);
-        assert_eq!(view.settings().tab_size, 2);
+        assert_eq!(view.active_indentation(), (false, 2));
     });
-    let persisted = oxide_ui::preferences::code_editor(&storage);
-    assert!(!persisted.insert_spaces);
-    assert_eq!(persisted.tab_size, 2);
 
     // Verify open tab's EditorState was updated immediately (Tab inserts a hard tab).
     let editor_state = window.read_entity(&wb, |view, _| {

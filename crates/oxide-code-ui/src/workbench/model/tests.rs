@@ -878,13 +878,14 @@ fn persisted_code_session_roundtrips_and_accepts_legacy_string_array() {
     let restored = PersistedCodeSession::from_storage_value(json).expect("deserialize");
     assert_eq!(restored, snap);
 
-    // Applying restored layout skips missing files gracefully.
+    // Applying restored layout skips missing files gracefully while keeping shared-buffer splits.
     let mut fresh = WorkbenchModel::<()>::default();
     open(&mut fresh, "src/b.rs", true, "b");
     fresh.apply_restored_layout(&restored);
     assert_eq!(fresh.editor_split_ratio(), 0.65);
-    assert_eq!(fresh.group_count(), 1);
+    assert_eq!(fresh.group_count(), 2);
     assert_eq!(fresh.group_tabs(0), ["src/b.rs"]);
+    assert_eq!(fresh.group_tabs(1), ["src/b.rs"]);
     assert_eq!(fresh.active_path(), Some("src/b.rs"));
 }
 

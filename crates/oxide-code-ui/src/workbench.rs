@@ -176,6 +176,7 @@ struct TabBuffer {
     git_gutter_decorations: GutterDecorationCollection,
     git_overview_decorations: OverviewRulerDecorationCollection,
     diag_gutter_icons: LineDecorationCollection,
+    diag_gutter_ranges: RefCell<Vec<Range<usize>>>,
     _syntax_diag_task: Option<Task<()>>,
     last_edited_line: Option<u32>,
     snippets: SnippetRegistry,
@@ -553,7 +554,7 @@ impl CodeWorkbenchView {
     ) {
         if let Some(tab) = self.active_tab_mut() {
             tab.buffer.editor_state.update(cx, |ed, cx| {
-                ed.set_value(text, window, cx);
+                ed.replace_all(text, window, cx);
             });
         }
     }
@@ -949,7 +950,14 @@ impl CodeWorkbenchView {
     /// Returns the gutter decoration byte ranges for the active tab.
     pub fn active_gutter_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.active_tab()
-            .map(|t| t.buffer.gutter_decorations.get_ranges(cx))
+            .map(|t| {
+                let diag_ranges = t.buffer.diag_gutter_ranges.borrow();
+                if !diag_ranges.is_empty() {
+                    diag_ranges.clone()
+                } else {
+                    t.buffer.gutter_decorations.get_ranges(cx)
+                }
+            })
             .unwrap_or_default()
     }
 

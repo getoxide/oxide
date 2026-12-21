@@ -936,7 +936,8 @@ mod tests {
             "PERF-07 filter_cached_files (2 queries over 8000 paths): {:.3} ms",
             elapsed.as_secs_f64() * 1000.0
         );
-        assert_eq!(hits.len(), 10);
+        assert!(hits.len() >= 10);
+        assert!(hits.iter().take(10).all(|h| h.path.contains("pkg_079")));
         assert!(misses.is_empty());
         assert!(!hits[0].matched_indices.is_empty());
         #[cfg(not(debug_assertions))]

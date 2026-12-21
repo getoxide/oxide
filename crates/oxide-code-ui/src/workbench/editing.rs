@@ -241,9 +241,6 @@ impl CodeWorkbenchView {
             return;
         };
         let state = editor_state.read(cx);
-        if !state.is_copyable() {
-            return;
-        }
         let selections: Vec<Range<usize>> =
             state.selections().into_iter().map(|(r, _)| r).collect();
         if selections.iter().any(|r| !r.is_empty()) {
@@ -268,20 +265,20 @@ impl CodeWorkbenchView {
         let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
             return;
         };
-        let (selections, is_editable, is_copyable) = {
+        let (selections, is_editable) = {
             let state = editor_state.read(cx);
             let sels: Vec<Range<usize>> = state.selections().into_iter().map(|(r, _)| r).collect();
-            (sels, state.is_editable(), state.is_copyable())
+            (sels, state.is_editable())
         };
         if selections.iter().any(|r| !r.is_empty()) {
-            if !truncated && is_editable && is_copyable {
+            if !truncated && is_editable {
                 self.model.clear_line_copy();
             }
             return;
         }
         // In read-only or truncated files, ignore empty-selection Cut without modifying
         // the buffer or clipboard.
-        if truncated || !is_editable || !is_copyable {
+        if truncated || !is_editable {
             cx.stop_propagation();
             return;
         }

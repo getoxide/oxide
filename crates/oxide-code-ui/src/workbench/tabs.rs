@@ -224,6 +224,7 @@ impl CodeWorkbenchView {
             git_gutter_decorations,
             git_overview_decorations,
             diag_gutter_icons,
+            diag_gutter_ranges: RefCell::new(Vec::new()),
             _syntax_diag_task: None,
             last_edited_line: None,
             snippets: SnippetRegistry::default(),
@@ -2522,6 +2523,9 @@ mod tests {
         // Close Saved closes clean tabs while keeping dirty tabs open.
         view.update_in(window, |v, window, cx| {
             v.set_active_editor_text("fn main() { /* dirty */ }\n", window, cx);
+        });
+        window.run_until_parked();
+        view.update(window, |v, cx| {
             v.close_saved_tabs(0, cx);
         });
         window.run_until_parked();

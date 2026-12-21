@@ -12,8 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 use oxide_code::test_support::write_cross_file_nav_fixture_lsp;
+use oxide_code_ui::lsp::LanguageServerStatus;
 use oxide_code_ui::workbench::CodeWorkbenchView;
 use oxide_core::Core;
 use oxide_ui::shortcuts::{
@@ -68,31 +69,76 @@ async fn lsp_cross_file_nav_references_impl_typedef_and_workspace_symbols(cx: &m
     let storage = UiStorage::in_memory();
     cx.update(|cx| init_app(&core, storage, cx));
 
-    let (workbench, window) = cx.add_window_view(|_, cx| {
-        CodeWorkbenchView::new(
-            project.id,
-            repo.to_string_lossy().to_string(),
-            Rc::new(|_, _| {}),
-            cx,
-        )
-    });
+    let (handle, workbench) = {
+        use std::future::Future as _;
+        let pid = project.id;
+        let ppath = repo.to_string_lossy().to_string();
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        Default::default(),
+                        gpui_kit::size(gpui_kit::px(1000.0), gpui_kit::px(700.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let wh = window.window_handle();
+                    cx.new(|cx| {
+                        CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                            .with_window_handle(wh)
+                    })
+                },
+            )
+        });
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        match task
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(res) => res.expect("open test window"),
+            std::task::Poll::Pending => panic!("open_window pending"),
+        }
+    };
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
 
     workbench.update_in(window, |view, window, cx| {
         view.open_file("main.py".to_string(), true, window, cx);
+        view.focus(window, cx);
     });
-    window
-        .background_executor
-        .timer(Duration::from_millis(250))
-        .await;
-    window.run_until_parked();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        window
+            .background_executor
+            .advance_clock(Duration::from_millis(15));
+        window.run_until_parked();
+        let ready = workbench.read_with(window, |view, _| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 
     // 1. Go to Implementation jumps directly to single target (impls.py) and records history.
     window.dispatch_action(GoToImplementation);
-    window
-        .background_executor
-        .timer(Duration::from_millis(150))
-        .await;
-    window.run_until_parked();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        window
+            .background_executor
+            .advance_clock(Duration::from_millis(15));
+        window.run_until_parked();
+        let at_impls =
+            workbench.read_with(window, |view, _| view.active_path() == Some("impls.py"));
+        if at_impls {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
     workbench.read_with(window, |view, _| {
         assert_eq!(view.active_path(), Some("impls.py"));
     });
@@ -111,21 +157,25 @@ async fn lsp_cross_file_nav_references_impl_typedef_and_workspace_symbols(cx: &m
 
     // 2. Go to Type Definition jumps directly to types.py.
     window.dispatch_action(GoToTypeDefinition);
-    window
-        .background_executor
-        .timer(Duration::from_millis(150))
-        .await;
-    window.run_until_parked();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        window
+            .background_executor
+            .advance_clock(Duration::from_millis(15));
+        window.run_until_parked();
+        let at_types =
+            workbench.read_with(window, |view, _| view.active_path() == Some("types.py"));
+        if at_types {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
     workbench.read_with(window, |view, _| {
         assert_eq!(view.active_path(), Some("types.py"));
     });
 
     // 3. Find All References opens the Locations drawer (2 in-project results; outside URI dropped).
     window.dispatch_action(FindReferences);
-    window
-        .background_executor
-        .timer(Duration::from_millis(150))
-        .await;
     window.run_until_parked();
 
     // 4. Workspace Symbols action opens Quick Open with `#` prefix.
@@ -153,14 +203,41 @@ async fn untrusted_project_does_not_hang_on_cross_file_nav(cx: &mut TestAppConte
     let storage = UiStorage::in_memory();
     cx.update(|cx| init_app(&core, storage, cx));
 
-    let (workbench, window) = cx.add_window_view(|_, cx| {
-        CodeWorkbenchView::new(
-            project.id,
-            repo.to_string_lossy().to_string(),
-            Rc::new(|_, _| {}),
-            cx,
-        )
-    });
+    let (handle, workbench) = {
+        use std::future::Future as _;
+        let pid = project.id;
+        let ppath = repo.to_string_lossy().to_string();
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        Default::default(),
+                        gpui_kit::size(gpui_kit::px(1000.0), gpui_kit::px(700.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let wh = window.window_handle();
+                    cx.new(|cx| {
+                        CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                            .with_window_handle(wh)
+                    })
+                },
+            )
+        });
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        match task
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(res) => res.expect("open test window"),
+            std::task::Poll::Pending => panic!("open_window pending"),
+        }
+    };
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
 
     workbench.update_in(window, |view, window, cx| {
         view.open_file("main.py".to_string(), true, window, cx);

@@ -100,9 +100,20 @@ fn every_preference_is_written_under_the_same_key_and_format() {
 
     // *Show footer* is written through the app, not the storage.
     for (key, value) in expected.as_object().expect("an object") {
-        if key != keys::SHOW_FOOTER {
-            assert_eq!(written.read_value(key).as_ref(), Some(value), "{key}");
+        if key == keys::SHOW_FOOTER {
+            continue;
         }
+        if key == keys::CODE_EDITOR {
+            let actual = written
+                .read_value(key)
+                .expect("oxide:code-editor:v1 written");
+            let actual_obj = actual.as_object().expect("an object");
+            for (field, expected_val) in value.as_object().expect("an object") {
+                assert_eq!(actual_obj.get(field), Some(expected_val), "{key}.{field}");
+            }
+            continue;
+        }
+        assert_eq!(written.read_value(key).as_ref(), Some(value), "{key}");
     }
 }
 

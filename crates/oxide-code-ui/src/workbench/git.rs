@@ -181,8 +181,17 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.git_statuses = statuses;
-        for tab in self.model.tabs_mut() {
-            tab.git_status = self.git_statuses.get(&tab.path).copied();
+        let untracked_paths: Vec<String> = self
+            .model
+            .tabs_mut()
+            .iter_mut()
+            .filter_map(|tab| {
+                tab.git_status = self.git_statuses.get(&tab.path).copied();
+                (tab.git_status == Some(GitFileStatus::Untracked)).then(|| tab.path.clone())
+            })
+            .collect();
+        for path in untracked_paths {
+            self.recompute_tab_git_hunks(&path, cx);
         }
         self.refresh_all_tabs_git(cx);
         cx.notify();

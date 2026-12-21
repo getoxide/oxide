@@ -718,7 +718,8 @@ mod tests {
         assert_eq!(normalized[0].range.start, Position::new(0, 4));
         assert_eq!(normalized[0].range.end, Position::new(0, 8));
         assert_eq!(normalized[1].message, "clamped-eof");
-        assert_eq!(normalized[1].range.start.line, 1);
+        // The rope ends with a trailing newline, so `lines_len()` is 3 (lines 0, 1, 2).
+        assert_eq!(normalized[1].range.start.line, 2);
     }
 
     #[test]
