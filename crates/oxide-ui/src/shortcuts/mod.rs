@@ -77,6 +77,10 @@ actions!(
         TogglePreview,
         ToggleSplitPreview,
         ToggleSplitFocus,
+        SplitEditorRight,
+        FocusNextEditorGroup,
+        FocusPreviousEditorGroup,
+        MoveTabToOtherGroup,
         OpenLanguagePopover,
         OpenIndentationPopover,
         QuickOpen,
@@ -185,6 +189,10 @@ pub enum ShortcutActionId {
     TogglePreview,
     ToggleSplitPreview,
     ToggleSplitFocus,
+    SplitEditorRight,
+    FocusNextEditorGroup,
+    FocusPreviousEditorGroup,
+    MoveTabToOtherGroup,
     OpenLanguagePopover,
     OpenIndentationPopover,
     FindInFile,
@@ -635,6 +643,34 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Switch focus between Code and Preview",
         default_binding: "Mod+Alt+\\",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SplitEditorRight,
+        category: ShortcutCategory::Code,
+        label: "Split editor right",
+        default_binding: "Mod+\\",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusNextEditorGroup,
+        category: ShortcutCategory::Code,
+        label: "Focus next editor group",
+        default_binding: "Mod+Alt+Right",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusPreviousEditorGroup,
+        category: ShortcutCategory::Code,
+        label: "Focus previous editor group",
+        default_binding: "Mod+Alt+Left",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::MoveTabToOtherGroup,
+        category: ShortcutCategory::Code,
+        label: "Move tab to other group",
+        default_binding: "Mod+Shift+Alt+Right",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
@@ -1284,6 +1320,10 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::TogglePreview => Box::new(TogglePreview),
         ShortcutActionId::ToggleSplitPreview => Box::new(ToggleSplitPreview),
         ShortcutActionId::ToggleSplitFocus => Box::new(ToggleSplitFocus),
+        ShortcutActionId::SplitEditorRight => Box::new(SplitEditorRight),
+        ShortcutActionId::FocusNextEditorGroup => Box::new(FocusNextEditorGroup),
+        ShortcutActionId::FocusPreviousEditorGroup => Box::new(FocusPreviousEditorGroup),
+        ShortcutActionId::MoveTabToOtherGroup => Box::new(MoveTabToOtherGroup),
         ShortcutActionId::OpenLanguagePopover => Box::new(OpenLanguagePopover),
         ShortcutActionId::OpenIndentationPopover => Box::new(OpenIndentationPopover),
         ShortcutActionId::FindInFile => Box::new(FindInFile),
@@ -2584,6 +2624,56 @@ mod tests {
                     assert_ne!(
                         predicate, "Input",
                         "{action_name} must not be bound globally on bare Input"
+                    );
+                }
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn editor_group_shortcuts_are_scoped_to_code_and_preserve_terminal_priority(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        for (id, expected_binding) in [
+            (ShortcutActionId::SplitEditorRight, "Mod+\\"),
+            (ShortcutActionId::FocusNextEditorGroup, "Mod+Alt+Right"),
+            (ShortcutActionId::FocusPreviousEditorGroup, "Mod+Alt+Left"),
+            (ShortcutActionId::MoveTabToOtherGroup, "Mod+Shift+Alt+Right"),
+        ] {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("spec exists");
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, expected_binding);
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            for action_name in [
+                SplitEditorRight.name(),
+                FocusNextEditorGroup.name(),
+                FocusPreviousEditorGroup.name(),
+                MoveTabToOtherGroup.name(),
+            ] {
+                let matches: Vec<_> = key_bindings
+                    .bindings()
+                    .filter(|b| b.action().name() == action_name)
+                    .collect();
+                assert!(!matches.is_empty(), "{action_name} must be registered");
+                for binding in matches {
+                    let predicate = binding
+                        .predicate()
+                        .expect("editor group action must be scoped")
+                        .to_string();
+                    assert!(
+                        predicate == CODE_CONTEXT || predicate == "Input",
+                        "{action_name} must be scoped to Code or Input (never Terminal), got {predicate}"
                     );
                 }
             }

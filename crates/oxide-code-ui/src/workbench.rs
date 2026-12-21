@@ -111,15 +111,16 @@ use oxide_ui::preferences::{
 };
 use oxide_ui::shortcuts::{
     CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine,
-    DuplicateLineDown, DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument,
-    GoToDefinition, GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown,
-    MoveLineUp, NavigateBack, NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover,
+    DuplicateLineDown, DuplicateLineUp, FindAndReplace, FindInFile, FocusNextEditorGroup,
+    FocusPreviousEditorGroup, Fold, FoldAll, FormatDocument, GoToDefinition, GoToLine, GoToSymbol,
+    InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp, MoveTabToOtherGroup,
+    NavigateBack, NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover,
     OpenLanguagePopover, PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen,
     RenameSymbol, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectFileTab1, SelectFileTab2,
     SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8,
-    SelectFileTab9, SelectNextOccurrence, ShowHover, ToggleBlockComment, ToggleLineComment,
-    TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp,
-    Unfold, UnfoldAll,
+    SelectFileTab9, SelectNextOccurrence, ShowHover, SplitEditorRight, ToggleBlockComment,
+    ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
+    TriggerSignatureHelp, Unfold, UnfoldAll,
 };
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
@@ -224,6 +225,44 @@ impl Render for DragPreviewSplit {
     }
 }
 
+#[derive(Clone)]
+struct DragEditorGroupSplit;
+
+impl Render for DragEditorGroupSplit {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone)]
+struct DragEditorTab {
+    from_group: usize,
+    path: String,
+}
+
+impl Render for DragEditorTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let name = self
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.path)
+            .to_string();
+        div()
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .text_xs()
+            .text_color(theme.popover_foreground)
+            .child(name)
+    }
+}
+
 pub struct CodeWorkbenchView {
     project_id: Option<u32>,
     ssh_host: Option<oxide_core::TerminalSshHost>,
@@ -264,6 +303,7 @@ pub struct CodeWorkbenchView {
     trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
     preview_split_ratio: Option<f32>,
     preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
+    editor_groups_bounds: Rc<Cell<Bounds<Pixels>>>,
     code_editor_bounds: Rc<Cell<Bounds<Pixels>>>,
     diagnostic_hover_task: Option<Task<()>>,
     diagnostic_hover_range: Option<Range<usize>>,
@@ -578,6 +618,7 @@ impl CodeWorkbenchView {
             trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
             preview_split_ratio: None,
             preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
+            editor_groups_bounds: Rc::new(Cell::new(Bounds::default())),
             code_editor_bounds: Rc::new(Cell::new(Bounds::default())),
             diagnostic_hover_task: None,
             diagnostic_hover_range: None,
@@ -637,6 +678,64 @@ impl CodeWorkbenchView {
 
     pub fn open_tab_count(&self) -> usize {
         self.model.tabs().len()
+    }
+
+    pub fn editor_group_count(&self) -> usize {
+        self.model.group_count()
+    }
+
+    pub fn active_editor_group(&self) -> usize {
+        self.model.active_group_index()
+    }
+
+    pub fn editor_group_tabs(&self, group: usize) -> &[String] {
+        self.model.group_tabs(group)
+    }
+
+    pub fn editor_group_active_path(&self, group: usize) -> Option<&str> {
+        self.model.group_active_path(group)
+    }
+
+    pub fn is_editor_split_collapsed(&self) -> bool {
+        self.model.is_editor_split_collapsed()
+    }
+
+    pub fn editor_split_ratio(&self) -> f32 {
+        self.model.editor_split_ratio()
+    }
+
+    pub fn update_editor_area_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.model.update_editor_area_width(width) {
+            cx.notify();
+        }
+    }
+
+    pub fn split_active_tab_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.model.active_path().map(str::to_string) {
+            self.split_tab_to_side(&path, true, window, cx);
+        }
+    }
+
+    pub fn focus_editor_group(
+        &mut self,
+        group: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.set_active_group(group) {
+            self.save_error = None;
+            self.dismiss_diagnostic_hover(cx);
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn move_active_tab_to_other_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.move_active_tab_to_other_group() {
+            self.save_error = None;
+            self.focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn split_preview_has_focus(&self, window: &Window) -> bool {

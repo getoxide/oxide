@@ -478,3 +478,178 @@ fn ssh_fallback_poll_runs_every_eight_ticks_only_without_watcher() {
     assert!(model.should_poll_ssh_fallback(true, false, 8));
     assert!(model.should_poll_ssh_fallback(true, false, 16));
 }
+
+#[test]
+fn splitting_a_tab_creates_a_second_group_sharing_the_buffer() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "fn a() {}");
+    open(&mut model, "b.rs", true, "fn b() {}");
+
+    assert_eq!(model.group_count(), 1);
+    assert!(!model.has_split_groups());
+    assert!(!model.focus_next_group());
+
+    assert!(model.split_tab_to_side("a.rs", true));
+    assert_eq!(model.group_count(), 2);
+    assert!(model.has_split_groups());
+    assert_eq!(model.active_group_index(), 1);
+    assert_eq!(model.group_tabs(0), ["a.rs", "b.rs"]);
+    assert_eq!(model.group_tabs(1), ["a.rs"]);
+    assert_eq!(model.group_active_path(0), Some("b.rs"));
+    assert_eq!(model.group_active_path(1), Some("a.rs"));
+    // Single shared buffer entry for a.rs.
+    assert_eq!(model.tabs().len(), 2);
+    assert!(model.is_path_open_in_other_group(0, "a.rs"));
+    assert!(model.is_path_open_in_other_group(1, "a.rs"));
+    assert!(!model.is_path_open_in_other_group(0, "b.rs"));
+}
+
+#[test]
+fn splitting_to_the_left_inserts_new_group_at_index_zero() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "a");
+    open(&mut model, "b.rs", true, "b");
+
+    assert!(model.split_tab_to_side("b.rs", false));
+    assert_eq!(model.group_count(), 2);
+    assert_eq!(model.active_group_index(), 0);
+    assert_eq!(model.group_tabs(0), ["b.rs"]);
+    assert_eq!(model.group_tabs(1), ["a.rs", "b.rs"]);
+}
+
+#[test]
+fn shared_buffer_edits_and_saves_stay_synchronized_across_groups() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "shared.rs", true, "v1");
+    assert!(model.split_tab_to_side("shared.rs", true));
+
+    // Edit through shared buffer; both groups observe dirty state and text.
+    let change = model.apply_text("shared.rs", "v2").expect("apply text");
+    assert!(change.dirty);
+    assert_eq!(model.dirty_count(), 1);
+    assert!(
+        model
+            .group_active_tab(0)
+            .is_some_and(|t| t.dirty && t.last_text == "v2")
+    );
+    assert!(
+        model
+            .group_active_tab(1)
+            .is_some_and(|t| t.dirty && t.last_text == "v2")
+    );
+
+    // Save once; clean in both groups without false external modification.
+    model
+        .tab_mut("shared.rs")
+        .expect("tab")
+        .mark_saved("v2", "v2");
+    assert_eq!(model.dirty_count(), 0);
+    assert!(
+        model
+            .group_active_tab(0)
+            .is_some_and(|t| !t.dirty && !t.externally_modified)
+    );
+    assert!(
+        model
+            .group_active_tab(1)
+            .is_some_and(|t| !t.dirty && !t.externally_modified)
+    );
+    assert_eq!(
+        model.apply_disk_check("shared.rs", "v2", DiskCheckOutcome::Unchanged),
+        DiskReloadAction::None
+    );
+}
+
+#[test]
+fn closing_shared_tab_keeps_other_group_alive_and_collapses_empty_group() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "a");
+    open(&mut model, "b.rs", true, "b");
+    model.split_tab_to_side("a.rs", true);
+
+    // Closing a.rs from group 1 collapses group 1 but keeps a.rs buffer alive in group 0.
+    assert!(model.remove_from_group(1, "a.rs").is_none());
+    assert_eq!(model.group_count(), 1);
+    assert_eq!(model.active_group_index(), 0);
+    assert!(model.tab("a.rs").is_some());
+    assert_eq!(model.group_tabs(0), ["a.rs", "b.rs"]);
+
+    // Closing a.rs now that no group references it removes the buffer.
+    assert!(model.remove_from_group(0, "a.rs").is_some());
+    assert!(model.tab("a.rs").is_none());
+}
+
+#[test]
+fn moving_tabs_between_groups_and_focus_switching_work() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "a");
+    // Cannot move the only tab out of a single group.
+    assert!(!model.move_active_tab_to_other_group());
+
+    open(&mut model, "b.rs", true, "b");
+    assert!(model.move_active_tab_to_other_group());
+    assert_eq!(model.group_count(), 2);
+    assert_eq!(model.active_group_index(), 1);
+    assert_eq!(model.group_tabs(0), ["a.rs"]);
+    assert_eq!(model.group_tabs(1), ["b.rs"]);
+
+    assert!(model.focus_previous_group());
+    assert_eq!(model.active_group_index(), 0);
+    assert_eq!(model.active_path(), Some("a.rs"));
+
+    assert!(model.focus_next_group());
+    assert_eq!(model.active_group_index(), 1);
+    assert_eq!(model.active_path(), Some("b.rs"));
+
+    // Moving last tab of group 1 into group 0 collapses back to one group.
+    assert!(model.move_active_tab_to_other_group());
+    assert_eq!(model.group_count(), 1);
+    assert_eq!(model.active_group_index(), 0);
+    assert_eq!(model.group_tabs(0), ["a.rs", "b.rs"]);
+    assert_eq!(model.active_path(), Some("b.rs"));
+}
+
+#[test]
+fn divider_ratio_clamps_resets_and_narrow_width_collapses_without_losing_tabs() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "a");
+    open(&mut model, "b.rs", true, "b");
+    model.split_tab_to_side("b.rs", true);
+
+    model.set_editor_split_ratio(0.99);
+    assert!((model.editor_split_ratio() - 0.9).abs() < f32::EPSILON);
+    model.set_editor_split_ratio(0.01);
+    assert!((model.editor_split_ratio() - 0.1).abs() < f32::EPSILON);
+    model.reset_editor_split_ratio();
+    assert!((model.editor_split_ratio() - 0.5).abs() < f32::EPSILON);
+
+    // Narrowing below 2 * MIN_EDITOR_GROUP_WIDTH visually collapses without dropping tabs.
+    assert!(model.update_editor_area_width(MIN_EDITOR_GROUP_WIDTH * 2.0 - 1.0));
+    assert!(model.is_editor_split_collapsed());
+    assert!(!model.is_split_visually_active());
+    assert_eq!(model.group_count(), 2);
+    assert_eq!(model.group_tabs(0), ["a.rs", "b.rs"]);
+    assert_eq!(model.group_tabs(1), ["b.rs"]);
+
+    // Widening restores side-by-side layout automatically.
+    assert!(model.update_editor_area_width(MIN_EDITOR_GROUP_WIDTH * 2.0 + 10.0));
+    assert!(!model.is_editor_split_collapsed());
+    assert!(model.is_split_visually_active());
+}
+
+#[test]
+fn opening_an_existing_file_in_another_group_adds_it_to_the_focused_group() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "a");
+    open(&mut model, "b.rs", true, "b");
+    model.move_tab_to_group(0, "b.rs", 1);
+    assert_eq!(model.group_tabs(0), ["a.rs"]);
+    assert_eq!(model.group_tabs(1), ["b.rs"]);
+    assert_eq!(model.active_group_index(), 1);
+
+    assert!(model.activate_existing("a.rs", true));
+    assert_eq!(model.active_group_index(), 1);
+    assert_eq!(model.group_tabs(1), ["b.rs", "a.rs"]);
+    assert_eq!(model.group_active_path(1), Some("a.rs"));
+    assert_eq!(model.tabs().len(), 2);
+}
