@@ -104,6 +104,7 @@ use super::preview_state::{
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::visuals::bracket_pair_colors;
+use context_menu::build_editor_context_menu;
 pub use model::SignatureHelpState;
 use model::{NavLocation, WorkbenchModel, is_inside_call};
 use oxide_ui::assets::LucideIcon;
@@ -116,14 +117,14 @@ use oxide_ui::shortcuts::{
     AddCursorAbove, AddCursorBelow, CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent,
     CodeOutdent, DeleteLine, DuplicateLineDown, DuplicateLineUp, ExpandSelection, FindAndReplace,
     FindInFile, FindReferences, FocusNextEditorGroup, FocusPreviousEditorGroup, Fold, FoldAll,
-    FormatDocument, GoToDefinition, GoToImplementation, GoToLine, GoToSymbol, GoToTypeDefinition,
-    InsertLineAbove, InsertLineBelow, JoinLines, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
-    MoveTabToOtherGroup, NavigateBack, NavigateForward, NextFileTab, NextProblem,
-    OpenIndentationPopover, OpenLanguagePopover, PinFileTab, PreviousFileTab, PreviousProblem,
-    QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab, ReplaceInFiles, RevealInFilesView,
-    SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences, SelectFileTab1, SelectFileTab2,
-    SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8,
-    SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover, ShrinkSelection,
+    FormatDocument, FormatSelection, GoToDefinition, GoToImplementation, GoToLine, GoToSymbol,
+    GoToTypeDefinition, InsertLineAbove, InsertLineBelow, JoinLines, JumpToMatchingBracket,
+    MoveLineDown, MoveLineUp, MoveTabToOtherGroup, NavigateBack, NavigateForward, NextFileTab,
+    NextProblem, OpenIndentationPopover, OpenLanguagePopover, PinFileTab, PreviousFileTab,
+    PreviousProblem, QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab, ReplaceInFiles,
+    RevealInFilesView, SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences, SelectFileTab1,
+    SelectFileTab2, SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7,
+    SelectFileTab8, SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover, ShrinkSelection,
     SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
     ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
     TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
@@ -148,6 +149,7 @@ use oxide_ui::widgets::resize_handle::resize_handle;
 
 mod breadcrumbs;
 mod code_actions;
+mod context_menu;
 mod editing;
 mod git;
 mod go_to_line;
@@ -187,6 +189,8 @@ struct TabBuffer {
     cached_bracket_pairs: Vec<BracketPairInfo>,
     last_bracket_match_ranges: Vec<Range<usize>>,
     last_word_occurrence_ranges: Vec<Range<usize>>,
+    last_document_highlights: Vec<(Range<usize>, Option<lsp_types::DocumentHighlightKind>)>,
+    document_highlight_task: Option<Task<()>>,
     symbols_task: Option<Task<()>>,
     _sub: Subscription,
     _observe_sub: Subscription,
@@ -1239,6 +1243,7 @@ impl CodeWorkbenchView {
         }
         self.sync_all_tabs_visuals(true, cx);
         self.sync_all_tabs_git_gutter(cx);
+        self.sync_lsp_to_tabs(cx);
         cx.notify();
     }
 
@@ -1394,6 +1399,7 @@ impl CodeWorkbenchView {
         let format_on_paste = settings.format_on_paste;
         let tab_truncated = tab.truncated;
         let line_height = settings.line_height;
+        let editor_ctx_state = self.editor_context_menu_state(tab, cx);
         let bounds_cell = Rc::clone(&self.code_editor_bounds);
         let viewport_bounds = bounds_cell.get();
         let middle_scroll = tab.buffer.code_middle_scroll;
@@ -1510,6 +1516,9 @@ impl CodeWorkbenchView {
                     )
                     .when(line_height > 0.0, |this| {
                         this.line_height(relative(line_height))
+                    })
+                    .context_menu(move |menu, _, _| {
+                        build_editor_context_menu(menu, &editor_ctx_state)
                     })
                     .on_paste(move |clipboard, window, cx| {
                         if !format_on_paste || tab_truncated {

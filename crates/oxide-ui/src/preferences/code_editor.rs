@@ -82,6 +82,8 @@ pub struct CodeEditorSettings {
     pub indent_guides: bool,
     #[serde(default = "default_true")]
     pub git_gutter: bool,
+    #[serde(default = "default_true")]
+    pub inlay_hints: bool,
     pub auto_indent: AutoIndentOption,
     #[serde(default = "default_true")]
     pub auto_closing_brackets: bool,
@@ -116,6 +118,7 @@ impl Default for CodeEditorSettings {
             bracket_pair_colorization: true,
             indent_guides: true,
             git_gutter: true,
+            inlay_hints: true,
             auto_indent: AutoIndentOption::Full,
             auto_closing_brackets: true,
             auto_closing_quotes: true,
@@ -211,6 +214,34 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&disabled).expect("serialize"))
                 .expect("roundtrip");
         assert!(!roundtrip.git_gutter);
+    }
+
+    #[test]
+    fn inlay_hints_defaults_to_true_and_roundtrips() {
+        assert!(CodeEditorSettings::default().inlay_hints);
+        let disabled = CodeEditorSettings {
+            inlay_hints: false,
+            ..Default::default()
+        };
+        let roundtrip: CodeEditorSettings =
+            serde_json::from_str(&serde_json::to_string(&disabled).expect("serialize"))
+                .expect("roundtrip");
+        assert!(!roundtrip.inlay_hints);
+        let legacy_json = r#"{
+            "tabSize": 4,
+            "insertSpaces": true,
+            "wordWrap": "off",
+            "lineNumbers": "on",
+            "renderWhitespace": "selection",
+            "bracketPairColorization": true,
+            "autoIndent": "full",
+            "formatOnPaste": true,
+            "scrollBeyondLastLine": false,
+            "lineHeight": 0.0
+        }"#;
+        let parsed: CodeEditorSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy settings");
+        assert!(parsed.inlay_hints);
     }
 
     #[test]

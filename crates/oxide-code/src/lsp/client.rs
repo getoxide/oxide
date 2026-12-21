@@ -543,6 +543,18 @@ impl Client {
         self.offers(server_lang, |c| c.document_formatting_provider)
     }
 
+    pub fn supports_range_formatting(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.document_range_formatting_provider)
+    }
+
+    pub fn supports_inlay_hints(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.inlay_hint_provider)
+    }
+
+    pub fn supports_document_highlights(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.document_highlight_provider)
+    }
+
     pub fn rename_support(&self, server_lang: &str) -> Option<(bool, bool)> {
         if !self.connections.contains_key(server_lang) {
             return None;
@@ -620,6 +632,39 @@ impl Client {
                 messages::optional(val)
                     .map(Option::unwrap_or_default)
                     .map_err(|e| format!("Invalid formatting response: {e}"))
+            },
+        )
+    }
+
+    pub fn format_range(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        range: lsp_types::Range,
+        options: FormatOptions,
+    ) -> Option<Reply<Vec<TextEdit>>> {
+        if !self.supports_range_formatting(server_lang) {
+            return None;
+        }
+        let uri = self.file_uri(rel_path);
+        self.flush_and_request(
+            server_lang,
+            &uri,
+            Some(current_text),
+            "textDocument/rangeFormatting",
+            &json!({
+                "textDocument": { "uri": uri },
+                "range": range,
+                "options": {
+                    "tabSize": options.tab_size,
+                    "insertSpaces": options.insert_spaces,
+                },
+            }),
+            |val| {
+                messages::optional(val)
+                    .map(Option::unwrap_or_default)
+                    .map_err(|e| format!("Invalid rangeFormatting response: {e}"))
             },
         )
     }

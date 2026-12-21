@@ -554,3 +554,140 @@ fn references_implementation_type_definition_and_workspace_symbols_respect_capab
         lsp_types::WorkspaceSymbolResponse::Nested(_) => panic!("expected flat response"),
     }
 }
+
+#[test]
+fn inline_intelligence_requests_inlay_hints_highlights_and_range_formatting() {
+    let (mut client, server, generation) = ready(&json!({
+        "inlayHintProvider": true,
+        "documentHighlightProvider": true,
+        "documentRangeFormattingProvider": true
+    }));
+    assert!(client.supports_inlay_hints("rust"));
+    assert!(client.supports_document_highlights("rust"));
+    assert!(client.supports_range_formatting("rust"));
+
+    client.did_open("src/main.rs", "rust", "rust", "let x = 1;\n".into());
+    server.take();
+
+    let session = client.session("rust", "src/main.rs").unwrap();
+    let range = Range::new(Position::new(0, 0), Position::new(1, 0));
+
+    let mut hints = session.inlay_hints("let x = 1;\n", range).unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/inlayHint");
+    assert_eq!(sent[0]["params"]["range"]["start"]["line"], 0);
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 2,
+            "result": [{
+                "position": {"line": 0, "character": 5},
+                "label": ": i32",
+                "kind": 1
+            }]
+        }),
+    );
+    let hint_items = poll(&mut hints).unwrap().unwrap();
+    assert_eq!(hint_items.len(), 1);
+    assert_eq!(hint_items[0].kind, Some(lsp_types::InlayHintKind::TYPE));
+    match &hint_items[0].label {
+        lsp_types::InlayHintLabel::String(s) => assert_eq!(s, ": i32"),
+        other => panic!("unexpected label: {other:?}"),
+    }
+
+    let mut highlights = session
+        .document_highlights("let x = 1;\n", Position::new(0, 4))
+        .unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/documentHighlight");
+    assert_eq!(sent[0]["params"]["position"]["character"], 4);
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 3,
+            "result": [
+                {
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                    "kind": 3
+                },
+                {
+                    "range": {"start": {"line": 0, "character": 8}, "end": {"line": 0, "character": 9}},
+                    "kind": 2
+                }
+            ]
+        }),
+    );
+    let hl_items = poll(&mut highlights).unwrap().unwrap();
+    assert_eq!(hl_items.len(), 2);
+    assert_eq!(
+        hl_items[0].kind,
+        Some(lsp_types::DocumentHighlightKind::WRITE)
+    );
+    assert_eq!(
+        hl_items[1].kind,
+        Some(lsp_types::DocumentHighlightKind::READ)
+    );
+
+    let mut fmt = client
+        .format_range(
+            "rust",
+            "src/main.rs",
+            "let x = 1;\n",
+            range,
+            FormatOptions {
+                tab_size: 4,
+                insert_spaces: true,
+            },
+        )
+        .unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/rangeFormatting");
+    assert_eq!(sent[0]["params"]["options"]["tabSize"], 4);
+    assert_eq!(sent[0]["params"]["options"]["insertSpaces"], true);
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 4,
+            "result": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}},
+                "newText": "let x = 1;"
+            }]
+        }),
+    );
+    let edits = poll(&mut fmt).unwrap().unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].new_text, "let x = 1;");
+}
+
+#[test]
+fn inline_intelligence_returns_none_when_capabilities_are_absent() {
+    let (client, _server, _gen) = ready(&json!({}));
+    assert!(!client.supports_inlay_hints("rust"));
+    assert!(!client.supports_document_highlights("rust"));
+    assert!(!client.supports_range_formatting("rust"));
+    let session = client.session("rust", "src/main.rs").unwrap();
+    let range = Range::new(Position::new(0, 0), Position::new(0, 1));
+    assert!(session.inlay_hints("x", range).is_none());
+    assert!(
+        session
+            .document_highlights("x", Position::new(0, 0))
+            .is_none()
+    );
+    assert!(
+        client
+            .format_range(
+                "rust",
+                "src/main.rs",
+                "x",
+                range,
+                FormatOptions {
+                    tab_size: 4,
+                    insert_spaces: true,
+                },
+            )
+            .is_none()
+    );
+}

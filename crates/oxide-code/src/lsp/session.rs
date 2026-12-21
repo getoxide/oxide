@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use lsp_types::{
     CodeAction, ColorInformation, Command, CompletionContext, CompletionItem, CompletionResponse,
-    Diagnostic, Hover, LocationLink, Position, Range, SemanticTokens, SemanticTokensLegend,
-    SignatureHelp, SignatureHelpTriggerKind,
+    Diagnostic, DocumentHighlight, Hover, InlayHint, LocationLink, Position, Range, SemanticTokens,
+    SemanticTokensLegend, SignatureHelp, SignatureHelpTriggerKind,
 };
 use oxide_core::LockExt as _;
 use serde_json::{Value, json};
@@ -326,6 +326,48 @@ impl DocumentSession {
             "textDocument/documentColor",
             &json!({ "textDocument": self.document() }),
             |val| Ok(serde_json::from_value(val).unwrap_or_default()),
+        ))
+    }
+
+    pub fn inlay_hints(&self, current_text: &str, range: Range) -> Option<Reply<Vec<InlayHint>>> {
+        if !self.capabilities.inlay_hint_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/inlayHint",
+            &json!({
+                "textDocument": self.document(),
+                "range": range,
+            }),
+            |val| {
+                messages::optional(val)
+                    .map(Option::unwrap_or_default)
+                    .map_err(|e| format!("Invalid inlayHint response: {e}"))
+            },
+        ))
+    }
+
+    pub fn document_highlights(
+        &self,
+        current_text: &str,
+        position: Position,
+    ) -> Option<Reply<Vec<DocumentHighlight>>> {
+        if !self.capabilities.document_highlight_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/documentHighlight",
+            &json!({
+                "textDocument": self.document(),
+                "position": position,
+            }),
+            |val| {
+                messages::optional(val)
+                    .map(Option::unwrap_or_default)
+                    .map_err(|e| format!("Invalid documentHighlight response: {e}"))
+            },
         ))
     }
 }

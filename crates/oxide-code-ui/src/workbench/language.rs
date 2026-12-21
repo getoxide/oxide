@@ -309,37 +309,179 @@ impl CodeWorkbenchView {
                 .last_bracket_match_ranges = match_ranges;
         }
 
+        let selection_changed = sel != self.model.tabs()[tab_idx].buffer.last_selection;
         let word_ranges = find_word_occurrences(&text, sel.clone());
-        if force_colors
-            || word_ranges
-                != self.model.tabs()[tab_idx]
-                    .buffer
-                    .last_word_occurrence_ranges
-        {
-            let word_coll = self.model.tabs()[tab_idx]
-                .buffer
-                .word_occurrence_decorations
-                .clone();
-            let fill = Hsla {
-                a: 0.16,
-                ..palette.text_accent
-            };
-            let decs = word_ranges
-                .iter()
-                .cloned()
-                .map(|r| {
-                    RangeDecoration::new(r)
-                        .with_style(RangeDecorationStyle::Fill)
-                        .with_color(fill)
-                })
-                .collect();
-            word_coll.set(decs, cx);
+        let srv_for_highlights = (self.trust_state == ProjectTrustState::Trusted)
+            .then(|| self.server_language_for(&lang))
+            .flatten()
+            .filter(|srv| self.lsp.supports_document_highlights(srv));
+
+        if let Some(srv) = srv_for_highlights {
+            if selection_changed || force_colors || full_rescan {
+                self.schedule_document_highlights(
+                    rel_path,
+                    srv,
+                    text,
+                    sel.clone(),
+                    word_ranges,
+                    cx,
+                );
+            }
+        } else {
             self.model.tabs_mut()[tab_idx]
                 .buffer
-                .last_word_occurrence_ranges = word_ranges;
+                .document_highlight_task = None;
+            self.model.tabs_mut()[tab_idx]
+                .buffer
+                .last_document_highlights
+                .clear();
+            if force_colors
+                || word_ranges
+                    != self.model.tabs()[tab_idx]
+                        .buffer
+                        .last_word_occurrence_ranges
+            {
+                let word_coll = self.model.tabs()[tab_idx]
+                    .buffer
+                    .word_occurrence_decorations
+                    .clone();
+                let fill = Hsla {
+                    a: 0.16,
+                    ..palette.text_accent
+                };
+                let decs = word_ranges
+                    .iter()
+                    .cloned()
+                    .map(|r| {
+                        RangeDecoration::new(r)
+                            .with_style(RangeDecorationStyle::Fill)
+                            .with_color(fill)
+                    })
+                    .collect();
+                word_coll.set(decs, cx);
+                self.model.tabs_mut()[tab_idx]
+                    .buffer
+                    .last_word_occurrence_ranges = word_ranges;
+            }
         }
 
         self.model.tabs_mut()[tab_idx].buffer.last_selection = sel;
+    }
+
+    fn apply_document_highlight_decorations(
+        &mut self,
+        rel_path: &str,
+        highlights: Vec<(Range<usize>, Option<lsp_types::DocumentHighlightKind>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let palette = OxideTheme::read(cx).palette;
+        let Some(tab) = self.model.tab_mut(rel_path) else {
+            return;
+        };
+        let read_fill = Hsla {
+            a: 0.16,
+            ..palette.text_accent
+        };
+        let write_fill = Hsla {
+            a: 0.24,
+            ..palette.warning
+        };
+        let decs = highlights
+            .iter()
+            .map(|(r, kind)| {
+                let color = if *kind == Some(lsp_types::DocumentHighlightKind::WRITE) {
+                    write_fill
+                } else {
+                    read_fill
+                };
+                RangeDecoration::new(r.clone())
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        tab.buffer.word_occurrence_decorations.set(decs, cx);
+        tab.buffer.last_word_occurrence_ranges =
+            highlights.iter().map(|(r, _)| r.clone()).collect();
+        tab.buffer.last_document_highlights = highlights;
+        cx.notify();
+    }
+
+    fn schedule_document_highlights(
+        &mut self,
+        rel_path: &str,
+        server_lang: String,
+        text: String,
+        selection: Range<usize>,
+        fallback_ranges: Vec<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        let path = rel_path.to_string();
+        let path_for_task = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let req = this.update(cx, |this, cx| {
+                let tab = this.model.tab(&path_for_task)?;
+                let (current_text, position) = {
+                    let s = tab.buffer.editor_state.read(cx);
+                    let rope = s.text();
+                    let cur_sel = s.selected_range();
+                    if cur_sel != selection {
+                        return None;
+                    }
+                    let pos = rope.offset_to_position(cur_sel.start.min(rope.len()));
+                    (s.value().to_string(), pos)
+                };
+                this.lsp.request_document_highlights(
+                    &server_lang,
+                    &path_for_task,
+                    &current_text,
+                    position,
+                    cx,
+                )
+            });
+            let Ok(Some(req)) = req else {
+                return;
+            };
+            let res = req.await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(tab) = this.model.tab_mut(&path_for_task) else {
+                    return;
+                };
+                tab.buffer.document_highlight_task = None;
+                let rope = tab.buffer.editor_state.read(cx).text().clone();
+                if rope.to_string() != text {
+                    return;
+                }
+                match res {
+                    Ok(items) if !items.is_empty() => {
+                        let mapped = items
+                            .into_iter()
+                            .filter_map(|item| {
+                                let start = rope.position_to_offset(&item.range.start);
+                                let end = rope.position_to_offset(&item.range.end);
+                                (start < end && end <= rope.len())
+                                    .then_some((start..end, item.kind))
+                            })
+                            .collect::<Vec<_>>();
+                        if !mapped.is_empty() {
+                            this.apply_document_highlight_decorations(&path_for_task, mapped, cx);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                let fallback = fallback_ranges
+                    .into_iter()
+                    .map(|r| (r, None))
+                    .collect::<Vec<_>>();
+                this.apply_document_highlight_decorations(&path_for_task, fallback, cx);
+            });
+        });
+        if let Some(tab) = self.model.tab_mut(&path) {
+            tab.buffer.document_highlight_task = Some(task);
+        }
     }
 
     fn should_suppress_syntax_fallback(&self, tab: &EditorTab) -> bool {
@@ -678,6 +820,7 @@ impl CodeWorkbenchView {
             let provider = lsp_provider.map(Rc::new);
 
             Self::sync_tab_diagnostics(&self.model.tabs()[idx], &diags, cx);
+            let inlay_hints_enabled = self.settings.inlay_hints;
             self.model.tabs()[idx]
                 .buffer
                 .editor_state
@@ -685,20 +828,35 @@ impl CodeWorkbenchView {
                     let lsp_cfg = s.lsp_mut();
                     let had_semantic = lsp_cfg.semantic_tokens_provider.is_some();
                     let had_colors = lsp_cfg.document_color_provider.is_some();
+                    let had_inlay_hints = lsp_cfg.inlay_hint_provider.is_some();
                     let mut want_refresh = false;
+                    let want_inlay_hints = inlay_hints_enabled
+                        && provider
+                            .as_ref()
+                            .is_some_and(|p| p.capabilities().inlay_hint_provider);
+                    if had_inlay_hints && !want_inlay_hints {
+                        // Reset clears cached inlay hints immediately; active providers are re-attached below.
+                        *lsp_cfg = gpui_kit::component::input::Lsp::default();
+                        want_refresh = true;
+                    }
                     lsp_cfg.completion_provider = completion_provider;
                     if let Some(p) = provider {
                         let caps = p.capabilities();
                         let want_semantic = caps.semantic_tokens_legend.is_some()
                             && (caps.semantic_tokens_range || caps.semantic_tokens_full);
                         let want_colors = caps.document_color_provider;
-                        want_refresh =
-                            (!had_semantic && want_semantic) || (!had_colors && want_colors);
+                        want_refresh = want_refresh
+                            || (!had_semantic && want_semantic)
+                            || (!had_colors && want_colors)
+                            || (!had_inlay_hints && want_inlay_hints);
                         lsp_cfg.hover_provider = Some(p.clone());
                         lsp_cfg.definition_provider = Some(p.clone());
                         lsp_cfg.code_action_providers = vec![p.clone()];
                         lsp_cfg.semantic_tokens_provider = want_semantic
                             .then(|| p.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
+                        lsp_cfg.inlay_hint_provider = want_inlay_hints.then(|| {
+                            p.clone() as Rc<dyn gpui_kit::component::input::InlayHintProvider>
+                        });
                         lsp_cfg.document_color_provider =
                             want_colors.then_some(p as Rc<dyn DocumentColorProvider>);
                     } else {
@@ -706,6 +864,7 @@ impl CodeWorkbenchView {
                         lsp_cfg.definition_provider = None;
                         lsp_cfg.code_action_providers.clear();
                         lsp_cfg.semantic_tokens_provider = None;
+                        lsp_cfg.inlay_hint_provider = None;
                         lsp_cfg.document_color_provider = None;
                     }
                     if want_refresh {

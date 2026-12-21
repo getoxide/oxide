@@ -31,6 +31,8 @@ pub struct ServerCapabilitiesInfo {
     pub implementation_provider: bool,
     pub type_definition_provider: bool,
     pub workspace_symbol_provider: bool,
+    pub inlay_hint_provider: bool,
+    pub document_highlight_provider: bool,
 }
 
 impl ServerCapabilitiesInfo {
@@ -153,6 +155,18 @@ impl ServerCapabilitiesInfo {
             None => false,
         };
 
+        let inlay_hint_provider = match raw.inlay_hint_provider.as_ref() {
+            Some(OneOf::Left(enabled)) => *enabled,
+            Some(OneOf::Right(_)) => true,
+            None => false,
+        };
+
+        let document_highlight_provider = match raw.document_highlight_provider.as_ref() {
+            Some(OneOf::Left(enabled)) => *enabled,
+            Some(OneOf::Right(_)) => true,
+            None => false,
+        };
+
         Self {
             raw,
             completion_trigger_characters,
@@ -175,6 +189,8 @@ impl ServerCapabilitiesInfo {
             implementation_provider,
             type_definition_provider,
             workspace_symbol_provider,
+            inlay_hint_provider,
+            document_highlight_provider,
         }
     }
 }
@@ -368,6 +384,15 @@ pub fn client_capabilities() -> Value {
             "formatting": {
                 "dynamicRegistration": false
             },
+            "rangeFormatting": {
+                "dynamicRegistration": false
+            },
+            "documentHighlight": {
+                "dynamicRegistration": false
+            },
+            "inlayHint": {
+                "dynamicRegistration": false
+            },
             "semanticTokens": {
                 "requests": {
                     "range": true,
@@ -431,7 +456,9 @@ mod tests {
                 "referencesProvider": true,
                 "implementationProvider": { "id": "impl" },
                 "typeDefinitionProvider": true,
-                "workspaceSymbolProvider": true
+                "workspaceSymbolProvider": true,
+                "inlayHintProvider": { "resolveProvider": false },
+                "documentHighlightProvider": true
             }
         });
 
@@ -455,6 +482,8 @@ mod tests {
         assert!(caps.implementation_provider);
         assert!(caps.type_definition_provider);
         assert!(caps.workspace_symbol_provider);
+        assert!(caps.inlay_hint_provider);
+        assert!(caps.document_highlight_provider);
     }
 
     #[test]
