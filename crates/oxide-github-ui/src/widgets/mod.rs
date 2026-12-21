@@ -3,6 +3,7 @@
 pub mod avatar;
 pub mod back_swipe;
 pub mod detail_tabs;
+pub mod empty_list;
 pub mod error_banner;
 pub mod github_link_drag;
 pub mod markdown_editor;
