@@ -20,16 +20,17 @@ use oxide_ui::shortcuts::{
     FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument,
     GoToDefinition, GoToLine, GoToSymbol, InsertLineAbove, InsertLineBelow, JoinLines,
     JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack, NavigateForward, NewTerminal,
-    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab, NextProblem,
-    NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
-    OpenPullRequests, OpenSettings, PinFileTab, PreviousFileTab, PreviousProblem, PreviousTerminal,
-    QuickFix, QuickOpen, RenameSymbol, ReplaceInFiles, RevealInFilesView, SaveAllFiles, SaveFile,
-    SearchInFiles, SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId,
-    ShortcutsGlobal, ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending,
-    SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment,
-    ToggleCentreHalf, ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar,
-    ToggleSplitFocus, ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp,
-    UndoCursor, Unfold, UnfoldAll, format_shortcut,
+    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextChange, NextFileTab,
+    NextProblem, NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
+    OpenPullRequests, OpenSettings, PeekDiffHunk, PinFileTab, PreviousChange, PreviousFileTab,
+    PreviousProblem, PreviousTerminal, QuickFix, QuickOpen, RenameSymbol, ReplaceInFiles,
+    RevealInFilesView, RevertHunk, SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences,
+    SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal, ShowHover,
+    ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch, TerminalZoomIn,
+    TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf, ToggleLineComment,
+    ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview,
+    ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
+    format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -607,6 +608,30 @@ impl WorkspaceShell {
             "Previous Problem",
             ShortcutActionId::PreviousProblem,
             Rc::new(PreviousProblem),
+        ));
+        entries.push(code_cmd(
+            "code-next-change",
+            "Next Change",
+            ShortcutActionId::NextChange,
+            Rc::new(NextChange),
+        ));
+        entries.push(code_cmd(
+            "code-prev-change",
+            "Previous Change",
+            ShortcutActionId::PreviousChange,
+            Rc::new(PreviousChange),
+        ));
+        entries.push(code_cmd(
+            "code-peek-diff-hunk",
+            "Peek Diff Hunk",
+            ShortcutActionId::PeekDiffHunk,
+            Rc::new(PeekDiffHunk),
+        ));
+        entries.push(code_cmd(
+            "code-revert-hunk",
+            "Revert Hunk",
+            ShortcutActionId::RevertHunk,
+            Rc::new(RevertHunk),
         ));
         entries.push(code_cmd(
             "code-line-comment",

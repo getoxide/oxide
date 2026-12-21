@@ -69,7 +69,10 @@ pub use files::{
     BinaryFileContent, BinaryFileRead, FileContent, FileEntry, FolderListing, FolderWatcher,
     MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget, list_dir,
 };
-pub use git::FETCH_INTERVAL;
+pub use git::{
+    FETCH_INTERVAL, GitDiffHunk, GitDiffHunkKind, GitFileStatus, git_diff_hunks_at,
+    git_file_statuses_at, git_head_content_at, parse_porcelain_z_status, parse_unified_diff_hunks,
+};
 pub use github::{
     CheckState, CheckboxOption, ContactLink, FormAnswer, FormAnswers, FormElement,
     GithubAccountStatus, GithubAvailability, GithubRepository, GithubTarget, IssueCloseReason,

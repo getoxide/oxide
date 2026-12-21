@@ -2190,6 +2190,17 @@ impl SettingsView {
                     |c, v| c.indent_guides = v,
                     cx,
                 ),
+                Self::code_toggle(
+                    p,
+                    "code-git-gutter",
+                    "Git gutter",
+                    Some(
+                        "Show added, modified, and deleted Git change markers in the editor gutter.",
+                    ),
+                    s.git_gutter,
+                    |c, v| c.git_gutter = v,
+                    cx,
+                ),
                 Self::select_row(p, "Line height", None, &sel.line_height, 120.0),
                 Self::select_row(
                     p,

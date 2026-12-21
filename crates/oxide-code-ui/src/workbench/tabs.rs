@@ -60,6 +60,9 @@ impl CodeWorkbenchView {
             word_occurrence_decorations,
             gutter_decorations,
             overview_decorations,
+            git_gutter_decorations,
+            git_overview_decorations,
+            diag_gutter_icons,
         ) = editor_state.update(cx, |s, cx| {
             (
                 s.create_range_decorations_collection(Vec::new(), cx),
@@ -67,6 +70,12 @@ impl CodeWorkbenchView {
                 s.create_range_decorations_collection(Vec::new(), cx),
                 s.create_gutter_decorations_collection(Vec::new(), cx),
                 s.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                s.create_gutter_decorations_collection(Vec::new(), cx),
+                s.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                s.create_line_decorations_collection(
+                    Rc::new(git::DiagnosticsGutterProvider::empty()),
+                    cx,
+                ),
             )
         });
         let path_for_sub = rel_path.clone();
@@ -127,6 +136,9 @@ impl CodeWorkbenchView {
             editor_state,
             gutter_decorations,
             overview_decorations,
+            git_gutter_decorations,
+            git_overview_decorations,
+            diag_gutter_icons,
             _syntax_diag_task: None,
             last_edited_line: None,
             snippets: SnippetRegistry::default(),
@@ -148,6 +160,7 @@ impl CodeWorkbenchView {
         let mut new_tab = EditorTab::new(&rel_path, pin, buffer);
         new_tab.insert_spaces = self.settings.insert_spaces;
         new_tab.tab_size = self.settings.tab_size;
+        new_tab.git_status = self.git_statuses.get(&rel_path).copied();
         let capability = new_tab.preview_capability;
         let view_mode = new_tab.view_mode;
 
@@ -228,6 +241,7 @@ impl CodeWorkbenchView {
                             });
                         });
                         this.sync_tab_visuals(&rel_path, true, true, cx);
+                        this.refresh_tab_git(&rel_path, cx);
                         if !fc.binary {
                             this.trust_state = match this.project_id {
                                 Some(pid) => CoreGlobal::read(cx)
@@ -598,6 +612,7 @@ impl CodeWorkbenchView {
                         this.lsp.did_save(&path_owned, srv.as_deref(), &current);
                     }
                     this.save_error = None;
+                    this.refresh_tab_git(&path_owned, cx);
                     if close_after_save {
                         this.force_close_tab(&path_owned, cx);
                     }

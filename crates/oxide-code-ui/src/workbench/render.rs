@@ -144,6 +144,7 @@ impl CodeWorkbenchView {
                                 let is_active = group_active.as_deref() == Some(path.as_str());
                                 let is_dirty = tab.dirty;
                                 let is_unpinned = tab.unpinned;
+                                let git_status = tab.git_status;
                                 let p_select = path.clone();
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
@@ -314,12 +315,31 @@ impl CodeWorkbenchView {
                                                 .max_w(px(180.))
                                                 .truncate()
                                                 .when(is_unpinned, |el| el.italic())
-                                                .text_color(if is_active {
-                                                    theme.tab_active_foreground
-                                                } else {
-                                                    theme.tab_foreground
-                                                })
+                                                .text_color(
+                                                    if let Some(status) = git_status.filter(|s| {
+                                                        *s != oxide_core::GitFileStatus::Ignored
+                                                    }) {
+                                                        git::git_status_color(status, palette)
+                                                    } else if is_active {
+                                                        theme.tab_active_foreground
+                                                    } else {
+                                                        theme.tab_foreground
+                                                    },
+                                                )
                                                 .child(name),
+                                        )
+                                        .when_some(
+                                            git_status.filter(|s| !s.short_label().is_empty()),
+                                            |row, status| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(git::git_status_color(
+                                                            status, palette,
+                                                        ))
+                                                        .child(status.short_label()),
+                                                )
+                                            },
                                         )
                                         .child(
                                             div()
@@ -410,6 +430,8 @@ impl CodeWorkbenchView {
             } else if tab.view_mode == FileViewMode::Split {
                 dual_mode_split.unwrap_or_else(|| self.render_editor(tab, view, cx))
             } else {
+                let palette = OxideTheme::read(cx).palette;
+                let peek_bar = self.render_diff_peek_bar(palette, cx);
                 v_flex()
                     .size_full()
                     .when(tab.truncated, |el| {
@@ -424,6 +446,7 @@ impl CodeWorkbenchView {
                                 .child("File truncated at 1 MiB (read-only)."),
                         )
                     })
+                    .when_some(peek_bar, |el, bar| el.child(bar))
                     .child(self.render_editor(tab, view, cx))
                     .into_any_element()
             }
@@ -647,6 +670,10 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_trigger_completions_action))
             .on_action(cx.listener(Self::on_next_problem_action))
             .on_action(cx.listener(Self::on_previous_problem_action))
+            .on_action(cx.listener(Self::on_next_change_action))
+            .on_action(cx.listener(Self::on_previous_change_action))
+            .on_action(cx.listener(Self::on_peek_diff_hunk_action))
+            .on_action(cx.listener(Self::on_revert_hunk_action))
             .on_action(cx.listener(Self::on_quick_fix_action))
             .on_action(cx.listener(Self::on_jump_to_matching_bracket_action))
             .on_action(cx.listener(Self::on_go_to_definition_action))
@@ -726,6 +753,7 @@ impl Render for CodeWorkbenchView {
                                 let is_active = self.model.active_path() == Some(path.as_str());
                                 let is_dirty = tab.dirty;
                                 let is_unpinned = tab.unpinned;
+                                let git_status = tab.git_status;
                                 let p_select = path.clone();
                                 let p_key_enter = path.clone();
                                 let p_key_space = path.clone();
@@ -959,12 +987,31 @@ impl Render for CodeWorkbenchView {
                                             .max_w(px(180.))
                                             .truncate()
                                             .when(is_unpinned, |el| el.italic())
-                                            .text_color(if is_active {
-                                                theme.tab_active_foreground
-                                            } else {
-                                                theme.tab_foreground
-                                            })
+                                            .text_color(
+                                                if let Some(status) = git_status.filter(|s| {
+                                                    *s != oxide_core::GitFileStatus::Ignored
+                                                }) {
+                                                    git::git_status_color(status, palette)
+                                                } else if is_active {
+                                                    theme.tab_active_foreground
+                                                } else {
+                                                    theme.tab_foreground
+                                                },
+                                            )
                                             .child(name),
+                                    )
+                                    .when_some(
+                                        git_status.filter(|s| !s.short_label().is_empty()),
+                                        |row, status| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(git::git_status_color(
+                                                        status, palette,
+                                                    ))
+                                                    .child(status.short_label()),
+                                            )
+                                        },
                                     )
                                     .child(
                                         div()
