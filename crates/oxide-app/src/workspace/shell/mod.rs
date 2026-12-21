@@ -889,7 +889,15 @@ impl WorkspaceShell {
                 None => (None, None, None, false),
             }
         };
+        let open: Vec<u32> = self
+            .model
+            .read(cx)
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.shell_id)
+            .collect();
         self.files_view.update(cx, |fv, cx| {
+            fv.retain_terminals(&open);
             fv.set_terminal(terminal_id, folder, ssh_host, busy, cx);
         });
     }
