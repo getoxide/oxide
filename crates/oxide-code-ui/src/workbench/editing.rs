@@ -476,7 +476,11 @@ impl CodeWorkbenchView {
             cx.propagate();
             return;
         }
-        let settings = self.settings.clone();
+        let mut settings = self.settings.clone();
+        if let Some(tab) = self.active_tab() {
+            settings.insert_spaces = tab.insert_spaces;
+            settings.tab_size = tab.tab_size;
+        }
         let handled = editor_state.update(cx, |state, cx| {
             if state.marked_text_range(window, cx).is_some() {
                 return false;

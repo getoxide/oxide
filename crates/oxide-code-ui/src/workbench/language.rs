@@ -216,6 +216,7 @@ impl CodeWorkbenchView {
         self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
         self.schedule_dual_mode_preview(rel_path, cx);
+        self.schedule_auto_save(rel_path, cx);
         if dirty_changed || (dirty && was_unpinned) {
             cx.notify();
         }

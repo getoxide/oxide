@@ -19,6 +19,14 @@ impl LineEnding {
         }
     }
 
+    /// The string sequence for this line ending.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+        }
+    }
+
     /// Human-readable status bar label.
     pub fn label(self) -> &'static str {
         match self {
@@ -26,6 +34,266 @@ impl LineEnding {
             Self::Crlf => "CRLF",
         }
     }
+}
+
+/// Indentation style inferred from a buffer's leading whitespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectedIndentation {
+    pub insert_spaces: bool,
+    pub tab_size: u16,
+}
+
+const DETECT_MAX_LINES: usize = 1000;
+
+/// Inspect leading indentation in `text` to infer tabs vs spaces and indent width (`2`, `4`, or
+/// `8`). Returns `None` when there are no indented lines to learn from.
+pub fn detect_indentation(text: &str, default_tab_size: u16) -> Option<DetectedIndentation> {
+    let default_tab_size = match default_tab_size {
+        2 | 4 | 8 => default_tab_size,
+        _ => 4,
+    };
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let mut prev_spaces: Option<usize> = None;
+    let mut diff_2 = 0usize;
+    let mut diff_4 = 0usize;
+    let mut diff_8 = 0usize;
+    let mut abs_2_only = 0usize;
+    let mut abs_4_only = 0usize;
+    let mut abs_8 = 0usize;
+
+    for line in text.lines().take(DETECT_MAX_LINES) {
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+        if trimmed_start.is_empty() {
+            continue;
+        }
+        let prefix = &line[..line.len() - trimmed_start.len()];
+        if prefix.is_empty() {
+            prev_spaces = Some(0);
+            continue;
+        }
+        if prefix.starts_with('\t') {
+            tab_lines += 1;
+            prev_spaces = None;
+            continue;
+        }
+        // Only count pure space indentation of length >= 2 (ignore 1-space comment alignments).
+        if !prefix.bytes().all(|b| b == b' ') {
+            continue;
+        }
+        let count = prefix.len();
+        if count < 2 {
+            continue;
+        }
+        space_lines += 1;
+        if let Some(prev) = prev_spaces {
+            let diff = count.abs_diff(prev);
+            match diff {
+                2 => diff_2 += 1,
+                4 => diff_4 += 1,
+                8 => diff_8 += 1,
+                _ => {}
+            }
+        }
+        if count % 8 == 0 {
+            abs_8 += 1;
+        } else if count % 4 == 0 {
+            abs_4_only += 1;
+        } else if count % 2 == 0 {
+            abs_2_only += 1;
+        }
+        prev_spaces = Some(count);
+    }
+
+    if tab_lines == 0 && space_lines == 0 {
+        return None;
+    }
+
+    if tab_lines > space_lines {
+        return Some(DetectedIndentation {
+            insert_spaces: false,
+            tab_size: default_tab_size,
+        });
+    }
+
+    let tab_size = if diff_2 > 0 && diff_2 >= diff_4 && diff_2 >= diff_8 {
+        2
+    } else if diff_8 > 0 && diff_8 > diff_4 && diff_8 > diff_2 {
+        8
+    } else if diff_4 > 0 {
+        4
+    } else if abs_2_only > 0 {
+        2
+    } else if abs_8 > 0 && abs_4_only == 0 {
+        8
+    } else {
+        4
+    };
+
+    Some(DetectedIndentation {
+        insert_spaces: true,
+        tab_size,
+    })
+}
+
+/// Convert leading indentation of every line in `text` to spaces or tabs.
+/// Returns `None` when the text is already formatted that way.
+pub fn convert_indentation(
+    text: &str,
+    from_tab_size: usize,
+    to_insert_spaces: bool,
+    to_tab_size: usize,
+) -> Option<String> {
+    let from_tab = from_tab_size.max(1);
+    let to_tab = to_tab_size.max(1);
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+
+    for segment in text.split_inclusive('\n') {
+        let (body, eol) = if let Some(stripped) = segment.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = segment.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (segment, "")
+        };
+
+        let prefix_len = body
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let prefix = &body[..prefix_len];
+        let rest = &body[prefix_len..];
+
+        if prefix.is_empty() {
+            out.push_str(body);
+            out.push_str(eol);
+            continue;
+        }
+
+        let mut cols = 0usize;
+        for b in prefix.bytes() {
+            if b == b'\t' {
+                cols += from_tab - (cols % from_tab);
+            } else {
+                cols += 1;
+            }
+        }
+
+        let new_prefix = if to_insert_spaces {
+            let scaled = if from_tab != to_tab {
+                (cols / from_tab) * to_tab + (cols % from_tab)
+            } else {
+                cols
+            };
+            " ".repeat(scaled)
+        } else {
+            let tabs = cols / to_tab;
+            let rem = cols % to_tab;
+            let mut s = String::with_capacity(tabs + rem);
+            for _ in 0..tabs {
+                s.push('\t');
+            }
+            for _ in 0..rem {
+                s.push(' ');
+            }
+            s
+        };
+
+        if new_prefix != prefix {
+            changed = true;
+        }
+        out.push_str(&new_prefix);
+        out.push_str(rest);
+        out.push_str(eol);
+    }
+
+    changed.then_some(out)
+}
+
+/// Convert all line endings in `text` to `target`. Returns `None` when unchanged.
+pub fn convert_line_endings(text: &str, target: LineEnding) -> Option<String> {
+    let eol = target.as_str();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+
+    for segment in text.split_inclusive('\n') {
+        if let Some(body) = segment.strip_suffix("\r\n") {
+            out.push_str(body);
+            out.push_str(eol);
+            if target != LineEnding::Crlf {
+                changed = true;
+            }
+        } else if let Some(body) = segment.strip_suffix('\n') {
+            out.push_str(body);
+            out.push_str(eol);
+            if target != LineEnding::Lf {
+                changed = true;
+            }
+        } else {
+            out.push_str(segment);
+        }
+    }
+
+    changed.then_some(out)
+}
+
+/// Strip trailing ASCII spaces and tabs before line endings and EOF.
+/// Returns `None` when unchanged.
+pub fn trim_trailing_whitespace(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+
+    for segment in text.split_inclusive('\n') {
+        let (body, eol) = if let Some(stripped) = segment.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = segment.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (segment, "")
+        };
+        let trimmed = body.trim_end_matches([' ', '\t']);
+        if trimmed.len() != body.len() {
+            changed = true;
+        }
+        out.push_str(trimmed);
+        out.push_str(eol);
+    }
+
+    changed.then_some(out)
+}
+
+/// Ensure non-empty `text` ends with a trailing newline using `line_ending`.
+/// Returns `None` when unchanged or empty.
+pub fn insert_final_newline(text: &str, line_ending: LineEnding) -> Option<String> {
+    if text.is_empty() || text.ends_with('\n') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + line_ending.as_str().len());
+    out.push_str(text);
+    out.push_str(line_ending.as_str());
+    Some(out)
+}
+
+/// Apply configured save-hygiene transforms in order (trim trailing whitespace, then insert
+/// final newline). Returns `None` when neither transform modified `text`.
+pub fn apply_save_hygiene(
+    text: &str,
+    trim_trailing: bool,
+    insert_final: bool,
+    line_ending: LineEnding,
+) -> Option<String> {
+    let mut current: Option<String> = None;
+    if trim_trailing && let Some(trimmed) = trim_trailing_whitespace(text) {
+        current = Some(trimmed);
+    }
+    if insert_final {
+        let base = current.as_deref().unwrap_or(text);
+        if let Some(with_newline) = insert_final_newline(base, line_ending) {
+            current = Some(with_newline);
+        }
+    }
+    current
 }
 
 /// Result of computing an outdent edit over a byte span.
@@ -915,5 +1183,110 @@ mod tests {
         out.replace_range(edit.byte_range, &edit.replacement);
         assert_eq!(out, "    <div>\n      \n    </div>");
         assert_eq!(edit.new_selection, 16..16);
+    }
+
+    #[test]
+    fn detect_indentation_infers_two_four_eight_spaces_and_tabs() {
+        let two_spaces = "fn a() {\n  let x = 1;\n  if x > 0 {\n    x\n  }\n}\n";
+        assert_eq!(
+            detect_indentation(two_spaces, 4),
+            Some(DetectedIndentation {
+                insert_spaces: true,
+                tab_size: 2,
+            })
+        );
+
+        let four_spaces = "fn a() {\n    let x = 1;\n    if x > 0 {\n        x\n    }\n}\n";
+        assert_eq!(
+            detect_indentation(four_spaces, 2),
+            Some(DetectedIndentation {
+                insert_spaces: true,
+                tab_size: 4,
+            })
+        );
+
+        let eight_spaces =
+            "fn a() {\n        let x = 1;\n        if x > 0 {\n                x\n        }\n}\n";
+        assert_eq!(
+            detect_indentation(eight_spaces, 4),
+            Some(DetectedIndentation {
+                insert_spaces: true,
+                tab_size: 8,
+            })
+        );
+
+        let tabs = "int main() {\n\treturn 0;\n}\n";
+        assert_eq!(
+            detect_indentation(tabs, 4),
+            Some(DetectedIndentation {
+                insert_spaces: false,
+                tab_size: 4,
+            })
+        );
+
+        assert_eq!(detect_indentation("plain\nno indent\n", 4), None);
+    }
+
+    #[test]
+    fn convert_indentation_converts_between_spaces_and_tabs() {
+        let spaces_4 = "fn a() {\n    let x = 1;\n        let y = 2;\n}\n";
+        assert_eq!(
+            convert_indentation(spaces_4, 4, false, 4).as_deref(),
+            Some("fn a() {\n\tlet x = 1;\n\t\tlet y = 2;\n}\n")
+        );
+        assert_eq!(
+            convert_indentation(spaces_4, 4, true, 2).as_deref(),
+            Some("fn a() {\n  let x = 1;\n    let y = 2;\n}\n")
+        );
+
+        let tabs = "fn a() {\r\n\tlet x = 1;\r\n\t\tlet y = 2;\r\n}\r\n";
+        assert_eq!(
+            convert_indentation(tabs, 4, true, 2).as_deref(),
+            Some("fn a() {\r\n  let x = 1;\r\n    let y = 2;\r\n}\r\n")
+        );
+        assert_eq!(convert_indentation(spaces_4, 4, true, 4), None);
+    }
+
+    #[test]
+    fn convert_line_endings_switches_lf_and_crlf() {
+        assert_eq!(
+            convert_line_endings("a\nb\nc\n", LineEnding::Crlf).as_deref(),
+            Some("a\r\nb\r\nc\r\n")
+        );
+        assert_eq!(
+            convert_line_endings("a\r\nb\r\nc\r\n", LineEnding::Lf).as_deref(),
+            Some("a\nb\nc\n")
+        );
+        assert_eq!(convert_line_endings("a\nb\n", LineEnding::Lf), None);
+        assert_eq!(convert_line_endings("a\r\nb\r\n", LineEnding::Crlf), None);
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_and_insert_final_newline() {
+        assert_eq!(
+            trim_trailing_whitespace("a  \nb\t\r\nc\n").as_deref(),
+            Some("a\nb\r\nc\n")
+        );
+        assert_eq!(trim_trailing_whitespace("a\nb\n"), None);
+
+        assert_eq!(
+            insert_final_newline("hello", LineEnding::Lf).as_deref(),
+            Some("hello\n")
+        );
+        assert_eq!(
+            insert_final_newline("a\r\nb", LineEnding::Crlf).as_deref(),
+            Some("a\r\nb\r\n")
+        );
+        assert_eq!(insert_final_newline("hello\n", LineEnding::Lf), None);
+        assert_eq!(insert_final_newline("", LineEnding::Lf), None);
+
+        assert_eq!(
+            apply_save_hygiene("hello   \r\nworld\t", true, true, LineEnding::Crlf).as_deref(),
+            Some("hello\r\nworld\r\n")
+        );
+        assert_eq!(
+            apply_save_hygiene("hello\n", true, true, LineEnding::Lf),
+            None
+        );
     }
 }

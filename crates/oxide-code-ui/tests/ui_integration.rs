@@ -9023,3 +9023,144 @@ fn code_workbench_toggle_line_comment_undoes_in_one_step_and_restores_selection(
         assert_eq!(editor.read(cx).selected_range(), orig_range);
     });
 }
+
+#[gpui_kit::test]
+fn indentation_autodetect_and_conversion_are_per_tab_and_undoable(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("indent-detect-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("two.js"), "function a() {\n  return 1;\n}\n")
+        .expect("write two.js");
+    std::fs::write(repo_dir.join("tabs.c"), "int a() {\n\treturn 1;\n}\n").expect("write tabs.c");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("two.js".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let view = wb.read(cx);
+        assert_eq!(view.active_indentation(), (true, 2));
+        assert!(view.active_indentation_detected());
+        // Global default remains 4 spaces.
+        assert_eq!(view.settings().tab_size, 4);
+        assert!(view.settings().insert_spaces);
+    });
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("tabs.c".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let view = wb.read(cx);
+        assert_eq!(view.active_indentation(), (false, 4));
+        assert!(view.active_indentation_detected());
+        assert_eq!(view.settings().tab_size, 4);
+        assert!(view.settings().insert_spaces);
+    });
+
+    // Convert tabs.c to 4 spaces (undoable edit) and mark dirty.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.convert_active_indentation(true, 4, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let view = wb.read(cx);
+        assert_eq!(view.active_indentation(), (true, 4));
+        assert!(view.is_active_dirty());
+        let text = view
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(text, "int a() {\n    return 1;\n}\n");
+    });
+
+    window.dispatch_action(gpui_kit::component::input::Undo);
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let text = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(text, "int a() {\n\treturn 1;\n}\n");
+    });
+}
+
+#[gpui_kit::test]
+fn line_ending_conversion_and_save_hygiene_work_end_to_end(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("hygiene-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("note.txt"), "hello   \nworld\t").expect("write note.txt");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    oxide_ui::preferences::set_code_editor(
+        &storage,
+        &oxide_ui::preferences::CodeEditorSettings {
+            trim_trailing_whitespace: true,
+            insert_final_newline: true,
+            ..Default::default()
+        },
+    );
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("note.txt".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    // Convert LF -> CRLF.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.convert_active_line_ending(oxide_code::indentation::LineEnding::Crlf, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let view = wb.read(cx);
+        assert_eq!(
+            view.active_line_ending(),
+            Some(oxide_code::indentation::LineEnding::Crlf)
+        );
+        assert!(view.is_active_dirty());
+    });
+
+    // Save applies trim_trailing_whitespace + insert_final_newline using CRLF.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.save_active(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let disk = std::fs::read_to_string(repo_dir.join("note.txt")).expect("read saved note.txt");
+    assert_eq!(disk, "hello\r\nworld\r\n");
+}

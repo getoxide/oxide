@@ -414,13 +414,14 @@ impl CodeWorkbenchView {
             return;
         };
         let current_text = editor_state.read(cx).value().to_string();
+        let (insert_spaces, tab_size) = self.active_indentation();
         let Some(task) = self.lsp.format_document(
             &srv,
             &rel_path,
             &current_text,
             FormatOptions {
-                tab_size: u32::from(self.settings.tab_size),
-                insert_spaces: self.settings.insert_spaces,
+                tab_size: u32::from(tab_size),
+                insert_spaces,
             },
             Duration::from_secs(5),
             cx,

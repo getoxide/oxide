@@ -56,10 +56,10 @@ use oxide_code::editing::{
     compute_toggle_line_comment, word_range_at,
 };
 use oxide_code::indentation::{
-    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,
-    compute_html_auto_close_tag, compute_html_enter_between_tags, compute_outdent,
-    compute_surround_edit, is_rust_lifetime_context, reindent_pasted_text,
-    soft_tab_backspace_range, surround_pair_for,
+    LineEnding, aligned_tab_spaces, apply_save_hygiene, byte_range_to_utf16,
+    compute_electric_outdent, compute_html_auto_close_tag, compute_html_enter_between_tags,
+    compute_outdent, compute_surround_edit, convert_indentation, convert_line_endings,
+    is_rust_lifetime_context, reindent_pasted_text, soft_tab_backspace_range, surround_pair_for,
 };
 use oxide_code::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, effective_server_language, has_builtin_installer,
@@ -108,8 +108,8 @@ use model::{NavLocation, WorkbenchModel, is_inside_call};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core, run_core_in};
 use oxide_ui::preferences::{
-    self, AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
-    TAB_SIZE_OPTIONS, WordWrapOption,
+    self, AutoIndentOption, AutoSaveOption, CodeEditorSettings, LineNumbersOption,
+    RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
 use oxide_ui::shortcuts::{
     AddCursorAbove, AddCursorBelow, CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent,
@@ -281,6 +281,7 @@ pub struct CodeWorkbenchView {
     problems_scope_filter: ProblemsScopeFilter,
     language_popover_open: bool,
     indentation_popover_open: bool,
+    line_ending_popover_open: bool,
     dismissed_notices: BTreeSet<String>,
     installing_language: Option<String>,
     install_progress: Option<String>,
@@ -292,6 +293,7 @@ pub struct CodeWorkbenchView {
     split_preview_focus: FocusHandle,
     focus_language_popover_on_next_render: bool,
     focus_indentation_popover_on_next_render: bool,
+    focus_line_ending_popover_on_next_render: bool,
     restore_editor_focus_on_popover_close: bool,
     on_toggle_maximize: MaximizeCallback,
     on_open_external_link: ExternalLinkCallback,
@@ -313,6 +315,7 @@ pub struct CodeWorkbenchView {
     diagnostic_hover_task: Option<Task<()>>,
     diagnostic_hover_range: Option<Range<usize>>,
     diagnostic_hover_path: Option<String>,
+    autosave_tasks: HashMap<String, Task<()>>,
     window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
 }
 
@@ -576,6 +579,7 @@ impl CodeWorkbenchView {
             problems_scope_filter: ProblemsScopeFilter::default(),
             language_popover_open: false,
             indentation_popover_open: false,
+            line_ending_popover_open: false,
             dismissed_notices: BTreeSet::new(),
             installing_language: None,
             install_progress: None,
@@ -587,6 +591,7 @@ impl CodeWorkbenchView {
             split_preview_focus: cx.focus_handle(),
             focus_language_popover_on_next_render: false,
             focus_indentation_popover_on_next_render: false,
+            focus_line_ending_popover_on_next_render: false,
             restore_editor_focus_on_popover_close: false,
             on_toggle_maximize,
             on_open_external_link: Rc::new(|_, _, _| {}),
@@ -628,6 +633,7 @@ impl CodeWorkbenchView {
             diagnostic_hover_task: None,
             diagnostic_hover_range: None,
             diagnostic_hover_path: None,
+            autosave_tasks: HashMap::new(),
             window_handle,
         }
     }
@@ -842,6 +848,16 @@ impl CodeWorkbenchView {
         self.active_tab().map(|t| t.line_ending)
     }
 
+    pub fn active_indentation(&self) -> (bool, u16) {
+        self.active_tab()
+            .map(|t| (t.insert_spaces, t.tab_size))
+            .unwrap_or((self.settings.insert_spaces, self.settings.tab_size))
+    }
+
+    pub fn active_indentation_detected(&self) -> bool {
+        self.active_tab().is_some_and(|t| t.indentation_detected)
+    }
+
     pub fn apply_indentation_settings(
         &mut self,
         insert_spaces: bool,
@@ -856,10 +872,156 @@ impl CodeWorkbenchView {
             tab_size: usize::from(self.settings.tab_size),
             hard_tabs: !self.settings.insert_spaces,
         };
-        for open_tab in self.model.tabs() {
+        for open_tab in self.model.tabs_mut() {
+            open_tab.insert_spaces = self.settings.insert_spaces;
+            open_tab.tab_size = self.settings.tab_size;
+            open_tab.indentation_detected = false;
             open_tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_tab_size(tab, cx);
             });
+        }
+        cx.notify();
+    }
+
+    /// Sets indentation mode/size for the active tab only without modifying global defaults.
+    pub fn set_active_indentation(
+        &mut self,
+        insert_spaces: bool,
+        tab_size: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        tab.insert_spaces = insert_spaces;
+        tab.tab_size = tab_size;
+        tab.indentation_detected = false;
+        let editor_tab = TabSize {
+            tab_size: usize::from(tab_size),
+            hard_tabs: !insert_spaces,
+        };
+        tab.buffer.editor_state.update(cx, |s, cx| {
+            s.set_tab_size(editor_tab, cx);
+        });
+        cx.notify();
+    }
+
+    /// Re-runs indentation auto-detection on the active buffer's current text.
+    pub fn redetect_active_indentation(&mut self, cx: &mut Context<Self>) {
+        let default_insert_spaces = self.settings.insert_spaces;
+        let default_tab_size = self.settings.tab_size;
+        let Some(active_path) = self.model.active_path().map(str::to_string) else {
+            return;
+        };
+        let Some(tab) = self.model.tab(&active_path) else {
+            return;
+        };
+        let current = tab.editor_text(cx);
+        let detected = oxide_code::indentation::detect_indentation(&current, default_tab_size);
+        let (insert_spaces, tab_size, is_detected) = match detected {
+            Some(d) => (d.insert_spaces, d.tab_size, true),
+            None => (default_insert_spaces, default_tab_size, false),
+        };
+        let Some(tab) = self.model.tab_mut(&active_path) else {
+            return;
+        };
+        tab.insert_spaces = insert_spaces;
+        tab.tab_size = tab_size;
+        tab.indentation_detected = is_detected;
+        let editor_tab = TabSize {
+            tab_size: usize::from(tab_size),
+            hard_tabs: !insert_spaces,
+        };
+        tab.buffer.editor_state.update(cx, |s, cx| {
+            s.set_tab_size(editor_tab, cx);
+        });
+        cx.notify();
+    }
+
+    /// Converts the active buffer's leading indentation to spaces or tabs in a single undoable edit.
+    pub fn convert_active_indentation(
+        &mut self,
+        to_insert_spaces: bool,
+        to_tab_size: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_path) = self.model.active_path().map(str::to_string) else {
+            return;
+        };
+        let Some(tab) = self.model.tab(&active_path) else {
+            return;
+        };
+        if !tab.has_text_buffer() || tab.loading {
+            return;
+        }
+        let from_tab_size = usize::from(tab.tab_size);
+        let current = tab.editor_text(cx);
+        let converted = convert_indentation(
+            &current,
+            from_tab_size,
+            to_insert_spaces,
+            usize::from(to_tab_size),
+        );
+        let editor_state = tab.buffer.editor_state.clone();
+        if let Some(new_text) = converted {
+            let utf16_len = current.encode_utf16().count();
+            editor_state.update(cx, |s, cx| {
+                let prev_pos = s.cursor_position();
+                s.begin_undo_group();
+                s.replace_text_in_range(Some(0..utf16_len), &new_text, window, cx);
+                let line_count = s.text().lines_len();
+                let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
+                let line_len = s.text().line_len(line as usize) as u32;
+                s.set_cursor_position(
+                    EditorPosition::new(line, prev_pos.character.min(line_len)),
+                    window,
+                    cx,
+                );
+                s.end_undo_group();
+            });
+        }
+        self.set_active_indentation(to_insert_spaces, to_tab_size, cx);
+    }
+
+    /// Converts the active buffer's line endings (`LF` or `CRLF`) in a single undoable edit.
+    pub fn convert_active_line_ending(
+        &mut self,
+        target: LineEnding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_path) = self.model.active_path().map(str::to_string) else {
+            return;
+        };
+        let Some(tab) = self.model.tab(&active_path) else {
+            return;
+        };
+        if !tab.has_text_buffer() || tab.loading {
+            return;
+        }
+        let current = tab.editor_text(cx);
+        let converted = convert_line_endings(&current, target);
+        let editor_state = tab.buffer.editor_state.clone();
+        if let Some(new_text) = converted {
+            let utf16_len = current.encode_utf16().count();
+            editor_state.update(cx, |s, cx| {
+                let prev_pos = s.cursor_position();
+                s.begin_undo_group();
+                s.replace_text_in_range(Some(0..utf16_len), &new_text, window, cx);
+                let line_count = s.text().lines_len();
+                let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
+                let line_len = s.text().line_len(line as usize) as u32;
+                s.set_cursor_position(
+                    EditorPosition::new(line, prev_pos.character.min(line_len)),
+                    window,
+                    cx,
+                );
+                s.end_undo_group();
+            });
+        }
+        if let Some(tab) = self.model.tab_mut(&active_path) {
+            tab.line_ending = target;
         }
         cx.notify();
     }
@@ -906,16 +1068,27 @@ impl CodeWorkbenchView {
         } else {
             Some(0)
         };
+        let surrounding_lines = Some(usize::from(self.settings.cursor_surrounding_lines));
         for tab in self.model.tabs() {
+            let tab_indent = TabSize {
+                tab_size: usize::from(tab.tab_size),
+                hard_tabs: !tab.insert_spaces,
+            };
+            let effective_tab = if self.settings.detect_indentation && tab.indentation_detected {
+                tab_indent
+            } else {
+                tab_size
+            };
             tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_soft_wrap(soft_wrap, window, cx);
                 s.set_line_number(line_numbers, window, cx);
-                s.set_tab_size(tab_size, cx);
+                s.set_tab_size(effective_tab, cx);
                 s.set_auto_close(auto_close, window, cx);
                 s.set_smart_indent(smart_indent, window, cx);
                 s.set_indent_guides(indent_guides, window, cx);
                 s.set_show_whitespaces(show_whitespaces, window, cx);
                 s.set_scroll_beyond_last_line(scroll_beyond, window, cx);
+                s.set_cursor_surrounding_lines(surrounding_lines, window, cx);
             });
         }
         self.sync_all_tabs_visuals(true, cx);
@@ -962,6 +1135,7 @@ impl CodeWorkbenchView {
         } else {
             Some(0)
         };
+        let surrounding_lines = Some(usize::from(self.settings.cursor_surrounding_lines));
         cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(lang.to_string())
@@ -973,6 +1147,7 @@ impl CodeWorkbenchView {
                 .indent_guides(indent_guides)
                 .show_whitespaces(show_whitespaces)
                 .scroll_beyond_last_line(scroll_beyond)
+                .cursor_surrounding_lines(surrounding_lines)
                 .gutter_decorations_width(px(2.))
                 .folding(true);
             state.lsp_mut().completion_menu.max_width = px(480.);
