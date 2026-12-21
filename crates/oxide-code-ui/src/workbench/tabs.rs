@@ -2104,11 +2104,11 @@ mod tests {
         });
 
         // Narrow width collapses visually without discarding group 1's tabs.
+        window.simulate_resize(gpui_kit::size(
+            px(model::MIN_EDITOR_GROUP_WIDTH * 2.0 - 20.0),
+            px(700.0),
+        ));
         cx.update_window(handle, |_, win, cx| {
-            win.resize(gpui_kit::size(
-                px(model::MIN_EDITOR_GROUP_WIDTH * 2.0 - 20.0),
-                px(700.0),
-            ));
             win.render_frame(cx);
         })
         .expect("update window");
@@ -2125,8 +2125,8 @@ mod tests {
         });
 
         // Widening restores side-by-side layout.
+        window.simulate_resize(gpui_kit::size(px(900.0), px(700.0)));
         cx.update_window(handle, |_, win, cx| {
-            win.resize(gpui_kit::size(px(900.0), px(700.0)));
             win.render_frame(cx);
         })
         .expect("update window");
