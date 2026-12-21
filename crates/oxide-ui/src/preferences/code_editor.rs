@@ -80,6 +80,8 @@ pub struct CodeEditorSettings {
     pub bracket_pair_colorization: bool,
     #[serde(default = "default_true")]
     pub indent_guides: bool,
+    #[serde(default = "default_true")]
+    pub git_gutter: bool,
     pub auto_indent: AutoIndentOption,
     #[serde(default = "default_true")]
     pub auto_closing_brackets: bool,
@@ -113,6 +115,7 @@ impl Default for CodeEditorSettings {
             render_whitespace: RenderWhitespaceOption::Selection,
             bracket_pair_colorization: true,
             indent_guides: true,
+            git_gutter: true,
             auto_indent: AutoIndentOption::Full,
             auto_closing_brackets: true,
             auto_closing_quotes: true,
@@ -195,6 +198,19 @@ mod tests {
     #[test]
     fn indent_guides_defaults_to_true() {
         assert!(CodeEditorSettings::default().indent_guides);
+    }
+
+    #[test]
+    fn git_gutter_defaults_to_true_and_roundtrips() {
+        assert!(CodeEditorSettings::default().git_gutter);
+        let disabled = CodeEditorSettings {
+            git_gutter: false,
+            ..Default::default()
+        };
+        let roundtrip: CodeEditorSettings =
+            serde_json::from_str(&serde_json::to_string(&disabled).expect("serialize"))
+                .expect("roundtrip");
+        assert!(!roundtrip.git_gutter);
     }
 
     #[test]

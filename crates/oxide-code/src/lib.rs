@@ -25,6 +25,7 @@
 
 pub mod brackets;
 pub mod editing;
+pub mod git_diff;
 pub mod indentation;
 pub mod language_rules;
 pub mod languages;

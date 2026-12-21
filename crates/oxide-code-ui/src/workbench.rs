@@ -18,10 +18,10 @@ use gpui_kit::component::input::{
     Copy as InputCopy, Cut as InputCut, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
     Editor, EditorState, Enter, Escape as InputEscape, GoToDefinition as EditorGoToDefinition,
     GutterDecorationCollection, GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent,
-    InputState, MoveHome, OutdentInline, OverviewRulerDecorationCollection, Paste as InputPaste,
-    Position as EditorPosition, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
-    RopeExt as _, SelectToStartOfLine, TabSize, TextDecoration, TextDecorationCollection,
-    ToggleCodeActions,
+    InputState, LineDecorationCollection, MoveHome, OutdentInline,
+    OverviewRulerDecorationCollection, Paste as InputPaste, Position as EditorPosition,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _,
+    SelectToStartOfLine, TabSize, TextDecoration, TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -148,6 +148,7 @@ use oxide_ui::widgets::resize_handle::resize_handle;
 mod breadcrumbs;
 mod code_actions;
 mod editing;
+mod git;
 mod go_to_line;
 mod go_to_symbol;
 mod language;
@@ -168,6 +169,9 @@ struct TabBuffer {
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
+    git_gutter_decorations: GutterDecorationCollection,
+    git_overview_decorations: OverviewRulerDecorationCollection,
+    diag_gutter_icons: LineDecorationCollection,
     _syntax_diag_task: Option<Task<()>>,
     last_edited_line: Option<u32>,
     snippets: SnippetRegistry,
@@ -324,6 +328,8 @@ pub struct CodeWorkbenchView {
     diagnostic_hover_range: Option<Range<usize>>,
     diagnostic_hover_path: Option<String>,
     autosave_tasks: HashMap<String, Task<()>>,
+    git_statuses: HashMap<String, oxide_core::GitFileStatus>,
+    diff_peek: Option<git::DiffPeekState>,
     window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
 }
 
@@ -691,6 +697,8 @@ impl CodeWorkbenchView {
             diagnostic_hover_range: None,
             diagnostic_hover_path: None,
             autosave_tasks: HashMap::new(),
+            git_statuses: HashMap::new(),
+            diff_peek: None,
             window_handle,
         }
     }
@@ -1175,6 +1183,7 @@ impl CodeWorkbenchView {
             });
         }
         self.sync_all_tabs_visuals(true, cx);
+        self.sync_all_tabs_git_gutter(cx);
         cx.notify();
     }
 
@@ -1231,7 +1240,7 @@ impl CodeWorkbenchView {
                 .show_whitespaces(show_whitespaces)
                 .scroll_beyond_last_line(scroll_beyond)
                 .cursor_surrounding_lines(surrounding_lines)
-                .gutter_decorations_width(px(2.))
+                .gutter_decorations_width(px(3.))
                 .folding(true);
             state.lsp_mut().completion_menu.max_width = px(480.);
             state

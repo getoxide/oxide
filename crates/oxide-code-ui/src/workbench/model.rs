@@ -116,6 +116,9 @@ pub(super) struct EditorTab<B = ()> {
     pub(super) last_text: String,
     pub(super) symbols: Vec<DocumentSymbolItem>,
     pub(super) symbols_dirty: bool,
+    pub(super) git_head_content: Option<String>,
+    pub(super) git_hunks: Vec<oxide_code::git_diff::DiffHunk>,
+    pub(super) git_status: Option<oxide_core::GitFileStatus>,
     pub(super) buffer: B,
 }
 
@@ -162,6 +165,9 @@ impl<B> EditorTab<B> {
             last_text: String::new(),
             symbols: Vec::new(),
             symbols_dirty: true,
+            git_head_content: None,
+            git_hunks: Vec::new(),
+            git_status: None,
             buffer,
         }
     }

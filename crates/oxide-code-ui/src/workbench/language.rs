@@ -213,6 +213,7 @@ impl CodeWorkbenchView {
         self.lsp
             .did_change(rel_path, srv.as_deref(), current, cx, |v| &mut v.lsp);
         self.sync_tab_visuals(rel_path, true, false, cx);
+        self.recompute_tab_git_hunks(rel_path, cx);
         self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
         self.schedule_dual_mode_preview(rel_path, cx);
@@ -559,12 +560,23 @@ impl CodeWorkbenchView {
             (rope, normalized)
         });
 
-        let (gutter, overview) = build_line_decorations(&normalized, &rope, |sev| match sev {
+        let (_gutter, overview) = build_line_decorations(&normalized, &rope, |sev| match sev {
             LspSeverity::ERROR => danger,
             LspSeverity::WARNING => warning,
             _ => info,
         });
-        tab.buffer.gutter_decorations.set(gutter, cx);
+        // Diagnostics live in `GutterColumn::Icons` so they never obscure Git gutter bars
+        // (`GutterColumn::Decorations`), while keeping `OverviewRulerLane::Right`.
+        tab.buffer.gutter_decorations.set(Vec::new(), cx);
+        tab.buffer.diag_gutter_icons.set_provider(
+            Rc::new(git::DiagnosticsGutterProvider::from_diagnostics(
+                &normalized,
+                danger,
+                warning,
+                info,
+            )),
+            cx,
+        );
         tab.buffer.overview_decorations.set(overview, cx);
     }
 
