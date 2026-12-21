@@ -111,6 +111,7 @@ pub struct CenteredNavLink {
 /// A local Markdown segment paired with optional HTML layout hints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalMarkdownItem {
+    /// What the item shows when no theme source applies; draw [`Self::segment_for_theme`] instead.
     pub segment: MarkdownSegment,
     pub image_hints: MarkdownImageHints,
     pub centered_links: Option<(Vec<CenteredNavLink>, String)>,
@@ -990,11 +991,14 @@ fn parse_html_image(attrs: &str) -> Option<(MarkdownSegment, MarkdownImageHints)
 
 /// Byte offset of the first `tag` (such as `<img` or `</picture`) in `html`, in any letter case.
 fn find_html_tag(html: &str, tag: &str) -> Option<usize> {
-    let lower = html.to_ascii_lowercase();
-    lower
-        .match_indices(tag)
+    html.match_indices('<')
         .map(|(start, _)| start)
-        .find(|start| is_tag_name_boundary(html.as_bytes().get(start + tag.len()).copied()))
+        .find(|start| {
+            let end = start + tag.len();
+            html.get(*start..end)
+                .is_some_and(|found| found.eq_ignore_ascii_case(tag))
+                && is_tag_name_boundary(html.as_bytes().get(end).copied())
+        })
 }
 
 /// The attributes of each `tag` in `html`, in document order.
@@ -1113,10 +1117,13 @@ fn join_picture_lines(src: &str) -> String {
                 })
                 .position(|next| find_html_tag(next, "</picture").is_some());
             if let Some(close) = close {
+                let in_quote = line.trim_start().starts_with('>');
                 let mut joined = line.to_string();
                 for next in &rest[..=close] {
+                    let next = next.trim();
+                    let quoted = next.strip_prefix('>').filter(|_| in_quote);
                     joined.push(' ');
-                    joined.push_str(next.trim());
+                    joined.push_str(quoted.unwrap_or(next).trim_start());
                 }
                 let element = &joined[start..];
                 if find_html_tag(element, "</picture")
@@ -3574,6 +3581,15 @@ After
     }
 
     #[test]
+    fn local_picture_split_over_lines_in_a_quote_follows_the_theme() {
+        let src = "> <picture>\n>   <source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n>   <img src=\"img.png\">\n> </picture>";
+        assert_eq!(
+            image_urls_by_theme(src),
+            (vec!["dark.png".to_string()], vec!["img.png".to_string()])
+        );
+    }
+
+    #[test]
     fn local_picture_in_code_or_never_closed_swallows_nothing() {
         let picture = r#"<picture><source media="(prefers-color-scheme: dark)" srcset="dark.png"><img src="img.png"></picture>"#;
 
@@ -3663,20 +3679,24 @@ After
     }
 
     #[test]
-    fn real_readme_header_extracts_centered_logo_and_consecutive_badges() {
+    fn real_readme_header_follows_the_theme_and_keeps_consecutive_badges() {
         let readme = include_str!("../../../../README.md");
         let items = split_local_markdown_items(readme);
         assert!(matches!(
             &items[0].segment,
-            MarkdownSegment::Image { url, .. } if url == "assets/icons/oxide-app-icon.svg"
+            MarkdownSegment::Image { url, .. } if url == "assets/readme/oxide-header.svg"
         ));
         assert_eq!(
             items[0].image_hints,
             MarkdownImageHints {
-                width: Some(112),
-                height: Some(112),
+                width: Some(270),
+                height: Some(84),
                 centered: true,
-                ..Default::default()
+                link_href: None,
+                theme_sources: ImageThemeSources {
+                    dark: Some("assets/readme/oxide-header-dark.svg".to_string()),
+                    light: Some("assets/readme/oxide-header-light.svg".to_string()),
+                },
             }
         );
         let badge_start = items
@@ -3692,11 +3712,8 @@ After
             items[badge_start].image_hints.link_href.as_deref(),
             Some("https://github.com/getoxide/oxide/releases/latest")
         );
-        assert_eq!(
-            items[badge_start + 1].image_hints.link_href.as_deref(),
-            Some("LICENSE")
-        );
-        for offset in 0..3 {
+        assert_eq!(items[badge_start + 1].image_hints.link_href, None);
+        for offset in 0..2 {
             assert!(
                 matches!(
                     &items[badge_start + offset].segment,
