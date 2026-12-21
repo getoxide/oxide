@@ -806,7 +806,10 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_reveal_in_files_view_action))
             .on_action(cx.listener(Self::on_rename_symbol_action))
             .on_action(cx.listener(Self::on_format_document_action))
+            .on_action(cx.listener(Self::on_format_selection_action))
             .on_action(cx.listener(Self::on_trigger_signature_help_action))
+            .on_action(cx.listener(Self::on_copy_active_file_path_action))
+            .on_action(cx.listener(Self::on_copy_active_file_relative_path_action))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.handle_preview_scroll_key(ev, window, cx) {
                     cx.stop_propagation();

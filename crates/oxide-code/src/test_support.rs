@@ -980,3 +980,116 @@ while True:
     )
     .expect("write language-servers.json");
 }
+
+pub fn write_inline_intelligence_fixture_lsp(home_dir: &std::path::Path) {
+    let script_path = home_dir.join("inline_intelligence_lsp.py");
+    let script = r#"import json
+import sys
+
+docs = {}
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {
+                "capabilities": {
+                    "textDocumentSync": 1,
+                    "inlayHintProvider": True,
+                    "documentHighlightProvider": True,
+                    "documentFormattingProvider": True,
+                    "documentRangeFormattingProvider": True,
+                    "definitionProvider": True,
+                    "typeDefinitionProvider": True,
+                    "implementationProvider": True,
+                    "referencesProvider": True,
+                    "renameProvider": True,
+                    "codeActionProvider": True
+                }
+            }
+        })
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        changes = request["params"]["contentChanges"]
+        if changes:
+            docs[uri] = changes[-1]["text"]
+    elif method == "textDocument/inlayHint":
+        send({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": [
+                {
+                    "position": {"line": 0, "character": 7},
+                    "label": ": int",
+                    "kind": 1
+                }
+            ]
+        })
+    elif method == "textDocument/documentHighlight":
+        send({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": [
+                {
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                    "kind": 3
+                },
+                {
+                    "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}},
+                    "kind": 2
+                }
+            ]
+        })
+    elif method == "textDocument/rangeFormatting":
+        uri = request["params"]["textDocument"]["uri"]
+        rng = request["params"]["range"]
+        text = docs.get(uri, "")
+        lines = text.splitlines(True)
+        sl, sc = rng["start"]["line"], rng["start"]["character"]
+        el, ec = rng["end"]["line"], rng["end"]["character"]
+        if sl == el and sl < len(lines):
+            seg = lines[sl][sc:ec]
+            formatted = seg.replace("+", " + ").replace("  ", " ")
+            send({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": [{"range": rng, "newText": formatted}]
+            })
+        else:
+            send({"jsonrpc": "2.0", "id": request["id"], "result": []})
+    elif "id" in request:
+        send({"jsonrpc": "2.0", "id": request["id"], "result": None})
+"#;
+    std::fs::write(&script_path, script).expect("write inline_intelligence_lsp.py");
+    let config = serde_json::json!({
+        "python": {
+            "command": "python",
+            "args": [script_path.to_string_lossy()]
+        }
+    });
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::to_string_pretty(&config).expect("serialize lsp config"),
+    )
+    .expect("write language-servers.json");
+}

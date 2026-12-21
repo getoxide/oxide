@@ -458,6 +458,87 @@ impl CodeWorkbenchView {
         .detach();
     }
 
+    pub(super) fn on_format_selection_action(
+        &mut self,
+        _: &FormatSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let rel_path = tab.path.clone();
+        let Some(srv) = self.server_language_for(&tab.effective_language()) else {
+            return;
+        };
+        let (current_text, sel, lsp_range) = {
+            let s = editor_state.read(cx);
+            let sel = s.selected_range();
+            if sel.is_empty() {
+                return;
+            }
+            let rope = s.text();
+            let start = rope.offset_to_position(sel.start.min(rope.len()));
+            let end = rope.offset_to_position(sel.end.min(rope.len()));
+            (
+                s.value().to_string(),
+                sel,
+                lsp_types::Range::new(start, end),
+            )
+        };
+        let _ = sel;
+        let (insert_spaces, tab_size) = self.active_indentation();
+        let Some(task) = self.lsp.format_range(
+            &srv,
+            &rel_path,
+            &current_text,
+            lsp_range,
+            FormatOptions {
+                tab_size: u32::from(tab_size),
+                insert_spaces,
+            },
+            Duration::from_secs(5),
+            cx,
+        ) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _updated = this.update_in(cx, |this, window, cx| match res {
+                Ok(edits) if !edits.is_empty() => {
+                    if editor_state.read(cx).value() != current_text {
+                        return;
+                    }
+                    match workspace_edit::coalesce_edits_for_editor(&current_text, &edits) {
+                        Ok(Some(single_edit)) => {
+                            editor_state.update(cx, |s, cx| {
+                                s.apply_lsp_edits(&vec![single_edit], window, cx);
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            this.save_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn on_trigger_signature_help_action(
         &mut self,
         _: &TriggerSignatureHelp,

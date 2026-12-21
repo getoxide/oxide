@@ -18,20 +18,20 @@ use oxide_ui::shortcuts::{
     CommandPalette as CommandPaletteAction, DeleteLine, DetachTerminal, DuplicateLineDown,
     DuplicateLineUp, ExpandSelection, FindAndReplace, FindInFile, FindReferences, FocusCodeHalf,
     FocusNextRegion, FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll,
-    FormatDocument, GoToDefinition, GoToImplementation, GoToLine, GoToSymbol, GoToTypeDefinition,
-    InsertLineAbove, InsertLineBelow, JoinLines, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
-    NavigateBack, NavigateForward, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
-    NextAttentionTerminal, NextChange, NextFileTab, NextProblem, NextTerminal, OpenFiles,
-    OpenIndentationPopover, OpenIssues, OpenLanguagePopover, OpenPullRequests, OpenSettings,
-    PeekDiffHunk, PinFileTab, PreviousChange, PreviousFileTab, PreviousProblem, PreviousTerminal,
-    QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab, ReplaceInFiles, RevealInFilesView,
-    RevertHunk, SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences, SelectLine,
-    SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal, ShowHover, ShrinkSelection,
-    SortLinesAscending, SortLinesDescending, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut,
-    TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf, ToggleLineComment, ToggleMaximizeHalf,
-    TogglePreview, ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview, ToggleTools,
-    TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
-    format_shortcut,
+    FormatDocument, FormatSelection, GoToDefinition, GoToImplementation, GoToLine, GoToSymbol,
+    GoToTypeDefinition, InsertLineAbove, InsertLineBelow, JoinLines, JumpToMatchingBracket,
+    MoveLineDown, MoveLineUp, NavigateBack, NavigateForward, NewTerminal,
+    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextChange, NextFileTab,
+    NextProblem, NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
+    OpenPullRequests, OpenSettings, PeekDiffHunk, PinFileTab, PreviousChange, PreviousFileTab,
+    PreviousProblem, PreviousTerminal, QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab,
+    ReplaceInFiles, RevealInFilesView, RevertHunk, SaveAllFiles, SaveFile, SearchInFiles,
+    SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal,
+    ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch,
+    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf,
+    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus,
+    ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold,
+    UnfoldAll, WorkspaceSymbols, format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -615,6 +615,12 @@ impl WorkspaceShell {
             "Format Document",
             ShortcutActionId::FormatDocument,
             Rc::new(FormatDocument),
+        ));
+        entries.push(code_cmd(
+            "code-format-selection",
+            "Format Selection",
+            ShortcutActionId::FormatSelection,
+            Rc::new(FormatSelection),
         ));
         entries.push(code_cmd(
             "code-rename",

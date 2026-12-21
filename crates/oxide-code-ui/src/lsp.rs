@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{
     CodeActionProvider, CompletionProvider, DefinitionProvider, DocumentColorProvider,
-    DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, Rope, RopeExt as _,
+    DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, InlayHintProvider, Rope,
+    RopeExt as _,
 };
 use gpui_kit::{App, AsyncApp, BackgroundExecutor, Context, Entity, SharedString, Task, Window};
 use lsp_types::{
     CodeAction, ColorInformation, CompletionContext, CompletionItem, CompletionResponse,
-    Diagnostic, Hover, InlineCompletionContext, InlineCompletionResponse, LocationLink, Position,
-    PrepareRenameResponse, Range as LspRange, SemanticTokens, SemanticTokensLegend, SignatureHelp,
-    TextEdit, WorkspaceEdit,
+    Diagnostic, DocumentHighlight, Hover, InlayHint, InlineCompletionContext,
+    InlineCompletionResponse, LocationLink, Position, PrepareRenameResponse, Range as LspRange,
+    SemanticTokens, SemanticTokensLegend, SignatureHelp, TextEdit, WorkspaceEdit,
 };
 use oxide_code::lsp::{
     Client, Connection, DocumentSession, PendingResponses, Reply, ServerCapabilitiesInfo, Startup,
@@ -159,6 +160,18 @@ impl LspManager {
 
     pub fn supports_formatting(&self, server_lang: &str) -> bool {
         self.client.supports_formatting(server_lang)
+    }
+
+    pub fn supports_range_formatting(&self, server_lang: &str) -> bool {
+        self.client.supports_range_formatting(server_lang)
+    }
+
+    pub fn supports_inlay_hints(&self, server_lang: &str) -> bool {
+        self.client.supports_inlay_hints(server_lang)
+    }
+
+    pub fn supports_document_highlights(&self, server_lang: &str) -> bool {
+        self.client.supports_document_highlights(server_lang)
     }
 
     pub fn rename_support(&self, server_lang: &str) -> Option<(bool, bool)> {
@@ -536,6 +549,41 @@ impl LspManager {
         Some(answer(reply, timeout, cx))
     }
 
+    pub fn format_range(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        range: LspRange,
+        options: FormatOptions,
+        timeout: Duration,
+        cx: &App,
+    ) -> Option<Task<Result<Vec<TextEdit>, String>>> {
+        if !self.trusted(cx) {
+            return None;
+        }
+        let reply =
+            self.client
+                .format_range(server_lang, rel_path, current_text, range, options)?;
+        Some(answer(reply, timeout, cx))
+    }
+
+    pub fn request_document_highlights(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        cx: &App,
+    ) -> Option<Task<Result<Vec<DocumentHighlight>, String>>> {
+        if !self.trusted(cx) {
+            return None;
+        }
+        let session = self.client.session(server_lang, rel_path)?;
+        let reply = session.document_highlights(current_text, position)?;
+        Some(answer(reply, REQUEST_TIMEOUT, cx))
+    }
+
     pub fn prepare_rename(
         &self,
         server_lang: &str,
@@ -831,6 +879,25 @@ impl DocumentColorProvider for OxideLspProvider {
         cx: &mut App,
     ) -> Task<gpui_kit::Result<Vec<ColorInformation>>> {
         match self.session.document_colors(&text.to_string()) {
+            Some(reply) => provided(reply, cx),
+            None => Task::ready(Ok(vec![])),
+        }
+    }
+}
+
+impl InlayHintProvider for OxideLspProvider {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        range: std::ops::Range<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<gpui_kit::Result<Vec<InlayHint>>> {
+        let lsp_range = LspRange::new(
+            offset_to_lsp_position(text, range.start),
+            offset_to_lsp_position(text, range.end),
+        );
+        match self.session.inlay_hints(&text.to_string(), lsp_range) {
             Some(reply) => provided(reply, cx),
             None => Task::ready(Ok(vec![])),
         }

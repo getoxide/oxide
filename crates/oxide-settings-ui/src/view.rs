@@ -2201,6 +2201,15 @@ impl SettingsView {
                     |c, v| c.git_gutter = v,
                     cx,
                 ),
+                Self::code_toggle(
+                    p,
+                    "code-inlay-hints",
+                    "Inlay hints",
+                    Some("Show inline type and parameter hints from the language server."),
+                    s.inlay_hints,
+                    |c, v| c.inlay_hints = v,
+                    cx,
+                ),
                 Self::select_row(p, "Line height", None, &sel.line_height, 120.0),
                 Self::select_row(
                     p,

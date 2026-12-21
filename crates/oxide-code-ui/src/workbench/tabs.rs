@@ -239,6 +239,8 @@ impl CodeWorkbenchView {
             cached_bracket_pairs: Vec::new(),
             last_bracket_match_ranges: Vec::new(),
             last_word_occurrence_ranges: Vec::new(),
+            last_document_highlights: Vec::new(),
+            document_highlight_task: None,
             symbols_task: None,
             _sub: sub,
             _observe_sub: observe_sub,
