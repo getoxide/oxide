@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use lsp_types::{
     Diagnostic, DocumentSymbolResponse, Position, PrepareRenameResponse, TextEdit, WorkspaceEdit,
+    WorkspaceSymbolResponse,
 };
 use oxide_core::LockExt as _;
 use serde_json::{Value, json};
@@ -491,6 +492,51 @@ impl Client {
 
     pub fn supports_document_symbols(&self, server_lang: &str) -> bool {
         self.offers(server_lang, |c| c.document_symbol_provider)
+    }
+
+    pub fn supports_references(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.references_provider)
+    }
+
+    pub fn supports_implementation(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.implementation_provider)
+    }
+
+    pub fn supports_type_definition(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.type_definition_provider)
+    }
+
+    pub fn supports_workspace_symbols(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.workspace_symbol_provider)
+    }
+
+    pub fn workspace_symbols(
+        &self,
+        server_lang: &str,
+        query: &str,
+    ) -> Result<Reply<Option<WorkspaceSymbolResponse>>, String> {
+        let Some(conn) = self.connections.get(server_lang) else {
+            return Err("No active language server for this file.".to_string());
+        };
+        if !self.supports_workspace_symbols(server_lang) {
+            return Err("Active language server does not support workspace symbols.".to_string());
+        }
+        Ok(
+            conn.request("workspace/symbol", &json!({ "query": query }), |val| {
+                messages::optional(val)
+                    .map_err(|e| format!("Invalid workspace/symbol response: {e}"))
+            }),
+        )
+    }
+
+    /// Queries `workspace/symbol` across all currently ready language servers that advertise
+    /// `workspaceSymbolProvider`.
+    pub fn ready_workspace_symbol_languages(&self) -> Vec<String> {
+        self.connections
+            .keys()
+            .filter(|lang| self.supports_workspace_symbols(lang))
+            .cloned()
+            .collect()
     }
 
     pub fn supports_formatting(&self, server_lang: &str) -> bool {

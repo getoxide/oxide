@@ -66,9 +66,9 @@ use oxide_code::languages::{
     language_display_label,
 };
 use oxide_code::navigation::{
-    DocumentSymbolItem, QuickOpenMatch, QuickOpenMode, clamp_line_col, enclosing_symbol_chain,
-    filter_document_symbols, parse_line_col_input, parse_quick_open_query, path_segments,
-    rank_quick_open_files, sibling_symbols, symbol_kind_label,
+    DocumentSymbolItem, QuickOpenMatch, QuickOpenMode, WorkspaceSymbolItem, clamp_line_col,
+    enclosing_symbol_chain, filter_document_symbols, parse_line_col_input, parse_quick_open_query,
+    path_segments, rank_quick_open_files, sibling_symbols, symbol_kind_label,
 };
 use oxide_code::occurrences::find_word_occurrences;
 use oxide_code::snippets::{SnippetSession, detect_inserted_snippet};
@@ -115,17 +115,18 @@ use oxide_ui::preferences::{
 use oxide_ui::shortcuts::{
     AddCursorAbove, AddCursorBelow, CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent,
     CodeOutdent, DeleteLine, DuplicateLineDown, DuplicateLineUp, ExpandSelection, FindAndReplace,
-    FindInFile, FocusNextEditorGroup, FocusPreviousEditorGroup, Fold, FoldAll, FormatDocument,
-    GoToDefinition, GoToLine, GoToSymbol, InsertLineAbove, InsertLineBelow, JoinLines,
-    JumpToMatchingBracket, MoveLineDown, MoveLineUp, MoveTabToOtherGroup, NavigateBack,
-    NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover, OpenLanguagePopover,
-    PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
-    ReopenClosedTab, ReplaceInFiles, RevealInFilesView, SaveAllFiles, SaveFile, SearchInFiles,
-    SelectAllOccurrences, SelectFileTab1, SelectFileTab2, SelectFileTab3, SelectFileTab4,
-    SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8, SelectFileTab9, SelectLine,
-    SelectNextOccurrence, ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending,
-    SplitEditorRight, ToggleBlockComment, ToggleLineComment, TogglePreview, ToggleSplitFocus,
-    ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
+    FindInFile, FindReferences, FocusNextEditorGroup, FocusPreviousEditorGroup, Fold, FoldAll,
+    FormatDocument, GoToDefinition, GoToImplementation, GoToLine, GoToSymbol, GoToTypeDefinition,
+    InsertLineAbove, InsertLineBelow, JoinLines, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
+    MoveTabToOtherGroup, NavigateBack, NavigateForward, NextFileTab, NextProblem,
+    OpenIndentationPopover, OpenLanguagePopover, PinFileTab, PreviousFileTab, PreviousProblem,
+    QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab, ReplaceInFiles, RevealInFilesView,
+    SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences, SelectFileTab1, SelectFileTab2,
+    SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8,
+    SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover, ShrinkSelection,
+    SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
+    ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
+    TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
 };
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
@@ -152,6 +153,7 @@ mod git;
 mod go_to_line;
 mod go_to_symbol;
 mod language;
+mod locations;
 mod markdown_preview;
 mod middle_scroll;
 mod model;
@@ -290,6 +292,7 @@ pub struct CodeWorkbenchView {
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
     search_state: search::ProjectSearchState,
+    locations_state: locations::LocationsDrawerState,
     language_popover_open: bool,
     indentation_popover_open: bool,
     line_ending_popover_open: bool,
@@ -690,6 +693,7 @@ impl CodeWorkbenchView {
             problems_severity_filter: ProblemsSeverityFilter::default(),
             problems_scope_filter: ProblemsScopeFilter::default(),
             search_state: search::ProjectSearchState::default(),
+            locations_state: locations::LocationsDrawerState::new(cx),
             language_popover_open: false,
             indentation_popover_open: false,
             line_ending_popover_open: false,

@@ -16,21 +16,22 @@ use oxide_ui::preferences::OxygenMode;
 use oxide_ui::shortcuts::{
     AddCursorAbove, AddCursorBelow, CheckForUpdates, CloseFileTab, CloseTerminal,
     CommandPalette as CommandPaletteAction, DeleteLine, DetachTerminal, DuplicateLineDown,
-    DuplicateLineUp, ExpandSelection, FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion,
-    FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument,
-    GoToDefinition, GoToLine, GoToSymbol, InsertLineAbove, InsertLineBelow, JoinLines,
-    JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack, NavigateForward, NewTerminal,
-    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextChange, NextFileTab,
-    NextProblem, NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
-    OpenPullRequests, OpenSettings, PeekDiffHunk, PinFileTab, PreviousChange, PreviousFileTab,
-    PreviousProblem, PreviousTerminal, QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab,
-    ReplaceInFiles, RevealInFilesView, RevertHunk, SaveAllFiles, SaveFile, SearchInFiles,
-    SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal,
-    ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch,
-    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf,
-    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus,
-    ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold,
-    UnfoldAll, format_shortcut,
+    DuplicateLineUp, ExpandSelection, FindAndReplace, FindInFile, FindReferences, FocusCodeHalf,
+    FocusNextRegion, FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll,
+    FormatDocument, GoToDefinition, GoToImplementation, GoToLine, GoToSymbol, GoToTypeDefinition,
+    InsertLineAbove, InsertLineBelow, JoinLines, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
+    NavigateBack, NavigateForward, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
+    NextAttentionTerminal, NextChange, NextFileTab, NextProblem, NextTerminal, OpenFiles,
+    OpenIndentationPopover, OpenIssues, OpenLanguagePopover, OpenPullRequests, OpenSettings,
+    PeekDiffHunk, PinFileTab, PreviousChange, PreviousFileTab, PreviousProblem, PreviousTerminal,
+    QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab, ReplaceInFiles, RevealInFilesView,
+    RevertHunk, SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences, SelectLine,
+    SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal, ShowHover, ShrinkSelection,
+    SortLinesAscending, SortLinesDescending, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut,
+    TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf, ToggleLineComment, ToggleMaximizeHalf,
+    TogglePreview, ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview, ToggleTools,
+    TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
+    format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -554,6 +555,30 @@ impl WorkspaceShell {
             "Go to Definition",
             ShortcutActionId::GoToDefinition,
             Rc::new(GoToDefinition),
+        ));
+        entries.push(code_cmd(
+            "code-find-references",
+            "Find All References",
+            ShortcutActionId::FindReferences,
+            Rc::new(FindReferences),
+        ));
+        entries.push(code_cmd(
+            "code-goto-implementation",
+            "Go to Implementation",
+            ShortcutActionId::GoToImplementation,
+            Rc::new(GoToImplementation),
+        ));
+        entries.push(code_cmd(
+            "code-goto-type-definition",
+            "Go to Type Definition",
+            ShortcutActionId::GoToTypeDefinition,
+            Rc::new(GoToTypeDefinition),
+        ));
+        entries.push(code_cmd(
+            "code-workspace-symbols",
+            "Go to Symbol in Workspace…",
+            ShortcutActionId::WorkspaceSymbols,
+            Rc::new(WorkspaceSymbols),
         ));
         entries.push(code_cmd(
             "code-nav-back",
