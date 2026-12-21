@@ -120,12 +120,12 @@ use oxide_ui::shortcuts::{
     JumpToMatchingBracket, MoveLineDown, MoveLineUp, MoveTabToOtherGroup, NavigateBack,
     NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover, OpenLanguagePopover,
     PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
-    ReplaceInFiles, RevealInFilesView, SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences,
-    SelectFileTab1, SelectFileTab2, SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6,
-    SelectFileTab7, SelectFileTab8, SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover,
-    ShrinkSelection, SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
-    ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
-    TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
+    ReopenClosedTab, ReplaceInFiles, RevealInFilesView, SaveAllFiles, SaveFile, SearchInFiles,
+    SelectAllOccurrences, SelectFileTab1, SelectFileTab2, SelectFileTab3, SelectFileTab4,
+    SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8, SelectFileTab9, SelectLine,
+    SelectNextOccurrence, ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending,
+    SplitEditorRight, ToggleBlockComment, ToggleLineComment, TogglePreview, ToggleSplitFocus,
+    ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
 };
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
@@ -558,9 +558,60 @@ impl CodeWorkbenchView {
         storage: &oxide_ui::storage::UiStorage,
         connection_key: &str,
     ) -> Vec<String> {
-        storage
-            .read(&keys::code_tabs(&format!("ssh:{connection_key}")))
+        Self::saved_code_session(storage, &format!("ssh:{connection_key}"))
+            .map(|session| session.all_paths())
             .unwrap_or_default()
+    }
+
+    pub fn saved_code_session(
+        storage: &oxide_ui::storage::UiStorage,
+        context: &str,
+    ) -> Option<model::PersistedCodeSession> {
+        let raw = storage.read_value(&keys::code_tabs(context))?;
+        model::PersistedCodeSession::from_storage_value(raw)
+    }
+
+    pub fn full_path_for(&self, rel_path: &str) -> String {
+        if self.ssh_host.is_some() {
+            let root = self.root_path.trim_end_matches('/');
+            let rel = rel_path.trim_start_matches('/');
+            if root.is_empty() {
+                format!("/{rel}")
+            } else {
+                format!("{root}/{rel}")
+            }
+        } else {
+            let normalized = if cfg!(windows) {
+                rel_path.replace('/', "\\")
+            } else {
+                rel_path.to_string()
+            };
+            std::path::Path::new(&self.root_path)
+                .join(normalized)
+                .to_string_lossy()
+                .to_string()
+        }
+    }
+
+    pub fn reveal_file_in_files(&self, rel_path: &str, window: &mut Window, cx: &mut App) {
+        (self.on_reveal_in_files)(rel_path.to_string(), window, cx);
+    }
+
+    pub fn move_tab_to_index_for_test(
+        &mut self,
+        from_group: usize,
+        rel_path: &str,
+        to_group: usize,
+        target_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_tab_to_index(from_group, rel_path, to_group, target_index, window, cx);
+    }
+
+    pub fn tab_disambiguation_hint(&self, rel_path: &str) -> Option<String> {
+        let all_paths: Vec<String> = self.model.tabs().iter().map(|t| t.path.clone()).collect();
+        model::disambiguate_tab_parents(&all_paths).remove(rel_path)
     }
 
     pub(crate) fn source(&self) -> WorkbenchSource {

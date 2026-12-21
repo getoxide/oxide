@@ -1,24 +1,111 @@
 //! Opening, saving, closing and watching the files behind the tabs.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 impl CodeWorkbenchView {
-    fn persist_open_tabs(&self, cx: &App) {
-        let key = if let Some(pid) = self.project_id {
-            keys::code_tabs(&pid.to_string())
-        } else if let Some(ssh) = &self.ssh_host {
-            keys::code_tabs(&format!("ssh:{}", ssh.connection_key))
+    fn session_context_key(&self) -> Option<String> {
+        if let Some(pid) = self.project_id {
+            Some(pid.to_string())
         } else {
+            self.ssh_host
+                .as_ref()
+                .map(|ssh| format!("ssh:{}", ssh.connection_key))
+        }
+    }
+
+    fn capture_tab_state(&self, tab: &EditorTab, cx: &App) -> model::PersistedTabState {
+        let ed = tab.buffer.editor_state.read(cx);
+        let pos = ed.cursor_position();
+        let scroll = ed.scroll_offset();
+        model::PersistedTabState {
+            line: pos.line,
+            col: pos.character,
+            scroll_x: f32::from(scroll.x),
+            scroll_y: f32::from(scroll.y),
+        }
+    }
+
+    fn capture_all_tab_states(&self, cx: &App) -> BTreeMap<String, model::PersistedTabState> {
+        let mut states = BTreeMap::new();
+        for tab in self.model.tabs() {
+            if !tab.loading && tab.has_text_buffer() {
+                states.insert(tab.path.clone(), self.capture_tab_state(tab, cx));
+            }
+        }
+        states
+    }
+
+    pub(super) fn persist_open_tabs(&self, cx: &App) {
+        let Some(context) = self.session_context_key() else {
             return;
         };
-        let paths: Vec<String> = self.model.tabs().iter().map(|t| t.path.clone()).collect();
-        CoreGlobal::read(cx).storage.write(&key, &paths);
+        let storage = &CoreGlobal::read(cx).storage;
+        if !preferences::restore_session(storage) {
+            return;
+        }
+        let key = keys::code_tabs(&context);
+        let snapshot = self.model.snapshot_session(self.capture_all_tab_states(cx));
+        if snapshot.tabs.is_empty() {
+            storage.remove(&key);
+        } else {
+            storage.write(&key, &snapshot);
+        }
+    }
+
+    /// Persists the current Code workspace tabs, editor groups, divider ratio, and per-tab
+    /// cursor/scroll positions when Session restore is enabled.
+    pub fn persist_session(&self, cx: &App) {
+        self.persist_open_tabs(cx);
+    }
+
+    /// Reopens persisted Code tabs, active tab, side-by-side editor groups, divider ratio,
+    /// and per-tab cursor/scroll positions when Session restore is enabled. Missing files on
+    /// disk are skipped without setting an error.
+    pub fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(context) = self.session_context_key() else {
+            return false;
+        };
+        let storage = CoreGlobal::read(cx).storage.clone();
+        if !preferences::restore_session(&storage) {
+            return false;
+        }
+        let Some(session) = Self::saved_code_session(&storage, &context) else {
+            return false;
+        };
+        let paths = session.all_paths();
+        if paths.is_empty() {
+            return false;
+        }
+        for (path, state) in &session.tab_states {
+            self.model.queue_restore_state(path.clone(), *state);
+        }
+        for path in &paths {
+            self.model.mark_restoring(path);
+            self.open_file_inner(path.clone(), true, None, window, cx);
+        }
+        self.model.apply_restored_layout(&session);
+        self.persist_open_tabs(cx);
+        cx.notify();
+        true
     }
 
     pub fn open_file(
         &mut self,
         rel_path: String,
         pin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_inner(rel_path, pin, None, window, cx);
+    }
+
+    fn open_file_inner(
+        &mut self,
+        rel_path: String,
+        pin: bool,
+        insert_target: Option<(usize, usize)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -164,7 +251,10 @@ impl CodeWorkbenchView {
         let capability = new_tab.preview_capability;
         let view_mode = new_tab.view_mode;
 
-        if let Some(removed) = self.model.insert(new_tab, pin) {
+        if let Some((target_group, target_index)) = insert_target {
+            self.model
+                .insert_at(new_tab, pin, target_group, target_index);
+        } else if let Some(removed) = self.model.insert(new_tab, pin) {
             let srv = self.server_language_for(&removed.effective_language());
             self.lsp.did_close(&removed.path, srv.as_deref());
         }
@@ -219,6 +309,8 @@ impl CodeWorkbenchView {
                         let effective_lang = tab.effective_language();
                         let srv = this.server_language_for(&effective_lang);
                         let pending = this.model.take_pending_jump(&rel_path);
+                        let restore_state = this.model.take_restore_state(&rel_path);
+                        let _ = this.model.take_restoring(&rel_path);
                         let should_focus_editor = !fc.binary
                             && !fc.truncated
                             && !is_preview
@@ -235,6 +327,19 @@ impl CodeWorkbenchView {
                                     s.unfold_at(pos, cx);
                                     s.set_cursor_position(pos, window, cx);
                                     s.focus(window, cx);
+                                } else if let Some(state) = restore_state {
+                                    let line_count = s.text().lines_len();
+                                    let line = state.line.min(line_count.saturating_sub(1) as u32);
+                                    let line_len = s.text().line_len(line as usize) as u32;
+                                    let pos = EditorPosition::new(line, state.col.min(line_len));
+                                    s.set_cursor_position(pos, window, cx);
+                                    s.set_scroll_offset(
+                                        point(px(state.scroll_x), px(state.scroll_y)),
+                                        cx,
+                                    );
+                                    if focus_in_workbench {
+                                        s.focus(window, cx);
+                                    }
                                 } else if focus_in_workbench {
                                     s.focus(window, cx);
                                 }
@@ -278,7 +383,15 @@ impl CodeWorkbenchView {
                         }
                     }
                     Err(err) => {
-                        this.save_error = Some(err.to_string());
+                        let was_restoring = this.model.take_restoring(&rel_path);
+                        this.model.take_restore_state(&rel_path);
+                        if was_restoring && err.is_not_found() {
+                            this.model.remove(&rel_path);
+                            this.persist_open_tabs(cx);
+                            this.rewatch_open_tabs(cx);
+                        } else {
+                            this.save_error = Some(err.to_string());
+                        }
                     }
                 }
                 this.reconcile_markdown_images(&rel_path, cx);
@@ -706,11 +819,35 @@ impl CodeWorkbenchView {
         dialog_id.set(Some(opened_id));
     }
 
+    fn record_closed_tab(&mut self, group: usize, rel_path: &str, cx: &App) {
+        let Some(tab) = self.model.tab(rel_path) else {
+            return;
+        };
+        let index = self
+            .model
+            .group_tab_index(group, rel_path)
+            .unwrap_or_else(|| self.model.group_tabs(group).len());
+        let state =
+            (!tab.loading && tab.has_text_buffer()).then(|| self.capture_tab_state(tab, cx));
+        let unpinned = tab.unpinned;
+        self.model.push_closed_tab(model::ClosedTabEntry {
+            path: rel_path.to_string(),
+            group,
+            index,
+            unpinned,
+            state,
+        });
+    }
+
     fn force_close_tab(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         self.autosave_tasks.remove(rel_path);
         if self.diagnostic_hover_path.as_deref() == Some(rel_path) {
             self.dismiss_diagnostic_hover(cx);
         }
+        let close_group = (0..self.model.group_count())
+            .find(|&g| self.model.group_tab_index(g, rel_path).is_some())
+            .unwrap_or_else(|| self.model.active_group_index());
+        self.record_closed_tab(close_group, rel_path, cx);
         let Some(removed) = self.model.remove(rel_path) else {
             return;
         };
@@ -721,6 +858,40 @@ impl CodeWorkbenchView {
         self.persist_open_tabs(cx);
         self.rewatch_open_tabs(cx);
         cx.notify();
+    }
+
+    /// Reopens the most recently closed file tab in LIFO order, restoring its previous editor
+    /// group, tab index, and cursor/scroll position.
+    pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        while let Some(entry) = self.model.pop_closed_tab() {
+            if self.model.tab(&entry.path).is_some() {
+                let target_group = entry.group.min(self.model.group_count().saturating_sub(1));
+                if !self.model.activate_in_group(target_group, &entry.path) {
+                    self.model.set_active_group(target_group);
+                    self.model.activate_existing(&entry.path, !entry.unpinned);
+                }
+                if let Some(state) = entry.state {
+                    self.model.queue_restore_state(entry.path.clone(), state);
+                }
+                self.save_error = None;
+                self.persist_open_tabs(cx);
+                cx.notify();
+                return true;
+            }
+            if let Some(state) = entry.state {
+                self.model.queue_restore_state(entry.path.clone(), state);
+            }
+            let target_group = entry.group.min(self.model.group_count().saturating_sub(1));
+            self.open_file_inner(
+                entry.path,
+                !entry.unpinned,
+                Some((target_group, entry.index)),
+                window,
+                cx,
+            );
+            return true;
+        }
+        false
     }
 
     pub(super) fn rewatch_open_tabs(&mut self, cx: &mut Context<Self>) {
@@ -1020,16 +1191,160 @@ impl CodeWorkbenchView {
         .detach();
     }
 
-    pub(super) fn close_other_tabs(&mut self, keep_path: &str, cx: &mut Context<Self>) {
-        for p in self.model.clean_paths_except(Some(keep_path)) {
-            self.force_close_tab(&p, cx);
+    pub(super) fn request_close_paths(
+        &mut self,
+        group: usize,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dirty_paths = Vec::new();
+        for path in paths {
+            if self.model.is_path_open_in_other_group(group, &path) {
+                self.record_closed_tab(group, &path, cx);
+                self.model.remove_from_group(group, &path);
+                continue;
+            }
+            let is_dirty = self.model.tab(&path).is_some_and(|t| t.dirty);
+            if is_dirty {
+                dirty_paths.push(path);
+            } else {
+                self.force_close_tab(&path, cx);
+            }
         }
+        self.persist_open_tabs(cx);
+        cx.notify();
+
+        if dirty_paths.is_empty() {
+            return;
+        }
+        if dirty_paths.len() == 1 {
+            self.request_close_tab(&dirty_paths[0], window, cx);
+            return;
+        }
+
+        let entity = cx.entity();
+        let count = dirty_paths.len();
+        let paths_for_ok = dirty_paths.clone();
+        let paths_for_save = dirty_paths.clone();
+        let paths_for_discard = dirty_paths;
+        let dialog_id = Rc::new(Cell::new(None));
+        let dialog_id_build = Rc::clone(&dialog_id);
+        let entity_ok = entity.clone();
+        let opened_id = window.open_alert_dialog(cx, move |dialog, _, _| {
+            let es = entity.clone();
+            let ed = entity.clone();
+            let eok = entity_ok.clone();
+            let pok = paths_for_ok.clone();
+            let ps = paths_for_save.clone();
+            let pd = paths_for_discard.clone();
+            let id_cancel = Rc::clone(&dialog_id_build);
+            let id_discard = Rc::clone(&dialog_id_build);
+            let id_save = Rc::clone(&dialog_id_build);
+            dialog
+                .title("Unsaved changes")
+                .description(format!(
+                    "{count} tabs have unsaved changes. Save before closing?"
+                ))
+                .on_ok(move |_, window, cx| {
+                    eok.update(cx, |this, cx| {
+                        for p in &pok {
+                            this.save_file(p, true, window, cx);
+                        }
+                    });
+                    true
+                })
+                .footer(
+                    h_flex()
+                        .gap(px(8.0))
+                        .justify_end()
+                        .child(
+                            Button::new("tabs-close-cancel")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(move |_, window, cx| {
+                                    close_dialog_slot(&id_cancel, window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("tabs-close-discard")
+                                .danger()
+                                .label("Discard All")
+                                .on_click(move |_, window, cx| {
+                                    ed.update(cx, |this, cx| {
+                                        for p in &pd {
+                                            this.force_close_tab(p, cx);
+                                        }
+                                    });
+                                    close_dialog_slot(&id_discard, window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("tabs-close-save")
+                                .primary()
+                                .label("Save & Close All")
+                                .on_click(move |_, window, cx| {
+                                    es.update(cx, |this, cx| {
+                                        for p in &ps {
+                                            this.save_file(p, true, window, cx);
+                                        }
+                                    });
+                                    close_dialog_slot(&id_save, window, cx);
+                                }),
+                        ),
+                )
+        });
+        dialog_id.set(Some(opened_id));
     }
 
-    pub(super) fn close_all_clean_tabs(&mut self, cx: &mut Context<Self>) {
-        for p in self.model.clean_paths_except(None) {
-            self.force_close_tab(&p, cx);
+    pub(super) fn request_close_other_tabs(
+        &mut self,
+        group: usize,
+        keep_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.model.other_tabs_in_group(group, keep_path);
+        self.request_close_paths(group, paths, window, cx);
+    }
+
+    pub(super) fn request_close_tabs_to_right(
+        &mut self,
+        group: usize,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.model.tabs_to_right(group, path);
+        self.request_close_paths(group, paths, window, cx);
+    }
+
+    pub(super) fn close_saved_tabs(&mut self, group: usize, cx: &mut Context<Self>) {
+        let tabs: Vec<String> = self.model.group_tabs(group).to_vec();
+        for p in tabs {
+            let is_dirty = self.model.tab(&p).is_some_and(|t| t.dirty);
+            if is_dirty {
+                continue;
+            }
+            if self.model.is_path_open_in_other_group(group, &p) {
+                self.record_closed_tab(group, &p, cx);
+                self.model.remove_from_group(group, &p);
+            } else {
+                self.force_close_tab(&p, cx);
+            }
         }
+        self.persist_open_tabs(cx);
+        cx.notify();
+    }
+
+    pub(super) fn request_close_all_tabs(
+        &mut self,
+        group: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths: Vec<String> = self.model.group_tabs(group).to_vec();
+        self.request_close_paths(group, paths, window, cx);
     }
 
     pub(super) fn on_save_file_action(
@@ -1074,7 +1389,9 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         if self.model.is_path_open_in_other_group(group, rel_path) {
+            self.record_closed_tab(group, rel_path, cx);
             self.model.remove_from_group(group, rel_path);
+            self.persist_open_tabs(cx);
             cx.notify();
             return;
         }
@@ -1091,6 +1408,7 @@ impl CodeWorkbenchView {
         if self.model.split_tab_to_side(rel_path, to_right) {
             self.save_error = None;
             self.dismiss_diagnostic_hover(cx);
+            self.persist_open_tabs(cx);
             self.focus(window, cx);
             cx.notify();
         }
@@ -1107,9 +1425,40 @@ impl CodeWorkbenchView {
         if self.model.move_tab_to_group(from_group, rel_path, to_group) {
             self.save_error = None;
             self.dismiss_diagnostic_hover(cx);
+            self.persist_open_tabs(cx);
             self.focus(window, cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn move_tab_to_index(
+        &mut self,
+        from_group: usize,
+        rel_path: &str,
+        to_group: usize,
+        target_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .model
+            .move_tab_to_index(from_group, rel_path, to_group, target_index)
+        {
+            self.save_error = None;
+            self.dismiss_diagnostic_hover(cx);
+            self.persist_open_tabs(cx);
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_reopen_closed_tab_action(
+        &mut self,
+        _: &ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reopen_closed_tab(window, cx);
     }
 
     pub(super) fn on_split_editor_right_action(
@@ -1871,5 +2220,331 @@ mod tests {
             assert!(win.try_find("code-editor-group-1").is_some());
         })
         .expect("update window");
+    }
+
+    #[gpui_kit::test]
+    async fn session_restore_reopens_tabs_groups_ratio_cursor_and_skips_missing_files(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/a.rs"), "line1\nline2\nline3\nline4\n").expect("write a");
+        std::fs::write(repo.join("src/b.rs"), "fn b() {}\nfn c() {}\n").expect("write b");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage.clone(), cx);
+        });
+
+        let pid = project.id;
+        let ppath = project.path.clone();
+        let (handle, view) = {
+            use std::future::Future as _;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        // Open a.rs and b.rs, split right, move cursor in a.rs, persist.
+        view.update_in(window, |v, window, cx| {
+            v.open_file("src/a.rs".to_string(), true, window, cx);
+            v.open_file("src/b.rs".to_string(), true, window, cx);
+            v.split_tab_to_side("src/b.rs", true, window, cx);
+            v.model.set_editor_split_ratio(0.62);
+        });
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| {
+            if let Some(tab) = v.model.tab("src/a.rs") {
+                tab.buffer.editor_state.update(cx, |ed, cx| {
+                    ed.set_cursor_position(EditorPosition::new(2, 3), window, cx);
+                });
+            }
+            v.persist_session(cx);
+        });
+        window.run_until_parked();
+
+        // Inject a missing file into the persisted session and remove it from disk.
+        let mut persisted =
+            CodeWorkbenchView::saved_code_session(&storage, &pid.to_string()).expect("saved");
+        persisted.groups[0].tabs.push("src/missing.rs".to_string());
+        storage.write(&keys::code_tabs(&pid.to_string()), &persisted);
+
+        // Fresh workbench restores layout, cursor, and skips missing file without error.
+        let ppath2 = project.path.clone();
+        let fresh = window.update(|win, cx| {
+            let wh = win.window_handle();
+            cx.new(|cx| {
+                CodeWorkbenchView::new(pid, ppath2, Rc::new(|_, _| {}), cx).with_window_handle(wh)
+            })
+        });
+        fresh.update_in(window, |v, window, cx| {
+            assert!(v.restore_session(window, cx));
+        });
+        window.run_until_parked();
+
+        fresh.read_with(window, |v, cx| {
+            assert!(
+                v.save_error.is_none(),
+                "missing file must not set save_error"
+            );
+            assert_eq!(v.editor_group_count(), 2);
+            assert!((v.editor_split_ratio() - 0.62).abs() < 0.01);
+            assert_eq!(v.editor_group_tabs(0), ["src/a.rs", "src/b.rs"]);
+            assert_eq!(v.editor_group_tabs(1), ["src/b.rs"]);
+            let a_tab = v.model.tab("src/a.rs").expect("a.rs restored");
+            assert_eq!(
+                a_tab.buffer.editor_state.read(cx).cursor_position(),
+                EditorPosition::new(2, 3)
+            );
+        });
+
+        // Turning Session restore off clears persisted Code session state immediately.
+        preferences::set_restore_session(&storage, false);
+        assert!(CodeWorkbenchView::saved_code_session(&storage, &pid.to_string()).is_none());
+    }
+
+    #[gpui_kit::test]
+    async fn reopen_closed_tab_restores_in_lifo_order_with_group_and_cursor(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/a.rs"), "a1\na2\na3\n").expect("write a");
+        std::fs::write(repo.join("src/b.rs"), "b1\nb2\nb3\n").expect("write b");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let pid = project.id;
+        let ppath = project.path;
+        let (handle, view) = {
+            use std::future::Future as _;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        view.update_in(window, |v, window, cx| {
+            v.open_file("src/a.rs".to_string(), true, window, cx);
+            v.open_file("src/b.rs".to_string(), true, window, cx);
+        });
+        window.run_until_parked();
+
+        view.update_in(window, |v, window, cx| {
+            if let Some(tab) = v.model.tab("src/b.rs") {
+                tab.buffer.editor_state.update(cx, |ed, cx| {
+                    ed.set_cursor_position(EditorPosition::new(1, 2), window, cx);
+                });
+            }
+            v.request_close_tab_in_group(0, "src/a.rs", window, cx);
+            v.request_close_tab_in_group(0, "src/b.rs", window, cx);
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| assert_eq!(v.open_tab_count(), 0));
+
+        // First reopen restores src/b.rs (LIFO) with cursor preserved.
+        view.update_in(window, |v, window, cx| {
+            assert!(v.reopen_closed_tab(window, cx));
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, cx| {
+            assert_eq!(v.active_path(), Some("src/b.rs"));
+            let b_tab = v.model.tab("src/b.rs").expect("b.rs");
+            assert_eq!(
+                b_tab.buffer.editor_state.read(cx).cursor_position(),
+                EditorPosition::new(1, 2)
+            );
+        });
+
+        // Second reopen restores src/a.rs.
+        view.update_in(window, |v, window, cx| {
+            assert!(v.reopen_closed_tab(window, cx));
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert_eq!(v.open_tab_count(), 2);
+            assert_eq!(v.active_path(), Some("src/a.rs"));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn duplicate_filenames_disambiguate_drag_reorder_persists_and_batch_close_respects_dirty(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src/auth")).expect("mkdir auth");
+        std::fs::create_dir_all(repo.join("src/users")).expect("mkdir users");
+        std::fs::write(repo.join("src/auth/mod.rs"), "// auth\n").expect("write auth");
+        std::fs::write(repo.join("src/users/mod.rs"), "// users\n").expect("write users");
+        std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").expect("write main");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage.clone(), cx);
+        });
+
+        let pid = project.id;
+        let ppath = project.path;
+        let (handle, view) = {
+            use std::future::Future as _;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        view.update_in(window, |v, window, cx| {
+            v.open_file("src/auth/mod.rs".to_string(), true, window, cx);
+            v.open_file("src/users/mod.rs".to_string(), true, window, cx);
+            v.open_file("src/main.rs".to_string(), true, window, cx);
+        });
+        window.run_until_parked();
+
+        // Disambiguation hints appear for the duplicate mod.rs tabs only.
+        view.read_with(window, |v, _| {
+            assert_eq!(
+                v.tab_disambiguation_hint("src/auth/mod.rs").as_deref(),
+                Some("auth")
+            );
+            assert_eq!(
+                v.tab_disambiguation_hint("src/users/mod.rs").as_deref(),
+                Some("users")
+            );
+            assert_eq!(v.tab_disambiguation_hint("src/main.rs"), None);
+        });
+
+        // Reorder main.rs to front and verify persisted order matches.
+        view.update_in(window, |v, window, cx| {
+            v.move_tab_to_index_for_test(0, "src/main.rs", 0, 0, window, cx);
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert_eq!(
+                v.editor_group_tabs(0),
+                ["src/main.rs", "src/auth/mod.rs", "src/users/mod.rs"]
+            );
+        });
+        let saved =
+            CodeWorkbenchView::saved_code_session(&storage, &pid.to_string()).expect("saved");
+        assert_eq!(
+            saved.groups[0].tabs,
+            ["src/main.rs", "src/auth/mod.rs", "src/users/mod.rs"]
+        );
+
+        // Close Saved closes clean tabs while keeping dirty tabs open.
+        view.update_in(window, |v, window, cx| {
+            v.set_active_editor_text("fn main() { /* dirty */ }\n", window, cx);
+            v.close_saved_tabs(0, cx);
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert_eq!(v.editor_group_tabs(0), ["src/main.rs"]);
+        });
+
+        // Reopening auth/mod.rs alone leaves no disambiguation hint.
+        view.update_in(window, |v, window, cx| {
+            v.open_file("src/auth/mod.rs".to_string(), true, window, cx);
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert_eq!(v.tab_disambiguation_hint("src/auth/mod.rs"), None);
+        });
     }
 }

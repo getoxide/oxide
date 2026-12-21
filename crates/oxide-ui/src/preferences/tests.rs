@@ -144,12 +144,16 @@ fn turning_session_restore_off_forgets_the_saved_session() {
     storage.write(&keys::terminal_session("1"), &"blocks");
     storage.write(&keys::terminal_history("1"), &"one");
     storage.write(keys::TERMINAL_HISTORY, &"all");
+    storage.write(&keys::code_tabs("1"), &vec!["src/main.rs"]);
+    storage.write(&keys::code_tabs("ssh:prod"), &vec!["app.py"]);
 
     set_restore_session(&storage, false);
 
     assert_eq!(storage.read_value(keys::SESSION), None);
     assert_eq!(storage.read_value(&keys::terminal_session("1")), None);
     assert_eq!(storage.read_value(&keys::terminal_history("1")), None);
+    assert_eq!(storage.read_value(&keys::code_tabs("1")), None);
+    assert_eq!(storage.read_value(&keys::code_tabs("ssh:prod")), None);
     assert_eq!(
         storage.read_value(keys::TERMINAL_HISTORY),
         Some(json!("all"))

@@ -721,3 +721,181 @@ fn autosave_paths_skips_externally_modified_deleted_and_truncated_tabs() {
 
     assert_eq!(model.autosave_paths(), ["dirty.rs"]);
 }
+
+#[test]
+fn disambiguate_tab_parents_uses_shortest_distinguishing_segment_and_reverts() {
+    let paths = vec![
+        "src/auth/mod.rs".to_string(),
+        "src/users/mod.rs".to_string(),
+        "src/main.rs".to_string(),
+    ];
+    let labels = disambiguate_tab_parents(&paths);
+    assert_eq!(
+        labels.get("src/auth/mod.rs").map(String::as_str),
+        Some("auth")
+    );
+    assert_eq!(
+        labels.get("src/users/mod.rs").map(String::as_str),
+        Some("users")
+    );
+    assert!(!labels.contains_key("src/main.rs"));
+
+    // Deep collisions grow only as many parent segments as needed.
+    let deep = vec![
+        "services/a/handlers/mod.rs".to_string(),
+        "services/b/handlers/mod.rs".to_string(),
+    ];
+    let deep_labels = disambiguate_tab_parents(&deep);
+    assert_eq!(
+        deep_labels
+            .get("services/a/handlers/mod.rs")
+            .map(String::as_str),
+        Some("a/handlers")
+    );
+    assert_eq!(
+        deep_labels
+            .get("services/b/handlers/mod.rs")
+            .map(String::as_str),
+        Some("b/handlers")
+    );
+
+    // Works with Windows backslash paths too.
+    let win = vec![
+        r"src\api\index.ts".to_string(),
+        r"src\web\index.ts".to_string(),
+    ];
+    let win_labels = disambiguate_tab_parents(&win);
+    assert_eq!(
+        win_labels.get(r"src\api\index.ts").map(String::as_str),
+        Some("api")
+    );
+    assert_eq!(
+        win_labels.get(r"src\web\index.ts").map(String::as_str),
+        Some("web")
+    );
+
+    // Closing the duplicate reverts to plain filename.
+    let remaining = vec!["src/auth/mod.rs".to_string(), "src/main.rs".to_string()];
+    assert!(disambiguate_tab_parents(&remaining).is_empty());
+}
+
+#[test]
+fn move_tab_to_index_reorders_within_group_and_across_groups() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "a");
+    open(&mut model, "b.rs", true, "b");
+    open(&mut model, "c.rs", true, "c");
+
+    // Move c.rs to the front.
+    assert!(model.move_tab_to_index(0, "c.rs", 0, 0));
+    assert_eq!(model.group_tabs(0), ["c.rs", "a.rs", "b.rs"]);
+
+    // Move c.rs to the end.
+    assert!(model.move_tab_to_index(0, "c.rs", 0, 3));
+    assert_eq!(model.group_tabs(0), ["a.rs", "b.rs", "c.rs"]);
+
+    // Same position is a no-op.
+    assert!(!model.move_tab_to_index(0, "b.rs", 0, 1));
+
+    // Split and move across groups at a specific index.
+    assert!(model.split_tab_to_side("c.rs", true));
+    assert_eq!(model.group_tabs(0), ["a.rs", "b.rs", "c.rs"]);
+    assert_eq!(model.group_tabs(1), ["c.rs"]);
+
+    assert!(model.move_tab_to_index(0, "a.rs", 1, 0));
+    assert_eq!(model.group_tabs(0), ["b.rs", "c.rs"]);
+    assert_eq!(model.group_tabs(1), ["a.rs", "c.rs"]);
+    assert_eq!(model.active_group_index(), 1);
+    assert_eq!(model.group_active_path(1), Some("a.rs"));
+
+    // Moving the last tab out of group 0 collapses back to one group.
+    assert!(model.move_tab_to_index(0, "b.rs", 1, 1));
+    assert!(model.move_tab_to_index(0, "c.rs", 1, 2));
+    assert_eq!(model.group_count(), 1);
+    assert_eq!(model.group_tabs(0), ["a.rs", "b.rs", "c.rs"]);
+}
+
+#[test]
+fn closed_tabs_stack_is_lifo_bounded_and_deduplicates() {
+    let mut model = WorkbenchModel::<()>::default();
+    for i in 0..40 {
+        model.push_closed_tab(ClosedTabEntry {
+            path: format!("f{i}.rs"),
+            group: 0,
+            index: i,
+            unpinned: false,
+            state: Some(PersistedTabState {
+                line: i as u32,
+                col: 2,
+                scroll_x: 0.0,
+                scroll_y: (i as f32) * 10.0,
+            }),
+        });
+    }
+    assert_eq!(model.closed_tabs_len(), CLOSED_TABS_CAP);
+    let last = model.pop_closed_tab().expect("last closed");
+    assert_eq!(last.path, "f39.rs");
+    assert_eq!(last.state.unwrap().line, 39);
+
+    // Re-pushing an existing path moves it to the top.
+    model.push_closed_tab(ClosedTabEntry {
+        path: "f20.rs".into(),
+        group: 1,
+        index: 0,
+        unpinned: true,
+        state: None,
+    });
+    assert_eq!(model.pop_closed_tab().unwrap().path, "f20.rs");
+    assert_eq!(model.pop_closed_tab().unwrap().path, "f38.rs");
+}
+
+#[test]
+fn persisted_code_session_roundtrips_and_accepts_legacy_string_array() {
+    let legacy = serde_json::json!(["src/a.rs", "src/b.rs"]);
+    let parsed = PersistedCodeSession::from_storage_value(legacy).expect("parse legacy");
+    assert_eq!(parsed.all_paths(), ["src/a.rs", "src/b.rs"]);
+    assert_eq!(parsed.active_path.as_deref(), Some("src/a.rs"));
+    assert_eq!(parsed.editor_split_ratio, 0.5);
+
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "src/a.rs", true, "a");
+    open(&mut model, "src/b.rs", true, "b");
+    model.split_tab_to_side("src/b.rs", true);
+    model.set_editor_split_ratio(0.65);
+
+    let mut states = BTreeMap::new();
+    states.insert(
+        "src/b.rs".to_string(),
+        PersistedTabState {
+            line: 12,
+            col: 4,
+            scroll_x: 0.0,
+            scroll_y: 120.0,
+        },
+    );
+    let snap = model.snapshot_session(states);
+    let json = serde_json::to_value(&snap).expect("serialize");
+    let restored = PersistedCodeSession::from_storage_value(json).expect("deserialize");
+    assert_eq!(restored, snap);
+
+    // Applying restored layout skips missing files gracefully.
+    let mut fresh = WorkbenchModel::<()>::default();
+    open(&mut fresh, "src/b.rs", true, "b");
+    fresh.apply_restored_layout(&restored);
+    assert_eq!(fresh.editor_split_ratio(), 0.65);
+    assert_eq!(fresh.group_count(), 1);
+    assert_eq!(fresh.group_tabs(0), ["src/b.rs"]);
+    assert_eq!(fresh.active_path(), Some("src/b.rs"));
+}
+
+#[test]
+fn tabs_to_right_and_other_tabs_return_expected_slices() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "a.rs", true, "a");
+    open(&mut model, "b.rs", true, "b");
+    open(&mut model, "c.rs", true, "c");
+
+    assert_eq!(model.tabs_to_right(0, "a.rs"), ["b.rs", "c.rs"]);
+    assert_eq!(model.tabs_to_right(0, "c.rs"), Vec::<String>::new());
+    assert_eq!(model.other_tabs_in_group(0, "b.rs"), ["a.rs", "c.rs"]);
+}
