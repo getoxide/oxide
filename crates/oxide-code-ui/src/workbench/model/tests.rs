@@ -653,3 +653,71 @@ fn opening_an_existing_file_in_another_group_adds_it_to_the_focused_group() {
     assert_eq!(model.group_active_path(1), Some("a.rs"));
     assert_eq!(model.tabs().len(), 2);
 }
+
+#[test]
+fn detect_and_apply_indentation_is_per_tab() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(
+        &mut model,
+        "two.ts",
+        true,
+        "function f() {\n  return 1;\n}\n",
+    );
+    open(&mut model, "tabs.c", true, "int f() {\n\treturn 1;\n}\n");
+    open(&mut model, "plain.txt", true, "hello\nworld\n");
+
+    model
+        .tab_mut("two.ts")
+        .expect("two.ts")
+        .detect_and_apply_indentation(true, 4);
+    model
+        .tab_mut("tabs.c")
+        .expect("tabs.c")
+        .detect_and_apply_indentation(true, 4);
+    model
+        .tab_mut("plain.txt")
+        .expect("plain.txt")
+        .detect_and_apply_indentation(true, 4);
+
+    let two = model.tab("two.ts").expect("two.ts");
+    assert!(two.insert_spaces);
+    assert_eq!(two.tab_size, 2);
+    assert!(two.indentation_detected);
+
+    let tabs = model.tab("tabs.c").expect("tabs.c");
+    assert!(!tabs.insert_spaces);
+    assert_eq!(tabs.tab_size, 4);
+    assert!(tabs.indentation_detected);
+
+    let plain = model.tab("plain.txt").expect("plain.txt");
+    assert!(plain.insert_spaces);
+    assert_eq!(plain.tab_size, 4);
+    assert!(!plain.indentation_detected);
+}
+
+#[test]
+fn autosave_paths_skips_externally_modified_deleted_and_truncated_tabs() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "clean.rs", true, "ok");
+    open(&mut model, "dirty.rs", true, "a");
+    open(&mut model, "conflict.rs", true, "a");
+    open(&mut model, "deleted.rs", true, "a");
+    open(&mut model, "truncated.rs", true, "a");
+
+    model.apply_text("dirty.rs", "b");
+    model.apply_text("conflict.rs", "b");
+    model.apply_text("deleted.rs", "b");
+    model.apply_text("truncated.rs", "b");
+
+    model
+        .tab_mut("conflict.rs")
+        .expect("conflict")
+        .externally_modified = true;
+    model
+        .tab_mut("deleted.rs")
+        .expect("deleted")
+        .deleted_on_disk = true;
+    model.tab_mut("truncated.rs").expect("truncated").truncated = true;
+
+    assert_eq!(model.autosave_paths(), ["dirty.rs"]);
+}

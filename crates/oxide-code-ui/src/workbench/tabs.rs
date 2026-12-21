@@ -22,7 +22,14 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_active = self.model.active_path().map(str::to_string);
         if self.model.activate_existing(&rel_path, pin) {
+            if prev_active.as_deref() != Some(rel_path.as_str())
+                && self.settings.auto_save == AutoSaveOption::OnFocusChange
+                && let Some(prev) = prev_active
+            {
+                self.auto_save_path(&prev, window, cx);
+            }
             let (is_preview, needs_symbols) = self.active_tab().map_or((false, false), |tab| {
                 (
                     tab.view_mode == FileViewMode::Preview,
@@ -38,6 +45,11 @@ impl CodeWorkbenchView {
             }
             cx.notify();
             return;
+        }
+        if self.settings.auto_save == AutoSaveOption::OnFocusChange
+            && let Some(prev) = prev_active
+        {
+            self.auto_save_path(&prev, window, cx);
         }
 
         let lang = editor_language(&rel_path).to_string();
@@ -58,11 +70,21 @@ impl CodeWorkbenchView {
             )
         });
         let path_for_sub = rel_path.clone();
-        let sub = cx.subscribe(&editor_state, move |this, state, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.on_editor_changed(&path_for_sub, &state, cx);
-            }
-        });
+        let sub = cx.subscribe_in(
+            &editor_state,
+            window,
+            move |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.on_editor_changed(&path_for_sub, state, cx);
+                }
+                InputEvent::Blur => {
+                    if this.settings.auto_save == AutoSaveOption::OnFocusChange {
+                        this.auto_save_path(&path_for_sub, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         let path_for_edits = rel_path.clone();
         let edits_sub = cx.subscribe(
             &editor_state,
@@ -123,7 +145,9 @@ impl CodeWorkbenchView {
             _observe_sub: observe_sub,
             _edits_sub: edits_sub,
         };
-        let new_tab = EditorTab::new(&rel_path, pin, buffer);
+        let mut new_tab = EditorTab::new(&rel_path, pin, buffer);
+        new_tab.insert_spaces = self.settings.insert_spaces;
+        new_tab.tab_size = self.settings.tab_size;
         let capability = new_tab.preview_capability;
         let view_mode = new_tab.view_mode;
 
@@ -159,6 +183,22 @@ impl CodeWorkbenchView {
                 match result {
                     Ok(fc) => {
                         tab.load(&fc);
+                        if !fc.binary {
+                            if this.settings.detect_indentation {
+                                tab.detect_and_apply_indentation(
+                                    this.settings.insert_spaces,
+                                    this.settings.tab_size,
+                                );
+                            } else {
+                                tab.insert_spaces = this.settings.insert_spaces;
+                                tab.tab_size = this.settings.tab_size;
+                                tab.indentation_detected = false;
+                            }
+                        }
+                        let detected_tab_size = TabSize {
+                            tab_size: usize::from(tab.tab_size),
+                            hard_tabs: !tab.insert_spaces,
+                        };
                         tab.set_preview_content(fc.content.clone());
                         let is_preview = tab.view_mode == FileViewMode::Preview;
                         let editor_state = tab.buffer.editor_state.clone();
@@ -175,6 +215,7 @@ impl CodeWorkbenchView {
                             let focus_in_workbench =
                                 should_focus_editor && workbench_focus_handle.is_focused(window);
                             editor_state.update(cx, |s, cx| {
+                                s.set_tab_size(detected_tab_size, cx);
                                 s.set_value(content_for_editor, window, cx);
                                 if let Some(jump) = pending {
                                     let pos = EditorPosition::new(jump.line, jump.col);
@@ -324,6 +365,114 @@ impl CodeWorkbenchView {
         }
     }
 
+    pub fn auto_save_dirty_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.auto_save == AutoSaveOption::Off {
+            return;
+        }
+        for path in self.model.autosave_paths() {
+            self.save_file(&path, false, window, cx);
+        }
+    }
+
+    pub(super) fn auto_save_path(
+        &mut self,
+        rel_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let safe = self.model.tab(rel_path).is_some_and(|tab| {
+            tab.dirty
+                && !tab.loading
+                && !tab.binary
+                && !tab.truncated
+                && !tab.externally_modified
+                && !tab.deleted_on_disk
+                && tab.has_text_buffer()
+        });
+        if safe {
+            self.save_file(rel_path, false, window, cx);
+        }
+    }
+
+    pub(super) fn schedule_auto_save(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if self.settings.auto_save != AutoSaveOption::AfterDelay {
+            return;
+        }
+        let Some(tab) = self.model.tab(rel_path) else {
+            return;
+        };
+        if !tab.dirty
+            || tab.loading
+            || tab.binary
+            || tab.truncated
+            || tab.externally_modified
+            || tab.deleted_on_disk
+            || !tab.has_text_buffer()
+        {
+            return;
+        }
+        let delay = Duration::from_millis(u64::from(self.settings.auto_save_delay_ms));
+        let path_owned = rel_path.to_string();
+        let path_for_task = path_owned.clone();
+        let window_handle = self.window_handle.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let weak = this.clone();
+            let _updated = this.update(cx, |this, cx| {
+                this.autosave_tasks.remove(&path_for_task);
+                if this.settings.auto_save != AutoSaveOption::AfterDelay {
+                    return;
+                }
+                if let Some(handle) = window_handle.get() {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.auto_save_path(&path_for_task, window, cx);
+                        });
+                    });
+                }
+            });
+        });
+        self.autosave_tasks.insert(path_owned, task);
+    }
+
+    fn apply_hygiene_before_write(
+        &mut self,
+        rel_path: &str,
+        current: String,
+        line_ending: LineEnding,
+        editor_state: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let Some(cleaned) = apply_save_hygiene(
+            &current,
+            self.settings.trim_trailing_whitespace,
+            self.settings.insert_final_newline,
+            line_ending,
+        ) else {
+            return current;
+        };
+        let utf16_len = current.encode_utf16().count();
+        editor_state.update(cx, |s, cx| {
+            if s.value() == current {
+                let prev_pos = s.cursor_position();
+                s.begin_undo_group();
+                s.replace_text_in_range(Some(0..utf16_len), &cleaned, window, cx);
+                let line_count = s.text().lines_len();
+                let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
+                let line_len = s.text().line_len(line as usize) as u32;
+                s.set_cursor_position(
+                    EditorPosition::new(line, prev_pos.character.min(line_len)),
+                    window,
+                    cx,
+                );
+                s.end_undo_group();
+            }
+        });
+        let _ = rel_path;
+        cleaned
+    }
+
     pub(super) fn save_file(
         &mut self,
         rel_path: &str,
@@ -348,6 +497,9 @@ impl CodeWorkbenchView {
         };
         let current = tab.editor_text(cx);
         let editor_state = tab.buffer.editor_state.clone();
+        let line_ending = tab.line_ending;
+        let tab_size = u32::from(tab.tab_size);
+        let insert_spaces = tab.insert_spaces;
         let srv = self.server_language_for(&tab.effective_language());
 
         if self.settings.format_on_save
@@ -357,8 +509,8 @@ impl CodeWorkbenchView {
                 rel_path,
                 &current,
                 FormatOptions {
-                    tab_size: u32::from(self.settings.tab_size),
-                    insert_spaces: self.settings.insert_spaces,
+                    tab_size,
+                    insert_spaces,
                 },
                 Duration::from_secs(3),
                 cx,
@@ -379,6 +531,14 @@ impl CodeWorkbenchView {
                         });
                     }
                     let latest = editor_state.read(cx).value().to_string();
+                    let latest = this.apply_hygiene_before_write(
+                        &path_owned,
+                        latest,
+                        line_ending,
+                        &editor_state,
+                        window,
+                        cx,
+                    );
                     this.write_file_to_disk(
                         &path_owned,
                         expected,
@@ -393,6 +553,14 @@ impl CodeWorkbenchView {
             return;
         }
 
+        let current = self.apply_hygiene_before_write(
+            rel_path,
+            current,
+            line_ending,
+            &editor_state,
+            window,
+            cx,
+        );
         self.write_file_to_disk(rel_path, expected, current, recreate, close_after_save, cx);
     }
 
@@ -524,6 +692,7 @@ impl CodeWorkbenchView {
     }
 
     fn force_close_tab(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        self.autosave_tasks.remove(rel_path);
         if self.diagnostic_hover_path.as_deref() == Some(rel_path) {
             self.dismiss_diagnostic_hover(cx);
         }

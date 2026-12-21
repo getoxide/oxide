@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use gpui_kit::component::input::Rope;
 use lsp_types::{Diagnostic, Position, SignatureHelp};
-use oxide_code::indentation::LineEnding;
+use oxide_code::indentation::{LineEnding, detect_indentation};
 use oxide_code::languages::editor_language;
 use oxide_code::navigation::DocumentSymbolItem;
 use oxide_core::FileContent;
@@ -103,6 +103,9 @@ pub(super) struct EditorTab<B = ()> {
     pub(super) size: u64,
     pub(super) content_fingerprint: Option<(u64, u64)>,
     pub(super) line_ending: LineEnding,
+    pub(super) insert_spaces: bool,
+    pub(super) tab_size: u16,
+    pub(super) indentation_detected: bool,
     pub(super) language_override: Option<String>,
     pub(super) preview_capability: PreviewCapability,
     pub(super) view_mode: FileViewMode,
@@ -147,6 +150,9 @@ impl<B> EditorTab<B> {
             size: 0,
             content_fingerprint: None,
             line_ending: LineEnding::Lf,
+            insert_spaces: true,
+            tab_size: 4,
+            indentation_detected: false,
             language_override: None,
             preview_capability,
             view_mode,
@@ -192,6 +198,23 @@ impl<B> EditorTab<B> {
         self.dirty = false;
         self.externally_modified = false;
         self.deleted_on_disk = false;
+    }
+
+    /// Infers indentation from `saved_content` and applies it to this tab only.
+    pub(super) fn detect_and_apply_indentation(
+        &mut self,
+        default_insert_spaces: bool,
+        default_tab_size: u16,
+    ) {
+        if let Some(detected) = detect_indentation(&self.saved_content, default_tab_size) {
+            self.insert_spaces = detected.insert_spaces;
+            self.tab_size = detected.tab_size;
+            self.indentation_detected = true;
+        } else {
+            self.insert_spaces = default_insert_spaces;
+            self.tab_size = default_tab_size;
+            self.indentation_detected = false;
+        }
     }
 
     /// Records that `written` reached the disk while the buffer now holds `current`.
@@ -715,6 +738,24 @@ impl<B, I> WorkbenchModel<B, I> {
         self.tabs
             .iter()
             .filter(|tab| (tab.dirty || tab.deleted_on_disk) && !tab.binary && !tab.truncated)
+            .map(|tab| tab.path.clone())
+            .collect()
+    }
+
+    /// Dirty text buffers safe to Auto Save (skips binary, truncated, loading, and externally
+    /// modified or deleted files so Auto Save never silently clobbers concurrent edits).
+    pub(super) fn autosave_paths(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|tab| {
+                tab.dirty
+                    && !tab.loading
+                    && !tab.binary
+                    && !tab.truncated
+                    && !tab.externally_modified
+                    && !tab.deleted_on_disk
+                    && tab.has_text_buffer()
+            })
             .map(|tab| tab.path.clone())
             .collect()
     }

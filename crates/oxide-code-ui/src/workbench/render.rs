@@ -474,6 +474,12 @@ impl Render for CodeWorkbenchView {
             })
             .read(cx)
             .clone();
+        let line_ending_popover_focus = window
+            .use_keyed_state("code-line-ending-popover-focus", cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
         let lang_popover_focus = window
             .use_keyed_state("code-language-popover-focus", cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -481,6 +487,10 @@ impl Render for CodeWorkbenchView {
         if self.focus_indentation_popover_on_next_render {
             self.focus_indentation_popover_on_next_render = false;
             indent_popover_focus.focus(window, cx);
+        }
+        if self.focus_line_ending_popover_on_next_render {
+            self.focus_line_ending_popover_on_next_render = false;
+            line_ending_popover_focus.focus(window, cx);
         }
         if self.focus_language_popover_on_next_render {
             self.focus_language_popover_on_next_render = false;
@@ -1946,14 +1956,14 @@ impl Render for CodeWorkbenchView {
                         .flatten()
                         .map(|s| (s.clone(), self.lsp.state_for(s)));
                 let view_for_lang = entity.clone();
-                let view_for_indent = entity;
-                let indent_label = if self.settings.insert_spaces {
-                    format!("Spaces: {}", self.settings.tab_size)
+                let view_for_indent = entity.clone();
+                let view_for_eol = entity;
+                let (insert_spaces, current_tab_size) = self.active_indentation();
+                let indent_label = if insert_spaces {
+                    format!("Spaces: {current_tab_size}")
                 } else {
-                    format!("Tabs: {}", self.settings.tab_size)
+                    format!("Tabs: {current_tab_size}")
                 };
-                let insert_spaces = self.settings.insert_spaces;
-                let current_tab_size = self.settings.tab_size;
 
                 StatusBar::new()
                     .left(
@@ -2106,9 +2116,12 @@ impl Render for CodeWorkbenchView {
                                         .content(move |_, _, cx| {
                                             let v_spaces = view_for_indent.clone();
                                             let v_tabs = view_for_indent.clone();
+                                            let v_conv_spaces = view_for_indent.clone();
+                                            let v_conv_tabs = view_for_indent.clone();
+                                            let v_detect = view_for_indent.clone();
                                             let v_esc = v_indent_esc.clone();
                                             v_flex()
-                                                .w(px(210.))
+                                                .w(px(220.))
                                                 .gap_2()
                                                 .track_focus(&indent_popover_focus_content)
                                                 .on_key_down(move |ev, window, cx| {
@@ -2152,7 +2165,7 @@ impl Render for CodeWorkbenchView {
                                                                 .label("Spaces")
                                                                 .on_click(move |_, _, cx| {
                                                                     v_spaces.update(cx, |this, cx| {
-                                                                        this.apply_indentation_settings(
+                                                                        this.set_active_indentation(
                                                                             true,
                                                                             current_tab_size,
                                                                             cx,
@@ -2169,7 +2182,7 @@ impl Render for CodeWorkbenchView {
                                                                 .label("Tabs")
                                                                 .on_click(move |_, _, cx| {
                                                                     v_tabs.update(cx, |this, cx| {
-                                                                        this.apply_indentation_settings(
+                                                                        this.set_active_indentation(
                                                                             false,
                                                                             current_tab_size,
                                                                             cx,
@@ -2204,7 +2217,7 @@ impl Render for CodeWorkbenchView {
                                                                         this.indentation_popover_open =
                                                                             false;
                                                                         this.restore_editor_focus_on_popover_close = false;
-                                                                        this.apply_indentation_settings(
+                                                                        this.set_active_indentation(
                                                                             insert_spaces,
                                                                             size,
                                                                             cx,
@@ -2215,11 +2228,83 @@ impl Render for CodeWorkbenchView {
                                                         }),
                                                     ),
                                                 )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Convert buffer"),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("indent-convert-spaces")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .w_full()
+                                                                .justify_start()
+                                                                .label("Convert Indentation to Spaces")
+                                                                .on_click(move |_, window, cx| {
+                                                                    v_conv_spaces.update(cx, |this, cx| {
+                                                                        this.indentation_popover_open = false;
+                                                                        this.restore_editor_focus_on_popover_close = false;
+                                                                        this.convert_active_indentation(
+                                                                            true,
+                                                                            current_tab_size,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                        this.focus(window, cx);
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("indent-convert-tabs")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .w_full()
+                                                                .justify_start()
+                                                                .label("Convert Indentation to Tabs")
+                                                                .on_click(move |_, window, cx| {
+                                                                    v_conv_tabs.update(cx, |this, cx| {
+                                                                        this.indentation_popover_open = false;
+                                                                        this.restore_editor_focus_on_popover_close = false;
+                                                                        this.convert_active_indentation(
+                                                                            false,
+                                                                            current_tab_size,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                        this.focus(window, cx);
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("indent-detect-content")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .w_full()
+                                                                .justify_start()
+                                                                .label("Detect Indentation from Content")
+                                                                .on_click(move |_, window, cx| {
+                                                                    v_detect.update(cx, |this, cx| {
+                                                                        this.indentation_popover_open = false;
+                                                                        this.restore_editor_focus_on_popover_close = false;
+                                                                        this.redetect_active_indentation(cx);
+                                                                        this.focus(window, cx);
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
                                         })
                                 }),
                                 )
                             })
                             .when_some(active_line_ending, |el, ending| {
+                                let eol_focus_content = line_ending_popover_focus.clone();
+                                let v_eol_esc = view_for_eol.clone();
+                                let v_lf = view_for_eol.clone();
+                                let v_crlf = view_for_eol;
                                 el.child(
                                     div()
                                         .id("code-encoding-label")
@@ -2233,10 +2318,107 @@ impl Render for CodeWorkbenchView {
                                     div()
                                         .id("code-line-ending-label")
                                         .test_support()
-                                        .whitespace_nowrap()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(ending.label()),
+                                        .flex_none()
+                                        .child(
+                                        Popover::new("code-line-ending-popover")
+                                            .track_focus(&line_ending_popover_focus)
+                                            .open(self.line_ending_popover_open)
+                                            .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                                                this.line_ending_popover_open = *open;
+                                                if *open {
+                                                    this.focus_line_ending_popover_on_next_render = true;
+                                                    this.restore_editor_focus_on_popover_close = true;
+                                                } else if std::mem::take(
+                                                    &mut this.restore_editor_focus_on_popover_close,
+                                                ) {
+                                                    this.focus(window, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .trigger(
+                                                Button::new("code-line-ending-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(ending.label()),
+                                            )
+                                            .content(move |_, _, _| {
+                                                let v_esc = v_eol_esc.clone();
+                                                let v_lf = v_lf.clone();
+                                                let v_crlf = v_crlf.clone();
+                                                v_flex()
+                                                    .w(px(160.))
+                                                    .gap_1()
+                                                    .track_focus(&eol_focus_content)
+                                                    .on_key_down(move |ev, window, cx| {
+                                                        match ev.keystroke.key.as_str() {
+                                                            "down" | "right" => {
+                                                                window.focus_next(cx);
+                                                                cx.stop_propagation();
+                                                            }
+                                                            "up" | "left" => {
+                                                                window.focus_prev(cx);
+                                                                cx.stop_propagation();
+                                                            }
+                                                            "escape" => {
+                                                                v_esc.update(cx, |this, cx| {
+                                                                    this.line_ending_popover_open = false;
+                                                                    this.restore_editor_focus_on_popover_close = false;
+                                                                    this.focus(window, cx);
+                                                                    cx.notify();
+                                                                });
+                                                                cx.stop_propagation();
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .child("End of Line"),
+                                                    )
+                                                    .child(
+                                                        Button::new("eol-select-lf")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .w_full()
+                                                            .selected(ending == LineEnding::Lf)
+                                                            .label("LF")
+                                                            .on_click(move |_, window, cx| {
+                                                                v_lf.update(cx, |this, cx| {
+                                                                    this.line_ending_popover_open = false;
+                                                                    this.restore_editor_focus_on_popover_close = false;
+                                                                    this.convert_active_line_ending(
+                                                                        LineEnding::Lf,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    this.focus(window, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("eol-select-crlf")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .w_full()
+                                                            .selected(ending == LineEnding::Crlf)
+                                                            .label("CRLF")
+                                                            .on_click(move |_, window, cx| {
+                                                                v_crlf.update(cx, |this, cx| {
+                                                                    this.line_ending_popover_open = false;
+                                                                    this.restore_editor_focus_on_popover_close = false;
+                                                                    this.convert_active_line_ending(
+                                                                        LineEnding::Crlf,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    this.focus(window, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                            }),
+                                    ),
                                 )
                             }),
                     )
