@@ -670,6 +670,12 @@ impl WorkspaceShell {
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
         self.code_views.insert(key, entity.clone());
+        let entity_for_restore = entity.clone();
+        let _ = window_handle.update(cx, |_, window, cx| {
+            entity_for_restore.update(cx, |view, cx| {
+                view.restore_session(window, cx);
+            });
+        });
         entity
     }
 
@@ -745,6 +751,12 @@ impl WorkspaceShell {
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
         self.code_views.insert(key, entity.clone());
+        let entity_for_restore = entity.clone();
+        let _ = window_handle.update(cx, |_, window, cx| {
+            entity_for_restore.update(cx, |view, cx| {
+                view.restore_session(window, cx);
+            });
+        });
         entity
     }
 
@@ -1660,6 +1672,9 @@ impl WorkspaceShell {
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        for cv in self.code_views.values() {
+            cv.read(cx).persist_session(cx);
+        }
         super::window_state::save(window, cx);
         self.model.update(cx, |m, cx| m.request_quit(window, cx));
     }

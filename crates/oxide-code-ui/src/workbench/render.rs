@@ -52,6 +52,140 @@ fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, Stri
     Some((status_id, status))
 }
 
+fn build_tab_context_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    group_idx: usize,
+    id_offset: usize,
+    rel_path: String,
+    full_path: String,
+    can_move_other: bool,
+    entity: Entity<CodeWorkbenchView>,
+) -> gpui_kit::component::menu::PopupMenu {
+    let other_group = 1 - group_idx;
+    let pc_split = rel_path.clone();
+    let pc_move = rel_path.clone();
+    let pc_close = rel_path.clone();
+    let pc_others = rel_path.clone();
+    let pc_right = rel_path.clone();
+    let pc_reveal = rel_path.clone();
+    let e_split = entity.clone();
+    let e_move = entity.clone();
+    let e_close = entity.clone();
+    let e_others = entity.clone();
+    let e_right = entity.clone();
+    let e_saved = entity.clone();
+    let e_all = entity.clone();
+    let e_reveal = entity;
+    menu.item(context_menu_item(
+        ("ctx-tab-close", id_offset),
+        "Close",
+        None,
+        true,
+        move |_, window, cx| {
+            e_close.update(cx, |this, cx| {
+                this.request_close_tab_in_group(group_idx, &pc_close, window, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-close-others", id_offset),
+        "Close Others",
+        None,
+        true,
+        move |_, window, cx| {
+            e_others.update(cx, |this, cx| {
+                this.request_close_other_tabs(group_idx, &pc_others, window, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-close-right", id_offset),
+        "Close to the Right",
+        None,
+        true,
+        move |_, window, cx| {
+            e_right.update(cx, |this, cx| {
+                this.request_close_tabs_to_right(group_idx, &pc_right, window, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-close-saved", id_offset),
+        "Close Saved",
+        None,
+        true,
+        move |_, _, cx| {
+            e_saved.update(cx, |this, cx| {
+                this.close_saved_tabs(group_idx, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-close-all", id_offset),
+        "Close All",
+        None,
+        true,
+        move |_, window, cx| {
+            e_all.update(cx, |this, cx| {
+                this.request_close_all_tabs(group_idx, window, cx);
+            });
+        },
+    ))
+    .separator()
+    .item(context_menu_item(
+        ("ctx-tab-split-right", id_offset),
+        "Split Right",
+        None,
+        true,
+        move |_, window, cx| {
+            e_split.update(cx, |this, cx| {
+                this.split_tab_to_side(&pc_split, true, window, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-move-other-group", id_offset),
+        "Move to Other Group",
+        None,
+        can_move_other,
+        move |_, window, cx| {
+            e_move.update(cx, |this, cx| {
+                this.move_tab_to_group(group_idx, &pc_move, other_group, window, cx);
+            });
+        },
+    ))
+    .separator()
+    .item(context_menu_item(
+        ("ctx-tab-copy", id_offset),
+        "Copy Path",
+        Some(IconName::Copy),
+        true,
+        move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(full_path.clone()));
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-copy-relative", id_offset),
+        "Copy Relative Path",
+        None,
+        true,
+        move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(rel_path.clone()));
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-reveal", id_offset),
+        "Reveal in Files view",
+        None,
+        true,
+        move |_, window, cx| {
+            e_reveal.update(cx, |this, cx| {
+                this.reveal_file_in_files(&pc_reveal, window, cx);
+            });
+        },
+    ))
+}
+
 impl CodeWorkbenchView {
     fn render_edge_drop_zones(&self, view: &WeakEntity<Self>, cx: &App) -> [AnyElement; 2] {
         let palette = OxideTheme::read(cx).palette;
@@ -108,8 +242,13 @@ impl CodeWorkbenchView {
         let theme = cx.theme().clone();
         let palette = OxideTheme::read(cx).palette;
         let group_tabs = self.model.group_tabs(group_idx).to_vec();
+        let group_tab_count = group_tabs.len();
+        let all_open_paths: Vec<String> =
+            self.model.tabs().iter().map(|t| t.path.clone()).collect();
+        let disambiguated = model::disambiguate_tab_parents(&all_open_paths);
         let group_active = self.model.group_active_path(group_idx).map(str::to_string);
         let active_for_split = group_active.clone();
+        let strip_drop_view = entity.downgrade();
 
         h_flex()
             .id(("code-group-tab-bar", group_idx))
@@ -140,7 +279,10 @@ impl CodeWorkbenchView {
                             .enumerate()
                             .filter_map(|(idx, path)| {
                                 let tab = self.model.tab(&path)?;
-                                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                                let name =
+                                    path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+                                let parent_hint = disambiguated.get(&path).cloned();
+                                let full_path = self.full_path_for(&path);
                                 let is_active = group_active.as_deref() == Some(path.as_str());
                                 let is_dirty = tab.dirty;
                                 let is_unpinned = tab.unpinned;
@@ -154,9 +296,9 @@ impl CodeWorkbenchView {
                                 let tab_group: SharedString =
                                     format!("code-tab-grp-{group_idx}-{idx}").into();
                                 let ent_ctx = entity.clone();
-                                let can_move_other = self.model.has_split_groups()
-                                    || self.model.group_tabs(group_idx).len() >= 2;
-                                let other_group = 1 - group_idx;
+                                let ent_drop = entity.downgrade();
+                                let can_move_other =
+                                    self.model.has_split_groups() || group_tab_count >= 2;
 
                                 Some(
                                     h_flex()
@@ -180,6 +322,23 @@ impl CodeWorkbenchView {
                                             },
                                             |drag, _, _, cx| cx.new(|_| drag.clone()),
                                         )
+                                        .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                                            el.border_l_2()
+                                                .border_color(palette.text_accent)
+                                                .bg(palette.tint(palette.text_accent, 0.12))
+                                        })
+                                        .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                                            let _updated = ent_drop.update(cx, |this, cx| {
+                                                this.move_tab_to_index(
+                                                    drag.from_group,
+                                                    &drag.path,
+                                                    group_idx,
+                                                    idx,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
                                         .on_click(cx.listener(
                                             move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                                                 this.model.activate_in_group(group_idx, &p_select);
@@ -188,6 +347,7 @@ impl CodeWorkbenchView {
                                                 {
                                                     t.unpinned = false;
                                                 }
+                                                this.persist_open_tabs(cx);
                                                 this.focus(window, cx);
                                                 cx.notify();
                                             },
@@ -208,95 +368,14 @@ impl CodeWorkbenchView {
                                             }),
                                         )
                                         .context_menu(move |menu, _, _| {
-                                            let pc_split = p_ctx.clone();
-                                            let pc_move = p_ctx.clone();
-                                            let pc1 = p_ctx.clone();
-                                            let pc2 = p_ctx.clone();
-                                            let pc3 = p_ctx.clone();
-                                            let e_split = ent_ctx.clone();
-                                            let e_move = ent_ctx.clone();
-                                            let e1 = ent_ctx.clone();
-                                            let e2 = ent_ctx.clone();
-                                            let e3 = ent_ctx.clone();
-                                            menu.item(context_menu_item(
-                                                ("ctx-tab-split-right", id_offset),
-                                                "Split Right",
-                                                None,
-                                                true,
-                                                move |_, window, cx| {
-                                                    e_split.update(cx, |this, cx| {
-                                                        this.split_tab_to_side(
-                                                            &pc_split, true, window, cx,
-                                                        );
-                                                    });
-                                                },
-                                            ))
-                                            .item(context_menu_item(
-                                                ("ctx-tab-move-other-group", id_offset),
-                                                "Move to Other Group",
-                                                None,
+                                            build_tab_context_menu(
+                                                menu,
+                                                group_idx,
+                                                id_offset,
+                                                p_ctx.clone(),
+                                                full_path.clone(),
                                                 can_move_other,
-                                                move |_, window, cx| {
-                                                    e_move.update(cx, |this, cx| {
-                                                        this.move_tab_to_group(
-                                                            group_idx,
-                                                            &pc_move,
-                                                            other_group,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                },
-                                            ))
-                                            .separator()
-                                            .item(context_menu_item(
-                                                ("ctx-tab-close", id_offset),
-                                                "Close",
-                                                None,
-                                                true,
-                                                move |_, window, cx| {
-                                                    e1.update(cx, |this, cx| {
-                                                        this.request_close_tab_in_group(
-                                                            group_idx, &pc1, window, cx,
-                                                        );
-                                                    });
-                                                },
-                                            ))
-                                            .item(context_menu_item(
-                                                ("ctx-tab-close-others", id_offset),
-                                                "Close others",
-                                                None,
-                                                true,
-                                                move |_, _, cx| {
-                                                    e2.update(cx, |this, cx| {
-                                                        this.close_other_tabs(&pc2, cx);
-                                                    });
-                                                },
-                                            ))
-                                            .item(context_menu_item(
-                                                ("ctx-tab-close-all", id_offset),
-                                                "Close all",
-                                                None,
-                                                true,
-                                                move |_, _, cx| {
-                                                    e3.update(cx, |this, cx| {
-                                                        this.close_all_clean_tabs(cx);
-                                                    });
-                                                },
-                                            ))
-                                            .separator()
-                                            .item(
-                                                context_menu_item(
-                                                    ("ctx-tab-copy", id_offset),
-                                                    "Copy path",
-                                                    Some(IconName::Copy),
-                                                    true,
-                                                    move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(pc3.clone()),
-                                                        );
-                                                    },
-                                                ),
+                                                ent_ctx.clone(),
                                             )
                                         })
                                         .occlude(true)
@@ -328,6 +407,18 @@ impl CodeWorkbenchView {
                                                 )
                                                 .child(name),
                                         )
+                                        .when_some(parent_hint, |row, hint| {
+                                            row.child(
+                                                div()
+                                                    .id(("code-tab-parent-hint", id_offset))
+                                                    .test_support()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .max_w(px(120.))
+                                                    .truncate()
+                                                    .child(hint),
+                                            )
+                                        })
                                         .when_some(
                                             git_status.filter(|s| !s.short_label().is_empty()),
                                             |row, status| {
@@ -363,6 +454,31 @@ impl CodeWorkbenchView {
                                                 ),
                                         ),
                                 )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("code-tab-strip-end-drop", group_idx))
+                            .test_support()
+                            .flex_1()
+                            .min_w(px(16.0))
+                            .h_full()
+                            .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                                el.border_l_2()
+                                    .border_color(palette.text_accent)
+                                    .bg(palette.tint(palette.text_accent, 0.10))
+                            })
+                            .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                                let _updated = strip_drop_view.update(cx, |this, cx| {
+                                    this.move_tab_to_index(
+                                        drag.from_group,
+                                        &drag.path,
+                                        group_idx,
+                                        group_tab_count,
+                                        window,
+                                        cx,
+                                    );
+                                });
                             }),
                     ),
             )
@@ -617,6 +733,7 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_save_file_action))
             .on_action(cx.listener(Self::on_save_all_action))
             .on_action(cx.listener(Self::on_close_file_tab_action))
+            .on_action(cx.listener(Self::on_reopen_closed_tab_action))
             .on_action(cx.listener(Self::on_next_file_tab_action))
             .on_action(cx.listener(Self::on_previous_file_tab_action))
             .on_action(cx.listener(Self::on_pin_file_tab_action))
@@ -748,8 +865,22 @@ impl Render for CodeWorkbenchView {
                             .children(visible_tab_paths.iter().enumerate().filter_map(|(idx, path_ref)| {
                                 let tab = self.model.tab(path_ref)?;
                                 let path = tab.path.clone();
-                                let name =
-                                    tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
+                                let name = tab
+                                    .path
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .unwrap_or(&tab.path)
+                                    .to_string();
+                                let all_open_paths: Vec<String> = self
+                                    .model
+                                    .tabs()
+                                    .iter()
+                                    .map(|t| t.path.clone())
+                                    .collect();
+                                let parent_hint =
+                                    model::disambiguate_tab_parents(&all_open_paths)
+                                        .remove(&path);
+                                let full_path = self.full_path_for(&path);
                                 let is_active = self.model.active_path() == Some(path.as_str());
                                 let is_dirty = tab.dirty;
                                 let is_unpinned = tab.unpinned;
@@ -764,9 +895,9 @@ impl Render for CodeWorkbenchView {
                                 let p_drag = path;
                                 let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
                                 let ent_ctx = entity.clone();
+                                let ent_drop = entity.downgrade();
                                 let can_move_other = self.model.has_split_groups()
                                     || visible_tab_paths.len() >= 2;
-                                let target_other_group = 1 - active_group_idx;
                                 let tab_focus = tab_focuses[idx].clone();
                                 let prev_tab_focus = if idx > 0 {
                                     Some(tab_focuses[idx - 1].clone())
@@ -806,6 +937,23 @@ impl Render for CodeWorkbenchView {
                                         },
                                         |drag, _, _, cx| cx.new(|_| drag.clone()),
                                     )
+                                    .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                                        el.border_l_2()
+                                            .border_color(palette.text_accent)
+                                            .bg(palette.tint(palette.text_accent, 0.12))
+                                    })
+                                    .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                                        let _updated = ent_drop.update(cx, |this, cx| {
+                                            this.move_tab_to_index(
+                                                drag.from_group,
+                                                &drag.path,
+                                                active_group_idx,
+                                                idx,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
                                     .on_key_down(cx.listener(
                                         move |this, ev: &KeyDownEvent, window, cx| {
                                             match ev.keystroke.key.as_str() {
@@ -879,97 +1027,15 @@ impl Render for CodeWorkbenchView {
                                         }),
                                     )
                                     .context_menu(move |menu, _, _| {
-                                        let pc_split = p_ctx.clone();
-                                        let pc_move = p_ctx.clone();
-                                        let pc1 = p_ctx.clone();
-                                        let pc2 = p_ctx.clone();
-                                        let pc3 = p_ctx.clone();
-                                        let e_split = ent_ctx.clone();
-                                        let e_move = ent_ctx.clone();
-                                        let e1 = ent_ctx.clone();
-                                        let e2 = ent_ctx.clone();
-                                        let e3 = ent_ctx.clone();
-                                        menu.item(context_menu_item(
-                                            ("ctx-tab-split-right", idx),
-                                            "Split Right",
-                                            None,
-                                            true,
-                                            move |_, window, cx| {
-                                                e_split.update(cx, |this, cx| {
-                                                    this.split_tab_to_side(
-                                                        &pc_split, true, window, cx,
-                                                    );
-                                                });
-                                            },
-                                        ))
-                                        .item(context_menu_item(
-                                            ("ctx-tab-move-other-group", idx),
-                                            "Move to Other Group",
-                                            None,
+                                        build_tab_context_menu(
+                                            menu,
+                                            active_group_idx,
+                                            idx,
+                                            p_ctx.clone(),
+                                            full_path.clone(),
                                             can_move_other,
-                                            move |_, window, cx| {
-                                                e_move.update(cx, |this, cx| {
-                                                    this.move_tab_to_group(
-                                                        active_group_idx,
-                                                        &pc_move,
-                                                        target_other_group,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ))
-                                        .separator()
-                                        .item(context_menu_item(
-                                            ("ctx-tab-close", idx),
-                                            "Close",
-                                            None,
-                                            true,
-                                            move |_, window, cx| {
-                                                e1.update(cx, |this, cx| {
-                                                    this.request_close_tab_in_group(
-                                                        active_group_idx,
-                                                        &pc1,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ))
-                                        .item(context_menu_item(
-                                            ("ctx-tab-close-others", idx),
-                                            "Close others",
-                                            None,
-                                            true,
-                                            move |_, _, cx| {
-                                                e2.update(cx, |this, cx| {
-                                                    this.close_other_tabs(&pc2, cx);
-                                                });
-                                            },
-                                        ))
-                                        .item(context_menu_item(
-                                            ("ctx-tab-close-all", idx),
-                                            "Close all",
-                                            None,
-                                            true,
-                                            move |_, _, cx| {
-                                                e3.update(cx, |this, cx| {
-                                                    this.close_all_clean_tabs(cx);
-                                                });
-                                            },
-                                        ))
-                                        .separator()
-                                        .item(context_menu_item(
-                                            ("ctx-tab-copy", idx),
-                                            "Copy path",
-                                            Some(IconName::Copy),
-                                            true,
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    pc3.clone(),
-                                                ));
-                                            },
-                                        ))
+                                            ent_ctx.clone(),
+                                        )
                                     })
                                     .occlude(true)
                                     .when(is_dirty, |row| {
@@ -1000,6 +1066,18 @@ impl Render for CodeWorkbenchView {
                                             )
                                             .child(name),
                                     )
+                                    .when_some(parent_hint, |row, hint| {
+                                        row.child(
+                                            div()
+                                                .id(("code-tab-parent-hint", idx))
+                                                .test_support()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .max_w(px(120.))
+                                                .truncate()
+                                                .child(hint),
+                                        )
+                                    })
                                     .when_some(
                                         git_status.filter(|s| !s.short_label().is_empty()),
                                         |row, status| {
@@ -1037,7 +1115,34 @@ impl Render for CodeWorkbenchView {
                                                     )),
                                             ),
                                     ))
-                            })),
+                            }))
+                            .child({
+                                let primary_end_drop = entity.downgrade();
+                                let primary_end_idx = visible_tab_paths.len();
+                                div()
+                                    .id("code-tab-strip-end-drop")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w(px(16.0))
+                                    .h_full()
+                                    .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                                        el.border_l_2()
+                                            .border_color(palette.text_accent)
+                                            .bg(palette.tint(palette.text_accent, 0.10))
+                                    })
+                                    .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                                        let _updated = primary_end_drop.update(cx, |this, cx| {
+                                            this.move_tab_to_index(
+                                                drag.from_group,
+                                                &drag.path,
+                                                active_group_idx,
+                                                primary_end_idx,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                            }),
                     )
                     .child(
                         h_flex()
@@ -1589,6 +1694,7 @@ impl Render for CodeWorkbenchView {
                                     local_x.clamp(min_pane, (width - min_pane).max(min_pane));
                                 let _updated = view_ref.update(cx, |this, cx| {
                                     this.model.set_editor_split_ratio(clamped_x / width);
+                                    this.persist_open_tabs(cx);
                                     cx.notify();
                                 });
                             };
@@ -1638,6 +1744,7 @@ impl Render for CodeWorkbenchView {
                                 if ev.click_count >= 2 {
                                     let _updated = view_for_reset.update(cx, |this, cx| {
                                         this.model.reset_editor_split_ratio();
+                                        this.persist_open_tabs(cx);
                                         cx.notify();
                                     });
                                     cx.stop_propagation();

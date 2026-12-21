@@ -62,6 +62,7 @@ actions!(
         SaveFile,
         SaveAllFiles,
         CloseFileTab,
+        ReopenClosedTab,
         NextFileTab,
         PreviousFileTab,
         PinFileTab,
@@ -191,6 +192,7 @@ pub enum ShortcutActionId {
     SaveFile,
     SaveAllFiles,
     CloseFileTab,
+    ReopenClosedTab,
     NextFileTab,
     PreviousFileTab,
     PinFileTab,
@@ -573,6 +575,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Close file tab",
         default_binding: "Mod+W",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ReopenClosedTab,
+        category: ShortcutCategory::Code,
+        label: "Reopen closed file tab",
+        default_binding: "Mod+Shift+T",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
@@ -1466,6 +1475,7 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::SaveFile => Box::new(SaveFile),
         ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
         ShortcutActionId::CloseFileTab => Box::new(CloseFileTab),
+        ShortcutActionId::ReopenClosedTab => Box::new(ReopenClosedTab),
         ShortcutActionId::NextFileTab => Box::new(NextFileTab),
         ShortcutActionId::PreviousFileTab => Box::new(PreviousFileTab),
         ShortcutActionId::PinFileTab => Box::new(PinFileTab),
@@ -1721,7 +1731,9 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         // bindings (such as `shift-alt-up` / `ctrl-h` / `cmd-f`) when the Code
         // editor has focus. `CodeWorkbenchView` propagates when its active
         // `EditorState` is not focused, and `OxideTerminal` does not have `Input`.
-        if spec.scope == ShortcutScope::Code {
+        // `ReopenClosedTab` shares `Mod+Shift+T` with global `NewTerminal`, so it
+        // binds on `CODE_CONTEXT` only and never shadows `NewTerminal` in non-Code inputs.
+        if spec.scope == ShortcutScope::Code && spec.id != ShortcutActionId::ReopenClosedTab {
             let input_predicate = KeyBindingContextPredicate::parse("Input").ok().map(Rc::new);
             if let Ok(binding) = KeyBinding::load(
                 &keystroke,
@@ -3046,6 +3058,58 @@ mod tests {
                     "Ctrl+Shift+Z must be bound to Redo on Input for Linux/Windows"
                 );
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn reopen_closed_tab_binds_to_code_context_only_preserving_terminal_priority(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let reopen_spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::ReopenClosedTab)
+            .expect("ReopenClosedTab spec");
+        assert_eq!(reopen_spec.default_binding, "Mod+Shift+T");
+        assert_eq!(reopen_spec.scope, ShortcutScope::Code);
+
+        let new_term_spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::NewTerminal)
+            .expect("NewTerminal spec");
+        assert_eq!(new_term_spec.default_binding, "Mod+Shift+T");
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+            let bindings_ref = cx.key_bindings();
+            let bindings = bindings_ref.borrow();
+
+            let reopen_matches: Vec<_> = bindings
+                .bindings()
+                .filter(|b| b.action().name() == ReopenClosedTab.name())
+                .collect();
+            assert_eq!(reopen_matches.len(), 1);
+            assert_eq!(
+                reopen_matches[0]
+                    .predicate()
+                    .expect("ReopenClosedTab must be scoped")
+                    .to_string(),
+                CODE_CONTEXT
+            );
+
+            let new_term_matches: Vec<_> = bindings
+                .bindings()
+                .filter(|b| b.action().name() == NewTerminal.name())
+                .collect();
+            assert!(!new_term_matches.is_empty());
+            assert!(
+                new_term_matches.iter().any(|b| {
+                    b.predicate()
+                        .is_some_and(|p| p.to_string().contains(WORKSPACE_CONTEXT))
+                }),
+                "NewTerminal must stay bound in workspace context"
+            );
         });
     }
 }

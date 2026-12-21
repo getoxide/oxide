@@ -23,14 +23,14 @@ use oxide_ui::shortcuts::{
     NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextChange, NextFileTab,
     NextProblem, NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
     OpenPullRequests, OpenSettings, PeekDiffHunk, PinFileTab, PreviousChange, PreviousFileTab,
-    PreviousProblem, PreviousTerminal, QuickFix, QuickOpen, RenameSymbol, ReplaceInFiles,
-    RevealInFilesView, RevertHunk, SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences,
-    SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal, ShowHover,
-    ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch, TerminalZoomIn,
-    TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf, ToggleLineComment,
-    ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview,
-    ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
-    format_shortcut,
+    PreviousProblem, PreviousTerminal, QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab,
+    ReplaceInFiles, RevealInFilesView, RevertHunk, SaveAllFiles, SaveFile, SearchInFiles,
+    SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal,
+    ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch,
+    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf,
+    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus,
+    ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold,
+    UnfoldAll, format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -452,6 +452,12 @@ impl WorkspaceShell {
             "Close File Tab",
             ShortcutActionId::CloseFileTab,
             Rc::new(CloseFileTab),
+        ));
+        entries.push(code_cmd(
+            "code-reopen-closed-tab",
+            "Reopen Closed Tab",
+            ShortcutActionId::ReopenClosedTab,
+            Rc::new(ReopenClosedTab),
         ));
         entries.push(code_cmd(
             "code-next-tab",

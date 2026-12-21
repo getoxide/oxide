@@ -123,6 +123,7 @@ pub fn set_restore_session(storage: &UiStorage, enabled: bool) {
         storage.remove(keys::SESSION);
         storage.remove_with_prefix("oxide:terminal-session:");
         storage.remove_with_prefix_except("oxide:terminal-history:", keys::TERMINAL_HISTORY);
+        storage.remove_with_prefix("oxide:code-tabs:");
     }
 }
 
