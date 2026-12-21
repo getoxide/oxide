@@ -36,6 +36,7 @@ use oxide_core::{Core, MAX_MEDIA_BYTES};
 use oxide_ui::storage::UiStorage;
 use oxide_ui::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 use oxide_ui::widgets::images::{GithubImageCache, open_image_lightbox};
+use oxide_ui::widgets::release_tags::{ReleaseTag, ReleaseTags};
 
 fn synthetic_raster_bytes(format: image::ImageFormat) -> Vec<u8> {
     let mut pixels = image::RgbImage::new(2, 3);
@@ -2889,6 +2890,95 @@ fn code_workbench_markdown_centered_links_anchors_and_shields_badges(cx: &mut Te
         assert!(
             install_heading_after < install_heading_before - px(100.),
             "expected #install anchor to scroll heading up: before={install_heading_before:?}, after={install_heading_after:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_release_badge_and_anchor_to_a_visible_heading(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    // No `gh` anywhere: the badge must not depend on the one of the machine.
+    core.set_gh_search_path(Some(Vec::new()));
+    let repo_dir = temp.path().join("markdown-release-badge");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let filler = "Filler paragraph.\n\n".repeat(40);
+    let badge_url = "https://img.shields.io/github/v/release/fake/repo?label=release";
+    std::fs::write(
+        repo_dir.join("README.md"),
+        format!(
+            "<p align=\"center\">\n  <img alt=\"Latest release\" src=\"{badge_url}\" />\n</p>\n\n<p align=\"center\">\n  <a href=\"#features\">Features</a>\n</p>\n\nIntro.\n\n## Features\n\n{filler}"
+        ),
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 900., 500., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let shows = |window: &mut Window, label: &str| {
+        gpui_kit::base::test_support::snapshots(window)
+            .iter()
+            .any(|element| element.label() == Some(label))
+    };
+    wait_until(cx, "release badge without gh", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            shows(window, "Latest release: unavailable")
+        })
+        .unwrap()
+    });
+
+    cx.update(|cx| {
+        ReleaseTags::try_entity(cx)
+            .expect("release tags")
+            .update(cx, |tags, cx| {
+                tags.record("fake/repo".into(), ReleaseTag::Tag("v1.0.7".into()), cx);
+            });
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shows(window, "Latest release: v1.0.7"));
+
+        let heading_top = |window: &mut Window| {
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .filter(|text| text.text() == "Features")
+                .map(|text| f32::from(text.bounds().top()))
+                .fold(f32::MIN, f32::max)
+        };
+        let before = heading_top(window);
+        assert!((0.0..500.0).contains(&before), "the heading already shows");
+        let link = gpui_kit::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|s| s.label() == Some("Features"))
+            .expect("nav Features link")
+            .bounds()
+            .center();
+        window.pointer_down(link, MouseButton::Left, cx);
+        window.pointer_up(link, MouseButton::Left, cx);
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        let after = heading_top(window);
+        assert!(
+            after < before - 40.0,
+            "#features must bring the visible heading to the top: before={before}, after={after}"
         );
     })
     .unwrap();

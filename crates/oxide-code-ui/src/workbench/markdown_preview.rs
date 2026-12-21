@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Scrolls a Markdown preview so that `line`, in window coordinates, is at its top.
+pub(super) fn scroll_line_to_top(
+    scroll_handle: &gpui_kit::ScrollHandle,
+    line: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let max_y = scroll_handle.max_offset().y;
+    let target_top = scroll_handle.bounds().top() + px(24.0);
+    let mut offset = scroll_handle.offset();
+    offset.y = (offset.y + (target_top - line.top())).clamp(-max_y, px(0.0));
+    scroll_handle.set_offset(offset);
+    window.refresh();
+}
+
 impl CodeWorkbenchView {
     pub(super) fn render_active_dual_mode_split(
         &self,
@@ -191,6 +205,7 @@ impl CodeWorkbenchView {
 
         let is_inline_remote_item = |url: &str| {
             parse_shields_badge(url).is_some()
+                || parse_release_badge(url).is_some()
                 || (url::Url::parse(url)
                     .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
                     && !(self.project_id.is_some() && is_github_image_url(url)))
@@ -268,6 +283,8 @@ impl CodeWorkbenchView {
                         .markdown_views
                         .borrow_mut()
                         .get_or_create(key, markdown, cx);
+                    // An anchor link asks where its heading was painted.
+                    state.update(cx, |state, cx| state.set_hit_testable(true, cx));
                     let view = view.clone();
                     let reveal_scroll = scroll_handle.clone();
                     let tv = TextView::new(&state)
@@ -312,14 +329,7 @@ impl CodeWorkbenchView {
                         .selectable(true)
                         .w_full()
                         .on_reveal(move |line, window, _| {
-                            let viewport = reveal_scroll.bounds();
-                            let max_y = reveal_scroll.max_offset().y;
-                            let target_top = viewport.top() + px(24.0);
-                            let mut offset = reveal_scroll.offset();
-                            offset.y =
-                                (offset.y + (target_top - line.top())).clamp(-max_y, px(0.0));
-                            reveal_scroll.set_offset(offset);
-                            window.refresh();
+                            scroll_line_to_top(&reveal_scroll, line, window);
                         })
                         .on_link_click(move |url, _, window, cx| {
                             let _updated = view.update(cx, |this, cx| {
@@ -364,7 +374,7 @@ impl CodeWorkbenchView {
                             .w_full()
                             .flex_wrap()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .when(any_centered, |row| row.justify_center())
                             .children(chips)
                             .into_any_element(),
@@ -792,7 +802,19 @@ impl CodeWorkbenchView {
         } else {
             alt.to_string()
         };
-        if let Some(badge) = parse_shields_badge(url) {
+        let badge = parse_shields_badge(url)
+            .map(|badge| (badge, alt.to_string()))
+            .or_else(|| {
+                let release = parse_release_badge(url)?;
+                let badge = release.with_tag(&ReleaseTags::latest(&release.repo, cx));
+                // The alt text cannot know the version, so a screen reader hears both.
+                let name = match alt.trim() {
+                    "" => String::new(),
+                    alt => format!("{alt}: {}", badge.message),
+                };
+                Some((badge, name))
+            });
+        if let Some((badge, name)) = badge {
             let on_click = hints.link_href.clone().map(|href| {
                 let view = view.clone();
                 Box::new(
@@ -806,10 +828,9 @@ impl CodeWorkbenchView {
             });
             return render_shields_badge(
                 SharedString::from(format!("markdown-shields-badge:{url}:{occurrence}")),
-                alt,
+                &name,
                 &badge,
                 on_click,
-                cx,
             );
         }
         if url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https")) {

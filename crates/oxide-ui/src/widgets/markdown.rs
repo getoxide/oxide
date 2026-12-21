@@ -19,7 +19,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ElementId, Entity, HighlightStyle, Hsla, ImageSource,
     InteractiveElement as _, IntoElement as _, ObjectFit, Overflow, ParentElement as _, Pixels,
     SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
-    TestSupportExt as _, Window, div, img, px, rems, rgb,
+    TestSupportExt as _, Window, div, img, linear_color_stop, linear_gradient, px, rems, rgb,
 };
 use oxide_core::{LockExt as _, PullRequestLabel, SignedImage};
 
@@ -28,6 +28,7 @@ use super::images::{
     open_local_image_lightbox, request_cached_image, resolve_signed_url, retry_cached_image,
 };
 use super::loading::render_image_loading_placeholder;
+use super::release_tags::ReleaseTag;
 use crate::assets::LucideIcon;
 use crate::links::open_external_link;
 use crate::theme::{OxideTheme, mix_hsla};
@@ -1318,12 +1319,20 @@ fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
 
     let mut lines = Vec::new();
     let mut in_fence = false;
+    // An HTML block lasts until a blank line. A break in it stays a tag: as a newline it would
+    // end the block, and with it the alignment of the text after the break.
+    let mut in_html_block = false;
     for line in with_times.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
             lines.push(line.to_string());
             continue;
+        }
+        if trimmed.is_empty() {
+            in_html_block = false;
+        } else if !in_fence && is_html_block_line(line) {
+            in_html_block = true;
         }
         if !in_fence
             && trimmed.starts_with('[')
@@ -1335,7 +1344,7 @@ fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
                 continue;
             }
         }
-        let cleaned_line = if in_fence {
+        let cleaned_line = if in_fence || in_html_block {
             line.to_string()
         } else {
             line.replace("<br>", "\n")
@@ -2655,80 +2664,176 @@ pub fn parse_shields_badge(raw_url: &str) -> Option<ShieldsBadge> {
     })
 }
 
-fn badge_contrast_text(bg: Hsla) -> Hsla {
-    let rgba = bg.to_rgb();
-    let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
-    if luminance > 0.55 {
-        rgb(0x1c1c1e).into()
-    } else {
-        rgb(0xffffff).into()
+/// A Shields.io badge of a repository's latest release
+/// (`img.shields.io/github/v/release/<owner>/<repo>`), whose message is read from GitHub.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReleaseBadge {
+    /// `owner/repo`.
+    pub repo: String,
+    label: Option<String>,
+    color: Option<Hsla>,
+    label_color: Option<Hsla>,
+}
+
+impl ReleaseBadge {
+    /// The badge to draw for what is known of the release.
+    pub fn with_tag(&self, tag: &ReleaseTag) -> ShieldsBadge {
+        let grey = || rgb(0x9f9f9f).into();
+        let (message, color) = match tag {
+            ReleaseTag::Loading => ("…".to_string(), grey()),
+            ReleaseTag::Unavailable => ("unavailable".to_string(), grey()),
+            ReleaseTag::Tag(tag) => {
+                // Shields.io puts a `v` before a tag that starts with its number.
+                let message = if tag.starts_with(|ch: char| ch.is_ascii_digit()) {
+                    format!("v{tag}")
+                } else {
+                    tag.clone()
+                };
+                let color = self.color.unwrap_or_else(|| rgb(0x007ec6).into());
+                (message, color)
+            }
+        };
+        ShieldsBadge {
+            label: self.label.clone(),
+            message,
+            color,
+            label_color: self.label_color,
+        }
     }
+}
+
+/// Parses a latest release badge. One that asks for another release than the latest (pre-releases,
+/// a filter, another order) is not one Oxide can draw.
+pub fn parse_release_badge(raw_url: &str) -> Option<ReleaseBadge> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("img.shields.io") {
+        return None;
+    }
+    let spec = parsed.path().strip_prefix("/github/v/release/")?;
+    let (owner, repo) = spec.strip_suffix(".svg").unwrap_or(spec).split_once('/')?;
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !is_name(owner) || !is_name(repo) {
+        return None;
+    }
+    let mut badge = ReleaseBadge {
+        repo: format!("{owner}/{repo}"),
+        label: Some("release".to_string()),
+        color: None,
+        label_color: None,
+    };
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "label" => badge.label = (!value.is_empty()).then(|| value.into_owned()),
+            "color" => badge.color = parse_shields_color(&value),
+            "labelColor" => badge.label_color = parse_shields_color(&value),
+            "include_prereleases" | "filter" | "sort" | "display_name" => return None,
+            _ => {}
+        }
+    }
+    Some(badge)
+}
+
+/// The text and shadow colors Shields.io draws on `bg`.
+fn badge_text_colors(bg: Hsla) -> (Hsla, Hsla) {
+    let rgba = bg.to_rgb();
+    let brightness = 0.299 * rgba.r + 0.587 * rgba.g + 0.114 * rgba.b;
+    let (text, shadow): (Hsla, Hsla) = if brightness > 0.69 {
+        (rgb(0x333333).into(), rgb(0xcccccc).into())
+    } else {
+        (rgb(0xffffff).into(), rgb(0x010101).into())
+    };
+    (text, shadow.opacity(0.3))
 }
 
 pub type BadgeClickHandler = Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>;
 
+/// One half of a badge: its text with the shadow under it, on `bg` with the light falling from
+/// the top. Each half rounds its own outer corners, since clipping does not follow a radius.
+fn render_badge_half(text: &str, bg: Hsla, first: bool, last: bool) -> gpui_kit::Div {
+    let radius = px(3.0);
+    let (color, shadow) = badge_text_colors(bg);
+    let light: Hsla = rgb(0xbbbbbb).into();
+    let dark: Hsla = rgb(0x000000).into();
+    let text = SharedString::from(text.to_string());
+    let rounded = |el: gpui_kit::Div| {
+        el.when(first, |el| el.rounded_l(radius))
+            .when(last, |el| el.rounded_r(radius))
+    };
+    rounded(h_flex())
+        .relative()
+        .h_full()
+        .px(px(6.0))
+        .items_center()
+        .bg(bg)
+        .child(rounded(div()).absolute().inset_0().bg(linear_gradient(
+            180.,
+            linear_color_stop(light.opacity(0.1), 0.),
+            linear_color_stop(dark.opacity(0.1), 1.),
+        )))
+        .child(
+            div()
+                .relative()
+                .whitespace_nowrap()
+                .text_color(color)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(1.0))
+                        .left_0()
+                        .text_color(shadow)
+                        .child(text.clone()),
+                )
+                .child(text),
+        )
+}
+
+/// Draws a badge as Shields.io does, so a README looks here as it does on GitHub. The colors are
+/// the badge's own in both themes.
 pub fn render_shields_badge(
     id: SharedString,
     alt: &str,
     badge: &ShieldsBadge,
     on_click: Option<BadgeClickHandler>,
-    cx: &App,
 ) -> AnyElement {
-    let palette = OxideTheme::read(cx).palette;
+    let text = match &badge.label {
+        Some(label) => format!("{label}: {}", badge.message),
+        None => badge.message.clone(),
+    };
     let accessible = if alt.trim().is_empty() {
-        match &badge.label {
-            Some(label) => format!("{label}: {}", badge.message),
-            None => badge.message.clone(),
-        }
+        text
     } else {
         alt.to_string()
     };
-    let label_bg = badge.label_color.unwrap_or_else(|| {
-        if palette.is_dark {
-            palette.elevated
-        } else {
-            rgb(0x555555).into()
-        }
-    });
-    let label_fg = badge_contrast_text(label_bg);
-    let msg_fg = badge_contrast_text(badge.color);
+    let label_bg = badge.label_color.unwrap_or_else(|| rgb(0x555555).into());
+    let has_label = badge.label.is_some();
 
     h_flex()
         .id(id)
         .test_support()
         .aria_label(accessible)
+        .flex_none()
         .h(px(20.0))
-        .items_stretch()
-        .rounded(px(4.0))
-        .overflow_hidden()
-        .border_1()
-        .border_color(palette.tint(palette.border, 0.7))
         .text_size(px(11.0))
-        .line_height(px(12.0))
-        .font_medium()
+        .line_height(px(14.0))
         .when_some(on_click, |el, handler| {
             el.cursor_pointer()
                 .hover(|s| s.opacity(0.88))
                 .on_click(move |ev, window, cx| handler(ev, window, cx))
         })
         .when_some(badge.label.as_ref(), |el, label| {
-            el.child(
-                h_flex()
-                    .px_2()
-                    .items_center()
-                    .bg(label_bg)
-                    .text_color(label_fg)
-                    .child(label.clone()),
-            )
+            el.child(render_badge_half(label, label_bg, true, false))
         })
-        .child(
-            h_flex()
-                .px_2()
-                .items_center()
-                .bg(badge.color)
-                .text_color(msg_fg)
-                .child(badge.message.clone()),
-        )
+        .child(render_badge_half(
+            &badge.message,
+            badge.color,
+            !has_label,
+            true,
+        ))
         .into_any_element()
 }
 
@@ -3684,6 +3789,53 @@ After
     }
 
     #[test]
+    fn a_break_in_a_centered_paragraph_keeps_the_text_after_it_centered() {
+        let items = split_local_markdown_items(
+            "<p align=\"center\">\n  <strong>Title</strong><br />\n  Subtitle\n</p>\n\nOne<br>two\n",
+        );
+        let texts: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match &item.segment {
+                MarkdownSegment::Text(text) => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "<p align=\"center\">\n  <strong>Title</strong><br />\n  Subtitle\n</p>",
+                "One\ntwo",
+            ]
+        );
+    }
+
+    #[test]
+    fn release_badges_show_the_tag_as_shields_io_does() {
+        let url = "https://img.shields.io/github/v/release/getoxide/oxide?label=release";
+        let badge = parse_release_badge(url).expect("release badge");
+        assert_eq!(badge.repo, "getoxide/oxide");
+
+        let drawn = badge.with_tag(&ReleaseTag::Tag("v1.0.7".into()));
+        assert_eq!(drawn.label.as_deref(), Some("release"));
+        assert_eq!(drawn.message, "v1.0.7");
+        assert_eq!(drawn.color, rgb(0x007ec6).into());
+        let bare = badge.with_tag(&ReleaseTag::Tag("1.0.7".into()));
+        assert_eq!(bare.message, "v1.0.7");
+        let missing = badge.with_tag(&ReleaseTag::Unavailable);
+        assert_eq!(missing.message, "unavailable");
+
+        for other in [
+            "https://img.shields.io/github/v/release/getoxide/oxide?include_prereleases",
+            "https://img.shields.io/github/v/release/getoxide",
+            "https://img.shields.io/github/v/release/a/b/c",
+            "https://img.shields.io/github/stars/getoxide/oxide",
+            "https://example.com/github/v/release/getoxide/oxide",
+        ] {
+            assert!(parse_release_badge(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
     fn real_readme_header_follows_the_theme_and_keeps_consecutive_badges() {
         let readme = include_str!("../../../../README.md");
         let items = split_local_markdown_items(readme);
@@ -3704,15 +3856,16 @@ After
                 },
             }
         );
+
         let badge_start = items
             .iter()
             .position(|item| {
                 matches!(
                     &item.segment,
-                    MarkdownSegment::Image { url, .. } if url.contains("img.shields.io")
+                    MarkdownSegment::Image { url, .. } if parse_release_badge(url).is_some()
                 )
             })
-            .expect("shields.io badge");
+            .expect("release badge");
         assert_eq!(
             items[badge_start].image_hints.link_href.as_deref(),
             Some("https://github.com/getoxide/oxide/releases/latest")
@@ -3734,16 +3887,7 @@ After
             .find_map(|item| item.centered_links.as_ref())
             .expect("centered nav link bar");
         let hrefs: Vec<&str> = nav_bar.0.iter().map(|link| link.href.as_str()).collect();
-        assert_eq!(
-            hrefs,
-            vec![
-                "#install",
-                "#features",
-                "#quick-start",
-                "#faq",
-                "https://getoxide.dev",
-            ]
-        );
+        assert_eq!(hrefs, vec!["#install", "#features", "https://getoxide.dev"]);
     }
 
     struct StyledMarkdown(fn(&App) -> BaseTextViewStyle);

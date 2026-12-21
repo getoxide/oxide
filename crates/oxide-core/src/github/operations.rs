@@ -436,6 +436,12 @@ impl Core {
         github::fetch_github_avatar(&self.gh, loc.as_loc().cwd(), login, size_px)
     }
 
+    /// The tag of the latest published release of `slug` (`owner/repo`) on github.com. Network
+    /// access through `gh`; it needs no Project, so a README in any folder can name the repository.
+    pub fn latest_release_tag(&self, slug: &str) -> Result<String> {
+        github::latest_release_tag(&self.gh, &self.home, slug)
+    }
+
     /// Opens a link on a host outside the allowlist, after the user confirmed the host.
     pub fn open_confirmed_link(&self, url: &str) -> Result<()> {
         self.system().open_url(github::confirmed_url(url)?);

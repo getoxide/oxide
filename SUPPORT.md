@@ -4,7 +4,7 @@ Oxide is maintained by two people on a best-effort basis. These are the fastest 
 
 ## Before asking
 
-- Read the [README](README.md), especially [Install](README.md#install), [Opening an unsigned build](README.md#opening-an-unsigned-build) and the [FAQ](README.md#faq).
+- Read the [README](README.md), especially [Install](README.md#install) and [Opening an unsigned build](README.md#opening-an-unsigned-build).
 - Check that `git` works in a terminal, and `gh` is installed and signed in if the problem is with Issues or pull requests. Many problems come from those tools, not from Oxide.
 - Search [existing issues](https://github.com/getoxide/oxide/issues?q=is%3Aissue), open and closed.
 - The terms Oxide uses (Project, Terminal, Command block, Surface…) are defined in [GLOSSARY.md](GLOSSARY.md).

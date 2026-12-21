@@ -5,6 +5,7 @@ pub mod images;
 pub mod loading;
 pub mod markdown;
 pub mod menu;
+pub mod release_tags;
 pub mod resize_handle;
 pub mod smooth_scroll;
 

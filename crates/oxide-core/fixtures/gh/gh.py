@@ -287,6 +287,15 @@ if len(args) > 1 and args[0] == "api" and args[1].startswith("repos/") and "/con
     sys.stdout.buffer.flush()
     sys.exit(0)
 
+if len(args) > 1 and args[0] == "api" and args[1].startswith("repos/") and args[1].endswith("/releases/latest"):
+    # `state["latest_releases"]` maps `owner/repo` to the tag of its latest release.
+    tag = state.get("latest_releases", {}).get(args[1][len("repos/"):-len("/releases/latest")])
+    if tag is None:
+        sys.stderr.write("gh: Not Found (HTTP 404)")
+        sys.exit(1)
+    print(tag)
+    sys.exit(0)
+
 TEMPLATES_DIR = "repos/{owner}/{repo}/contents/.github/ISSUE_TEMPLATE"
 if len(args) > 1 and args[0] == "api" and args[1].startswith(TEMPLATES_DIR):
     # `state["issue_templates"]` maps file names to their text; absent, the directory is missing.

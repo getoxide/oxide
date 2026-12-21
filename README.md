@@ -19,8 +19,6 @@
 <p align="center">
   <a href="#install"><strong>Download</strong></a> ·
   <a href="#features">Features</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#faq">FAQ</a> ·
   <a href="https://getoxide.dev">Website</a>
 </p>
 

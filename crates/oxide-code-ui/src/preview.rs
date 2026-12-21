@@ -998,6 +998,17 @@ mod tests {
         let segments: Vec<_> = items.iter().map(|i| i.segment.clone()).collect();
         let ids = oxide_ui::widgets::markdown::markdown_segment_ids(&segments);
 
+        let (links, _) = items
+            .iter()
+            .find_map(|item| item.centered_links.as_ref())
+            .expect("README nav bar");
+        for slug in links.iter().filter_map(|link| link.href.strip_prefix('#')) {
+            assert!(
+                super::find_markdown_heading(&items, &ids, slug).is_some(),
+                "the README nav bar links to #{slug}, which has no heading"
+            );
+        }
+
         for (slug, expected_title) in [
             ("install", "Install"),
             ("features", "Features"),
