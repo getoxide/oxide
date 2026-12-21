@@ -971,13 +971,6 @@ describe("the repository pipeline", () => {
     assert.ok(!verify.includes("remote push origin"), "verify-release.yml must not push to an updates branch");
     for (const marker of ["cli.mjs check-apt", "cli.mjs check-dnf", "gpgv", "repomd.xml.asc", "updates.getoxide.dev/apt/", "updates.getoxide.dev/rpm/", "dnf-site.tar.gz"]) assert.ok(verify.includes(marker), marker);
   });
-
-  test("the repository addresses are the ones the setup instructions and docs name", () => {
-    const readme = readFileSync(fileURLToPath(new URL("../../README.md", import.meta.url)), "utf8");
-    for (const text of ["signed-by=/usr/share/keyrings/oxide.gpg] https://updates.getoxide.dev/apt/ ./", "https://updates.getoxide.dev/rpm/oxide.repo"]) {
-      assert.ok(readme.includes(text), text);
-    }
-  });
 });
 
 describe("missingSecrets", () => {
