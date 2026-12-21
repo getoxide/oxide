@@ -906,38 +906,266 @@ impl CodeWorkbenchView {
         });
     }
 
+    pub(super) fn on_insert_line_above_action(
+        &mut self,
+        _: &InsertLineAbove,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let auto_indent = settings.auto_indent != AutoIndentOption::None;
+            let edit = compute_insert_line_above(
+                &text,
+                cursor,
+                &lang,
+                usize::from(settings.tab_size),
+                settings.insert_spaces,
+                auto_indent,
+            );
+            Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            true
+        });
+    }
+
+    pub(super) fn on_select_line_action(
+        &mut self,
+        _: &SelectLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        if let Some(tab) = self.active_tab_mut() {
+            tab.buffer.cursor_history.push(prev.clone());
+        }
+        editor_state.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let next: Vec<(Range<usize>, bool)> = prev
+                .into_iter()
+                .map(|(r, _)| (compute_select_line(&text, r), false))
+                .collect();
+            if !next.is_empty() {
+                state.set_selections(next, cx);
+            }
+        });
+    }
+
+    pub(super) fn on_join_lines_action(
+        &mut self,
+        _: &JoinLines,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if let Some(edit) = compute_join_lines(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            }
+            true
+        });
+    }
+
+    pub(super) fn on_expand_selection_action(
+        &mut self,
+        _: &ExpandSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        let next = {
+            let state = editor_state.read(cx);
+            let text = state.value().to_string();
+            prev.iter()
+                .map(|(r, _)| (compute_expand_selection(&text, r.clone(), &lang), false))
+                .collect::<Vec<_>>()
+        };
+        if next != prev {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.buffer.expand_history.push(prev.clone());
+                tab.buffer.cursor_history.push(prev);
+            }
+            editor_state.update(cx, |state, cx| {
+                state.set_selections(next, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_shrink_selection_action(
+        &mut self,
+        _: &ShrinkSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let restored = self
+            .active_tab_mut()
+            .and_then(|tab| tab.buffer.expand_history.pop());
+        if let Some(prev) = restored {
+            editor_state.update(cx, |state, cx| {
+                state.set_selections(prev, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_add_cursor_above_action(
+        &mut self,
+        _: &AddCursorAbove,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_cursor_vertical(-1, window, cx);
+    }
+
+    pub(super) fn on_add_cursor_below_action(
+        &mut self,
+        _: &AddCursorBelow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_cursor_vertical(1, window, cx);
+    }
+
+    fn add_cursor_vertical(
+        &mut self,
+        direction: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        let next = {
+            let state = editor_state.read(cx);
+            let text = state.value().to_string();
+            compute_add_cursor_vertical(&text, &prev, direction)
+        };
+        if next != prev {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.buffer.cursor_history.push(prev);
+            }
+            editor_state.update(cx, |state, cx| {
+                state.set_selections(next, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_undo_cursor_action(
+        &mut self,
+        _: &UndoCursor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let restored = self
+            .active_tab_mut()
+            .and_then(|tab| tab.buffer.cursor_history.pop());
+        if let Some(prev) = restored {
+            editor_state.update(cx, |state, cx| {
+                state.set_selections(prev, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_sort_lines_ascending_action(
+        &mut self,
+        _: &SortLinesAscending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_lines(false, window, cx);
+    }
+
+    pub(super) fn on_sort_lines_descending_action(
+        &mut self,
+        _: &SortLinesDescending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_lines(true, window, cx);
+    }
+
+    fn sort_lines(&mut self, descending: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_sort_lines(&text, sel, descending) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
     pub(super) fn on_select_next_occurrence_action(
         &mut self,
         _: &SelectNextOccurrence,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.with_focused_editor(window, cx, |state, _, cx| {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        let changed = editor_state.update(cx, |state, cx| {
             let text = state.value().to_string();
             let sel = state.selected_range();
             if sel.is_empty() {
                 if let Some(range) = word_range_at(&text, state.cursor()) {
                     state.set_selected_range(range, cx);
+                    return true;
                 }
+                return false;
+            }
+            let existing = state.selections();
+            let needle = &text[sel.clone()];
+            let matches = all_occurrences(&text, needle);
+            let last_end = existing.iter().map(|(r, _)| r.end).max().unwrap_or(sel.end);
+            let next = matches
+                .iter()
+                .find(|m| m.start >= last_end && !existing.iter().any(|(r, _)| r == *m))
+                .or_else(|| {
+                    matches
+                        .iter()
+                        .find(|m| !existing.iter().any(|(r, _)| r == *m))
+                })
+                .cloned();
+            if let Some(next) = next {
+                state.add_selection(next, cx);
+                true
             } else {
-                let existing = state.selections();
-                let needle = &text[sel.clone()];
-                let matches = all_occurrences(&text, needle);
-                let last_end = existing.iter().map(|(r, _)| r.end).max().unwrap_or(sel.end);
-                let next = matches
-                    .iter()
-                    .find(|m| m.start >= last_end && !existing.iter().any(|(r, _)| r == *m))
-                    .or_else(|| {
-                        matches
-                            .iter()
-                            .find(|m| !existing.iter().any(|(r, _)| r == *m))
-                    })
-                    .cloned();
-                if let Some(next) = next {
-                    state.add_selection(next, cx);
-                }
+                false
             }
         });
+        if changed && let Some(tab) = self.active_tab_mut() {
+            tab.buffer.cursor_history.push(prev);
+        }
     }
 
     pub(super) fn on_select_all_occurrences_action(
@@ -946,7 +1174,12 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.with_focused_editor(window, cx, |state, _, cx| {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        let changed = editor_state.update(cx, |state, cx| {
             let text = state.value().to_string();
             let sel = state.selected_range();
             let target = if sel.is_empty() {
@@ -955,15 +1188,21 @@ impl CodeWorkbenchView {
                 Some(sel)
             };
             let Some(range) = target else {
-                return;
+                return false;
             };
             let matches = all_occurrences(&text, &text[range]);
             if !matches.is_empty() {
                 let selections: Vec<(Range<usize>, bool)> =
                     matches.into_iter().map(|r| (r, false)).collect();
                 state.set_selections(selections, cx);
+                true
+            } else {
+                false
             }
         });
+        if changed && let Some(tab) = self.active_tab_mut() {
+            tab.buffer.cursor_history.push(prev);
+        }
     }
 
     pub(super) fn on_fold_action(&mut self, _: &Fold, window: &mut Window, cx: &mut Context<Self>) {
@@ -1415,6 +1654,128 @@ mod tests {
         view.read_with(&window, |v, cx| {
             let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
             assert_eq!(es.selections(), vec![(4..7, false), (13..16, false)]);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn vscode_editing_commands_support_atomic_undo_and_cursor_history(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/edit.rs", "cherry\napple\nbanana\n");
+
+        // Sort Lines Ascending + single Undo.
+        window.dispatch_action(SortLinesAscending);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "apple\nbanana\ncherry\n");
+        });
+        window.dispatch_action(InputUndo);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "cherry\napple\nbanana\n");
+        });
+
+        // Sort Lines Descending.
+        window.dispatch_action(SortLinesDescending);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "cherry\nbanana\napple\n");
+        });
+
+        // Select Line + repeat extends selection.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(2..2, cx));
+        });
+        window.dispatch_action(SelectLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 0..7);
+        });
+        window.dispatch_action(SelectLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 0..14);
+        });
+
+        // UndoCursor steps back to first line selection.
+        window.dispatch_action(UndoCursor);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 0..7);
+        });
+
+        // Insert Line Above + single Undo.
+        view.update_in(&mut window, |v, win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| {
+                s.set_value("fn f() {\n    let a = 1;\n}\n", win, cx);
+                s.set_selected_range(15..15, cx);
+            });
+        });
+        window.dispatch_action(InsertLineAbove);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "fn f() {\n    \n    let a = 1;\n}\n");
+        });
+        window.dispatch_action(InputUndo);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "fn f() {\n    let a = 1;\n}\n");
+        });
+
+        // Join Lines + single Undo.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(0..0, cx));
+        });
+        window.dispatch_action(JoinLines);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "fn f() { let a = 1;\n}\n");
+        });
+        window.dispatch_action(InputUndo);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "fn f() {\n    let a = 1;\n}\n");
+        });
+
+        // AddCursorBelow + UndoCursor.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(2..2, cx));
+        });
+        window.dispatch_action(AddCursorBelow);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections().len(), 2);
+        });
+        window.dispatch_action(UndoCursor);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(2..2, false)]);
+        });
+
+        // ExpandSelection + ShrinkSelection.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(18..18, cx));
+        });
+        window.dispatch_action(ExpandSelection);
+        let after_expand = view.read_with(&window, |v, cx| {
+            v.active_tab()
+                .unwrap()
+                .buffer
+                .editor_state
+                .read(cx)
+                .selected_range()
+        });
+        assert!(after_expand.end > after_expand.start);
+        window.dispatch_action(ShrinkSelection);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 18..18);
         });
     }
 }

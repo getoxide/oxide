@@ -48,10 +48,12 @@ use oxide_code::brackets::{
     BracketPairInfo, find_matching_bracket, find_matching_bracket_in_pairs, scan_brackets,
 };
 use oxide_code::editing::{
-    TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
-    compute_insert_line_below, compute_line_copy, compute_line_cut, compute_line_paste,
-    compute_move_lines_down, compute_move_lines_up, compute_smart_home_selections,
-    compute_toggle_block_comment, compute_toggle_line_comment, word_range_at,
+    SelectionHistory, TextEdit, all_occurrences, compute_add_cursor_vertical, compute_delete_lines,
+    compute_duplicate_lines, compute_expand_selection, compute_insert_line_above,
+    compute_insert_line_below, compute_join_lines, compute_line_copy, compute_line_cut,
+    compute_line_paste, compute_move_lines_down, compute_move_lines_up, compute_select_line,
+    compute_smart_home_selections, compute_sort_lines, compute_toggle_block_comment,
+    compute_toggle_line_comment, word_range_at,
 };
 use oxide_code::indentation::{
     LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,
@@ -110,17 +112,18 @@ use oxide_ui::preferences::{
     TAB_SIZE_OPTIONS, WordWrapOption,
 };
 use oxide_ui::shortcuts::{
-    CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine,
-    DuplicateLineDown, DuplicateLineUp, FindAndReplace, FindInFile, FocusNextEditorGroup,
-    FocusPreviousEditorGroup, Fold, FoldAll, FormatDocument, GoToDefinition, GoToLine, GoToSymbol,
-    InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp, MoveTabToOtherGroup,
-    NavigateBack, NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover,
-    OpenLanguagePopover, PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen,
-    RenameSymbol, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectFileTab1, SelectFileTab2,
-    SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8,
-    SelectFileTab9, SelectNextOccurrence, ShowHover, SplitEditorRight, ToggleBlockComment,
-    ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
-    TriggerSignatureHelp, Unfold, UnfoldAll,
+    AddCursorAbove, AddCursorBelow, CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent,
+    CodeOutdent, DeleteLine, DuplicateLineDown, DuplicateLineUp, ExpandSelection, FindAndReplace,
+    FindInFile, FocusNextEditorGroup, FocusPreviousEditorGroup, Fold, FoldAll, FormatDocument,
+    GoToDefinition, GoToLine, GoToSymbol, InsertLineAbove, InsertLineBelow, JoinLines,
+    JumpToMatchingBracket, MoveLineDown, MoveLineUp, MoveTabToOtherGroup, NavigateBack,
+    NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover, OpenLanguagePopover,
+    PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen, RenameSymbol, SaveAllFiles,
+    SaveFile, SelectAllOccurrences, SelectFileTab1, SelectFileTab2, SelectFileTab3, SelectFileTab4,
+    SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8, SelectFileTab9, SelectLine,
+    SelectNextOccurrence, ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending,
+    SplitEditorRight, ToggleBlockComment, ToggleLineComment, TogglePreview, ToggleSplitFocus,
+    ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
 };
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
@@ -165,6 +168,8 @@ struct TabBuffer {
     last_edited_line: Option<u32>,
     snippets: SnippetRegistry,
     snippet_session: Option<SnippetSession>,
+    cursor_history: SelectionHistory,
+    expand_history: SelectionHistory,
     bracket_match_decorations: RangeDecorationCollection,
     bracket_color_decorations: TextDecorationCollection,
     word_occurrence_decorations: RangeDecorationCollection,
