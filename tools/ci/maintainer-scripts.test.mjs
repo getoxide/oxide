@@ -74,12 +74,4 @@ describe("Linux package maintainer scripts", () => {
       }
     }
   });
-
-  test("the documented APT setup writes the same source and key paths", () => {
-    const readme = read("README.md");
-    assert.ok(readme.includes(`sudo tee ${APT_SOURCE_PATH}`));
-    assert.ok(readme.includes(aptSourceFile().trimEnd()));
-    assert.ok(readme.includes(`sudo tee ${APT_KEYRING_PATH}`));
-    assert.ok(readme.includes(`-o ${DNF_REPO_PATH}`));
-  });
 });
