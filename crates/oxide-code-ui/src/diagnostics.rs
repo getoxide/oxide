@@ -10,11 +10,22 @@ use gpui_kit::component::input::{
     RopeExt as _,
 };
 use lsp_types::{Diagnostic, DiagnosticSeverity as LspSeverity, NumberOrString, Position, Range};
+use oxide_code::lsp::{LanguageServerStatus, sort_diagnostics_by_span};
 
 use super::lsp::FileDiagnostic;
 
 /// Maximum number of local tree-sitter syntax diagnostics emitted for a single buffer.
 const MAX_SYNTAX_DIAGNOSTICS: usize = 100;
+
+/// Maximum width (in UTF-16 code units) of a single-line tree-sitter `ERROR` span before
+/// clamping to the offending token.
+const MAX_SINGLE_LINE_ERROR_CHARS: u32 = 40;
+
+/// Delay before showing a diagnostic hover popover after the pointer pauses on a span.
+pub const DIAGNOSTIC_HOVER_DEBOUNCE_MS: u64 = 300;
+
+/// Calm idle pause before emitting local tree-sitter syntax fallback diagnostics.
+pub const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 900;
 
 /// Severity filter for the Problems drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,6 +140,199 @@ pub fn format_hover_diagnostic_message(diag: &Diagnostic) -> String {
         Some(meta) => format!("{}\n\n`{meta}`", diag.message),
         None => diag.message.clone(),
     }
+}
+
+/// Formats all overlapping diagnostics ordered by severity (most severe first), with
+/// `source(code)` metadata for each item.
+pub fn format_overlapping_hover_message(diags: &[&Diagnostic]) -> String {
+    let mut ordered: Vec<&Diagnostic> = diags.to_vec();
+    ordered.sort_by(|a, b| {
+        severity_rank(a.severity)
+            .cmp(&severity_rank(b.severity))
+            .then_with(|| {
+                (a.range.start.line, a.range.start.character)
+                    .cmp(&(b.range.start.line, b.range.start.character))
+            })
+            .then_with(|| {
+                (a.range.end.line, a.range.end.character)
+                    .cmp(&(b.range.end.line, b.range.end.character))
+            })
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    ordered
+        .into_iter()
+        .map(format_hover_diagnostic_message)
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+/// Clamps an LSP `Position` to a valid line and UTF-16 column inside `rope`.
+fn clamp_position_to_rope(pos: Position, rope: &Rope) -> Position {
+    let line_count = rope.lines_len();
+    if line_count == 0 {
+        return Position::new(0, 0);
+    }
+    let line = (pos.line as usize).min(line_count - 1);
+    let line_slice = rope.slice_line(line);
+    let utf16_len: u32 = line_slice
+        .chars()
+        .take_while(|&ch| ch != '\n' && ch != '\r')
+        .map(|ch| ch.len_utf16() as u32)
+        .sum();
+    Position::new(line as u32, pos.character.min(utf16_len))
+}
+
+/// Normalizes and clamps a diagnostic range to valid bounds inside `rope` (`start <= end`).
+pub fn clamp_diagnostic_range(range: Range, rope: &Rope) -> Range {
+    let mut start = clamp_position_to_rope(range.start, rope);
+    let mut end = clamp_position_to_rope(range.end, rope);
+    if (end.line, end.character) < (start.line, start.character) {
+        std::mem::swap(&mut start, &mut end);
+    }
+    Range::new(start, end)
+}
+
+/// Clamps and sorts diagnostics deterministically by `(start, end, severity, message)` so the
+/// editor's `DiagnosticSet` always receives ordered, valid spans.
+pub fn normalize_diagnostics_for_editor(diags: &[Diagnostic], rope: &Rope) -> Vec<Diagnostic> {
+    let mut out: Vec<Diagnostic> = diags
+        .iter()
+        .cloned()
+        .map(|mut d| {
+            d.range = clamp_diagnostic_range(d.range, rope);
+            d
+        })
+        .collect();
+    sort_diagnostics_by_span(&mut out);
+    out
+}
+
+/// Returns the clamped byte range of `diag` inside `rope`.
+pub fn diagnostic_byte_range(diag: &Diagnostic, rope: &Rope) -> std::ops::Range<usize> {
+    let clamped = clamp_diagnostic_range(diag.range, rope);
+    let start = rope.position_to_offset(&clamped.start).min(rope.len());
+    let end = rope.position_to_offset(&clamped.end).min(rope.len());
+    if end < start { end..start } else { start..end }
+}
+
+/// Returns all diagnostics whose byte span strictly covers `offset`, ordered by severity
+/// (most severe first), then span start, span end, and message.
+pub fn overlapping_diagnostics_at_offset<'a>(
+    diags: &'a [Diagnostic],
+    rope: &Rope,
+    offset: usize,
+) -> Vec<&'a Diagnostic> {
+    let mut hits: Vec<&Diagnostic> = diags
+        .iter()
+        .filter(|diag| {
+            let range = diagnostic_byte_range(diag, rope);
+            if range.start == range.end {
+                offset == range.start
+            } else {
+                offset >= range.start && offset < range.end
+            }
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        severity_rank(a.severity)
+            .cmp(&severity_rank(b.severity))
+            .then_with(|| {
+                (a.range.start.line, a.range.start.character)
+                    .cmp(&(b.range.start.line, b.range.start.character))
+            })
+            .then_with(|| {
+                (a.range.end.line, a.range.end.character)
+                    .cmp(&(b.range.end.line, b.range.end.character))
+            })
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    hits
+}
+
+/// Whether local tree-sitter syntax fallback diagnostics should be suppressed for a tab.
+///
+/// Fallback diagnostics stay silent while a language server for the file's language is
+/// `Connecting` or `Ready`, or whenever LSP diagnostics are already present for the file.
+pub fn should_suppress_syntax_fallback(
+    binary: bool,
+    truncated: bool,
+    loading: bool,
+    trusted: bool,
+    server_status: Option<LanguageServerStatus>,
+    has_lsp_diagnostics: bool,
+) -> bool {
+    if binary || truncated || loading {
+        return true;
+    }
+    if !trusted {
+        return false;
+    }
+    if has_lsp_diagnostics {
+        return true;
+    }
+    matches!(
+        server_status,
+        Some(LanguageServerStatus::Connecting | LanguageServerStatus::Ready)
+    )
+}
+
+/// Clamps overly broad tree-sitter `ERROR` spans to the offending line or leading token.
+pub fn clamp_syntax_error_range(start: Position, end: Position, lines: &[&str]) -> Range {
+    let mut clamped_end = end;
+    let is_multiline = end.line > start.line;
+    let is_too_wide = !is_multiline
+        && end.character.saturating_sub(start.character) > MAX_SINGLE_LINE_ERROR_CHARS;
+
+    if is_multiline || is_too_wide {
+        let line_str = lines.get(start.line as usize).copied().unwrap_or("");
+        let line_utf16_len: u32 = line_str
+            .trim_end_matches('\r')
+            .chars()
+            .map(|ch| ch.len_utf16() as u32)
+            .sum();
+
+        // Advance past `start.character` (in UTF-16) to capture only the offending token.
+        let mut utf16_pos: u32 = 0;
+        let mut token_end: Option<u32> = None;
+        let mut in_token = false;
+        for ch in line_str.trim_end_matches('\r').chars() {
+            let ch_len = ch.len_utf16() as u32;
+            let next_pos = utf16_pos.saturating_add(ch_len);
+            if next_pos <= start.character {
+                utf16_pos = next_pos;
+                continue;
+            }
+            if !in_token {
+                in_token = !ch.is_whitespace();
+                if !in_token {
+                    // Start sits on whitespace: highlight to the end of the next non-space token
+                    // or keep a single character.
+                    token_end = Some(next_pos);
+                    break;
+                }
+            } else if ch.is_whitespace() || matches!(ch, ';' | ',' | ')' | ']' | '}') {
+                token_end = Some(utf16_pos);
+                break;
+            }
+            utf16_pos = next_pos;
+            if utf16_pos.saturating_sub(start.character) >= MAX_SINGLE_LINE_ERROR_CHARS {
+                token_end = Some(utf16_pos);
+                break;
+            }
+        }
+
+        let target_col = token_end.unwrap_or_else(|| {
+            line_utf16_len.min(start.character.saturating_add(MAX_SINGLE_LINE_ERROR_CHARS))
+        });
+        clamped_end = Position::new(
+            start.line,
+            target_col.max(start.character.saturating_add(1)),
+        );
+    } else if start == end {
+        clamped_end.character = clamped_end.character.saturating_add(1);
+    }
+
+    Range::new(start, clamped_end)
 }
 
 /// Builds per-line gutter and overview-ruler decorations colored by the highest severity
@@ -250,12 +454,10 @@ pub fn syntax_diagnostics_for_text(language: &str, text: &str) -> Vec<Diagnostic
         }
         if node.is_error() {
             let start = ts_point_to_lsp_position(node.start_position(), &lines);
-            let mut end = ts_point_to_lsp_position(node.end_position(), &lines);
-            if start == end {
-                end.character = end.character.saturating_add(1);
-            }
+            let raw_end = ts_point_to_lsp_position(node.end_position(), &lines);
+            let range = clamp_syntax_error_range(start, raw_end, &lines);
             out.push(Diagnostic {
-                range: Range::new(start, end),
+                range,
                 severity: Some(LspSeverity::ERROR),
                 code: Some(NumberOrString::String("syntax".to_string())),
                 source: Some("tree-sitter".to_string()),
@@ -293,6 +495,7 @@ pub fn syntax_diagnostics_for_text(language: &str, text: &str) -> Vec<Diagnostic
         }
     }
 
+    sort_diagnostics_by_span(&mut out);
     out
 }
 
@@ -490,5 +693,116 @@ mod tests {
         assert!(!diags.is_empty());
         // The error starts at '}' which is after `{"🦀": ` -> UTF-16 length 7, not UTF-8 byte 9.
         assert!(diags[0].range.start.character < 9);
+    }
+
+    #[test]
+    fn normalize_diagnostics_clamps_and_sorts_out_of_order_spans() {
+        let rope = Rope::from("let x = 1;\nlet y = 2;\n");
+        let mut raw = vec![
+            Diagnostic {
+                range: Range::new(Position::new(9, 99), Position::new(10, 5)),
+                severity: Some(LspSeverity::WARNING),
+                message: "clamped-eof".to_string(),
+                ..Default::default()
+            },
+            Diagnostic {
+                range: Range::new(Position::new(0, 8), Position::new(0, 4)),
+                severity: Some(LspSeverity::ERROR),
+                message: "reversed".to_string(),
+                ..Default::default()
+            },
+        ];
+        let normalized = normalize_diagnostics_for_editor(&raw, &rope);
+        raw.clear();
+        assert_eq!(normalized[0].message, "reversed");
+        assert_eq!(normalized[0].range.start, Position::new(0, 4));
+        assert_eq!(normalized[0].range.end, Position::new(0, 8));
+        assert_eq!(normalized[1].message, "clamped-eof");
+        assert_eq!(normalized[1].range.start.line, 1);
+    }
+
+    #[test]
+    fn overlapping_diagnostics_return_all_sorted_by_severity() {
+        let rope = Rope::from("let foo = bar + baz;\n");
+        let diags = vec![
+            Diagnostic {
+                range: Range::new(Position::new(0, 4), Position::new(0, 13)),
+                severity: Some(LspSeverity::WARNING),
+                source: Some("clippy".to_string()),
+                code: Some(NumberOrString::String("W1".to_string())),
+                message: "warn msg".to_string(),
+                ..Default::default()
+            },
+            Diagnostic {
+                range: Range::new(Position::new(0, 4), Position::new(0, 7)),
+                severity: Some(LspSeverity::ERROR),
+                source: Some("rustc".to_string()),
+                code: Some(NumberOrString::String("E0308".to_string())),
+                message: "err msg".to_string(),
+                ..Default::default()
+            },
+        ];
+        let hits = overlapping_diagnostics_at_offset(&diags, &rope, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].message, "err msg");
+        assert_eq!(hits[1].message, "warn msg");
+
+        let formatted = format_overlapping_hover_message(&hits);
+        assert!(formatted.contains("err msg\n\n`rustc(E0308)`"));
+        assert!(formatted.contains("warn msg\n\n`clippy(W1)`"));
+        assert!(formatted.find("err msg").unwrap() < formatted.find("warn msg").unwrap());
+
+        // Offset past the span returns empty.
+        assert!(overlapping_diagnostics_at_offset(&diags, &rope, 18).is_empty());
+    }
+
+    #[test]
+    fn suppress_syntax_fallback_during_connecting_and_ready() {
+        assert!(should_suppress_syntax_fallback(
+            false,
+            false,
+            false,
+            true,
+            Some(LanguageServerStatus::Connecting),
+            false
+        ));
+        assert!(should_suppress_syntax_fallback(
+            false,
+            false,
+            false,
+            true,
+            Some(LanguageServerStatus::Ready),
+            false
+        ));
+        assert!(!should_suppress_syntax_fallback(
+            false,
+            false,
+            false,
+            true,
+            Some(LanguageServerStatus::Stopped),
+            false
+        ));
+        assert!(!should_suppress_syntax_fallback(
+            false,
+            false,
+            false,
+            false,
+            Some(LanguageServerStatus::Connecting),
+            false
+        ));
+    }
+
+    #[test]
+    fn clamp_syntax_error_range_limits_multiline_and_sprawling_nodes() {
+        let lines = vec!["fn main() { let broken = ; }", "let next = 2;"];
+        let multi = clamp_syntax_error_range(Position::new(0, 16), Position::new(1, 13), &lines);
+        assert_eq!(multi.start, Position::new(0, 16));
+        assert_eq!(multi.end.line, 0);
+        assert_eq!(multi.end.character, 22); // "broken"
+
+        let long_line = vec!["abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"];
+        let wide = clamp_syntax_error_range(Position::new(0, 0), Position::new(0, 62), &long_line);
+        assert_eq!(wide.end.line, 0);
+        assert!(wide.end.character <= MAX_SINGLE_LINE_ERROR_CHARS);
     }
 }

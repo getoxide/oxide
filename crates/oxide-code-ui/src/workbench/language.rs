@@ -2,8 +2,6 @@
 
 use super::*;
 
-const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
-
 impl CodeWorkbenchView {
     /// Returns all sorted diagnostics across the workspace (LSP + active fallback syntax
     /// diagnostics).
@@ -174,10 +172,11 @@ impl CodeWorkbenchView {
         state: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let (current, cursor) = {
+        let (current, cursor, cursor_line) = {
             let s = state.read(cx);
-            (s.value().to_string(), s.cursor())
+            (s.value().to_string(), s.cursor(), s.cursor_position().line)
         };
+        self.dismiss_diagnostic_hover(cx);
         let key = self.dirty_key(rel_path);
         let Some(change) = self.model.apply_text(rel_path, &current) else {
             return;
@@ -185,6 +184,7 @@ impl CodeWorkbenchView {
         let Some(tab) = self.model.tab_mut(rel_path) else {
             return;
         };
+        tab.buffer.last_edited_line = Some(cursor_line);
         if let Some(mut session) = tab.buffer.snippet_session.take() {
             if session.apply_text_change(&change.previous, &current) {
                 tab.buffer.snippet_session = Some(session);
@@ -341,22 +341,182 @@ impl CodeWorkbenchView {
     }
 
     fn should_suppress_syntax_fallback(&self, tab: &EditorTab) -> bool {
-        if tab.binary || tab.truncated || tab.loading {
-            return true;
+        let srv_status = self
+            .server_language_for(&tab.effective_language())
+            .map(|srv| self.lsp.state_for(&srv).status);
+        let has_lsp_diags = {
+            let uri = self.lsp.file_uri(&tab.path);
+            !self.lsp.diagnostics_for_uri(&uri).is_empty()
+        };
+        should_suppress_syntax_fallback(
+            tab.binary,
+            tab.truncated,
+            tab.loading,
+            self.trust_state == ProjectTrustState::Trusted,
+            srv_status,
+            has_lsp_diags,
+        )
+    }
+
+    pub(super) fn dismiss_diagnostic_hover(&mut self, cx: &mut Context<Self>) -> bool {
+        let had_pending = self.diagnostic_hover_task.take().is_some()
+            || self.diagnostic_hover_range.take().is_some()
+            || self.diagnostic_hover_path.take().is_some();
+        let mut had_popover = false;
+        if let Some(tab) = self.model.active_tab() {
+            had_popover = tab.buffer.editor_state.update(cx, |s, cx| {
+                let had = s.diagnostic_popover().is_some();
+                s.clear_diagnostic_popover(cx);
+                had
+            });
         }
-        if self.trust_state != ProjectTrustState::Trusted {
+        had_pending || had_popover
+    }
+
+    fn point_inside_diagnostic_span(
+        editor_state: &EditorState,
+        byte_range: &Range<usize>,
+        pos: Point<Pixels>,
+    ) -> bool {
+        let rope = editor_state.text();
+        let start = byte_range.start.min(rope.len());
+        let end = byte_range.end.min(rope.len()).max(start);
+        let start_line = rope.offset_to_position(start).line as usize;
+        let end_line = rope.offset_to_position(end).line as usize;
+        let line_count = rope.lines_len();
+        if line_count == 0 {
             return false;
         }
-        if let Some(srv) = self.server_language_for(&tab.effective_language()) {
-            if self.lsp.state_for(&srv).status == LanguageServerStatus::Ready {
-                return true;
+        for line in start_line..=end_line.min(line_count - 1) {
+            let line_start = rope.line_start_offset(line);
+            let line_end = rope.line_end_offset(line).max(line_start);
+            let seg_start = start.max(line_start);
+            let seg_end = end.min(line_end);
+            if seg_start > seg_end {
+                continue;
             }
-            let uri = self.lsp.file_uri(&tab.path);
-            if !self.lsp.diagnostics_for_uri(&uri).is_empty() {
-                return true;
+            if let Some(bounds) = editor_state.range_to_bounds(&(seg_start..seg_end)) {
+                let hit_right = if seg_start == seg_end {
+                    bounds.right() + px(4.)
+                } else {
+                    bounds.right()
+                };
+                if pos.x >= bounds.left()
+                    && pos.x < hit_right
+                    && pos.y >= bounds.top()
+                    && pos.y < bounds.bottom()
+                {
+                    return true;
+                }
             }
         }
         false
+    }
+
+    pub(super) fn on_editor_mouse_move(
+        &mut self,
+        pos: Point<Pixels>,
+        editor_bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_path) = self.model.active_path().map(str::to_string) else {
+            self.dismiss_diagnostic_hover(cx);
+            return;
+        };
+        let Some(tab) = self.model.tab(&active_path) else {
+            self.dismiss_diagnostic_hover(cx);
+            return;
+        };
+        if tab.loading || tab.binary || tab.view_mode == FileViewMode::Preview {
+            self.dismiss_diagnostic_hover(cx);
+            return;
+        }
+
+        let editor_state = tab.buffer.editor_state.clone();
+        let diags = self.effective_diagnostics_for_tab(tab);
+
+        let hit = if !editor_bounds.contains(&pos) || diags.is_empty() {
+            None
+        } else {
+            let state_ref = editor_state.read(cx);
+            let rope = state_ref.text();
+            let (offset, _) = state_ref.index_for_mouse_position(pos);
+            let overlapping = overlapping_diagnostics_at_offset(&diags, rope, offset);
+            if overlapping.is_empty() {
+                None
+            } else {
+                let primary = overlapping[0];
+                let primary_range = diagnostic_byte_range(primary, rope);
+                if Self::point_inside_diagnostic_span(state_ref, &primary_range, pos) {
+                    let mut gpui_diag: gpui_kit::component::highlighter::Diagnostic =
+                        primary.clone().into();
+                    gpui_diag.message = format_overlapping_hover_message(&overlapping).into();
+                    let entry = gpui_kit::component::highlighter::DiagnosticEntry {
+                        range: primary_range.clone(),
+                        diagnostic: gpui_diag,
+                    };
+                    Some((primary_range, entry))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some((range, entry)) = hit else {
+            self.dismiss_diagnostic_hover(cx);
+            // Suppress gpui-base's immediate bubble-phase diagnostic popover on whitespace/gutter.
+            let editor_for_defer = editor_state.clone();
+            cx.defer(move |cx| {
+                editor_for_defer.update(cx, |s, cx| s.clear_diagnostic_popover(cx));
+            });
+            return;
+        };
+
+        let same_target = self.diagnostic_hover_path.as_deref() == Some(active_path.as_str())
+            && self.diagnostic_hover_range.as_ref() == Some(&range);
+        if same_target {
+            if self.diagnostic_hover_task.is_some() {
+                // Still waiting for the 300ms dwell; keep gpui-base from flashing early.
+                let editor_for_defer = editor_state.clone();
+                cx.defer(move |cx| {
+                    editor_for_defer.update(cx, |s, cx| s.clear_diagnostic_popover(cx));
+                });
+            }
+            return;
+        }
+
+        // Moving onto a new span: clear any previous popover, suppress gpui-base's immediate
+        // bubble-phase trigger, and wait DIAGNOSTIC_HOVER_DEBOUNCE_MS before presenting.
+        self.diagnostic_hover_task = None;
+        self.diagnostic_hover_path = Some(active_path.clone());
+        self.diagnostic_hover_range = Some(range.clone());
+        editor_state.update(cx, |s, cx| s.clear_diagnostic_popover(cx));
+        let editor_for_defer = editor_state.clone();
+        cx.defer(move |cx| {
+            editor_for_defer.update(cx, |s, cx| s.clear_diagnostic_popover(cx));
+        });
+
+        let expected_path = active_path;
+        let expected_range = range;
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(DIAGNOSTIC_HOVER_DEBOUNCE_MS))
+                .await;
+            let _updated = view.update(cx, |this, cx| {
+                if this.diagnostic_hover_path.as_deref() != Some(expected_path.as_str())
+                    || this.diagnostic_hover_range.as_ref() != Some(&expected_range)
+                {
+                    return;
+                }
+                this.diagnostic_hover_task = None;
+                if let Some(tab) = this.model.tab(&expected_path) {
+                    tab.buffer.editor_state.update(cx, |s, cx| {
+                        s.present_diagnostic(entry, cx);
+                    });
+                }
+            });
+        });
+        self.diagnostic_hover_task = Some(task);
     }
 
     pub(super) fn effective_diagnostics_for_tab(
@@ -372,26 +532,33 @@ impl CodeWorkbenchView {
         }
     }
 
-    fn sync_tab_diagnostics(tab: &EditorTab, diags: &[lsp_types::Diagnostic], cx: &mut App) {
+    pub(super) fn sync_tab_diagnostics(
+        tab: &EditorTab,
+        diags: &[lsp_types::Diagnostic],
+        cx: &mut App,
+    ) {
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
         let info = cx.theme().info;
 
-        let rope = tab.buffer.editor_state.update(cx, |s, _| {
+        let (rope, normalized) = tab.buffer.editor_state.update(cx, |s, cx| {
             let rope = s.text().clone();
+            let normalized = normalize_diagnostics_for_editor(diags, &rope);
             if let Some(diag_set) = s.diagnostics_mut() {
                 diag_set.reset(&rope);
-                for diag in diags {
-                    let mut gpui_diag: gpui_kit::component::highlighter::Diagnostic =
+                for diag in &normalized {
+                    let gpui_diag: gpui_kit::component::highlighter::Diagnostic =
                         diag.clone().into();
-                    gpui_diag.message = format_hover_diagnostic_message(diag).into();
                     diag_set.push(gpui_diag);
                 }
             }
-            rope
+            if normalized.is_empty() {
+                s.clear_diagnostic_popover(cx);
+            }
+            (rope, normalized)
         });
 
-        let (gutter, overview) = build_line_decorations(diags, &rope, |sev| match sev {
+        let (gutter, overview) = build_line_decorations(&normalized, &rope, |sev| match sev {
             LspSeverity::ERROR => danger,
             LspSeverity::WARNING => warning,
             _ => info,
@@ -455,6 +622,7 @@ impl CodeWorkbenchView {
                 {
                     return;
                 }
+                this.model.tabs_mut()[idx].buffer.last_edited_line = None;
                 this.model.tabs_mut()[idx].syntax_diagnostics = diags;
                 let effective = this.effective_diagnostics_for_tab(&this.model.tabs()[idx]);
                 Self::sync_tab_diagnostics(&this.model.tabs()[idx], &effective, cx);
@@ -655,10 +823,23 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         let mut opened_for_lsp = None;
+        let mut old_srv_to_close = None;
         let srv_for_lang = self.server_language_for(lang);
-        if let Some(active) = self.model.active_path().map(str::to_string)
+        let active_path = self.model.active_path().map(str::to_string);
+        let old_srv = active_path
+            .as_deref()
+            .and_then(|p| self.model.tab(p))
+            .and_then(|tab| self.server_language_for(&tab.effective_language()));
+        if let Some(active) = active_path
             && let Some(tab) = self.model.tab_mut(&active)
         {
+            tab.syntax_diagnostics.clear();
+            tab.buffer._syntax_diag_task = None;
+            tab.buffer.last_edited_line = None;
+            Self::sync_tab_diagnostics(tab, &[], cx);
+            if old_srv != srv_for_lang {
+                old_srv_to_close = old_srv.map(|s| (active.clone(), s));
+            }
             tab.set_language(lang);
             tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_highlighter(lang.to_string(), cx);
@@ -671,6 +852,12 @@ impl CodeWorkbenchView {
                 opened_for_lsp = Some((tab.path.clone(), srv, content));
             }
             self.sync_tab_visuals(&active, true, false, cx);
+        }
+        self.dismiss_diagnostic_hover(cx);
+        if let Some((path, old_srv)) = old_srv_to_close {
+            self.lsp.did_close(&path, Some(&old_srv));
+        } else if let Some(active) = self.model.active_path().map(str::to_string) {
+            self.lsp.clear_diagnostics_for_path(&active);
         }
         self.language_popover_open = false;
         self.restore_editor_focus_on_popover_close = false;

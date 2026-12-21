@@ -371,3 +371,94 @@ fn resetting_forgets_every_server_and_returns_them_to_be_stopped() {
     assert!(client.capabilities_for("rust").is_none());
     assert!(!client.is_current("rust", generation));
 }
+
+#[test]
+fn publish_diagnostics_sorts_out_of_order_and_overlapping_spans() {
+    let (mut client, server, generation) = ready(&json!({}));
+    let uri = client.file_uri("src/main.rs");
+
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [
+                    {
+                        "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 5}},
+                        "severity": 1,
+                        "message": "later"
+                    },
+                    {
+                        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 10}},
+                        "severity": 2,
+                        "message": "overlap-wide-warn"
+                    },
+                    {
+                        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 6}},
+                        "severity": 2,
+                        "message": "overlap-narrow-warn"
+                    },
+                    {
+                        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 6}},
+                        "severity": 1,
+                        "message": "overlap-narrow-error"
+                    },
+                    {
+                        "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 8}},
+                        "severity": 3,
+                        "message": "earliest"
+                    }
+                ]
+            }
+        }),
+    );
+
+    let msgs: Vec<String> = client
+        .diagnostics_for_uri(&uri)
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "earliest",
+            "overlap-narrow-error",
+            "overlap-narrow-warn",
+            "overlap-wide-warn",
+            "later",
+        ]
+    );
+}
+
+#[test]
+fn clear_diagnostics_for_uri_removes_only_target_uri() {
+    let (mut client, server, generation) = ready(&json!({}));
+    let uri_a = client.file_uri("src/a.rs");
+    let uri_b = client.file_uri("src/b.rs");
+
+    for (uri, msg) in [(&uri_a, "err-a"), (&uri_b, "err-b")] {
+        server.send(
+            &mut client,
+            generation,
+            &json!({
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": uri,
+                    "diagnostics": [
+                        {
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                            "severity": 1,
+                            "message": msg
+                        }
+                    ]
+                }
+            }),
+        );
+    }
+
+    client.clear_diagnostics_for_uri(&uri_a);
+    assert!(client.diagnostics_for_uri(&uri_a).is_empty());
+    assert_eq!(client.diagnostics_for_uri(&uri_b).len(), 1);
+}

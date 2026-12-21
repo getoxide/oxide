@@ -120,6 +120,11 @@ impl LspManager {
         self.client.diagnostics_for_uri(uri)
     }
 
+    pub fn clear_diagnostics_for_path(&mut self, rel_path: &str) {
+        let uri = self.client.file_uri(rel_path);
+        self.client.clear_diagnostics_for_uri(&uri);
+    }
+
     pub fn all_diagnostics(&self) -> Vec<FileDiagnostic> {
         self.client.all_diagnostics()
     }

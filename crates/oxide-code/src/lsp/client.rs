@@ -79,6 +79,46 @@ pub struct Client {
     documents: Arc<Documents>,
 }
 
+fn diagnostic_severity_rank(severity: Option<lsp_types::DiagnosticSeverity>) -> u8 {
+    match severity {
+        Some(lsp_types::DiagnosticSeverity::ERROR) => 0,
+        Some(lsp_types::DiagnosticSeverity::WARNING) => 1,
+        Some(lsp_types::DiagnosticSeverity::INFORMATION) => 2,
+        Some(lsp_types::DiagnosticSeverity::HINT) => 3,
+        _ => 4,
+    }
+}
+
+/// Sorts diagnostics deterministically by span start, span end, severity (most severe first),
+/// then message, normalizing any reversed range where `end < start`.
+pub fn sort_diagnostics_by_span(diags: &mut [Diagnostic]) {
+    for diag in diags.iter_mut() {
+        let start = (diag.range.start.line, diag.range.start.character);
+        let end = (diag.range.end.line, diag.range.end.character);
+        if end < start {
+            std::mem::swap(&mut diag.range.start, &mut diag.range.end);
+        }
+    }
+    diags.sort_by(|a, b| {
+        (
+            a.range.start.line,
+            a.range.start.character,
+            a.range.end.line,
+            a.range.end.character,
+            diagnostic_severity_rank(a.severity),
+            a.message.as_str(),
+        )
+            .cmp(&(
+                b.range.start.line,
+                b.range.start.character,
+                b.range.end.line,
+                b.range.end.character,
+                diagnostic_severity_rank(b.severity),
+                b.message.as_str(),
+            ))
+    });
+}
+
 impl Client {
     pub fn new(root_path: String) -> Self {
         Self {
@@ -114,6 +154,12 @@ impl Client {
                 status: LanguageServerStatus::Stopped,
                 message: None,
             })
+    }
+
+    pub fn clear_diagnostics_for_uri(&mut self, uri: &str) {
+        let key = canonical_uri_key(uri);
+        self.diagnostics.lock_recover().remove(&key);
+        self.diagnostic_paths.remove(&key);
     }
 
     pub fn diagnostics_for_uri(&self, uri: &str) -> Vec<Diagnostic> {
@@ -410,8 +456,9 @@ impl Client {
             && let Some(params) = value.get("params")
             && let Some(uri) = params.get("uri").and_then(Value::as_str)
             && let Some(diags_val) = params.get("diagnostics")
-            && let Ok(diags) = serde_json::from_value::<Vec<Diagnostic>>(diags_val.clone())
+            && let Ok(mut diags) = serde_json::from_value::<Vec<Diagnostic>>(diags_val.clone())
         {
+            sort_diagnostics_by_span(&mut diags);
             let key = canonical_uri_key(uri);
             self.diagnostic_paths
                 .entry(key.clone())
