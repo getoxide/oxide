@@ -15,12 +15,12 @@ use gpui_kit::component::button::{
 };
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{
-    DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
-    Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
-    GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
-    OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
-    RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, TabSize, TextDecoration,
-    TextDecorationCollection, ToggleCodeActions,
+    Copy as InputCopy, Cut as InputCut, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
+    Editor, EditorState, Enter, Escape as InputEscape, GoToDefinition as EditorGoToDefinition,
+    GutterDecorationCollection, GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent,
+    InputState, OutdentInline, OverviewRulerDecorationCollection, Paste as InputPaste,
+    Position as EditorPosition, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+    RopeExt as _, TabSize, TextDecoration, TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -48,8 +48,9 @@ use oxide_code::brackets::{
 };
 use oxide_code::editing::{
     TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
-    compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
-    compute_toggle_block_comment, compute_toggle_line_comment, word_range_at,
+    compute_insert_line_below, compute_line_copy, compute_line_cut, compute_line_paste,
+    compute_move_lines_down, compute_move_lines_up, compute_toggle_block_comment,
+    compute_toggle_line_comment, word_range_at,
 };
 use oxide_code::indentation::{
     LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,

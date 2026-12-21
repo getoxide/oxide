@@ -465,6 +465,193 @@ pub fn compute_insert_line_below(
     }
 }
 
+/// Result of copying or cutting full lines for empty-selection cursors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineClipboardEdit {
+    /// Text to place on the clipboard (distinct touched lines in document order,
+    /// preserving each line's ending; a trailing line without a newline receives
+    /// the document's detected line ending).
+    pub clipboard_text: String,
+    /// Non-overlapping byte ranges to remove in ascending order (empty for copy).
+    pub delete_ranges: Vec<Range<usize>>,
+    /// Resulting empty cursor selections in the post-edit document (empty for copy).
+    pub new_selections: Vec<Range<usize>>,
+}
+
+/// Result of pasting a line-copied clipboard entry above each touched line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinePasteEdit {
+    /// `(byte_offset, text)` insertions in ascending document order.
+    pub insertions: Vec<(usize, String)>,
+    /// Resulting cursor selections in the post-edit document, preserving columns.
+    pub new_selections: Vec<Range<usize>>,
+}
+
+fn default_eol(text: &str) -> &'static str {
+    match LineEnding::detect(text) {
+        LineEnding::Crlf => "\r\n",
+        LineEnding::Lf => "\n",
+    }
+}
+
+/// Distinct line indices touched by `selections` in ascending document order.
+/// Returns `None` if `text` or `selections` is empty or any selection is non-empty.
+fn empty_selection_line_indices(
+    text: &str,
+    bounds: &[(usize, usize)],
+    selections: &[Range<usize>],
+) -> Option<Vec<usize>> {
+    if text.is_empty() || selections.is_empty() || selections.iter().any(|s| !s.is_empty()) {
+        return None;
+    }
+    let mut lines: Vec<usize> = selections
+        .iter()
+        .map(|s| line_index_at(bounds, s.start.min(text.len())))
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    Some(lines)
+}
+
+fn build_line_clipboard_text(text: &str, bounds: &[(usize, usize)], lines: &[usize]) -> String {
+    let eol = default_eol(text);
+    let mut out = String::new();
+    for &idx in lines {
+        let (line_start, line_end) = bounds[idx];
+        if idx + 1 < bounds.len() {
+            out.push_str(&text[line_start..bounds[idx + 1].0]);
+        } else {
+            out.push_str(&text[line_start..line_end]);
+            out.push_str(eol);
+        }
+    }
+    out
+}
+
+/// Compute the clipboard text for an empty-selection line Copy (`Ctrl/Cmd+C`).
+/// Returns `None` when the file is empty or any selection is non-empty.
+pub fn compute_line_copy(text: &str, selections: &[Range<usize>]) -> Option<LineClipboardEdit> {
+    let bounds = line_bounds(text);
+    let lines = empty_selection_line_indices(text, &bounds, selections)?;
+    Some(LineClipboardEdit {
+        clipboard_text: build_line_clipboard_text(text, &bounds, &lines),
+        delete_ranges: Vec::new(),
+        new_selections: Vec::new(),
+    })
+}
+
+/// Compute the clipboard text, deletions, and resulting cursors for an empty-selection
+/// line Cut (`Ctrl/Cmd+X`). Returns `None` when the file is empty or any selection is non-empty.
+pub fn compute_line_cut(text: &str, selections: &[Range<usize>]) -> Option<LineClipboardEdit> {
+    let bounds = line_bounds(text);
+    let lines = empty_selection_line_indices(text, &bounds, selections)?;
+    let clipboard_text = build_line_clipboard_text(text, &bounds, &lines);
+
+    // Group consecutive line indices into contiguous runs so adjacent deletions
+    // (including runs that reach EOF) produce one clean byte range each.
+    let mut delete_ranges = Vec::new();
+    let mut raw_cursors = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let first = lines[i];
+        let mut last = first;
+        while i + 1 < lines.len() && lines[i + 1] == last + 1 {
+            i += 1;
+            last = lines[i];
+        }
+        i += 1;
+
+        if last + 1 < bounds.len() {
+            let del_start = bounds[first].0;
+            let del_end = bounds[last + 1].0;
+            delete_ranges.push(del_start..del_end);
+            raw_cursors.push(del_start);
+        } else if first > 0 {
+            let del_start = bounds[first - 1].1;
+            let del_end = bounds[last].1;
+            delete_ranges.push(del_start..del_end);
+            raw_cursors.push(bounds[first - 1].0);
+        } else {
+            delete_ranges.push(0..text.len());
+            raw_cursors.push(0);
+        }
+    }
+
+    // Map each run's cursor into the post-edit document coordinates.
+    let mut new_selections = Vec::with_capacity(raw_cursors.len());
+    let mut removed_before = 0usize;
+    let mut del_idx = 0usize;
+    for pos in raw_cursors {
+        while del_idx < delete_ranges.len() && delete_ranges[del_idx].end <= pos {
+            removed_before += delete_ranges[del_idx].end - delete_ranges[del_idx].start;
+            del_idx += 1;
+        }
+        let adjusted = pos.saturating_sub(removed_before);
+        new_selections.push(adjusted..adjusted);
+    }
+
+    Some(LineClipboardEdit {
+        clipboard_text,
+        delete_ranges,
+        new_selections,
+    })
+}
+
+/// Compute insertions and resulting cursors for pasting a line-copied clipboard entry
+/// above each touched line while preserving cursor column offsets.
+/// Returns `None` if `selections` is empty, any selection is non-empty, or `pasted` is empty.
+pub fn compute_line_paste(
+    text: &str,
+    selections: &[Range<usize>],
+    pasted: &str,
+) -> Option<LinePasteEdit> {
+    if selections.is_empty() || selections.iter().any(|s| !s.is_empty()) || pasted.is_empty() {
+        return None;
+    }
+    let bounds = line_bounds(text);
+    let inserted = if pasted.ends_with('\n') {
+        pasted.to_string()
+    } else {
+        format!("{pasted}{}", default_eol(text))
+    };
+
+    let mut line_indices: Vec<usize> = selections
+        .iter()
+        .map(|s| line_index_at(&bounds, s.start.min(text.len())))
+        .collect();
+    line_indices.sort_unstable();
+    line_indices.dedup();
+
+    let insertions: Vec<(usize, String)> = line_indices
+        .iter()
+        .map(|&idx| (bounds[idx].0, inserted.clone()))
+        .collect();
+
+    let mut orig_cursors: Vec<usize> = selections.iter().map(|s| s.start.min(text.len())).collect();
+    orig_cursors.sort_unstable();
+    orig_cursors.dedup();
+
+    let new_selections = orig_cursors
+        .into_iter()
+        .map(|cursor| {
+            let line_idx = line_index_at(&bounds, cursor);
+            let line_start = bounds[line_idx].0;
+            let added = insertions
+                .iter()
+                .filter(|(offset, _)| *offset <= line_start)
+                .map(|(_, s)| s.len())
+                .sum::<usize>();
+            let adjusted = cursor + added;
+            adjusted..adjusted
+        })
+        .collect();
+
+    Some(LinePasteEdit {
+        insertions,
+        new_selections,
+    })
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -667,5 +854,182 @@ mod tests {
         assert_eq!(next_occurrence(src, "foo", 7, 4..7), Some(10..13));
         assert_eq!(next_occurrence(src, "foo", 23, 20..23), Some(4..7));
         assert_eq!(all_occurrences(src, "foo"), vec![4..7, 10..13, 20..23]);
+    }
+
+    fn apply_deletions(src: &str, delete_ranges: &[Range<usize>]) -> String {
+        let mut out = src.to_string();
+        for r in delete_ranges.iter().rev() {
+            out.replace_range(r.clone(), "");
+        }
+        out
+    }
+
+    fn apply_insertions(src: &str, insertions: &[(usize, String)]) -> String {
+        let mut out = src.to_string();
+        for (offset, text) in insertions.iter().rev() {
+            out.insert_str(*offset, text);
+        }
+        out
+    }
+
+    #[test]
+    fn line_copy_handles_lf_crlf_last_line_empty_and_non_empty_selection() {
+        // Empty file returns None.
+        assert_eq!(compute_line_copy("", &[0..0]), None);
+
+        // Non-empty selection returns None (normal copy takes over).
+        assert_eq!(compute_line_copy("alpha\nbeta\n", &[1..3]), None);
+        assert_eq!(compute_line_copy("alpha\nbeta\n", &[0..0, 6..8]), None);
+
+        // LF: first line, middle line, last line without trailing newline.
+        let lf = "alpha\nbeta\ngamma";
+        assert_eq!(
+            compute_line_copy(lf, &[2..2]).unwrap().clipboard_text,
+            "alpha\n"
+        );
+        assert_eq!(
+            compute_line_copy(lf, &[7..7]).unwrap().clipboard_text,
+            "beta\n"
+        );
+        assert_eq!(
+            compute_line_copy(lf, &[13..13]).unwrap().clipboard_text,
+            "gamma\n"
+        );
+
+        // Single-line file without trailing newline.
+        assert_eq!(
+            compute_line_copy("only", &[2..2]).unwrap().clipboard_text,
+            "only\n"
+        );
+
+        // CRLF: preserves \r\n including on last line without trailing newline.
+        let crlf = "alpha\r\nbeta\r\ngamma";
+        assert_eq!(
+            compute_line_copy(crlf, &[2..2]).unwrap().clipboard_text,
+            "alpha\r\n"
+        );
+        assert_eq!(
+            compute_line_copy(crlf, &[9..9]).unwrap().clipboard_text,
+            "beta\r\n"
+        );
+        assert_eq!(
+            compute_line_copy(crlf, &[15..15]).unwrap().clipboard_text,
+            "gamma\r\n"
+        );
+
+        // Blank line with newline copies its newline.
+        assert_eq!(
+            compute_line_copy("a\n\nb", &[2..2]).unwrap().clipboard_text,
+            "\n"
+        );
+    }
+
+    #[test]
+    fn line_copy_multi_cursor_sorts_and_deduplicates() {
+        let src = "one\ntwo\nthree\nfour";
+        // Cursors in reverse order, two on line 1 ("two"), one on line 3 ("four").
+        let edit = compute_line_copy(src, &[16..16, 6..6, 4..4]).unwrap();
+        assert_eq!(edit.clipboard_text, "two\nfour\n");
+        assert!(edit.delete_ranges.is_empty());
+        assert!(edit.new_selections.is_empty());
+    }
+
+    #[test]
+    fn line_cut_handles_lf_crlf_first_middle_last_and_empty() {
+        assert_eq!(compute_line_cut("", &[0..0]), None);
+        assert_eq!(compute_line_cut("alpha\nbeta", &[1..3]), None);
+
+        // LF middle line.
+        let lf = "alpha\nbeta\ngamma";
+        let mid = compute_line_cut(lf, &[8..8]).unwrap();
+        assert_eq!(mid.clipboard_text, "beta\n");
+        assert_eq!(apply_deletions(lf, &mid.delete_ranges), "alpha\ngamma");
+        assert_eq!(mid.new_selections, vec![6..6]);
+
+        // LF first line.
+        let first = compute_line_cut(lf, &[2..2]).unwrap();
+        assert_eq!(first.clipboard_text, "alpha\n");
+        assert_eq!(apply_deletions(lf, &first.delete_ranges), "beta\ngamma");
+        assert_eq!(first.new_selections, vec![0..0]);
+
+        // LF last line without trailing newline moves cursor to preceding line.
+        let last = compute_line_cut(lf, &[13..13]).unwrap();
+        assert_eq!(last.clipboard_text, "gamma\n");
+        assert_eq!(apply_deletions(lf, &last.delete_ranges), "alpha\nbeta");
+        assert_eq!(last.new_selections, vec![6..6]);
+
+        // Single-line file without trailing newline.
+        let single = compute_line_cut("only", &[1..1]).unwrap();
+        assert_eq!(single.clipboard_text, "only\n");
+        assert_eq!(apply_deletions("only", &single.delete_ranges), "");
+        assert_eq!(single.new_selections, vec![0..0]);
+
+        // CRLF last line without trailing newline.
+        let crlf = "a\r\nb\r\nc";
+        let crlf_last = compute_line_cut(crlf, &[6..6]).unwrap();
+        assert_eq!(crlf_last.clipboard_text, "c\r\n");
+        assert_eq!(apply_deletions(crlf, &crlf_last.delete_ranges), "a\r\nb");
+        assert_eq!(crlf_last.new_selections, vec![3..3]);
+    }
+
+    #[test]
+    fn line_cut_multi_cursor_deduplicates_and_handles_adjacent_and_disjoint_runs() {
+        // Two cursors on line 1, one on line 3.
+        let src = "one\ntwo\nthree\nfour\nfive";
+        let edit = compute_line_cut(src, &[14..14, 5..5, 6..6]).unwrap();
+        assert_eq!(edit.clipboard_text, "two\nfour\n");
+        assert_eq!(
+            apply_deletions(src, &edit.delete_ranges),
+            "one\nthree\nfive"
+        );
+        assert_eq!(edit.new_selections, vec![4..4, 10..10]);
+
+        // Adjacent run at EOF (lines 1 and 2 of "a\nb\nc").
+        let eof_src = "a\nb\nc";
+        let eof_edit = compute_line_cut(eof_src, &[2..2, 4..4]).unwrap();
+        assert_eq!(eof_edit.clipboard_text, "b\nc\n");
+        assert_eq!(apply_deletions(eof_src, &eof_edit.delete_ranges), "a");
+        assert_eq!(eof_edit.new_selections, vec![0..0]);
+    }
+
+    #[test]
+    fn line_paste_inserts_above_preserving_column_and_respects_non_empty_selection() {
+        let src = "alpha\nbeta\ngamma";
+        // Non-empty selection returns None so normal paste replaces selection.
+        assert_eq!(compute_line_paste(src, &[6..10], "XXX\n"), None);
+
+        // Cursor on line 1 ("be|ta", byte 8, col 2).
+        let edit = compute_line_paste(src, &[8..8], "XXX\n").unwrap();
+        assert_eq!(
+            apply_insertions(src, &edit.insertions),
+            "alpha\nXXX\nbeta\ngamma"
+        );
+        // Cursor stays on "be|ta" (offset 8 + 4 = 12).
+        assert_eq!(edit.new_selections, vec![12..12]);
+
+        // Multi-cursor: two cursors on the same line only insert once, both keep column.
+        let dup = compute_line_paste(src, &[7..7, 9..9], "XXX\n").unwrap();
+        assert_eq!(
+            apply_insertions(src, &dup.insertions),
+            "alpha\nXXX\nbeta\ngamma"
+        );
+        assert_eq!(dup.new_selections, vec![11..11, 13..13]);
+
+        // Multi-cursor: distinct lines each get the line inserted above.
+        let multi = compute_line_paste(src, &[2..2, 13..13], "Z\n").unwrap();
+        assert_eq!(
+            apply_insertions(src, &multi.insertions),
+            "Z\nalpha\nbeta\nZ\ngamma"
+        );
+        assert_eq!(multi.new_selections, vec![4..4, 17..17]);
+
+        // CRLF clipboard inserted above preserves CRLF and shifts cursor correctly.
+        let crlf = "alpha\r\nbeta\r\n";
+        let crlf_edit = compute_line_paste(crlf, &[9..9], "NEW\r\n").unwrap();
+        assert_eq!(
+            apply_insertions(crlf, &crlf_edit.insertions),
+            "alpha\r\nNEW\r\nbeta\r\n"
+        );
+        assert_eq!(crlf_edit.new_selections, vec![14..14]);
     }
 }

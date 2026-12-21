@@ -227,6 +227,9 @@ pub(super) struct WorkbenchModel<B = (), I = ()> {
     signature_help: Option<SignatureHelpState>,
     /// Numbers the signature requests, so a late answer is dropped.
     signature_help_seq: u64,
+    /// Clipboard text produced by the most recent empty-selection line Copy/Cut,
+    /// used to trigger VS Code-style line-wise Paste above the current line.
+    last_line_copy: Option<String>,
 }
 
 impl<B, I> Default for WorkbenchModel<B, I> {
@@ -241,6 +244,7 @@ impl<B, I> Default for WorkbenchModel<B, I> {
             rename: None,
             signature_help: None,
             signature_help_seq: 0,
+            last_line_copy: None,
         }
     }
 }
@@ -277,6 +281,18 @@ impl<B, I> WorkbenchModel<B, I> {
 
     pub(super) fn activate(&mut self, path: &str) {
         self.active_path = Some(path.to_string());
+    }
+
+    pub(super) fn record_line_copy(&mut self, text: String) {
+        self.last_line_copy = Some(text);
+    }
+
+    pub(super) fn clear_line_copy(&mut self) {
+        self.last_line_copy = None;
+    }
+
+    pub(super) fn is_line_copy(&self, clipboard_text: &str) -> bool {
+        self.last_line_copy.as_deref() == Some(clipboard_text)
     }
 
     /// Activates the tab already open on `path`, pinning it when asked. False when there is none.
