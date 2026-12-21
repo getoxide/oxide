@@ -243,16 +243,23 @@ impl CodeWorkbenchView {
                 match read {
                     Ok(BinaryFileRead::Loaded(content)) => {
                         let size = content.size();
-                        decode_raster_image(format, content.into_bytes())
-                            .map(|(image, natural_size)| RasterLoad::Loaded {
-                                image,
-                                natural_size,
-                                size,
+                        let bytes = content.into_bytes();
+                        let fingerprint = crate::preview_state::bytes_fingerprint(&bytes);
+                        decode_raster_image(format, bytes)
+                            .map(|(image, natural_size)| {
+                                (
+                                    RasterLoad::Loaded {
+                                        image,
+                                        natural_size,
+                                        size,
+                                    },
+                                    Some(fingerprint),
+                                )
                             })
                             .map_err(RasterPreviewError::Decode)
                     }
                     Ok(BinaryFileRead::TooLarge { size, limit }) => {
-                        Ok(RasterLoad::TooLarge { size, limit })
+                        Ok((RasterLoad::TooLarge { size, limit }, None))
                     }
                     Err(error) => Err(RasterPreviewError::Read(error.to_string())),
                 }
@@ -266,23 +273,30 @@ impl CodeWorkbenchView {
                 tab.preview_state.raster_error = None;
                 tab.preview_state.image_inspection = None;
                 match result {
-                    Ok(RasterLoad::Loaded {
-                        image,
-                        natural_size,
-                        size,
-                    }) => {
+                    Ok((
+                        RasterLoad::Loaded {
+                            image,
+                            natural_size,
+                            size,
+                        },
+                        fingerprint,
+                    )) => {
                         tab.size = size;
+                        tab.content_fingerprint = fingerprint;
+                        tab.deleted_on_disk = false;
                         tab.preview_state.image_inspection =
                             Some(cx.new(|cx| {
                                 ImageInspectionState::new("image", image, natural_size, cx)
                             }));
                     }
-                    Ok(RasterLoad::TooLarge { size, limit }) => {
+                    Ok((RasterLoad::TooLarge { size, limit }, _)) => {
                         tab.size = size;
+                        tab.content_fingerprint = None;
                         tab.preview_state.raster_error =
                             Some(RasterPreviewError::TooLarge { size, limit });
                     }
                     Err(error) => {
+                        tab.content_fingerprint = None;
                         tab.preview_state.raster_error = Some(error);
                     }
                 }
@@ -308,7 +322,7 @@ impl CodeWorkbenchView {
         }
     }
 
-    fn save_file(
+    pub(super) fn save_file(
         &mut self,
         rel_path: &str,
         close_after_save: bool,
@@ -318,13 +332,18 @@ impl CodeWorkbenchView {
         let Some(tab) = self.model.tab(rel_path) else {
             return;
         };
-        if tab.binary || tab.truncated || !tab.dirty {
+        if tab.binary || tab.truncated || (!tab.dirty && !tab.deleted_on_disk) {
             if close_after_save {
                 self.force_close_tab(rel_path, cx);
             }
             return;
         }
-        let expected = tab.saved_content.clone();
+        let recreate = tab.deleted_on_disk;
+        let expected = if recreate {
+            String::new()
+        } else {
+            tab.saved_content.clone()
+        };
         let current = tab.editor_text(cx);
         let editor_state = tab.buffer.editor_state.clone();
         let srv = self.server_language_for(&tab.effective_language());
@@ -358,14 +377,21 @@ impl CodeWorkbenchView {
                         });
                     }
                     let latest = editor_state.read(cx).value().to_string();
-                    this.write_file_to_disk(&path_owned, expected, latest, close_after_save, cx);
+                    this.write_file_to_disk(
+                        &path_owned,
+                        expected,
+                        latest,
+                        recreate,
+                        close_after_save,
+                        cx,
+                    );
                 });
             })
             .detach();
             return;
         }
 
-        self.write_file_to_disk(rel_path, expected, current, close_after_save, cx);
+        self.write_file_to_disk(rel_path, expected, current, recreate, close_after_save, cx);
     }
 
     fn write_file_to_disk(
@@ -373,6 +399,7 @@ impl CodeWorkbenchView {
         rel_path: &str,
         expected: String,
         current: String,
+        recreate: bool,
         close_after_save: bool,
         cx: &mut Context<Self>,
     ) {
@@ -383,7 +410,12 @@ impl CodeWorkbenchView {
 
         run_core(
             cx,
-            move |core| source.write_file(&core, &path_for_work, &expected, &current_for_work),
+            move |core| {
+                if recreate {
+                    source.create_file(&core, &path_for_work)?;
+                }
+                source.write_file(&core, &path_for_work, &expected, &current_for_work)
+            },
             move |this, result, cx| match result {
                 Ok(()) => {
                     let key = this.dirty_key(&path_owned);
@@ -505,7 +537,7 @@ impl CodeWorkbenchView {
         cx.notify();
     }
 
-    fn rewatch_open_tabs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn rewatch_open_tabs(&mut self, cx: &mut Context<Self>) {
         self.watch_generation += 1;
         let dirs = self.model.watched_folders();
         if dirs.is_empty() {
@@ -528,37 +560,154 @@ impl CodeWorkbenchView {
 
     pub(super) fn check_open_tabs_on_disk(&mut self, cx: &mut Context<Self>) {
         let tabs_to_check = self.model.tabs_to_check();
-        if tabs_to_check.is_empty() {
+        let raster_tabs = self.model.raster_tabs_to_check();
+        self.refresh_changed_markdown_images(cx);
+        if tabs_to_check.is_empty() && raster_tabs.is_empty() {
             return;
         }
         self.disk_check_generation += 1;
         let generation = self.disk_check_generation;
+        self.disk_check_in_flight = true;
         let source = self.source();
         run_core(
             cx,
             move |core| {
-                let mut results = Vec::with_capacity(tabs_to_check.len());
+                let mut text_updates = Vec::with_capacity(tabs_to_check.len());
                 for (path, saved_content) in tabs_to_check {
-                    let read_res = source.read_file(&core, &path);
-                    if let Ok(fc) = read_res {
-                        let modified = !fc.binary && fc.content != saved_content;
-                        results.push((path, saved_content, modified));
+                    match source.read_file(&core, &path) {
+                        Ok(fc) => {
+                            let modified = !fc.binary && fc.content != saved_content;
+                            let outcome = if modified {
+                                model::DiskCheckOutcome::Modified
+                            } else {
+                                model::DiskCheckOutcome::Unchanged
+                            };
+                            text_updates.push((path, saved_content, outcome, Some(fc)));
+                        }
+                        Err(err) if err.is_not_found() => {
+                            text_updates.push((
+                                path,
+                                saved_content,
+                                model::DiskCheckOutcome::Deleted,
+                                None,
+                            ));
+                        }
+                        Err(_) => {}
                     }
                 }
-                Ok::<_, oxide_core::Error>(results)
+                let mut raster_updates = Vec::new();
+                for (path, prev_fp) in raster_tabs {
+                    let Some(format) =
+                        crate::preview::preview_capability(&path, None).image_format()
+                    else {
+                        continue;
+                    };
+                    match source.read_binary_file(&core, &path) {
+                        Ok(BinaryFileRead::Loaded(content)) => {
+                            let size = content.size();
+                            let bytes = content.into_bytes();
+                            let new_fp = crate::preview_state::bytes_fingerprint(&bytes);
+                            if prev_fp != Some(new_fp) {
+                                let decoded = decode_raster_image(format, bytes)
+                                    .map(|(image, natural_size)| {
+                                        (
+                                            RasterLoad::Loaded {
+                                                image,
+                                                natural_size,
+                                                size,
+                                            },
+                                            Some(new_fp),
+                                        )
+                                    })
+                                    .map_err(RasterPreviewError::Decode);
+                                raster_updates.push((path, Ok(decoded)));
+                            }
+                        }
+                        Ok(BinaryFileRead::TooLarge { size, limit }) => {
+                            raster_updates
+                                .push((path, Ok(Ok((RasterLoad::TooLarge { size, limit }, None)))));
+                        }
+                        Err(err) if err.is_not_found() => {
+                            raster_updates.push((path, Err(())));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Ok::<_, oxide_core::Error>((text_updates, raster_updates))
             },
             move |this, result, cx| {
                 if this.disk_check_generation != generation {
                     return;
                 }
-                let Ok(updates) = result else {
+                this.disk_check_in_flight = false;
+                let Ok((text_updates, raster_updates)) = result else {
                     return;
                 };
                 let mut changed = false;
-                for (path, checked_saved, modified) in updates {
-                    changed |= this
-                        .model
-                        .set_externally_modified(&path, &checked_saved, modified);
+                for (path, checked_saved, outcome, file_content) in text_updates {
+                    match this.model.apply_disk_check(&path, &checked_saved, outcome) {
+                        model::DiskReloadAction::SilentReload => {
+                            if let Some(fc) = file_content {
+                                this.apply_reloaded_file(&path, fc, cx);
+                                changed = true;
+                            }
+                        }
+                        model::DiskReloadAction::NotifyOnly => {
+                            changed = true;
+                        }
+                        model::DiskReloadAction::None => {}
+                    }
+                }
+                for (path, update) in raster_updates {
+                    let Some(tab) = this.model.tab_mut(&path) else {
+                        continue;
+                    };
+                    match update {
+                        Err(()) => {
+                            if !tab.deleted_on_disk {
+                                tab.deleted_on_disk = true;
+                                changed = true;
+                            }
+                        }
+                        Ok(Ok((
+                            RasterLoad::Loaded {
+                                image,
+                                natural_size,
+                                size,
+                            },
+                            fingerprint,
+                        ))) => {
+                            tab.deleted_on_disk = false;
+                            tab.size = size;
+                            tab.content_fingerprint = fingerprint;
+                            tab.preview_state.raster_error = None;
+                            if let Some(inspection) = &tab.preview_state.image_inspection {
+                                inspection.update(cx, |inspection, cx| {
+                                    inspection.set_image(image, natural_size, cx);
+                                });
+                            } else {
+                                tab.preview_state.image_inspection = Some(cx.new(|cx| {
+                                    ImageInspectionState::new("image", image, natural_size, cx)
+                                }));
+                            }
+                            changed = true;
+                        }
+                        Ok(Ok((RasterLoad::TooLarge { size, limit }, _))) => {
+                            tab.deleted_on_disk = false;
+                            tab.size = size;
+                            tab.content_fingerprint = None;
+                            tab.preview_state.raster_error =
+                                Some(RasterPreviewError::TooLarge { size, limit });
+                            tab.preview_state.image_inspection = None;
+                            changed = true;
+                        }
+                        Ok(Err(error)) => {
+                            tab.deleted_on_disk = false;
+                            tab.content_fingerprint = None;
+                            tab.preview_state.raster_error = Some(error);
+                            changed = true;
+                        }
+                    }
                 }
                 if changed {
                     cx.notify();
@@ -566,6 +715,72 @@ impl CodeWorkbenchView {
             },
         )
         .detach();
+    }
+
+    /// Applies freshly read disk content to an open tab, preserving clamped cursor and scroll
+    /// position, invalidating cached Markdown views, syncing LSP and syntax visuals, and
+    /// immediately refreshing all preview state (Markdown, images, Mermaid, SVG, CSV/TSV).
+    fn apply_reloaded_file(
+        &mut self,
+        rel_path: &str,
+        fc: oxide_core::FileContent,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.dirty_key(rel_path);
+        let cache_prefix = format!("code-markdown-preview:{rel_path}:");
+        self.markdown_views
+            .borrow_mut()
+            .remove_prefix(&cache_prefix);
+
+        let Some(tab) = self.model.tab_mut(rel_path) else {
+            return;
+        };
+        tab.loading = false;
+        tab.syntax_diagnostics.clear();
+        tab.buffer._syntax_diag_task = None;
+        tab.buffer.last_edited_line = None;
+        tab.load(&fc);
+        tab.set_preview_content(fc.content.clone());
+        tab.symbols_dirty = true;
+        CoreGlobal::read(cx).core.set_editor_dirty(key, false);
+
+        let editor_state = tab.buffer.editor_state.clone();
+        let content_for_editor = fc.content.clone();
+        let effective_lang = tab.effective_language();
+        let srv = self.server_language_for(&effective_lang);
+        let window_handle = self.window_handle.get();
+        if let Some(window_handle) = window_handle {
+            let _updated = window_handle.update(cx, |_, window, cx| {
+                editor_state.update(cx, |s, cx| {
+                    let prev_pos = s.cursor_position();
+                    let prev_scroll = s.scroll_offset();
+                    s.set_value(content_for_editor, window, cx);
+                    let line_count = s.text().lines_len();
+                    let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
+                    let line_len = s.text().line_len(line as usize) as u32;
+                    let pos = EditorPosition::new(line, prev_pos.character.min(line_len));
+                    s.set_cursor_position(pos, window, cx);
+                    s.set_scroll_offset(prev_scroll, cx);
+                });
+            });
+        }
+        if let Some(tab) = self.model.tab(rel_path) {
+            Self::sync_tab_diagnostics(tab, &[], cx);
+        }
+        self.sync_tab_visuals(rel_path, true, true, cx);
+        if !fc.binary && self.trust_state == ProjectTrustState::Trusted {
+            self.lsp
+                .did_change(rel_path, srv.as_deref(), fc.content, cx, |v| &mut v.lsp);
+            self.sync_lsp_to_tabs(cx);
+        }
+        if !fc.binary {
+            self.refresh_tab_symbols_debounced(rel_path, cx);
+            self.schedule_syntax_diagnostics(rel_path, cx);
+        }
+        self.reconcile_markdown_images(rel_path, cx);
+        self.reconcile_mermaid_diagrams(rel_path, cx);
+        self.refresh_vector_preview(rel_path, cx);
+        self.rewatch_open_tabs(cx);
     }
 
     pub fn reload_tab(&mut self, rel_path: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -577,6 +792,7 @@ impl CodeWorkbenchView {
         }
         tab.loading = true;
         tab.externally_modified = false;
+        tab.deleted_on_disk = false;
         tab.syntax_diagnostics.clear();
         tab.buffer._syntax_diag_task = None;
         tab.buffer.last_edited_line = None;
@@ -591,51 +807,25 @@ impl CodeWorkbenchView {
         let rel_path = rel_path.to_string();
         let path_for_work = rel_path.clone();
         let source = self.source();
-        let window_handle = window.window_handle();
+        self.window_handle.set(Some(window.window_handle()));
         run_core(
             cx,
             move |core| source.read_file(&core, &path_for_work),
             move |this, result, cx| {
-                let key = this.dirty_key(&rel_path);
-                let Some(tab) = this.model.tab_mut(&rel_path) else {
-                    return;
-                };
-                tab.loading = false;
                 match result {
                     Ok(fc) => {
-                        tab.load(&fc);
-                        CoreGlobal::read(cx).core.set_editor_dirty(key, false);
-
-                        let editor_state = tab.buffer.editor_state.clone();
-                        let content_for_editor = fc.content.clone();
-                        let effective_lang = tab.effective_language();
-                        let srv = this.server_language_for(&effective_lang);
-                        let _updated = window_handle.update(cx, |_, window, cx| {
-                            editor_state.update(cx, |s, cx| {
-                                let prev_pos = s.cursor_position();
-                                s.set_value(content_for_editor, window, cx);
-                                let line_count = s.text().lines_len();
-                                let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
-                                let line_len = s.text().line_len(line as usize) as u32;
-                                let pos =
-                                    EditorPosition::new(line, prev_pos.character.min(line_len));
-                                s.set_cursor_position(pos, window, cx);
-                            });
-                        });
-                        this.sync_tab_visuals(&rel_path, true, true, cx);
-                        if !fc.binary && this.trust_state == ProjectTrustState::Trusted {
-                            this.lsp
-                                .did_change(&rel_path, srv.as_deref(), fc.content, cx, |v| {
-                                    &mut v.lsp
-                                });
-                            this.sync_lsp_to_tabs(cx);
-                        }
-                        if !fc.binary {
-                            this.schedule_syntax_diagnostics(&rel_path, cx);
-                        }
+                        this.apply_reloaded_file(&rel_path, fc, cx);
                     }
                     Err(err) => {
-                        this.save_error = Some(err.to_string());
+                        if let Some(tab) = this.model.tab_mut(&rel_path) {
+                            tab.loading = false;
+                            if err.is_not_found() {
+                                tab.deleted_on_disk = true;
+                            }
+                        }
+                        if !err.is_not_found() {
+                            this.save_error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -808,6 +998,13 @@ mod tests {
             assert!(win.try_find("code-reload-modified-btn").is_none());
         });
 
+        // Make the buffer dirty so an external edit shows the conflict banner instead of
+        // silently reloading.
+        view.update_in(window, |v, window, cx| {
+            v.set_active_editor_text("local edit\n", window, cx);
+        });
+        window.run_until_parked();
+
         // Modify the file on disk externally and check for disk changes.
         std::fs::write(repo.join("src/notes.txt"), "hello v2\n").expect("write v2");
         view.update(window, |v, cx| {
@@ -815,9 +1012,11 @@ mod tests {
         });
         window.run_until_parked();
 
-        view.read_with(window, |v, _| {
+        view.read_with(window, |v, cx| {
             let tab = v.active_tab().expect("active tab");
             assert!(tab.externally_modified);
+            assert!(tab.dirty);
+            assert_eq!(tab.buffer.editor_state.read(cx).value(), "local edit\n");
         });
 
         // Clicking the Reload button updates the editor content and hides the banner.
@@ -843,6 +1042,269 @@ mod tests {
             assert!(win.try_find("code-reload-modified-btn").is_none());
         })
         .expect("update window");
+    }
+
+    #[gpui_kit::test]
+    async fn clean_markdown_file_silently_reloads_preview_and_buffer_without_banner(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        std::fs::write(repo.join("README.md"), "# Title v1\n\nBody v1\n").expect("write v1");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        view.update_in(window, |v, window, cx| {
+            v.open_file("README.md".to_string(), true, window, cx);
+        });
+        window.run_until_parked();
+
+        std::fs::write(repo.join("README.md"), "# Title v2\n\nBody v2\n").expect("write v2");
+        view.update(window, |v, cx| {
+            v.check_open_tabs_on_disk(cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, cx| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(!tab.externally_modified);
+            assert!(!tab.deleted_on_disk);
+            assert!(!tab.dirty);
+            assert_eq!(
+                tab.buffer.editor_state.read(cx).value(),
+                "# Title v2\n\nBody v2\n"
+            );
+            assert_eq!(tab.preview_state.content, "# Title v2\n\nBody v2\n");
+        });
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-externally-modified-banner").is_none());
+            assert!(win.try_find("code-reload-modified-btn").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn dirty_markdown_reload_updates_both_buffer_and_preview_content(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        std::fs::write(repo.join("notes.md"), "# Original\n").expect("write v1");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        view.update_in(window, |v, window, cx| {
+            v.open_file("notes.md".to_string(), true, window, cx);
+        });
+        window.run_until_parked();
+
+        view.update_in(window, |v, window, cx| {
+            v.set_active_editor_text("# Local draft\n", window, cx);
+        });
+        window.run_until_parked();
+
+        std::fs::write(repo.join("notes.md"), "# External v2\n").expect("write v2");
+        view.update(window, |v, cx| {
+            v.check_open_tabs_on_disk(cx);
+        });
+        window.run_until_parked();
+
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            win.click("code-reload-modified-btn", cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
+
+        view.read_with(window, |v, cx| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(!tab.externally_modified);
+            assert!(!tab.dirty);
+            assert_eq!(tab.buffer.editor_state.read(cx).value(), "# External v2\n");
+            assert_eq!(tab.preview_state.content, "# External v2\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn deleted_file_shows_banner_keeps_buffer_and_save_recreates_it(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/app.rs"), "fn main() {}\n").expect("write v1");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        view.update_in(window, |v, window, cx| {
+            v.open_file("src/app.rs".to_string(), true, window, cx);
+        });
+        window.run_until_parked();
+
+        std::fs::remove_file(repo.join("src/app.rs")).expect("remove");
+        view.update(window, |v, cx| {
+            v.check_open_tabs_on_disk(cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, cx| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(tab.deleted_on_disk);
+            assert!(!tab.externally_modified);
+            assert_eq!(tab.buffer.editor_state.read(cx).value(), "fn main() {}\n");
+        });
+
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-deleted-on-disk-banner").is_some());
+            win.click("code-save-deleted-btn", cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
+
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src/app.rs")).expect("recreated file"),
+            "fn main() {}\n"
+        );
+        view.read_with(window, |v, _| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(!tab.deleted_on_disk);
+            assert!(!tab.dirty);
+        });
     }
 
     #[gpui_kit::test]

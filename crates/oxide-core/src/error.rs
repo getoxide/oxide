@@ -31,3 +31,17 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// Whether this error indicates the target file no longer exists on disk or over SFTP.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Self::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
+            Self::SshHost(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("no such file") || lower.contains("not found")
+            }
+            _ => false,
+        }
+    }
+}

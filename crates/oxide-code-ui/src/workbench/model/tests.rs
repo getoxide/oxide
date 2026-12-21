@@ -376,3 +376,105 @@ fn a_rename_is_taken_once() {
     );
     assert!(model.take_rename().is_none());
 }
+
+#[test]
+fn disk_check_silently_reloads_clean_tab_and_conflicts_on_dirty_tab() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "clean.md", true, "# v1");
+    open(&mut model, "dirty.md", true, "# v1");
+    model.apply_text("dirty.md", "# local edit");
+
+    // Stale check is ignored.
+    assert_eq!(
+        model.apply_disk_check("clean.md", "stale", DiskCheckOutcome::Modified),
+        DiskReloadAction::None
+    );
+
+    // Clean tab requests silent reload without setting externally_modified.
+    assert_eq!(
+        model.apply_disk_check("clean.md", "# v1", DiskCheckOutcome::Modified),
+        DiskReloadAction::SilentReload
+    );
+    assert!(
+        model
+            .tab("clean.md")
+            .is_some_and(|t| !t.externally_modified && !t.deleted_on_disk)
+    );
+
+    // Dirty tab sets externally_modified and keeps edits.
+    assert_eq!(
+        model.apply_disk_check("dirty.md", "# v1", DiskCheckOutcome::Modified),
+        DiskReloadAction::NotifyOnly
+    );
+    assert_eq!(
+        model.apply_disk_check("dirty.md", "# v1", DiskCheckOutcome::Modified),
+        DiskReloadAction::None
+    );
+    assert!(
+        model
+            .tab("dirty.md")
+            .is_some_and(|t| t.externally_modified && t.dirty && !t.deleted_on_disk)
+    );
+}
+
+#[test]
+fn disk_check_marks_deleted_on_disk_and_clears_when_restored_or_saved() {
+    let mut model = WorkbenchModel::<()>::default();
+    open(&mut model, "gone.rs", true, "fn main() {}");
+
+    assert_eq!(
+        model.apply_disk_check("gone.rs", "fn main() {}", DiskCheckOutcome::Deleted),
+        DiskReloadAction::NotifyOnly
+    );
+    assert_eq!(
+        model.apply_disk_check("gone.rs", "fn main() {}", DiskCheckOutcome::Deleted),
+        DiskReloadAction::None
+    );
+    assert!(
+        model
+            .tab("gone.rs")
+            .is_some_and(|t| t.deleted_on_disk && !t.externally_modified)
+    );
+    // Clean deleted tab is included in paths_to_save so Save recreates it.
+    assert_eq!(model.paths_to_save(), ["gone.rs"]);
+
+    // Recreated with same content clears banner.
+    assert_eq!(
+        model.apply_disk_check("gone.rs", "fn main() {}", DiskCheckOutcome::Unchanged),
+        DiskReloadAction::NotifyOnly
+    );
+    assert!(model.tab("gone.rs").is_some_and(|t| !t.deleted_on_disk));
+}
+
+#[test]
+fn watched_folders_include_embedded_markdown_image_directories() {
+    use crate::preview_state::LocalMarkdownImage;
+
+    let mut model = WorkbenchModel::<()>::default();
+    open(
+        &mut model,
+        "docs/guide.md",
+        true,
+        "![diagram](../assets/a.png)",
+    );
+    if let Some(tab) = model.tab_mut("docs/guide.md") {
+        tab.preview_state
+            .markdown_images
+            .insert("assets/a.png".to_string(), LocalMarkdownImage::Loading(1));
+    }
+    assert_eq!(model.watched_folders(), ["assets", "docs"]);
+}
+
+#[test]
+fn ssh_fallback_poll_runs_every_eight_ticks_only_without_watcher() {
+    let mut model = WorkbenchModel::<()>::default();
+    assert!(!model.should_poll_ssh_fallback(true, false, 8));
+
+    open(&mut model, "src/lib.rs", true, "pub fn x() {}");
+    assert!(!model.should_poll_ssh_fallback(false, false, 8));
+    assert!(!model.should_poll_ssh_fallback(true, true, 8));
+    assert!(!model.should_poll_ssh_fallback(true, false, 0));
+    assert!(!model.should_poll_ssh_fallback(true, false, 7));
+    assert!(model.should_poll_ssh_fallback(true, false, 8));
+    assert!(model.should_poll_ssh_fallback(true, false, 16));
+}

@@ -832,6 +832,19 @@ impl Core {
         create_file(Path::new(&self.checkout_path(project_id)?), path)
     }
 
+    pub fn create_folder_file(&self, folder: &str, path: &str) -> Result<()> {
+        let root = resolve_folder_root(folder)?;
+        create_file(&root, path)
+    }
+
+    pub fn create_ssh_file(&self, connection_key: &str, folder: &str, path: &str) -> Result<()> {
+        let folder = folder.to_owned();
+        let path = path.to_owned();
+        self.with_ssh_sftp(connection_key, |sftp| async move {
+            crate::sftp_files::create_sftp_file(&sftp, &folder, &path).await
+        })
+    }
+
     pub fn find_files(&self, project_id: u32, query: &str) -> Result<Vec<String>> {
         Ok(find_files(
             Path::new(&self.checkout_path(project_id)?),

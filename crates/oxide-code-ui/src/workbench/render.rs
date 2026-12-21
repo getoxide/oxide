@@ -98,8 +98,11 @@ impl Render for CodeWorkbenchView {
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
         let active_externally_modified = active_tab
-            .filter(|tab| tab.externally_modified && !tab.loading)
+            .filter(|tab| tab.externally_modified && !tab.deleted_on_disk && !tab.loading)
             .map(|tab| (tab.path.clone(), tab.dirty));
+        let active_deleted_on_disk = active_tab
+            .filter(|tab| tab.deleted_on_disk && !tab.loading)
+            .map(|tab| (tab.path.clone(), tab.has_text_buffer() && !tab.truncated));
         let active_is_raster =
             active_tab.is_some_and(|tab| tab.preview_capability.is_preview_only());
         let active_shows_editor = active_tab.is_some_and(|tab| {
@@ -741,6 +744,82 @@ impl Render for CodeWorkbenchView {
                                             );
                                             this.focus(window, cx);
                                             cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Deleted-on-disk banner
+            .when_some(active_deleted_on_disk, |this, (del_path, can_save)| {
+                let save_path = del_path.clone();
+                let dismiss_path = del_path;
+                let notice = if can_save {
+                    "Deleted on disk. Save to recreate this file or close the tab."
+                } else {
+                    "Deleted on disk."
+                };
+                this.child(
+                    h_flex()
+                        .id("code-deleted-on-disk-banner")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.tint(palette.warning, 0.30))
+                        .bg(palette.tint(palette.warning, 0.12))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .xsmall()
+                                        .text_color(palette.warning),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(notice),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .when(can_save, |row| {
+                                    row.child(
+                                        Button::new("code-save-deleted-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .label("Save")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.save_file(&save_path, false, window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("code-dismiss-deleted-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(tab) = this.model.tab_mut(&dismiss_path) {
+                                                tab.deleted_on_disk = false;
+                                                cx.notify();
+                                            }
                                         })),
                                 ),
                         ),

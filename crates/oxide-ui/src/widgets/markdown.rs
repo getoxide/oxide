@@ -195,6 +195,11 @@ impl MarkdownViewCache {
         self.clock = 0;
     }
 
+    /// Drops cached entries whose key starts with `prefix`.
+    pub fn remove_prefix(&mut self, prefix: &str) {
+        self.entries.retain(|key, _| !key.starts_with(prefix));
+    }
+
     pub fn get(&self, key: &str) -> Option<Entity<TextViewState>> {
         self.entries.get(key).map(|(_, entity, _)| entity.clone())
     }
