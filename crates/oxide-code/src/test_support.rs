@@ -844,3 +844,139 @@ while True:
     )
     .expect("write language-servers.json");
 }
+
+pub fn write_cross_file_nav_fixture_lsp(home_dir: &std::path::Path, outside_uri: &str) {
+    let script_path = home_dir.join("cross_file_nav_lsp.py");
+    let script = format!(
+        r##"import json
+import sys
+
+docs = {{}}
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(payload)}}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+def sibling_uri(uri, name):
+    return uri.rsplit("/", 1)[0] + "/" + name
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": 1,
+                    "referencesProvider": True,
+                    "implementationProvider": True,
+                    "typeDefinitionProvider": True,
+                    "workspaceSymbolProvider": True
+                }}
+            }}
+        }})
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        docs[uri] = request["params"]["contentChanges"][0]["text"]
+    elif method == "textDocument/references":
+        uri = request["params"]["textDocument"]["uri"]
+        helper_uri = sibling_uri(uri, "helper.py")
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": [
+                {{"uri": uri, "range": {{"start": {{"line": 0, "character": 4}}, "end": {{"line": 0, "character": 9}}}}}},
+                {{"uri": helper_uri, "range": {{"start": {{"line": 1, "character": 4}}, "end": {{"line": 1, "character": 9}}}}}},
+                {{"uri": "{outside_uri}", "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 4}}}}}}
+            ]
+        }})
+    elif method == "textDocument/implementation":
+        uri = request["params"]["textDocument"]["uri"]
+        impl_uri = sibling_uri(uri, "impls.py")
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "uri": impl_uri,
+                "range": {{"start": {{"line": 2, "character": 4}}, "end": {{"line": 2, "character": 12}}}}
+            }}
+        }})
+    elif method == "textDocument/typeDefinition":
+        uri = request["params"]["textDocument"]["uri"]
+        type_uri = sibling_uri(uri, "types.py")
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": [{{
+                "targetUri": type_uri,
+                "targetRange": {{"start": {{"line": 0, "character": 6}}, "end": {{"line": 0, "character": 13}}}},
+                "targetSelectionRange": {{"start": {{"line": 0, "character": 6}}, "end": {{"line": 0, "character": 13}}}}
+            }}]
+        }})
+    elif method == "workspace/symbol":
+        query = request.get("params", {{}}).get("query", "").lower()
+        root_uri = next(iter(docs.keys()), "file:///main.py")
+        symbols = [
+            {{
+                "name": "AlphaService",
+                "kind": 5,
+                "containerName": "impls",
+                "location": {{
+                    "uri": sibling_uri(root_uri, "impls.py"),
+                    "range": {{"start": {{"line": 0, "character": 6}}, "end": {{"line": 0, "character": 18}}}}
+                }}
+            }},
+            {{
+                "name": "alpha_helper",
+                "kind": 12,
+                "containerName": "helper",
+                "location": {{
+                    "uri": sibling_uri(root_uri, "helper.py"),
+                    "range": {{"start": {{"line": 1, "character": 4}}, "end": {{"line": 1, "character": 16}}}}
+                }}
+            }},
+            {{
+                "name": "alpha_outside_secret",
+                "kind": 12,
+                "containerName": "outside",
+                "location": {{
+                    "uri": "{outside_uri}",
+                    "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 12}}}}
+                }}
+            }}
+        ]
+        matched = [s for s in symbols if not query or query in s["name"].lower()]
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": matched}})
+    elif "id" in request:
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+"##,
+        outside_uri = outside_uri,
+    );
+    std::fs::write(&script_path, script).expect("write cross_file_nav_lsp.py");
+    let config = serde_json::json!({
+        "python": {
+            "command": "python",
+            "args": [script_path.to_string_lossy()]
+        }
+    });
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::to_string_pretty(&config).expect("serialize lsp config"),
+    )
+    .expect("write language-servers.json");
+}

@@ -794,6 +794,10 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_quick_fix_action))
             .on_action(cx.listener(Self::on_jump_to_matching_bracket_action))
             .on_action(cx.listener(Self::on_go_to_definition_action))
+            .on_action(cx.listener(Self::on_find_references_action))
+            .on_action(cx.listener(Self::on_go_to_implementation_action))
+            .on_action(cx.listener(Self::on_go_to_type_definition_action))
+            .on_action(cx.listener(Self::on_workspace_symbols_action))
             .on_action(cx.listener(Self::on_show_hover_action))
             .on_action(cx.listener(Self::on_navigate_back_action))
             .on_action(cx.listener(Self::on_navigate_forward_action))
@@ -1858,6 +1862,10 @@ impl Render for CodeWorkbenchView {
                         }
                     }),
             )
+            // Locations drawer (References, Implementation, Type Definition)
+            .when(self.locations_state.open, |this| {
+                this.child(self.render_locations_drawer(cx))
+            })
             // Search in Files drawer
             .when(self.search_state.open, |this| {
                 this.child(self.render_search_drawer(cx))

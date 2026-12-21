@@ -149,6 +149,65 @@ impl DocumentSession {
         )
     }
 
+    pub fn references(
+        &self,
+        current_text: &str,
+        position: Position,
+        include_declaration: bool,
+    ) -> Option<Reply<Vec<LocationLink>>> {
+        if !self.capabilities.references_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/references",
+            &json!({
+                "textDocument": self.document(),
+                "position": position,
+                "context": { "includeDeclaration": include_declaration },
+            }),
+            |val| Ok(messages::definitions(val)),
+        ))
+    }
+
+    pub fn implementation(
+        &self,
+        current_text: &str,
+        position: Position,
+    ) -> Option<Reply<Vec<LocationLink>>> {
+        if !self.capabilities.implementation_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/implementation",
+            &json!({
+                "textDocument": self.document(),
+                "position": position,
+            }),
+            |val| Ok(messages::definitions(val)),
+        ))
+    }
+
+    pub fn type_definition(
+        &self,
+        current_text: &str,
+        position: Position,
+    ) -> Option<Reply<Vec<LocationLink>>> {
+        if !self.capabilities.type_definition_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/typeDefinition",
+            &json!({
+                "textDocument": self.document(),
+                "position": position,
+            }),
+            |val| Ok(messages::definitions(val)),
+        ))
+    }
+
     pub fn code_actions(&self, current_text: &str, range: Range) -> Option<Reply<Vec<CodeAction>>> {
         if !self.capabilities.code_action_provider {
             return None;

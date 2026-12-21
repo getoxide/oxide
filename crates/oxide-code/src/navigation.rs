@@ -1,6 +1,14 @@
-//! Pure navigation helpers for Go to Line, Go to Symbol, and Breadcrumbs.
+//! Pure navigation helpers for Go to Line, Go to Symbol, Breadcrumbs, Locations, and
+//! Workspace Symbols.
 
-use lsp_types::{DocumentSymbol, DocumentSymbolResponse, Position, Range, SymbolKind};
+use std::collections::BTreeMap;
+
+use lsp_types::{
+    DocumentSymbol, DocumentSymbolResponse, LocationLink, OneOf, Position, Range, SymbolKind,
+    WorkspaceSymbolResponse,
+};
+
+use crate::workspace_edit::resolve_project_uri;
 
 /// Flattened representation of an LSP `DocumentSymbol` or `SymbolInformation`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +20,132 @@ pub struct DocumentSymbolItem {
     pub selection_range: Range,
     pub depth: usize,
     pub container_name: Option<String>,
+}
+
+/// One resolved LSP target location confined to the active Project root (ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocationItem {
+    pub path: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub preview: String,
+}
+
+/// Target locations grouped by Project-relative file path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocationGroup {
+    pub path: String,
+    pub items: Vec<LocationItem>,
+}
+
+/// Groups locations by file path (sorted) and sorts each file's items by `(line, col)`.
+pub fn group_locations_by_file(items: &[LocationItem]) -> Vec<LocationGroup> {
+    let mut map: BTreeMap<String, Vec<LocationItem>> = BTreeMap::new();
+    for item in items {
+        map.entry(item.path.clone()).or_default().push(item.clone());
+    }
+    map.into_iter()
+        .map(|(path, mut group_items)| {
+            group_items.sort_by_key(|it| (it.line, it.col, it.end_line, it.end_col));
+            LocationGroup {
+                path,
+                items: group_items,
+            }
+        })
+        .collect()
+}
+
+/// Extracts a trimmed single-line preview from `content` at 0-based `line`.
+pub fn line_text_preview(content: &str, line: u32) -> String {
+    content
+        .lines()
+        .nth(line as usize)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Validates every `LocationLink` against `root_path` (ADR-0016) and returns the confined
+/// locations alongside the number of rejected URIs.
+pub fn resolve_location_links(
+    root_path: &str,
+    links: Vec<LocationLink>,
+) -> (Vec<LocationItem>, usize) {
+    let mut kept = Vec::new();
+    let mut rejected = 0usize;
+    for link in links {
+        match resolve_project_uri(root_path, &link.target_uri) {
+            Ok(path) => {
+                let range = link.target_selection_range;
+                kept.push(LocationItem {
+                    path,
+                    line: range.start.line,
+                    col: range.start.character,
+                    end_line: range.end.line,
+                    end_col: range.end.character,
+                    preview: String::new(),
+                });
+            }
+            Err(_) => rejected += 1,
+        }
+    }
+    (kept, rejected)
+}
+
+/// One resolved `workspace/symbol` result confined to the active Project root (ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSymbolItem {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub container_name: Option<String>,
+    pub path: String,
+    pub range: Range,
+}
+
+/// Flattens a `WorkspaceSymbolResponse` while validating every URI against `root_path`
+/// (ADR-0016). Returns `(kept_symbols, rejected_count)`.
+pub fn resolve_workspace_symbols(
+    root_path: &str,
+    response: WorkspaceSymbolResponse,
+) -> (Vec<WorkspaceSymbolItem>, usize) {
+    let mut kept = Vec::new();
+    let mut rejected = 0usize;
+    match response {
+        WorkspaceSymbolResponse::Flat(infos) => {
+            for info in infos {
+                match resolve_project_uri(root_path, &info.location.uri) {
+                    Ok(path) => kept.push(WorkspaceSymbolItem {
+                        name: info.name,
+                        kind: info.kind,
+                        container_name: info.container_name,
+                        path,
+                        range: info.location.range,
+                    }),
+                    Err(_) => rejected += 1,
+                }
+            }
+        }
+        WorkspaceSymbolResponse::Nested(symbols) => {
+            for sym in symbols {
+                let (uri, range) = match sym.location {
+                    OneOf::Left(loc) => (loc.uri, loc.range),
+                    OneOf::Right(ws_loc) => (ws_loc.uri, Range::default()),
+                };
+                match resolve_project_uri(root_path, &uri) {
+                    Ok(path) => kept.push(WorkspaceSymbolItem {
+                        name: sym.name,
+                        kind: sym.kind,
+                        container_name: sym.container_name,
+                        path,
+                        range,
+                    }),
+                    Err(_) => rejected += 1,
+                }
+            }
+        }
+    }
+    (kept, rejected)
 }
 
 /// Parses 1-based `line` or `line:col` input (with optional leading `:`).
@@ -750,5 +884,116 @@ mod tests {
             top.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             vec!["Alpha", "Beta"]
         );
+    }
+
+    #[test]
+    fn groups_locations_by_file_in_sorted_order_and_by_position() {
+        let items = vec![
+            LocationItem {
+                path: "src/b.rs".to_string(),
+                line: 10,
+                col: 4,
+                end_line: 10,
+                end_col: 8,
+                preview: "foo();".to_string(),
+            },
+            LocationItem {
+                path: "src/a.rs".to_string(),
+                line: 5,
+                col: 2,
+                end_line: 5,
+                end_col: 6,
+                preview: "bar();".to_string(),
+            },
+            LocationItem {
+                path: "src/a.rs".to_string(),
+                line: 1,
+                col: 0,
+                end_line: 1,
+                end_col: 4,
+                preview: "fn foo() {}".to_string(),
+            },
+        ];
+        let groups = group_locations_by_file(&items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].path, "src/a.rs");
+        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(groups[0].items[0].line, 1);
+        assert_eq!(groups[0].items[1].line, 5);
+        assert_eq!(groups[1].path, "src/b.rs");
+        assert_eq!(groups[1].items.len(), 1);
+    }
+
+    #[test]
+    fn resolves_workspace_symbols_and_rejects_uris_outside_project_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project = temp.path().join("proj");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(project.join("src")).expect("mkdir proj/src");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let inside_file = project.join("src/lib.rs");
+        let outside_file = outside.join("secret.rs");
+        std::fs::write(&inside_file, "pub fn alpha() {}\n").expect("write inside");
+        std::fs::write(&outside_file, "pub fn leak() {}\n").expect("write outside");
+
+        let to_uri = |p: &std::path::Path| -> Uri {
+            url::Url::from_file_path(p)
+                .expect("file url")
+                .as_str()
+                .parse()
+                .expect("uri")
+        };
+
+        #[allow(deprecated)]
+        let flat = WorkspaceSymbolResponse::Flat(vec![
+            SymbolInformation {
+                name: "alpha".to_string(),
+                kind: SymbolKind::FUNCTION,
+                tags: None,
+                deprecated: None,
+                location: Location::new(
+                    to_uri(&inside_file),
+                    Range::new(Position::new(0, 7), Position::new(0, 12)),
+                ),
+                container_name: Some("crate".to_string()),
+            },
+            SymbolInformation {
+                name: "leak".to_string(),
+                kind: SymbolKind::FUNCTION,
+                tags: None,
+                deprecated: None,
+                location: Location::new(
+                    to_uri(&outside_file),
+                    Range::new(Position::new(0, 7), Position::new(0, 11)),
+                ),
+                container_name: None,
+            },
+        ]);
+
+        let (kept, rejected) = resolve_workspace_symbols(project.to_str().unwrap(), flat);
+        assert_eq!(rejected, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "alpha");
+        assert_eq!(kept[0].path, "src/lib.rs");
+        assert_eq!(kept[0].container_name.as_deref(), Some("crate"));
+        assert_eq!(kept[0].range.start, Position::new(0, 7));
+
+        let nested = WorkspaceSymbolResponse::Nested(vec![lsp_types::WorkspaceSymbol {
+            name: "AlphaStruct".to_string(),
+            kind: SymbolKind::STRUCT,
+            tags: None,
+            container_name: None,
+            location: OneOf::Left(Location::new(
+                to_uri(&inside_file),
+                Range::new(Position::new(0, 0), Position::new(0, 11)),
+            )),
+            data: None,
+        }]);
+        let (kept_nested, rejected_nested) =
+            resolve_workspace_symbols(project.to_str().unwrap(), nested);
+        assert_eq!(rejected_nested, 0);
+        assert_eq!(kept_nested.len(), 1);
+        assert_eq!(kept_nested[0].name, "AlphaStruct");
+        assert_eq!(kept_nested[0].path, "src/lib.rs");
     }
 }

@@ -6,6 +6,9 @@ use super::*;
 type QuickOpenPickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type QuickOpenSymbolCallback = Rc<dyn Fn(DocumentSymbolItem, &mut Window, &mut App)>;
 type QuickOpenSymbolsFetch = Rc<dyn Fn(&mut App) -> Task<Result<Vec<DocumentSymbolItem>, String>>>;
+type QuickOpenWorkspaceSymbolCallback = Rc<dyn Fn(WorkspaceSymbolItem, &mut Window, &mut App)>;
+type QuickOpenWorkspaceSymbolsFetch =
+    Rc<dyn Fn(String, &mut App) -> Task<Result<Vec<WorkspaceSymbolItem>, String>>>;
 
 const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
 
@@ -83,6 +86,10 @@ struct QuickOpenModal {
     symbols_loading: bool,
     symbols_loaded: bool,
     symbols_error: Option<String>,
+    ws_symbols: Vec<WorkspaceSymbolItem>,
+    ws_loading: bool,
+    ws_error: Option<String>,
+    ws_generation: u64,
     selected: usize,
     search_generation: u64,
     cached_files: Option<Vec<String>>,
@@ -90,10 +97,13 @@ struct QuickOpenModal {
     on_goto_line: Option<GoToLineCallback>,
     on_pick_symbol: Option<QuickOpenSymbolCallback>,
     fetch_symbols: Option<QuickOpenSymbolsFetch>,
+    on_pick_workspace_symbol: Option<QuickOpenWorkspaceSymbolCallback>,
+    fetch_workspace_symbols: Option<QuickOpenWorkspaceSymbolsFetch>,
     dialog_id: Rc<Cell<Option<DialogId>>>,
     _index_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
     _symbols_task: Option<Task<()>>,
+    _ws_task: Option<Task<()>>,
     _sub: Subscription,
 }
 
@@ -107,6 +117,8 @@ impl QuickOpenModal {
         on_goto_line: Option<GoToLineCallback>,
         on_pick_symbol: Option<QuickOpenSymbolCallback>,
         fetch_symbols: Option<QuickOpenSymbolsFetch>,
+        on_pick_workspace_symbol: Option<QuickOpenWorkspaceSymbolCallback>,
+        fetch_workspace_symbols: Option<QuickOpenWorkspaceSymbolsFetch>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -140,6 +152,10 @@ impl QuickOpenModal {
             symbols_loading: false,
             symbols_loaded: false,
             symbols_error: None,
+            ws_symbols: Vec::new(),
+            ws_loading: false,
+            ws_error: None,
+            ws_generation: 0,
             selected: 0,
             search_generation: 0,
             cached_files: None,
@@ -147,10 +163,13 @@ impl QuickOpenModal {
             on_goto_line,
             on_pick_symbol,
             fetch_symbols,
+            on_pick_workspace_symbol,
+            fetch_workspace_symbols,
             dialog_id: Rc::new(Cell::new(None)),
             _index_task: None,
             _search_task: None,
             _symbols_task: None,
+            _ws_task: None,
             _sub: sub,
         };
         modal.start_initial_index(cx);
@@ -179,7 +198,13 @@ impl QuickOpenModal {
                 }
             }
             QuickOpenMode::WorkspaceSymbols(_) => {
-                // Hook point for #947 Workspace Symbols.
+                if let Some(sym) = self.ws_symbols.get(self.selected).cloned()
+                    && let Some(cb) = &self.on_pick_workspace_symbol
+                {
+                    let cb = Rc::clone(cb);
+                    close_dialog_slot(&self.dialog_id, window, cx);
+                    cb(sym, window, cx);
+                }
             }
             QuickOpenMode::Files(_) => {
                 if let Some(entry) = self.results.get(self.selected).cloned() {
@@ -230,6 +255,51 @@ impl QuickOpenModal {
                         this.symbols.clear();
                         this.filtered_symbols.clear();
                         this.symbols_error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn refresh_workspace_symbols(&mut self, query: String, cx: &mut Context<Self>) {
+        self.ws_generation = self.ws_generation.wrapping_add(1);
+        let generation = self.ws_generation;
+        self._ws_task = None;
+
+        let Some(fetch) = self.fetch_workspace_symbols.clone() else {
+            self.ws_loading = false;
+            self.ws_symbols.clear();
+            self.ws_error = Some("No language server available for workspace symbols.".to_string());
+            return;
+        };
+
+        self.ws_loading = true;
+        self.ws_error = None;
+        self._ws_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(QUICK_OPEN_DEBOUNCE_MS))
+                .await;
+            let task = this.update(cx, |_, cx| fetch(query, cx)).ok();
+            let Some(task) = task else {
+                return;
+            };
+            let res = task.await;
+            let _updated = this.update(cx, |this, cx| {
+                if this.ws_generation != generation {
+                    return;
+                }
+                this.ws_loading = false;
+                match res {
+                    Ok(symbols) => {
+                        this.ws_symbols = symbols;
+                        this.ws_error = None;
+                        this.selected = 0;
+                    }
+                    Err(msg) => {
+                        this.ws_symbols.clear();
+                        this.ws_error = Some(msg);
+                        this.selected = 0;
                     }
                 }
                 cx.notify();
@@ -291,7 +361,12 @@ impl QuickOpenModal {
         self._search_task = None;
 
         match parse_quick_open_query(&query) {
-            QuickOpenMode::GoToLine(_) | QuickOpenMode::WorkspaceSymbols(_) => {
+            QuickOpenMode::GoToLine(_) => {
+                cx.notify();
+                return;
+            }
+            QuickOpenMode::WorkspaceSymbols(ws_query) => {
+                self.refresh_workspace_symbols(ws_query, cx);
                 cx.notify();
                 return;
             }
@@ -361,7 +436,8 @@ impl Render for QuickOpenModal {
                 let list_len = match mode {
                     QuickOpenMode::Files(_) => this.results.len(),
                     QuickOpenMode::Symbols(_) => this.filtered_symbols.len(),
-                    QuickOpenMode::GoToLine(_) | QuickOpenMode::WorkspaceSymbols(_) => 0,
+                    QuickOpenMode::WorkspaceSymbols(_) => this.ws_symbols.len(),
+                    QuickOpenMode::GoToLine(_) => 0,
                 };
                 match ev.keystroke.key.as_str() {
                     "down" if list_len > 0 => {
@@ -436,20 +512,112 @@ impl Render for QuickOpenModal {
                         .into_any_element()
                 }
                 QuickOpenMode::WorkspaceSymbols(ws_query) => {
-                    let message = if ws_query.is_empty() {
-                        "Workspace symbols (#query) will appear here when enabled.".to_string()
+                    if self.ws_loading {
+                        div()
+                            .id("qo-ws-symbols-loading")
+                            .px_2p5()
+                            .py_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Searching workspace symbols…")
+                            .into_any_element()
+                    } else if let Some(err) = &self.ws_error {
+                        div()
+                            .id("qo-workspace-symbols-error")
+                            .test_support()
+                            .px_2p5()
+                            .py_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(err.clone())
+                            .into_any_element()
+                    } else if self.ws_symbols.is_empty() {
+                        div()
+                            .id("qo-workspace-symbols-empty")
+                            .test_support()
+                            .px_2p5()
+                            .py_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if ws_query.is_empty() {
+                                "Type a symbol name after # to search the Project."
+                            } else {
+                                "No matching workspace symbols."
+                            })
+                            .into_any_element()
                     } else {
-                        format!("Workspace symbol search for “{ws_query}” is not yet enabled.")
-                    };
-                    div()
-                        .id("qo-workspace-symbols-hint")
-                        .test_support()
-                        .px_2p5()
-                        .py_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(message)
-                        .into_any_element()
+                        let on_pick_ws = self.on_pick_workspace_symbol.clone();
+                        v_flex()
+                            .id("workspace-symbol-list")
+                            .test_support()
+                            .max_h(px(320.))
+                            .overflow_y_scrollbar()
+                            .gap_0p5()
+                            .children(self.ws_symbols.clone().into_iter().enumerate().map(
+                                |(idx, sym)| {
+                                    let s_click = sym.clone();
+                                    let on_pick_ws = on_pick_ws.clone();
+                                    let dialog_id_row = Rc::clone(&dialog_id);
+                                    let kind = symbol_kind_label(sym.kind);
+                                    let line_1based = sym.range.start.line + 1;
+                                    h_flex()
+                                        .id(("qo-ws-sym-row", idx))
+                                        .test_support()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(theme.radius)
+                                        .cursor_pointer()
+                                        .justify_between()
+                                        .gap_2()
+                                        .when(idx == selected, |el| el.bg(theme.list_active))
+                                        .hover(|el| el.bg(theme.list_hover))
+                                        .active(|el| el.bg(palette.element_active))
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = on_pick_ws.as_ref() {
+                                                close_dialog_slot(&dialog_id_row, window, cx);
+                                                cb(s_click.clone(), window, cx);
+                                            }
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_xs()
+                                                        .text_color(palette.text_accent)
+                                                        .child(kind),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(sym.name),
+                                                )
+                                                .when_some(sym.container_name, |el, container| {
+                                                    el.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .truncate()
+                                                            .child(container),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("{}:{line_1based}", sym.path)),
+                                        )
+                                },
+                            ))
+                            .into_any_element()
+                    }
                 }
                 QuickOpenMode::Symbols(_) => {
                     if self.symbols_loading {
@@ -592,14 +760,41 @@ impl Render for QuickOpenModal {
 }
 
 impl CodeWorkbenchView {
+    pub fn on_workspace_symbols_action(
+        &mut self,
+        _: &WorkspaceSymbols,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace_symbols(window, cx);
+    }
+
+    pub fn open_workspace_symbols(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_quick_open_with_prefix("#", window, cx);
+    }
+
     pub fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.take_or_toggle_modal(EditorModalKind::QuickOpen, window, cx) {
             return;
+        }
+        self.open_quick_open_with_prefix("", window, cx);
+    }
+
+    fn open_quick_open_with_prefix(
+        &mut self,
+        initial_prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((EditorModalKind::QuickOpen, id)) = self.active_modal_dialog.take() {
+            window.close_dialog_by_id(id, cx);
         }
         let weak_pick = cx.entity().downgrade();
         let weak_goto = cx.entity().downgrade();
         let weak_sym = cx.entity().downgrade();
         let weak_fetch = cx.entity().downgrade();
+        let weak_ws_sym = cx.entity().downgrade();
+        let weak_ws_fetch = cx.entity().downgrade();
         let weak_close = cx.entity().downgrade();
         let active_path = self.model.active_path().map(str::to_string);
         let mru = self.quick_open_mru_paths();
@@ -624,6 +819,20 @@ impl CodeWorkbenchView {
                 })
             }) as QuickOpenSymbolsFetch
         });
+        let fetch_workspace_symbols: Option<QuickOpenWorkspaceSymbolsFetch> =
+            Some(Rc::new(move |query: String, cx: &mut App| {
+                let Some(entity) = weak_ws_fetch.upgrade() else {
+                    return Task::ready(Err("Editor unavailable".to_string()));
+                };
+                entity.update(cx, |this, cx| {
+                    let preferred_lang = this
+                        .active_tab()
+                        .map(EditorTab::effective_language)
+                        .and_then(|l| this.server_language_for(&l));
+                    this.lsp
+                        .request_workspace_symbols(preferred_lang.as_deref(), &query, cx)
+                })
+            }));
         let modal = cx.new(|cx| {
             QuickOpenModal::new(
                 source,
@@ -650,6 +859,13 @@ impl CodeWorkbenchView {
                     }
                 })),
                 fetch_symbols,
+                Some(Rc::new(move |sym, window, cx| {
+                    let _updated = weak_ws_sym.update(cx, |this, cx| {
+                        let start = sym.range.start;
+                        this.jump_to(&sym.path, start.line, start.character, window, cx);
+                    });
+                })),
+                fetch_workspace_symbols,
                 window,
                 cx,
             )
@@ -673,7 +889,18 @@ impl CodeWorkbenchView {
                 .child(modal_for_dialog.clone())
         });
         modal.read(cx).dialog_id.set(Some(dialog_id));
-        modal.update(cx, |m, cx| m.input.update(cx, |s, cx| s.focus(window, cx)));
+        let prefix = initial_prefix.to_string();
+        modal.update(cx, |m, cx| {
+            m.input.update(cx, |s, cx| {
+                if !prefix.is_empty() {
+                    s.set_value(prefix.clone(), window, cx);
+                }
+                s.focus(window, cx);
+            });
+            if !prefix.is_empty() {
+                m.refresh(prefix, cx);
+            }
+        });
         self.active_modal_dialog = Some((EditorModalKind::QuickOpen, dialog_id));
     }
 
@@ -748,6 +975,8 @@ mod tests {
                 None,
                 mru,
                 Rc::new(|_, _, _| {}),
+                None,
+                None,
                 None,
                 None,
                 None,

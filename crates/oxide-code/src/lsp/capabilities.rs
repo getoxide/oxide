@@ -27,6 +27,10 @@ pub struct ServerCapabilitiesInfo {
     pub rename_prepare_provider: bool,
     pub document_formatting_provider: bool,
     pub document_range_formatting_provider: bool,
+    pub references_provider: bool,
+    pub implementation_provider: bool,
+    pub type_definition_provider: bool,
+    pub workspace_symbol_provider: bool,
 }
 
 impl ServerCapabilitiesInfo {
@@ -125,6 +129,30 @@ impl ServerCapabilitiesInfo {
                 None => false,
             };
 
+        let references_provider = match raw.references_provider.as_ref() {
+            Some(OneOf::Left(enabled)) => *enabled,
+            Some(OneOf::Right(_)) => true,
+            None => false,
+        };
+
+        let implementation_provider = match raw.implementation_provider.as_ref() {
+            Some(lsp_types::ImplementationProviderCapability::Simple(enabled)) => *enabled,
+            Some(_) => true,
+            None => false,
+        };
+
+        let type_definition_provider = match raw.type_definition_provider.as_ref() {
+            Some(lsp_types::TypeDefinitionProviderCapability::Simple(enabled)) => *enabled,
+            Some(_) => true,
+            None => false,
+        };
+
+        let workspace_symbol_provider = match raw.workspace_symbol_provider.as_ref() {
+            Some(OneOf::Left(enabled)) => *enabled,
+            Some(OneOf::Right(_)) => true,
+            None => false,
+        };
+
         Self {
             raw,
             completion_trigger_characters,
@@ -143,6 +171,10 @@ impl ServerCapabilitiesInfo {
             rename_prepare_provider,
             document_formatting_provider,
             document_range_formatting_provider,
+            references_provider,
+            implementation_provider,
+            type_definition_provider,
+            workspace_symbol_provider,
         }
     }
 }
@@ -308,6 +340,9 @@ pub fn client_capabilities() -> Value {
             },
             "hover": { "contentFormat": ["markdown", "plaintext"] },
             "definition": { "linkSupport": true },
+            "references": { "dynamicRegistration": false },
+            "implementation": { "linkSupport": true },
+            "typeDefinition": { "linkSupport": true },
             "codeAction": {
                 "codeActionLiteralSupport": {
                     "codeActionKind": {
@@ -354,6 +389,11 @@ pub fn client_capabilities() -> Value {
                 "relatedInformation": true,
                 "tagSupport": { "valueSet": [1, 2] }
             }
+        },
+        "workspace": {
+            "symbol": {
+                "dynamicRegistration": false
+            }
         }
     })
 }
@@ -387,7 +427,11 @@ mod tests {
                 "documentSymbolProvider": true,
                 "renameProvider": { "prepareProvider": true },
                 "documentFormattingProvider": true,
-                "documentRangeFormattingProvider": true
+                "documentRangeFormattingProvider": true,
+                "referencesProvider": true,
+                "implementationProvider": { "id": "impl" },
+                "typeDefinitionProvider": true,
+                "workspaceSymbolProvider": true
             }
         });
 
@@ -407,6 +451,10 @@ mod tests {
         assert!(caps.rename_prepare_provider);
         assert!(caps.document_formatting_provider);
         assert!(caps.document_range_formatting_provider);
+        assert!(caps.references_provider);
+        assert!(caps.implementation_provider);
+        assert!(caps.type_definition_provider);
+        assert!(caps.workspace_symbol_provider);
     }
 
     #[test]

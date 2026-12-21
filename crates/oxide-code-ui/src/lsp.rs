@@ -20,7 +20,7 @@ use lsp_types::{
 use oxide_code::lsp::{
     Client, Connection, DocumentSession, PendingResponses, Reply, ServerCapabilitiesInfo, Startup,
 };
-use oxide_code::navigation::DocumentSymbolItem;
+use oxide_code::navigation::{DocumentSymbolItem, WorkspaceSymbolItem, resolve_workspace_symbols};
 use oxide_code::workspace_edit;
 use oxide_core::Core;
 use serde_json::{Value, json};
@@ -135,6 +135,26 @@ impl LspManager {
 
     pub fn supports_document_symbols(&self, server_lang: &str) -> bool {
         self.client.supports_document_symbols(server_lang)
+    }
+
+    pub fn supports_references(&self, server_lang: &str) -> bool {
+        self.client.supports_references(server_lang)
+    }
+
+    pub fn supports_implementation(&self, server_lang: &str) -> bool {
+        self.client.supports_implementation(server_lang)
+    }
+
+    pub fn supports_type_definition(&self, server_lang: &str) -> bool {
+        self.client.supports_type_definition(server_lang)
+    }
+
+    pub fn supports_workspace_symbols(&self, server_lang: &str) -> bool {
+        self.client.supports_workspace_symbols(server_lang)
+    }
+
+    pub fn root_path(&self) -> &str {
+        self.client.root_path()
     }
 
     pub fn supports_formatting(&self, server_lang: &str) -> bool {
@@ -373,6 +393,132 @@ impl LspManager {
             Ok(reply) => answer(reply, REQUEST_TIMEOUT, cx),
             Err(err) => Task::ready(Err(err)),
         }
+    }
+
+    pub fn request_references(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        include_declaration: bool,
+        cx: &App,
+    ) -> Task<Result<Vec<LocationLink>, String>> {
+        if !self.trusted(cx) {
+            return Task::ready(Err(
+                "Trust this Project to find references with the language server.".to_string(),
+            ));
+        }
+        let Some(session) = self.client.session(server_lang, rel_path) else {
+            return Task::ready(Err("No active language server for this file.".to_string()));
+        };
+        let Some(reply) = session.references(current_text, position, include_declaration) else {
+            return Task::ready(Err(
+                "Active language server does not support Find All References.".to_string(),
+            ));
+        };
+        answer(reply, REQUEST_TIMEOUT, cx)
+    }
+
+    pub fn request_implementation(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        cx: &App,
+    ) -> Task<Result<Vec<LocationLink>, String>> {
+        if !self.trusted(cx) {
+            return Task::ready(Err(
+                "Trust this Project to go to implementation with the language server.".to_string(),
+            ));
+        }
+        let Some(session) = self.client.session(server_lang, rel_path) else {
+            return Task::ready(Err("No active language server for this file.".to_string()));
+        };
+        let Some(reply) = session.implementation(current_text, position) else {
+            return Task::ready(Err(
+                "Active language server does not support Go to Implementation.".to_string(),
+            ));
+        };
+        answer(reply, REQUEST_TIMEOUT, cx)
+    }
+
+    pub fn request_type_definition(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        cx: &App,
+    ) -> Task<Result<Vec<LocationLink>, String>> {
+        if !self.trusted(cx) {
+            return Task::ready(Err(
+                "Trust this Project to go to type definition with the language server.".to_string(),
+            ));
+        }
+        let Some(session) = self.client.session(server_lang, rel_path) else {
+            return Task::ready(Err("No active language server for this file.".to_string()));
+        };
+        let Some(reply) = session.type_definition(current_text, position) else {
+            return Task::ready(Err(
+                "Active language server does not support Go to Type Definition.".to_string(),
+            ));
+        };
+        answer(reply, REQUEST_TIMEOUT, cx)
+    }
+
+    pub fn request_workspace_symbols(
+        &self,
+        preferred_lang: Option<&str>,
+        query: &str,
+        cx: &App,
+    ) -> Task<Result<Vec<WorkspaceSymbolItem>, String>> {
+        if !self.trusted(cx) {
+            return Task::ready(Err(
+                "Trust this Project to search workspace symbols.".to_string()
+            ));
+        }
+        let mut langs = self.client.ready_workspace_symbol_languages();
+        if let Some(pref) = preferred_lang
+            && self.client.supports_workspace_symbols(pref)
+        {
+            langs.retain(|l| l != pref);
+            langs.insert(0, pref.to_string());
+        }
+        if langs.is_empty() {
+            return Task::ready(Err(
+                "No active language server supports workspace symbols.".to_string()
+            ));
+        }
+        let replies: Vec<_> = langs
+            .into_iter()
+            .filter_map(|lang| self.client.workspace_symbols(&lang, query).ok())
+            .collect();
+        let root_path = self.client.root_path().to_string();
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            let mut combined = Vec::new();
+            let mut last_err = None;
+            for reply in replies {
+                match within(reply, REQUEST_TIMEOUT, executor.clone()).await {
+                    Ok(Some(resp)) => {
+                        let (items, _rejected) = resolve_workspace_symbols(&root_path, resp);
+                        combined.extend(items);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            if combined.is_empty()
+                && let Some(err) = last_err
+            {
+                return Err(err);
+            }
+            Ok(combined)
+        })
     }
 
     pub fn format_document(
