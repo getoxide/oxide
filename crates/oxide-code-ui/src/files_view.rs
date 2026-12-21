@@ -2,7 +2,7 @@
 //! inline file creation and reveal/copy actions.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -76,6 +76,77 @@ impl Render for DraggedFileGhost {
 
 type OpenFileCallback = Rc<dyn Fn(oxide_core::TerminalFileTarget, bool, &mut Window, &mut App)>;
 
+/// What the Files view shows for one Terminal, kept while another Terminal is selected.
+struct TreeSnapshot {
+    folder: String,
+    expanded: BTreeSet<String>,
+    entries: BTreeMap<String, Vec<FileEntry>>,
+}
+
+/// Keeps one tree per Terminal, so selecting another Terminal and coming back shows it as left.
+#[derive(Default)]
+struct TreeMemory {
+    trees: HashMap<u32, TreeSnapshot>,
+}
+
+impl TreeMemory {
+    fn save(
+        &mut self,
+        terminal_id: u32,
+        folder: String,
+        expanded: BTreeSet<String>,
+        entries: BTreeMap<String, Vec<FileEntry>>,
+    ) {
+        self.trees.insert(
+            terminal_id,
+            TreeSnapshot {
+                folder,
+                expanded,
+                entries,
+            },
+        );
+    }
+
+    /// Leaves the tree of `from` (the Terminal and folder being left, if any) and returns the one
+    /// `to` had when it was left, if it is still the same folder.
+    fn switch(
+        &mut self,
+        from: Option<(u32, String)>,
+        expanded: BTreeSet<String>,
+        entries: BTreeMap<String, Vec<FileEntry>>,
+        to: (Option<u32>, Option<&str>),
+    ) -> Option<TreeSnapshot> {
+        if let Some((terminal_id, folder)) = from {
+            self.save(terminal_id, folder, expanded, entries);
+        }
+        match to {
+            (Some(id), Some(folder)) => self.take(id, folder),
+            _ => None,
+        }
+    }
+
+    /// Forgets the Terminals that are no longer open.
+    fn retain(&mut self, open: &[u32]) {
+        self.trees.retain(|id, _| open.contains(id));
+    }
+
+    /// The tree last shown for the Terminal, only when its folder is still the same: the open
+    /// folders are relative to it, so a Terminal that moved starts from the top.
+    fn take(&mut self, terminal_id: u32, folder: &str) -> Option<TreeSnapshot> {
+        let snapshot = self.trees.remove(&terminal_id)?;
+        (snapshot.folder == folder).then_some(snapshot)
+    }
+}
+
+/// Where a Terminal's tree lives: its folder, on the SSH host when it is remote. The open folders
+/// are relative to it.
+fn tree_place(folder: &str, ssh_host: Option<&TerminalSshHost>) -> String {
+    match ssh_host {
+        Some(host) => format!("{}:{folder}", host.connection_key),
+        None => folder.to_owned(),
+    }
+}
+
 /// The sidebar's Files view: the folder of the selected Terminal, following it as the shell moves.
 pub struct FilesView {
     /// The selected Terminal's shell, once it has started.
@@ -88,6 +159,8 @@ pub struct FilesView {
     busy: bool,
     expanded: BTreeSet<String>,
     entries: BTreeMap<String, Vec<FileEntry>>,
+    /// The trees of the Terminals that are not selected.
+    memory: TreeMemory,
     cached_rows: Vec<FlattenedRow>,
     loading_dirs: BTreeSet<String>,
     selected_path: Option<String>,
@@ -125,6 +198,7 @@ impl FilesView {
             busy: false,
             expanded: BTreeSet::new(),
             entries: BTreeMap::new(),
+            memory: TreeMemory::default(),
             cached_rows: Vec::new(),
             loading_dirs: BTreeSet::new(),
             selected_path: None,
@@ -197,7 +271,13 @@ impl FilesView {
         self.new_file_input.is_some() || self.rename_input.is_some()
     }
 
-    /// Follows the selected Terminal: a new Terminal or folder shows that folder from its top;
+    /// Drops the saved trees of Terminals that were closed; `open` lists the Terminals still open.
+    pub fn retain_terminals(&mut self, open: &[u32]) {
+        self.memory.retain(open);
+    }
+
+    /// Follows the selected Terminal: a new Terminal or folder shows that folder from its top, and
+    /// a Terminal seen before in the same folder shows its tree as it was left;
     /// a command that ends in the same folder reloads what is shown, since it may have changed it.
     pub fn set_terminal(
         &mut self,
@@ -213,13 +293,31 @@ impl FilesView {
         let changed = moved || self.busy != busy;
         self.busy = busy;
         if moved {
+            let left = self
+                .terminal_id
+                .zip(self.folder.as_deref())
+                .map(|(id, folder)| (id, tree_place(folder, self.ssh_host.as_ref())));
+            let arriving = folder
+                .as_deref()
+                .map(|folder| tree_place(folder, ssh_host.as_ref()));
+            let restored = self.memory.switch(
+                left,
+                std::mem::take(&mut self.expanded),
+                std::mem::take(&mut self.entries),
+                (terminal_id, arriving.as_deref()),
+            );
             self.terminal_id = terminal_id;
             self.folder = folder;
             self.ssh_host = ssh_host;
             self.last_remote_poll = Some(std::time::Instant::now());
             self.expanded.clear();
             self.entries.clear();
-            self.cached_rows.clear();
+            if let Some(snapshot) = restored {
+                // Shown at once as left, then reloaded below: a folder deleted meanwhile folds away.
+                self.expanded = snapshot.expanded;
+                self.entries = snapshot.entries;
+            }
+            self.rebuild_flattened_rows();
             self.loading_dirs.clear();
             self.selected_path = None;
             self.type_ahead_query.clear();
@@ -228,7 +326,7 @@ impl FilesView {
             self._copy_reset_task = None;
             self.cancel_new_file(cx);
             self.error = None;
-            self.load_dir(String::new(), cx);
+            self.refresh(cx);
             self.rewatch(cx);
         } else if finished {
             self.refresh(cx);
@@ -1925,5 +2023,108 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(changed, "expected FolderWatcher to signal live change");
+    }
+
+    fn entry(name: &str) -> FileEntry {
+        FileEntry {
+            name: name.to_string(),
+            path: name.to_string(),
+            is_dir: true,
+        }
+    }
+
+    fn open(dirs: &[&str]) -> BTreeSet<String> {
+        dirs.iter().map(|d| d.to_string()).collect()
+    }
+
+    #[test]
+    fn each_terminal_gets_back_its_own_tree() {
+        let mut memory = TreeMemory::default();
+        memory.save(1, "/p1".into(), open(&["src"]), BTreeMap::new());
+        memory.save(
+            2,
+            "/p2".into(),
+            open(&["docs"]),
+            BTreeMap::from([(String::new(), vec![entry("docs")])]),
+        );
+
+        let first = memory.take(1, "/p1").expect("first tree");
+        assert_eq!(first.expanded, open(&["src"]));
+        let second = memory.take(2, "/p2").expect("second tree");
+        assert_eq!(second.expanded, open(&["docs"]));
+        assert_eq!(second.entries[""].len(), 1);
+    }
+
+    #[test]
+    fn a_terminal_that_moved_folder_starts_from_the_top() {
+        let mut memory = TreeMemory::default();
+        memory.save(1, "/p1".into(), open(&["src"]), BTreeMap::new());
+        assert!(memory.take(1, "/p1/src").is_none());
+        assert!(memory.take(1, "/p1").is_none(), "a stale tree is dropped");
+    }
+
+    #[test]
+    fn switching_back_and_forth_restores_each_tree_at_once() {
+        let mut memory = TreeMemory::default();
+        // A is shown with "src" open; select B (another Project).
+        let b = memory.switch(
+            Some((1, "/p1".into())),
+            open(&["src"]),
+            BTreeMap::from([(String::new(), vec![entry("src")])]),
+            (Some(2), Some("/p2")),
+        );
+        assert!(b.is_none(), "B was never seen");
+        // B opens "docs"; select A again.
+        let a = memory
+            .switch(
+                Some((2, "/p2".into())),
+                open(&["docs"]),
+                BTreeMap::new(),
+                (Some(1), Some("/p1")),
+            )
+            .expect("A restored");
+        assert_eq!(a.expanded, open(&["src"]));
+        assert_eq!(
+            a.entries[""].len(),
+            1,
+            "rows can be drawn before any reload"
+        );
+        // Back to B.
+        let b = memory
+            .switch(
+                Some((1, "/p1".into())),
+                a.expanded,
+                a.entries,
+                (Some(2), Some("/p2")),
+            )
+            .expect("B restored");
+        assert_eq!(b.expanded, open(&["docs"]));
+    }
+
+    #[test]
+    fn a_cd_in_the_same_terminal_shows_the_new_folder_from_the_top() {
+        let mut memory = TreeMemory::default();
+        let restored = memory.switch(
+            Some((1, "/p1".into())),
+            open(&["src"]),
+            BTreeMap::new(),
+            (Some(1), Some("/p1/src")),
+        );
+        assert!(restored.is_none());
+    }
+
+    #[test]
+    fn closed_terminals_are_forgotten() {
+        let mut memory = TreeMemory::default();
+        memory.save(1, "/p1".into(), open(&["src"]), BTreeMap::new());
+        memory.save(2, "/p2".into(), open(&["docs"]), BTreeMap::new());
+        memory.retain(&[2]);
+        assert!(memory.take(1, "/p1").is_none());
+        assert!(memory.take(2, "/p2").is_some());
+    }
+
+    #[test]
+    fn an_unknown_terminal_has_no_tree() {
+        assert!(TreeMemory::default().take(7, "/p").is_none());
     }
 }
