@@ -653,6 +653,7 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_navigate_forward_action))
             .on_action(cx.listener(Self::on_go_to_line_action))
             .on_action(cx.listener(Self::on_go_to_symbol_action))
+            .on_action(cx.listener(Self::on_reveal_in_files_view_action))
             .on_action(cx.listener(Self::on_rename_symbol_action))
             .on_action(cx.listener(Self::on_format_document_action))
             .on_action(cx.listener(Self::on_trigger_signature_help_action))
@@ -1176,10 +1177,28 @@ impl Render for CodeWorkbenchView {
                                     .items_center()
                                     .overflow_hidden()
                                     .text_xs()
-                                    .children(segments.into_iter().map(BreadcrumbItem::new))
-                                    .children(symbol_chain.into_iter().map(|(name, kind)| {
-                                        BreadcrumbItem::new(format!("{kind} {name}"))
-                                    })),
+                                    .children(segments.into_iter().enumerate().map(
+                                        |(seg_idx, seg)| {
+                                            BreadcrumbItem::new(seg).on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.open_breadcrumb_dir_popover(
+                                                        seg_idx, window, cx,
+                                                    );
+                                                },
+                                            ))
+                                        },
+                                    ))
+                                    .children(symbol_chain.into_iter().enumerate().map(
+                                        |(sym_idx, (name, kind))| {
+                                            BreadcrumbItem::new(format!("{kind} {name}")).on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_breadcrumb_symbols_popover(
+                                                        sym_idx, window, cx,
+                                                    );
+                                                }),
+                                            )
+                                        },
+                                    )),
                             ),
                     )
                 },

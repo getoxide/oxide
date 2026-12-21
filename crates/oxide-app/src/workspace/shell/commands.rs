@@ -23,12 +23,13 @@ use oxide_ui::shortcuts::{
     NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab, NextProblem,
     NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
     OpenPullRequests, OpenSettings, PinFileTab, PreviousFileTab, PreviousProblem, PreviousTerminal,
-    QuickFix, QuickOpen, RenameSymbol, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectLine,
-    SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal, ShowHover, ShrinkSelection,
-    SortLinesAscending, SortLinesDescending, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut,
-    TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf, ToggleLineComment, ToggleMaximizeHalf,
-    TogglePreview, ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview, ToggleTools,
-    TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, format_shortcut,
+    QuickFix, QuickOpen, RenameSymbol, RevealInFilesView, SaveAllFiles, SaveFile,
+    SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal,
+    ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch,
+    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf,
+    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus,
+    ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold,
+    UnfoldAll, format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -345,7 +346,7 @@ impl WorkspaceShell {
             "quick-open",
             "Files",
             "Quick Open File…",
-            Some(format_shortcut("Mod+P", is_mac)),
+            hint(ShortcutActionId::QuickOpen),
             Rc::new(|s, w, cx| s.on_quick_open(&QuickOpen, w, cx)),
         ));
         entries.push(shell_cmd(
@@ -498,6 +499,12 @@ impl WorkspaceShell {
             "Open Indentation Popover",
             ShortcutActionId::OpenIndentationPopover,
             Rc::new(OpenIndentationPopover),
+        ));
+        entries.push(code_cmd(
+            "reveal-in-files-view",
+            "Reveal Active File in Files View",
+            ShortcutActionId::RevealInFilesView,
+            Rc::new(RevealInFilesView),
         ));
         entries.push(code_cmd(
             "code-find",

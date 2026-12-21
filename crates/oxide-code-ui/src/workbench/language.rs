@@ -704,18 +704,63 @@ impl CodeWorkbenchView {
 
         if let Some(active) = self.model.active_path().map(str::to_string) {
             let should_refresh = self.model.tab(&active).is_some_and(|t| {
-                !t.loading
-                    && !t.binary
-                    && (t.symbols_dirty || t.symbols.is_empty())
-                    && t.buffer.symbols_task.is_none()
-                    && self
-                        .server_language_for(&t.effective_language())
-                        .is_some_and(|s| self.lsp.supports_document_symbols(&s))
+                !t.loading && !t.binary && t.symbols_dirty && t.buffer.symbols_task.is_none()
             });
             if should_refresh {
                 self.refresh_tab_symbols(&active, cx);
             }
         }
+    }
+
+    /// Requests document symbols from LSP when ready, falling back to a local tree-sitter outline
+    /// whenever no language server is available, in Restricted Mode, or when LSP returns an error.
+    pub(super) fn fetch_document_symbols_with_fallback(
+        &self,
+        rel_path: &str,
+        effective_lang: &str,
+        current_text: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<DocumentSymbolItem>, String>> {
+        let lang_for_fallback = effective_lang.to_string();
+        let text_for_fallback = current_text.clone();
+        if let Some(srv) = self.server_language_for(effective_lang)
+            && self.lsp.supports_document_symbols(&srv)
+        {
+            let req = self
+                .lsp
+                .request_document_symbols(&srv, rel_path, Some(&current_text), cx);
+            return cx.spawn(async move |_, cx| {
+                let res = req.await;
+                if let Ok(ref symbols) = res
+                    && !symbols.is_empty()
+                {
+                    return res;
+                }
+                let fallback = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::outline::extract_tree_sitter_outline(
+                            &lang_for_fallback,
+                            &text_for_fallback,
+                        )
+                    })
+                    .await;
+                if !fallback.is_empty() {
+                    Ok(fallback)
+                } else {
+                    match res {
+                        Ok(empty) => Ok(empty),
+                        Err(err) => Err(err),
+                    }
+                }
+            });
+        }
+        cx.background_executor().spawn(async move {
+            Ok(crate::outline::extract_tree_sitter_outline(
+                &lang_for_fallback,
+                &text_for_fallback,
+            ))
+        })
     }
 
     pub(super) fn refresh_tab_symbols(&mut self, rel_path: &str, cx: &mut Context<Self>) {
@@ -726,16 +771,9 @@ impl CodeWorkbenchView {
             return;
         }
         let effective_lang = self.model.tabs()[tab_idx].effective_language();
-        let Some(srv) = self.server_language_for(&effective_lang) else {
-            return;
-        };
-        if !self.lsp.supports_document_symbols(&srv) {
-            return;
-        }
         let current_text = self.model.tabs()[tab_idx].editor_text(cx);
-        let req = self
-            .lsp
-            .request_document_symbols(&srv, rel_path, Some(&current_text), cx);
+        let req =
+            self.fetch_document_symbols_with_fallback(rel_path, &effective_lang, current_text, cx);
         let path = rel_path.to_string();
         let task = cx.spawn(async move |this, cx| {
             let res = req.await;
@@ -757,13 +795,6 @@ impl CodeWorkbenchView {
         let Some(tab_idx) = self.model.tabs().iter().position(|t| t.path == rel_path) else {
             return;
         };
-        let effective_lang = self.model.tabs()[tab_idx].effective_language();
-        let Some(srv) = self.server_language_for(&effective_lang) else {
-            return;
-        };
-        if !self.lsp.supports_document_symbols(&srv) {
-            return;
-        }
         let path = rel_path.to_string();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()

@@ -66,7 +66,7 @@ pub use db::MIGRATIONS;
 pub use error::{Error, Result};
 pub use files::{
     BinaryFileContent, BinaryFileRead, FileContent, FileEntry, FolderListing, FolderWatcher,
-    MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget,
+    MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget, list_dir,
 };
 pub use git::FETCH_INTERVAL;
 pub use github::{
