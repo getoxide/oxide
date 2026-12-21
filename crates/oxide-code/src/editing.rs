@@ -465,6 +465,416 @@ pub fn compute_insert_line_below(
     }
 }
 
+/// Compute a single atomic edit that inserts an indented new line above the cursor's line.
+pub fn compute_insert_line_above(
+    text: &str,
+    cursor: usize,
+    language: &str,
+    tab_size: usize,
+    insert_spaces: bool,
+    auto_indent: bool,
+) -> TextEdit {
+    let bounds = line_bounds(text);
+    let line_idx = line_index_at(&bounds, cursor.min(text.len()));
+    let (line_start, line_end) = bounds[line_idx];
+    let line = &text[line_start..line_end];
+
+    let indent = if auto_indent {
+        if line_idx > 0 {
+            let (prev_start, prev_end) = bounds[line_idx - 1];
+            let prev_line = &text[prev_start..prev_end];
+            let prev_trimmed = prev_line.trim_end();
+            let opens_block = prev_trimmed.ends_with('{')
+                || prev_trimmed.ends_with('(')
+                || prev_trimmed.ends_with('[')
+                || (matches!(language, "python" | "yaml") && prev_trimmed.ends_with(':'));
+            if opens_block {
+                let prev_indent = &prev_line[..leading_ws_bytes(prev_line)];
+                let unit = if insert_spaces {
+                    " ".repeat(tab_size.max(1))
+                } else {
+                    "\t".to_string()
+                };
+                format!("{prev_indent}{unit}")
+            } else {
+                line[..leading_ws_bytes(line)].to_string()
+            }
+        } else {
+            line[..leading_ws_bytes(line)].to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    let eol = if line_idx + 1 < bounds.len() {
+        &text[line_end..bounds[line_idx + 1].0]
+    } else {
+        default_eol(text)
+    };
+    let replacement = format!("{indent}{eol}");
+    let new_cursor = line_start + indent.len();
+    TextEdit {
+        byte_range: line_start..line_start,
+        replacement,
+        new_selection: new_cursor..new_cursor,
+    }
+}
+
+/// Compute the byte range for VS Code-style Select Line (`Mod+L`).
+/// Repeated invocations when a full line (or lines) ending in a newline is already
+/// selected extend the selection to include the following line.
+pub fn compute_select_line(text: &str, selection: Range<usize>) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let bounds = line_bounds(text);
+    let clamped_start = selection.start.min(text.len());
+    let clamped_end = selection.end.min(text.len());
+    let first = line_index_at(&bounds, clamped_start);
+    let start = bounds[first].0;
+
+    let mut last = line_index_at(&bounds, clamped_end);
+    if clamped_end > clamped_start
+        && text.as_bytes().get(clamped_end - 1) == Some(&b'\n')
+        && last > first
+    {
+        last -= 1;
+    }
+
+    let line_full_end = if last + 1 < bounds.len() {
+        bounds[last + 1].0
+    } else {
+        bounds[last].1
+    };
+
+    // If the selection already covers `[start..line_full_end]` exactly, extend by one line.
+    if clamped_start == start && clamped_end == line_full_end && last + 1 < bounds.len() {
+        let next = last + 1;
+        let next_end = if next + 1 < bounds.len() {
+            bounds[next + 1].0
+        } else {
+            bounds[next].1
+        };
+        start..next_end
+    } else {
+        start..line_full_end
+    }
+}
+
+/// Compute a single atomic edit that joins the current line with the next line, or joins
+/// all selected lines together, collapsing leading indentation into a single space.
+pub fn compute_join_lines(text: &str, selection: Range<usize>) -> Option<TextEdit> {
+    let bounds = line_bounds(text);
+    let (first, sel_last) = selected_line_range(text, &bounds, selection.clone());
+    let last = if sel_last == first {
+        if first + 1 >= bounds.len() {
+            return None;
+        }
+        first + 1
+    } else {
+        sel_last
+    };
+
+    let span_start = bounds[first].0;
+    let span_end = bounds[last].1;
+    let mut joined = text[bounds[first].0..bounds[first].1].to_string();
+    let mut first_join_cursor = joined.len();
+
+    for (idx, &(s, e)) in bounds[first + 1..=last].iter().enumerate() {
+        let next_trimmed = text[s..e].trim_start();
+        if idx == 0 {
+            first_join_cursor = span_start + joined.len();
+        }
+        if next_trimmed.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() && !joined.ends_with(|c: char| c.is_whitespace()) {
+            joined.push(' ');
+            if idx == 0 {
+                first_join_cursor = span_start + joined.len();
+            }
+        }
+        joined.push_str(next_trimmed);
+    }
+
+    let new_selection = if sel_last == first {
+        first_join_cursor..first_join_cursor
+    } else {
+        span_start..(span_start + joined.len())
+    };
+
+    Some(TextEdit {
+        byte_range: span_start..span_end,
+        replacement: joined,
+        new_selection,
+    })
+}
+
+/// Compute a single atomic edit that sorts the selected lines (or the whole buffer when
+/// `selection` is empty) ascending or descending, preserving line endings and keeping a
+/// trailing newline at the end when sorting the whole buffer.
+pub fn compute_sort_lines(
+    text: &str,
+    selection: Range<usize>,
+    descending: bool,
+) -> Option<TextEdit> {
+    if text.is_empty() {
+        return None;
+    }
+    let bounds = line_bounds(text);
+    let (first, mut last) = if selection.is_empty() {
+        let last_idx = bounds.len() - 1;
+        // Exclude the virtual empty line after a trailing newline.
+        let effective_last =
+            if last_idx > 0 && text.ends_with('\n') && bounds[last_idx].0 == bounds[last_idx].1 {
+                last_idx - 1
+            } else {
+                last_idx
+            };
+        (0, effective_last)
+    } else {
+        selected_line_range(text, &bounds, selection.clone())
+    };
+    if last <= first {
+        return None;
+    }
+    last = last.min(bounds.len() - 1);
+
+    let span_start = bounds[first].0;
+    let span_end = bounds[last].1;
+    let original_lines: Vec<&str> = (first..=last)
+        .map(|i| {
+            let (s, e) = bounds[i];
+            &text[s..e]
+        })
+        .collect();
+    let seps: Vec<&str> = (first..last)
+        .map(|i| &text[bounds[i].1..bounds[i + 1].0])
+        .collect();
+
+    let mut sorted = original_lines.clone();
+    sorted.sort_by(|a, b| {
+        let ord = a
+            .to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b));
+        if descending { ord.reverse() } else { ord }
+    });
+
+    if sorted == original_lines {
+        return None;
+    }
+
+    let mut replacement = String::with_capacity(span_end - span_start);
+    for (i, line) in sorted.iter().enumerate() {
+        replacement.push_str(line);
+        if i < seps.len() {
+            replacement.push_str(seps[i]);
+        }
+    }
+
+    let new_selection = if selection.is_empty() {
+        selection
+    } else {
+        span_start..span_end
+    };
+
+    Some(TextEdit {
+        byte_range: span_start..span_end,
+        replacement,
+        new_selection,
+    })
+}
+
+/// Add a cursor one line above (`direction < 0`) or below (`direction > 0`) the existing
+/// selections, preserving column position (in chars) clamped to the target line length.
+pub fn compute_add_cursor_vertical(
+    text: &str,
+    selections: &[(Range<usize>, bool)],
+    direction: isize,
+) -> Vec<(Range<usize>, bool)> {
+    if selections.is_empty() || direction == 0 {
+        return selections.to_vec();
+    }
+    let bounds = line_bounds(text);
+    let mut added: Vec<(Range<usize>, bool)> = Vec::new();
+
+    for (range, reversed) in selections {
+        let cursor = if *reversed { range.start } else { range.end }.min(text.len());
+        let line_idx = line_index_at(&bounds, cursor);
+        let target_idx = if direction < 0 {
+            if line_idx == 0 {
+                continue;
+            }
+            line_idx.saturating_sub((-direction) as usize)
+        } else {
+            let next = line_idx + direction as usize;
+            if next >= bounds.len() {
+                continue;
+            }
+            next
+        };
+        let (src_start, _) = bounds[line_idx];
+        let col_chars = text[src_start..cursor].chars().count();
+        let (dst_start, dst_end) = bounds[target_idx];
+        let dst_line = &text[dst_start..dst_end];
+        let dst_offset = dst_start
+            + dst_line
+                .char_indices()
+                .nth(col_chars)
+                .map(|(i, _)| i)
+                .unwrap_or(dst_line.len());
+        added.push((dst_offset..dst_offset, false));
+    }
+
+    let mut out = selections.to_vec();
+    for sel in added {
+        if !out.iter().any(|existing| existing.0 == sel.0) {
+            out.push(sel);
+        }
+    }
+    out.sort_by_key(|(r, _)| (r.start, r.end));
+    out
+}
+
+/// Find the smallest quoted string enclosing `selection` (returning inner and full ranges).
+fn enclosing_string_ranges(text: &str, selection: &Range<usize>) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' || q == b'`' {
+            let open = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    let close = i;
+                    if open + 1 <= selection.start && selection.end <= close {
+                        out.push((open + 1)..close);
+                    }
+                    if open <= selection.start && selection.end <= close + 1 {
+                        out.push(open..(close + 1));
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Compute the next strictly larger smart selection range around `selection`:
+/// word -> string inner -> string outer -> bracket inner -> bracket outer ->
+/// line content -> full line (with newline) -> entire document.
+pub fn compute_expand_selection(
+    text: &str,
+    selection: Range<usize>,
+    language: &str,
+) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let start = selection.start.min(text.len());
+    let end = selection.end.min(text.len());
+    let current = start..end;
+    let cur_len = current.end.saturating_sub(current.start);
+
+    let mut candidates: Vec<Range<usize>> = Vec::new();
+
+    if current.is_empty()
+        && let Some(word) = word_range_at(text, current.start)
+    {
+        candidates.push(word);
+    }
+
+    candidates.extend(enclosing_string_ranges(text, &current));
+
+    for pair in crate::brackets::scan_brackets(text, language) {
+        if pair.open.end <= current.start && current.end <= pair.close.start {
+            candidates.push(pair.open.end..pair.close.start);
+        }
+        if pair.open.start <= current.start && current.end <= pair.close.end {
+            candidates.push(pair.open.start..pair.close.end);
+        }
+    }
+
+    let bounds = line_bounds(text);
+    let (first, last) = selected_line_range(text, &bounds, current.clone());
+    let line_content = bounds[first].0..bounds[last].1;
+    candidates.push(line_content);
+
+    let line_full_end = if last + 1 < bounds.len() {
+        bounds[last + 1].0
+    } else {
+        bounds[last].1
+    };
+    candidates.push(bounds[first].0..line_full_end);
+    candidates.push(0..text.len());
+
+    candidates
+        .into_iter()
+        .filter(|r| {
+            r.start <= current.start
+                && r.end >= current.end
+                && r.end.saturating_sub(r.start) > cur_len
+        })
+        .min_by_key(|r| r.end.saturating_sub(r.start))
+        .unwrap_or(0..text.len())
+}
+
+/// Bounded history stack for soft-undoing selections (`UndoCursor`) and shrinking
+/// smart selections (`ShrinkSelection`).
+#[derive(Debug, Clone, Default)]
+pub struct SelectionHistory {
+    entries: Vec<Vec<(Range<usize>, bool)>>,
+    limit: usize,
+}
+
+impl SelectionHistory {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    pub fn push(&mut self, selections: Vec<(Range<usize>, bool)>) {
+        if self.entries.last() == Some(&selections) {
+            return;
+        }
+        if self.entries.len() >= self.limit {
+            self.entries.remove(0);
+        }
+        self.entries.push(selections);
+    }
+
+    pub fn pop(&mut self) -> Option<Vec<(Range<usize>, bool)>> {
+        self.entries.pop()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Result of copying or cutting full lines for empty-selection cursors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineClipboardEdit {
@@ -1268,5 +1678,172 @@ mod tests {
         // Non-extending Home collapses selection to target.
         let collapsed = compute_smart_home_selections(src, &[(3..7, false)], false, &[None]);
         assert_eq!(collapsed, vec![(2..2, false)]);
+    }
+
+    #[test]
+    fn insert_line_above_indents_and_preserves_line_endings() {
+        let src = "fn main() {\n    let x = 1;\n}\n";
+        let cursor = src.find("let").unwrap() + 2;
+        let edit = compute_insert_line_above(src, cursor, "rust", 4, true, true);
+        let mut out = src.to_string();
+        out.replace_range(edit.byte_range, &edit.replacement);
+        assert_eq!(out, "fn main() {\n    \n    let x = 1;\n}\n");
+        assert_eq!(edit.new_selection, 16..16);
+
+        // First line of CRLF document preserves CRLF.
+        let crlf = "  alpha\r\n  beta\r\n";
+        let edit_crlf = compute_insert_line_above(crlf, 4, "plaintext", 4, true, true);
+        let mut out_crlf = crlf.to_string();
+        out_crlf.replace_range(edit_crlf.byte_range, &edit_crlf.replacement);
+        assert_eq!(out_crlf, "  \r\n  alpha\r\n  beta\r\n");
+        assert_eq!(edit_crlf.new_selection, 2..2);
+
+        // With auto_indent disabled, inserts unindented blank line.
+        let edit_no_indent = compute_insert_line_above(src, cursor, "rust", 4, true, false);
+        let mut out_no_indent = src.to_string();
+        out_no_indent.replace_range(edit_no_indent.byte_range, &edit_no_indent.replacement);
+        assert_eq!(out_no_indent, "fn main() {\n\n    let x = 1;\n}\n");
+        assert_eq!(edit_no_indent.new_selection, 12..12);
+    }
+
+    #[test]
+    fn select_line_selects_full_line_and_extends_on_repeat() {
+        let src = "alpha\nbeta\ngamma";
+        let s1 = compute_select_line(src, 2..2);
+        assert_eq!(&src[s1.clone()], "alpha\n");
+
+        // Pressing again extends to include the next line.
+        let s2 = compute_select_line(src, s1);
+        assert_eq!(&src[s2.clone()], "alpha\nbeta\n");
+
+        // Pressing again extends to the last line (no trailing newline).
+        let s3 = compute_select_line(src, s2);
+        assert_eq!(&src[s3.clone()], "alpha\nbeta\ngamma");
+
+        // Repeating at EOF is idempotent.
+        assert_eq!(compute_select_line(src, s3.clone()), s3);
+
+        // CRLF preserves \r\n in selected line.
+        let crlf = "one\r\ntwo\r\n";
+        let c1 = compute_select_line(crlf, 1..1);
+        assert_eq!(&crlf[c1.clone()], "one\r\n");
+        let c2 = compute_select_line(crlf, c1);
+        assert_eq!(&crlf[c2], "one\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn join_lines_collapses_indentation_and_handles_selection_and_crlf() {
+        let src = "let x =\n    1 +\n    2;\n";
+        let e1 = compute_join_lines(src, 2..2).unwrap();
+        let mut out = src.to_string();
+        out.replace_range(e1.byte_range, &e1.replacement);
+        assert_eq!(out, "let x = 1 +\n    2;\n");
+
+        // Multi-line selection joins all selected lines into one.
+        let e2 = compute_join_lines(src, 0..src.len() - 1).unwrap();
+        let mut out2 = src.to_string();
+        out2.replace_range(e2.byte_range, &e2.replacement);
+        assert_eq!(out2, "let x = 1 + 2;\n");
+
+        // CRLF join strips \r\n cleanly.
+        let crlf = "foo\r\n    bar\r\n";
+        let e_crlf = compute_join_lines(crlf, 0..0).unwrap();
+        let mut out_crlf = crlf.to_string();
+        out_crlf.replace_range(e_crlf.byte_range, &e_crlf.replacement);
+        assert_eq!(out_crlf, "foo bar\r\n");
+
+        // Single line has nothing to join.
+        assert_eq!(compute_join_lines("only", 1..1), None);
+    }
+
+    #[test]
+    fn sort_lines_ascending_and_descending_preserves_crlf_and_trailing_newline() {
+        let src = "cherry\napple\nbanana\n";
+        let asc = compute_sort_lines(src, 0..0, false).unwrap();
+        let mut out = src.to_string();
+        out.replace_range(asc.byte_range, &asc.replacement);
+        assert_eq!(out, "apple\nbanana\ncherry\n");
+
+        // Sorting already-sorted text returns None.
+        assert_eq!(compute_sort_lines(&out, 0..0, false), None);
+
+        let desc = compute_sort_lines(&out, 0..0, true).unwrap();
+        let mut out_desc = out.clone();
+        out_desc.replace_range(desc.byte_range, &desc.replacement);
+        assert_eq!(out_desc, "cherry\nbanana\napple\n");
+
+        // Sorting a selected range only touches those lines (preserving CRLF).
+        let crlf = "header\r\nc\r\na\r\nb\r\nfooter\r\n";
+        let sel_start = crlf.find("c\r\n").unwrap();
+        let sel_end = crlf.find("footer").unwrap();
+        let partial = compute_sort_lines(crlf, sel_start..sel_end, false).unwrap();
+        let mut out_partial = crlf.to_string();
+        out_partial.replace_range(partial.byte_range, &partial.replacement);
+        assert_eq!(out_partial, "header\r\na\r\nb\r\nc\r\nfooter\r\n");
+    }
+
+    #[test]
+    fn add_cursor_vertical_preserves_column_and_deduplicates() {
+        let src = "alpha\nhi\ngamma";
+        let down = compute_add_cursor_vertical(src, &[(4..4, false)], 1);
+        // Line 1 ("hi") is shorter, so col 4 clamps to end of "hi" (offset 8).
+        assert_eq!(down, vec![(4..4, false), (8..8, false)]);
+
+        // Adding another cursor below adds on "gamma" too.
+        let down2 = compute_add_cursor_vertical(src, &down, 1);
+        assert_eq!(down2, vec![(4..4, false), (8..8, false), (11..11, false)]);
+
+        // Adding above from line 0 does nothing extra.
+        assert_eq!(
+            compute_add_cursor_vertical(src, &[(2..2, false)], -1),
+            vec![(2..2, false)]
+        );
+    }
+
+    #[test]
+    fn expand_selection_grows_word_string_bracket_line_and_document() {
+        let src = "fn f() {\n    call(\"hello\")\n}\n";
+        let cursor = src.find("ell").unwrap();
+
+        let s1 = compute_expand_selection(src, cursor..cursor, "rust");
+        assert_eq!(&src[s1.clone()], "hello");
+
+        let s2 = compute_expand_selection(src, s1, "rust");
+        assert_eq!(&src[s2.clone()], "\"hello\"");
+
+        let s3 = compute_expand_selection(src, s2, "rust");
+        assert_eq!(&src[s3.clone()], "(\"hello\")");
+
+        let s4 = compute_expand_selection(src, s3, "rust");
+        assert_eq!(&src[s4.clone()], "    call(\"hello\")");
+
+        let s5 = compute_expand_selection(src, s4, "rust");
+        assert_eq!(&src[s5.clone()], "    call(\"hello\")\n");
+
+        let s6 = compute_expand_selection(src, s5, "rust");
+        assert_eq!(&src[s6.clone()], "\n    call(\"hello\")\n");
+
+        let s7 = compute_expand_selection(src, s6, "rust");
+        assert_eq!(&src[s7.clone()], "{\n    call(\"hello\")\n}");
+
+        let s8 = compute_expand_selection(src, s7, "rust");
+        assert_eq!(&src[s8.clone()], "fn f() {\n    call(\"hello\")\n}");
+
+        let s9 = compute_expand_selection(src, s8, "rust");
+        assert_eq!(s9, 0..src.len());
+    }
+
+    #[test]
+    fn selection_history_pushes_pops_and_bounds() {
+        let mut h = SelectionHistory::new(2);
+        assert!(h.is_empty());
+        h.push(vec![(0..0, false)]);
+        h.push(vec![(0..0, false)]); // dedup adjacent
+        h.push(vec![(1..2, false)]);
+        h.push(vec![(3..4, false)]); // evicts (0..0)
+        assert_eq!(h.pop(), Some(vec![(3..4, false)]));
+        assert_eq!(h.pop(), Some(vec![(1..2, false)]));
+        assert_eq!(h.pop(), None);
+        assert!(h.is_empty());
     }
 }

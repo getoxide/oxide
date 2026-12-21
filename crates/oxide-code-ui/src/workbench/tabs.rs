@@ -109,6 +109,8 @@ impl CodeWorkbenchView {
             last_edited_line: None,
             snippets: SnippetRegistry::default(),
             snippet_session: None,
+            cursor_history: SelectionHistory::new(64),
+            expand_history: SelectionHistory::new(64),
             bracket_match_decorations,
             bracket_color_decorations,
             word_occurrence_decorations,

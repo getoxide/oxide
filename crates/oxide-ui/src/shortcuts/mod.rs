@@ -94,8 +94,18 @@ actions!(
         DuplicateLineDown,
         DeleteLine,
         InsertLineBelow,
+        InsertLineAbove,
+        SelectLine,
+        JoinLines,
+        ExpandSelection,
+        ShrinkSelection,
+        AddCursorAbove,
+        AddCursorBelow,
         SelectNextOccurrence,
         SelectAllOccurrences,
+        UndoCursor,
+        SortLinesAscending,
+        SortLinesDescending,
         Fold,
         Unfold,
         FoldAll,
@@ -205,8 +215,18 @@ pub enum ShortcutActionId {
     DuplicateLineDown,
     DeleteLine,
     InsertLineBelow,
+    InsertLineAbove,
+    SelectLine,
+    JoinLines,
+    ExpandSelection,
+    ShrinkSelection,
+    AddCursorAbove,
+    AddCursorBelow,
     SelectNextOccurrence,
     SelectAllOccurrences,
+    UndoCursor,
+    SortLinesAscending,
+    SortLinesDescending,
     Fold,
     Unfold,
     FoldAll,
@@ -762,6 +782,55 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
+        id: ShortcutActionId::InsertLineAbove,
+        category: ShortcutCategory::Code,
+        label: "Insert line above",
+        default_binding: "Mod+Shift+Enter",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectLine,
+        category: ShortcutCategory::Code,
+        label: "Select line",
+        default_binding: "Mod+L",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::JoinLines,
+        category: ShortcutCategory::Code,
+        label: "Join lines",
+        default_binding: "",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ExpandSelection,
+        category: ShortcutCategory::Code,
+        label: "Expand selection",
+        default_binding: "Shift+Alt+Right",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ShrinkSelection,
+        category: ShortcutCategory::Code,
+        label: "Shrink selection",
+        default_binding: "Shift+Alt+Left",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::AddCursorAbove,
+        category: ShortcutCategory::Code,
+        label: "Add cursor above",
+        default_binding: "Mod+Alt+Up",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::AddCursorBelow,
+        category: ShortcutCategory::Code,
+        label: "Add cursor below",
+        default_binding: "Mod+Alt+Down",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
         id: ShortcutActionId::SelectNextOccurrence,
         category: ShortcutCategory::Code,
         label: "Select next occurrence",
@@ -773,6 +842,27 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Select all occurrences",
         default_binding: "Mod+Shift+L",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::UndoCursor,
+        category: ShortcutCategory::Code,
+        label: "Undo cursor",
+        default_binding: "Mod+U",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SortLinesAscending,
+        category: ShortcutCategory::Code,
+        label: "Sort lines ascending",
+        default_binding: "",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SortLinesDescending,
+        category: ShortcutCategory::Code,
+        label: "Sort lines descending",
+        default_binding: "",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
@@ -1336,8 +1426,18 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::DuplicateLineDown => Box::new(DuplicateLineDown),
         ShortcutActionId::DeleteLine => Box::new(DeleteLine),
         ShortcutActionId::InsertLineBelow => Box::new(InsertLineBelow),
+        ShortcutActionId::InsertLineAbove => Box::new(InsertLineAbove),
+        ShortcutActionId::SelectLine => Box::new(SelectLine),
+        ShortcutActionId::JoinLines => Box::new(JoinLines),
+        ShortcutActionId::ExpandSelection => Box::new(ExpandSelection),
+        ShortcutActionId::ShrinkSelection => Box::new(ShrinkSelection),
+        ShortcutActionId::AddCursorAbove => Box::new(AddCursorAbove),
+        ShortcutActionId::AddCursorBelow => Box::new(AddCursorBelow),
         ShortcutActionId::SelectNextOccurrence => Box::new(SelectNextOccurrence),
         ShortcutActionId::SelectAllOccurrences => Box::new(SelectAllOccurrences),
+        ShortcutActionId::UndoCursor => Box::new(UndoCursor),
+        ShortcutActionId::SortLinesAscending => Box::new(SortLinesAscending),
+        ShortcutActionId::SortLinesDescending => Box::new(SortLinesDescending),
         ShortcutActionId::Fold => Box::new(Fold),
         ShortcutActionId::Unfold => Box::new(Unfold),
         ShortcutActionId::FoldAll => Box::new(FoldAll),
@@ -1582,6 +1682,21 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
+    // `gpui-base` binds `cmd-shift-z` (macOS) and `ctrl-y` to `Redo`, omitting `ctrl-shift-z`
+    // on Linux and Windows. Bind `ctrl-shift-z` on `Input` (not `OxideTerminal`) on non-macOS.
+    if !cfg!(target_os = "macos")
+        && let Ok(binding) = KeyBinding::load(
+            "ctrl-shift-z",
+            Box::new(InputRedo),
+            input_predicate.clone(),
+            false,
+            None,
+            cx,
+        )
+    {
+        bindings.push(binding);
+    }
+
     let picker_github_input_ctx = format!("{PICKER_CLONE_GITHUB_CONTEXT} && Input");
     for (keystroke, action) in [
         ("home", Box::new(PickerGithubHome) as Box<dyn Action>),
@@ -1723,14 +1838,26 @@ fn build_menus() -> Vec<Menu> {
                         MenuItem::action("Duplicate Line Down", DuplicateLineDown),
                         MenuItem::action("Delete Line", DeleteLine),
                         MenuItem::action("Insert Line Below", InsertLineBelow),
+                        MenuItem::action("Insert Line Above", InsertLineAbove),
+                        MenuItem::action("Join Lines", JoinLines),
+                        MenuItem::separator(),
+                        MenuItem::action("Sort Lines Ascending", SortLinesAscending),
+                        MenuItem::action("Sort Lines Descending", SortLinesDescending),
                     ],
                     disabled: false,
                 }),
                 MenuItem::submenu(Menu {
                     name: "Selection".into(),
                     items: vec![
+                        MenuItem::action("Select Line", SelectLine),
+                        MenuItem::action("Expand Selection", ExpandSelection),
+                        MenuItem::action("Shrink Selection", ShrinkSelection),
+                        MenuItem::separator(),
+                        MenuItem::action("Add Cursor Above", AddCursorAbove),
+                        MenuItem::action("Add Cursor Below", AddCursorBelow),
                         MenuItem::action("Select Next Occurrence", SelectNextOccurrence),
                         MenuItem::action("Select All Occurrences", SelectAllOccurrences),
+                        MenuItem::action("Undo Cursor", UndoCursor),
                     ],
                     disabled: false,
                 }),
@@ -2676,6 +2803,129 @@ mod tests {
                         "{action_name} must be scoped to Code or Input (never Terminal), got {predicate}"
                     );
                 }
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn vscode_editing_shortcuts_preserve_terminal_priority_and_avoid_cursor_collisions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let specs = [
+            (ShortcutActionId::InsertLineAbove, "Mod+Shift+Enter"),
+            (ShortcutActionId::SelectLine, "Mod+L"),
+            (ShortcutActionId::JoinLines, ""),
+            (ShortcutActionId::ExpandSelection, "Shift+Alt+Right"),
+            (ShortcutActionId::ShrinkSelection, "Shift+Alt+Left"),
+            (ShortcutActionId::AddCursorAbove, "Mod+Alt+Up"),
+            (ShortcutActionId::AddCursorBelow, "Mod+Alt+Down"),
+            (ShortcutActionId::UndoCursor, "Mod+U"),
+            (ShortcutActionId::SortLinesAscending, ""),
+            (ShortcutActionId::SortLinesDescending, ""),
+        ];
+        for (id, expected_binding) in specs {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("spec exists");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, expected_binding);
+        }
+
+        // AddCursorAbove/Below must not collide with DuplicateLineUp/Down on any OS.
+        let dup_up = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::DuplicateLineUp)
+            .unwrap()
+            .default_binding;
+        let dup_down = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::DuplicateLineDown)
+            .unwrap()
+            .default_binding;
+        let add_up = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::AddCursorAbove)
+            .unwrap()
+            .default_binding;
+        let add_down = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::AddCursorBelow)
+            .unwrap()
+            .default_binding;
+        assert_ne!(dup_up, add_up);
+        assert_ne!(dup_down, add_down);
+
+        // Verify parameterized binding matches across macOS, Linux, and Windows.
+        let add_up_parsed = ParsedShortcut::parse(add_up).unwrap();
+        let dup_up_parsed = ParsedShortcut::parse(dup_up).unwrap();
+        for is_mac in [true, false] {
+            let shift_alt_up = Keystroke::parse("shift-alt-up").unwrap();
+            let mod_alt_up = if is_mac {
+                Keystroke::parse("cmd-alt-up").unwrap()
+            } else {
+                Keystroke::parse("ctrl-alt-up").unwrap()
+            };
+            assert!(add_up_parsed.matches_keystroke(&mod_alt_up, is_mac));
+            assert!(!add_up_parsed.matches_keystroke(&shift_alt_up, is_mac));
+            assert!(dup_up_parsed.matches_keystroke(&shift_alt_up, is_mac));
+            assert!(!dup_up_parsed.matches_keystroke(&mod_alt_up, is_mac));
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+
+            // Every bound Code editing action is scoped to Code or Input (never Terminal).
+            for action_name in [
+                InsertLineAbove.name(),
+                SelectLine.name(),
+                ExpandSelection.name(),
+                ShrinkSelection.name(),
+                AddCursorAbove.name(),
+                AddCursorBelow.name(),
+                UndoCursor.name(),
+            ] {
+                let matches: Vec<_> = key_bindings
+                    .bindings()
+                    .filter(|b| b.action().name() == action_name)
+                    .collect();
+                assert!(!matches.is_empty(), "{action_name} must be registered");
+                for binding in matches {
+                    let predicate = binding
+                        .predicate()
+                        .expect("code editing action must be scoped")
+                        .to_string();
+                    assert!(
+                        predicate == CODE_CONTEXT || predicate == "Input",
+                        "{action_name} must be scoped to Code or Input (never Terminal), got {predicate}"
+                    );
+                }
+            }
+
+            // On Linux and Windows, Ctrl+Shift+Z is bound to InputRedo on Input (not Terminal).
+            if !cfg!(target_os = "macos") {
+                let ctrl_shift_z_redo = key_bindings.bindings().any(|b| {
+                    b.action().type_id() == std::any::TypeId::of::<InputRedo>()
+                        && b.predicate().is_some_and(|p| p.to_string() == "Input")
+                        && matches!(
+                            b.keystrokes(),
+                            [ks] if ks.modifiers().control
+                                && ks.modifiers().shift
+                                && !ks.modifiers().alt
+                                && !ks.modifiers().platform
+                                && ks.key().eq_ignore_ascii_case("z")
+                        )
+                });
+                assert!(
+                    ctrl_shift_z_redo,
+                    "Ctrl+Shift+Z must be bound to Redo on Input for Linux/Windows"
+                );
             }
         });
     }

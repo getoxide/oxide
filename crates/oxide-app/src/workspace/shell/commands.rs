@@ -14,18 +14,21 @@ use oxide_settings_ui::view::SettingsSectionId;
 use oxide_terminal_ui::sidebar_entries::{sidebar_entries, sidebar_order};
 use oxide_ui::preferences::OxygenMode;
 use oxide_ui::shortcuts::{
-    CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,
-    DetachTerminal, FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion,
+    AddCursorAbove, AddCursorBelow, CheckForUpdates, CloseFileTab, CloseTerminal,
+    CommandPalette as CommandPaletteAction, DeleteLine, DetachTerminal, DuplicateLineDown,
+    DuplicateLineUp, ExpandSelection, FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion,
     FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument,
-    GoToDefinition, GoToLine, GoToSymbol, JumpToMatchingBracket, NavigateBack, NavigateForward,
-    NewTerminal, NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab,
-    NextProblem, NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
+    GoToDefinition, GoToLine, GoToSymbol, InsertLineAbove, InsertLineBelow, JoinLines,
+    JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack, NavigateForward, NewTerminal,
+    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab, NextProblem,
+    NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
     OpenPullRequests, OpenSettings, PinFileTab, PreviousFileTab, PreviousProblem, PreviousTerminal,
-    QuickFix, QuickOpen, RenameSymbol, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal,
-    ShowHover, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
-    ToggleBlockComment, ToggleCentreHalf, ToggleLineComment, ToggleMaximizeHalf, TogglePreview,
-    ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview, ToggleTools, TriggerCompletions,
-    TriggerSignatureHelp, Unfold, UnfoldAll, format_shortcut,
+    QuickFix, QuickOpen, RenameSymbol, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectLine,
+    SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal, ShowHover, ShrinkSelection,
+    SortLinesAscending, SortLinesDescending, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut,
+    TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf, ToggleLineComment, ToggleMaximizeHalf,
+    TogglePreview, ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview, ToggleTools,
+    TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -597,6 +600,114 @@ impl WorkspaceShell {
             "Toggle Block Comment",
             ShortcutActionId::ToggleBlockComment,
             Rc::new(ToggleBlockComment),
+        ));
+        entries.push(code_cmd(
+            "code-move-line-up",
+            "Move Line Up",
+            ShortcutActionId::MoveLineUp,
+            Rc::new(MoveLineUp),
+        ));
+        entries.push(code_cmd(
+            "code-move-line-down",
+            "Move Line Down",
+            ShortcutActionId::MoveLineDown,
+            Rc::new(MoveLineDown),
+        ));
+        entries.push(code_cmd(
+            "code-duplicate-line-up",
+            "Duplicate Line Up",
+            ShortcutActionId::DuplicateLineUp,
+            Rc::new(DuplicateLineUp),
+        ));
+        entries.push(code_cmd(
+            "code-duplicate-line-down",
+            "Duplicate Line Down",
+            ShortcutActionId::DuplicateLineDown,
+            Rc::new(DuplicateLineDown),
+        ));
+        entries.push(code_cmd(
+            "code-delete-line",
+            "Delete Line",
+            ShortcutActionId::DeleteLine,
+            Rc::new(DeleteLine),
+        ));
+        entries.push(code_cmd(
+            "code-insert-line-below",
+            "Insert Line Below",
+            ShortcutActionId::InsertLineBelow,
+            Rc::new(InsertLineBelow),
+        ));
+        entries.push(code_cmd(
+            "code-insert-line-above",
+            "Insert Line Above",
+            ShortcutActionId::InsertLineAbove,
+            Rc::new(InsertLineAbove),
+        ));
+        entries.push(code_cmd(
+            "code-join-lines",
+            "Join Lines",
+            ShortcutActionId::JoinLines,
+            Rc::new(JoinLines),
+        ));
+        entries.push(code_cmd(
+            "code-sort-lines-asc",
+            "Sort Lines Ascending",
+            ShortcutActionId::SortLinesAscending,
+            Rc::new(SortLinesAscending),
+        ));
+        entries.push(code_cmd(
+            "code-sort-lines-desc",
+            "Sort Lines Descending",
+            ShortcutActionId::SortLinesDescending,
+            Rc::new(SortLinesDescending),
+        ));
+        entries.push(code_cmd(
+            "code-select-line",
+            "Select Line",
+            ShortcutActionId::SelectLine,
+            Rc::new(SelectLine),
+        ));
+        entries.push(code_cmd(
+            "code-expand-selection",
+            "Expand Selection",
+            ShortcutActionId::ExpandSelection,
+            Rc::new(ExpandSelection),
+        ));
+        entries.push(code_cmd(
+            "code-shrink-selection",
+            "Shrink Selection",
+            ShortcutActionId::ShrinkSelection,
+            Rc::new(ShrinkSelection),
+        ));
+        entries.push(code_cmd(
+            "code-add-cursor-above",
+            "Add Cursor Above",
+            ShortcutActionId::AddCursorAbove,
+            Rc::new(AddCursorAbove),
+        ));
+        entries.push(code_cmd(
+            "code-add-cursor-below",
+            "Add Cursor Below",
+            ShortcutActionId::AddCursorBelow,
+            Rc::new(AddCursorBelow),
+        ));
+        entries.push(code_cmd(
+            "code-select-next-occurrence",
+            "Select Next Occurrence",
+            ShortcutActionId::SelectNextOccurrence,
+            Rc::new(SelectNextOccurrence),
+        ));
+        entries.push(code_cmd(
+            "code-select-all-occurrences",
+            "Select All Occurrences",
+            ShortcutActionId::SelectAllOccurrences,
+            Rc::new(SelectAllOccurrences),
+        ));
+        entries.push(code_cmd(
+            "code-undo-cursor",
+            "Undo Cursor",
+            ShortcutActionId::UndoCursor,
+            Rc::new(UndoCursor),
         ));
         entries.push(code_cmd(
             "code-bracket",
