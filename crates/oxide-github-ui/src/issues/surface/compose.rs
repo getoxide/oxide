@@ -73,7 +73,7 @@ impl CreateInputs {
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 16)
-                .placeholder("Add a description, Markdown is supported")
+                .placeholder("Add a description")
         });
         let mut inputs = Self {
             subscriptions: vec![cx.subscribe_in(

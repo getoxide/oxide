@@ -265,6 +265,29 @@ impl<V: Render + 'static> Ui<V> {
         self.act(cx, |window, cx| window.click(id, cx));
     }
 
+    /// Two fingers moving right on a trackpad.
+    fn swipe_back(&self, cx: &mut TestAppContext) {
+        use gpui_kit::{PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point};
+        for (touch_phase, dx) in [
+            (TouchPhase::Started, 24.),
+            (TouchPhase::Moved, 90.),
+            (TouchPhase::Ended, 0.),
+        ] {
+            let position = point(px(DOCK.0 / 2.), px(DOCK.1 / 2.));
+            self.act(cx, |window, cx| {
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(dx), px(0.))),
+                        touch_phase,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            });
+        }
+    }
+
     fn shows(&self, cx: &mut TestAppContext, id: &'static str) -> bool {
         cx.update_window(self.window, |_, window, _| window.try_find(id).is_some())
             .expect("window")
@@ -390,6 +413,24 @@ fn a_blank_issue_survives_leaving_and_is_created_from_the_keyboard(cx: &mut Test
 
     new_issue(&ui, cx);
     assert_eq!(issue_title(&ui, cx), "", "a sent form is done with");
+}
+
+#[gpui_kit::test]
+fn a_back_swipe_keeps_both_forms(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, json!({}));
+    let ui = issues(&fixture, cx, DOCK);
+    ui.type_text(cx, "Typed");
+    ui.swipe_back(cx);
+    assert!(!ui.shows(cx, "issue-create-submit"));
+    new_issue(&ui, cx);
+    assert_eq!(issue_title(&ui, cx), "Typed");
+
+    let ui = pull_requests(&fixture, cx, DOCK);
+    ui.type_text(cx, " and more");
+    ui.swipe_back(cx);
+    assert!(!ui.shows(cx, "pr-create-base"));
+    new_pull_request(&ui, cx);
+    assert_eq!(pull_request_title(&ui, cx), "Add the thing and more");
 }
 
 #[gpui_kit::test]

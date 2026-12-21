@@ -1,8 +1,36 @@
 //! Creating and editing a pull request.
 
+use gpui_kit::component::searchable_list::SearchableListItem;
+
 use super::*;
 
-type BranchSelect = Entity<SelectState<SearchableVec<String>>>;
+type BranchSelect = Entity<SelectState<SearchableVec<BranchName>>>;
+
+/// A branch in a list, whose name is read in full on hover when the row cuts it.
+#[derive(Clone)]
+pub(super) struct BranchName(String);
+
+impl SearchableListItem for BranchName {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.0.clone().into()
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let name = self.title();
+        div()
+            .id(name.clone())
+            .min_w_0()
+            .truncate()
+            .child(name.clone())
+            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+    }
+
+    fn value(&self) -> &String {
+        &self.0
+    }
+}
 
 /// What the user types or picks in the form, with the undo history of each input.
 pub(super) struct CreateInputs {
@@ -26,12 +54,17 @@ impl CreateInputs {
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 16)
-                .placeholder("Describe the change and how you tested it.")
+                .placeholder("What changed and how you tested it")
         });
         let mut branches = || {
             cx.new(|cx| {
-                SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
-                    .searchable(true)
+                SelectState::new(
+                    SearchableVec::new(Vec::<BranchName>::new()),
+                    None,
+                    window,
+                    cx,
+                )
+                .searchable(true)
             })
         };
         let (head, base) = (branches(), branches());
@@ -45,7 +78,7 @@ impl CreateInputs {
             cx.subscribe_in(
                 &head,
                 window,
-                |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                |this, _, ev: &SelectEvent<SearchableVec<BranchName>>, window, cx| {
                     if let SelectEvent::Confirm(Some(head)) = ev {
                         this.select_head_branch(head.clone(), window, cx);
                     }
@@ -54,7 +87,7 @@ impl CreateInputs {
             cx.subscribe_in(
                 &base,
                 window,
-                |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                |this, _, ev: &SelectEvent<SearchableVec<BranchName>>, window, cx| {
                     if let SelectEvent::Confirm(Some(base)) = ev {
                         this.select_base_branch(base.clone(), window, cx);
                     }
@@ -94,7 +127,11 @@ fn show_branches(
 ) {
     let row = names.iter().position(|name| name == chosen);
     select.update(cx, |s, cx| {
-        s.set_items(SearchableVec::new(names.to_vec()), window, cx);
+        s.set_items(
+            SearchableVec::new(names.iter().cloned().map(BranchName).collect::<Vec<_>>()),
+            window,
+            cx,
+        );
         s.set_selected_index(row.map(IndexPath::new), window, cx);
     });
 }
