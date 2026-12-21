@@ -183,7 +183,7 @@ impl PullRequestsSurface {
                 let visible_count = self.model.visible_pr_count();
                 let has_visible_prs = visible_count > 0;
                 let show_skeleton = self.model.loading && !has_visible_prs;
-                // After a failure the list is unknown, not empty: the banner speaks alone.
+                // An error can mean the list is unknown rather than empty, so its banner speaks alone.
                 let show_empty =
                     self.model.error.is_none() && !self.model.loading && !has_visible_prs;
                 if show_skeleton || show_empty {

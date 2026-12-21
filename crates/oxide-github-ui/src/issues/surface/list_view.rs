@@ -266,7 +266,7 @@ impl IssuesSurface {
             })
             .child({
                 let show_skeleton = self.model.list.loading && self.model.list.issues.is_empty();
-                // After a failure the list is unknown, not empty: the banner speaks alone.
+                // An error can mean the list is unknown rather than empty, so its banner speaks alone.
                 let show_empty = self.model.error.is_none()
                     && !self.model.list.loading
                     && self.model.list.issues.is_empty();

@@ -3,7 +3,7 @@
 use gpui_kit::component::{StyledExt as _, v_flex};
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    TestSupportExt as _, div, px,
+    TestSupportExt as _, div,
 };
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::mascot::{MascotMood, render_mascot};
@@ -29,6 +29,7 @@ pub(crate) fn render_empty_list(
         .pb_16()
         .items_center()
         .justify_center()
+        .text_center()
         .child(render_mascot(mood, cx))
         .child(
             div()
@@ -41,9 +42,8 @@ pub(crate) fn render_empty_list(
         .child(
             div()
                 .mt_1()
-                .max_w(px(300.0))
+                .max_w_72()
                 .text_sm()
-                .text_center()
                 .text_color(palette.text_muted)
                 .child(body),
         )
