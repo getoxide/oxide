@@ -1698,7 +1698,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
 
     // Inside a searchable `Select`, `Input` binds `escape` to `input::Escape`; route it to
     // `Cancel` so Escape closes the dropdown and restores trigger focus.
-    let select_input = KeyBindingContextPredicate::parse("Select && Input")
+    let select_input = KeyBindingContextPredicate::parse("Select > Input")
         .ok()
         .map(Rc::new);
     if let Ok(binding) = KeyBinding::load(
