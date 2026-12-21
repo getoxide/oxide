@@ -870,13 +870,106 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = self.model.tabs().get(index).map(|t| t.path.clone()) {
+        let group = self.model.active_group_index();
+        if let Some(path) = self.model.group_tabs(group).get(index).cloned() {
             self.dismiss_diagnostic_hover(cx);
-            self.model.activate(&path);
+            self.model.activate_in_group(group, &path);
             self.save_error = None;
             self.focus(window, cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn request_close_tab_in_group(
+        &mut self,
+        group: usize,
+        rel_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.is_path_open_in_other_group(group, rel_path) {
+            self.model.remove_from_group(group, rel_path);
+            cx.notify();
+            return;
+        }
+        self.request_close_tab(rel_path, window, cx);
+    }
+
+    pub(super) fn split_tab_to_side(
+        &mut self,
+        rel_path: &str,
+        to_right: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.split_tab_to_side(rel_path, to_right) {
+            self.save_error = None;
+            self.dismiss_diagnostic_hover(cx);
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn move_tab_to_group(
+        &mut self,
+        from_group: usize,
+        rel_path: &str,
+        to_group: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.move_tab_to_group(from_group, rel_path, to_group) {
+            self.save_error = None;
+            self.dismiss_diagnostic_hover(cx);
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_split_editor_right_action(
+        &mut self,
+        _: &SplitEditorRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_active_tab_right(window, cx);
+    }
+
+    pub(super) fn on_focus_next_editor_group_action(
+        &mut self,
+        _: &FocusNextEditorGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.focus_next_group() {
+            self.save_error = None;
+            self.dismiss_diagnostic_hover(cx);
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_focus_previous_editor_group_action(
+        &mut self,
+        _: &FocusPreviousEditorGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.focus_previous_group() {
+            self.save_error = None;
+            self.dismiss_diagnostic_hover(cx);
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_move_tab_to_other_group_action(
+        &mut self,
+        _: &MoveTabToOtherGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_active_tab_to_other_group(window, cx);
     }
 
     pub(super) fn on_close_file_tab_action(
@@ -885,8 +978,9 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(active) = self.model.active_path().map(str::to_string) {
-            self.request_close_tab(&active, window, cx);
+        let group = self.model.active_group_index();
+        if let Some(active) = self.model.group_active_path(group).map(str::to_string) {
+            self.request_close_tab_in_group(group, &active, window, cx);
         }
     }
 
@@ -1372,6 +1466,223 @@ mod tests {
             win.render_frame(cx);
             assert!(win.try_find("code-breadcrumb-ssh-badge").is_some());
             assert!(win.try_find("code-status-ssh-badge").is_some());
+        })
+        .expect("update window");
+    }
+
+    #[gpui_kit::test]
+    async fn split_right_creates_two_groups_with_shared_buffer_narrow_collapse_and_auto_collapse(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").expect("write a");
+        std::fs::write(repo.join("src/b.rs"), "fn b() {}\n").expect("write b");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        view.update_in(window, |v, window, cx| {
+            v.open_file("src/a.rs".to_string(), true, window, cx);
+            v.open_file("src/b.rs".to_string(), true, window, cx);
+        });
+        window.run_until_parked();
+
+        // Split the active tab right using the tab-bar button.
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-split-right-btn").is_some());
+            win.click("code-split-right-btn", cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert_eq!(v.editor_group_count(), 2);
+            assert_eq!(v.active_editor_group(), 1);
+            assert_eq!(v.editor_group_tabs(0), ["src/a.rs", "src/b.rs"]);
+            assert_eq!(v.editor_group_tabs(1), ["src/b.rs"]);
+            assert_eq!(v.open_tab_count(), 2);
+        });
+
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-editor-group-0").is_some());
+            assert!(win.try_find("code-editor-group-1").is_some());
+            assert!(win.try_find("code-editor-group-split-handle").is_some());
+        })
+        .expect("update window");
+
+        // Shared buffer edit updates dirty state and text for both groups.
+        view.update_in(window, |v, window, cx| {
+            v.set_active_editor_text("fn b() { /* edited */ }\n", window, cx);
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, cx| {
+            assert_eq!(v.dirty_count(), 1);
+            let tab = v.active_tab().expect("active tab");
+            assert_eq!(
+                tab.buffer.editor_state.read(cx).value(),
+                "fn b() { /* edited */ }\n"
+            );
+            assert!(tab.dirty);
+        });
+
+        // Narrow width collapses visually without discarding group 1's tabs.
+        view.update(window, |v, cx| {
+            v.update_editor_area_width(model::MIN_EDITOR_GROUP_WIDTH * 2.0 - 20.0, cx);
+        });
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-editor-group-1").is_none());
+        })
+        .expect("update window");
+        view.read_with(window, |v, _| {
+            assert!(v.is_editor_split_collapsed());
+            assert_eq!(v.editor_group_count(), 2);
+            assert_eq!(v.editor_group_tabs(1), ["src/b.rs"]);
+        });
+
+        // Widening restores side-by-side layout.
+        view.update(window, |v, cx| {
+            v.update_editor_area_width(900.0, cx);
+        });
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-editor-group-1").is_some());
+        })
+        .expect("update window");
+
+        // Closing the shared tab from group 1 collapses to 1 group while preserving dirty buffer.
+        view.update_in(window, |v, window, cx| {
+            v.request_close_tab_in_group(1, "src/b.rs", window, cx);
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert_eq!(v.editor_group_count(), 1);
+            assert_eq!(v.active_editor_group(), 0);
+            assert_eq!(v.dirty_count(), 1);
+            assert_eq!(v.editor_group_tabs(0), ["src/a.rs", "src/b.rs"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn split_editor_groups_preserve_same_file_code_preview_split(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        std::fs::write(repo.join("README.md"), "# Hello\n").expect("write md");
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").expect("write rs");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1200.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        view.update_in(window, |v, window, cx| {
+            v.open_file("main.rs".to_string(), true, window, cx);
+            v.open_file("README.md".to_string(), true, window, cx);
+            v.set_maximized_code(true, cx);
+            v.set_active_view_mode(FileViewMode::Split, window, cx);
+            v.split_active_tab_right(window, cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert_eq!(v.editor_group_count(), 2);
+            assert_eq!(v.active_view_mode(), Some(FileViewMode::Split));
+        });
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-editor-group-0").is_some());
+            assert!(win.try_find("code-editor-group-1").is_some());
         })
         .expect("update window");
     }
