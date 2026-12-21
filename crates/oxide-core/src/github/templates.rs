@@ -203,6 +203,51 @@ fn strip_quotes(raw: &str) -> String {
     }
 }
 
+/// The value of a YAML key: the text beside it or, after `|` or `>`, the more indented lines
+/// that follow, which are taken from `lines`. `indent` is the key's own.
+fn scalar<'a>(
+    raw: &str,
+    indent: usize,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> String {
+    let folded = match raw.trim() {
+        "|" | "|-" | "|+" => false,
+        ">" | ">-" | ">+" => true,
+        _ => return strip_quotes(raw),
+    };
+    let depth = |line: &str| line.len() - line.trim_start().len();
+    let mut block: Vec<&str> = Vec::new();
+    while let Some(line) = lines.next_if(|line| line.trim().is_empty() || depth(line) > indent) {
+        block.push(line);
+    }
+    let margin = block
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| depth(line))
+        .min()
+        .unwrap_or(0);
+    let block: Vec<&str> = block
+        .into_iter()
+        .map(|line| line.get(margin..).unwrap_or_default())
+        .collect();
+    if !folded {
+        return block.join("\n").trim_end().to_string();
+    }
+    // A folded block joins its lines with spaces; a blank line starts a new one.
+    let mut text = String::new();
+    for line in block {
+        if line.trim().is_empty() {
+            text.push('\n');
+        } else {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push(' ');
+            }
+            text.push_str(line.trim_end());
+        }
+    }
+    text.trim_end().to_string()
+}
+
 fn parse_inline_list(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
@@ -308,8 +353,9 @@ fn parse_yaml_form_template(file_name: &str, content: &str) -> Option<ParsedIssu
 
     let mut fields: Vec<YamlField> = Vec::new();
     let mut current: Option<YamlField> = None;
+    let mut lines = content.lines().peekable();
 
-    for line in content.lines() {
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -405,9 +451,9 @@ fn parse_yaml_form_template(file_name: &str, content: &str) -> Option<ParsedIssu
                     }
                 }
                 "label" if !field.in_options => field.label = strip_quotes(v),
-                "description" => field.description = strip_quotes(v),
-                "placeholder" => field.placeholder = strip_quotes(v),
-                "value" => field.value = strip_quotes(v),
+                "description" => field.description = scalar(v, indent, &mut lines),
+                "placeholder" => field.placeholder = scalar(v, indent, &mut lines),
+                "value" => field.value = scalar(v, indent, &mut lines),
                 "render" => {
                     let r = strip_quotes(v);
                     if !r.is_empty() {
@@ -527,9 +573,9 @@ pub fn initial_answers(form: &[FormElement]) -> FormAnswers {
                         .collect();
                     answers.insert(id.clone(), FormAnswer::Multi(chosen));
                 } else {
+                    // Without a default nothing is chosen: the question is still unanswered.
                     let chosen = default_index
                         .and_then(|i| options.get(i).cloned())
-                        .or_else(|| options.first().cloned())
                         .unwrap_or_default();
                     answers.insert(id.clone(), FormAnswer::Text(chosen));
                 }
@@ -542,45 +588,32 @@ pub fn initial_answers(form: &[FormElement]) -> FormAnswers {
     answers
 }
 
-/// Labels of required fields or checkboxes that are not yet filled.
+/// Ids of the questions with a required answer or checkbox still missing, in form order.
 pub fn missing_required(form: &[FormElement], answers: &FormAnswers) -> Vec<String> {
     let mut missing = Vec::new();
     for el in form {
         match el {
             FormElement::Markdown { .. } => {}
-            FormElement::Input {
-                id,
-                label,
-                required,
-                ..
-            }
-            | FormElement::Textarea {
-                id,
-                label,
-                required,
-                ..
-            } if *required => {
+            FormElement::Input { id, required, .. }
+            | FormElement::Textarea { id, required, .. }
+                if *required =>
+            {
                 let empty = match answers.get(id) {
                     Some(FormAnswer::Text(t)) => t.trim().is_empty(),
                     _ => true,
                 };
                 if empty {
-                    missing.push(label.clone());
+                    missing.push(id.clone());
                 }
             }
-            FormElement::Dropdown {
-                id,
-                label,
-                required,
-                ..
-            } if *required => {
+            FormElement::Dropdown { id, required, .. } if *required => {
                 let empty = match answers.get(id) {
                     Some(FormAnswer::Text(t)) => t.trim().is_empty(),
                     Some(FormAnswer::Multi(v)) => v.is_empty(),
                     _ => true,
                 };
                 if empty {
-                    missing.push(label.clone());
+                    missing.push(id.clone());
                 }
             }
             FormElement::Checkboxes { id, options, .. } => {
@@ -588,10 +621,12 @@ pub fn missing_required(form: &[FormElement], answers: &FormAnswers) -> Vec<Stri
                     Some(FormAnswer::Checks(c)) => c.as_slice(),
                     _ => &[],
                 };
-                for (idx, opt) in options.iter().enumerate() {
-                    if opt.required && checks.get(idx).copied() != Some(true) {
-                        missing.push(opt.label.clone());
-                    }
+                if options
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, opt)| opt.required && checks.get(idx).copied() != Some(true))
+                {
+                    missing.push(id.clone());
                 }
             }
             _ => {}
@@ -731,7 +766,7 @@ body:
         assert_eq!(parsed.templates.len(), 1);
         let form = parsed.templates[0].form.as_ref().expect("form");
         let mut answers = initial_answers(form);
-        assert_eq!(missing_required(form, &answers).len(), 2);
+        assert_eq!(missing_required(form, &answers), ["problem", "terms"]);
 
         answers.insert("problem".into(), FormAnswer::Text("Too slow".into()));
         answers.insert("terms".into(), FormAnswer::Checks(vec![true]));
@@ -740,5 +775,70 @@ body:
         let md = render_form_body(form, &answers);
         assert!(md.contains("### Problem\n\nToo slow"));
         assert!(md.contains("- [x] I searched existing issues"));
+    }
+
+    #[test]
+    fn a_block_of_text_in_a_form_is_read_whole() {
+        let files = vec![IssueTemplateFile {
+            name: "bug.yml".to_string(),
+            content: "\
+name: Bug
+description: A bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Before you start
+
+        - Search: the issues
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: >
+        Tell us
+        everything.
+      value: |-
+        1. Open
+          2. Close
+    validations:
+      required: true
+"
+            .to_string(),
+        }];
+        let parsed = parse_issue_templates(&files);
+        let form = parsed.templates[0].form.as_ref().expect("form");
+        assert_eq!(
+            form[0],
+            FormElement::Markdown {
+                value: "## Before you start\n\n- Search: the issues".into()
+            }
+        );
+        assert_eq!(
+            form[1],
+            FormElement::Textarea {
+                id: "what".into(),
+                label: "What happened".into(),
+                description: "Tell us everything.".into(),
+                placeholder: String::new(),
+                value: "1. Open\n  2. Close".into(),
+                render: None,
+                required: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_single_choice_without_a_default_starts_unanswered() {
+        let form = [FormElement::Dropdown {
+            id: "os".into(),
+            label: "System".into(),
+            description: String::new(),
+            options: vec!["macOS".into(), "Linux".into()],
+            default_index: None,
+            multiple: false,
+            required: true,
+        }];
+        assert_eq!(missing_required(&form, &initial_answers(&form)), ["os"]);
     }
 }

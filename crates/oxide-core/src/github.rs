@@ -320,12 +320,16 @@ pub struct PullRequestLabel {
     pub color: String,
 }
 
-/// Who and what a pull request can be assigned, for the settings pickers.
+/// Who and what a pull request or an issue can be assigned, for the settings pickers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestCandidates {
     pub users: Vec<String>,
     pub labels: Vec<PullRequestLabel>,
+    /// The repository they belong to, as `owner/repo`.
+    pub repository: String,
+    /// The signed-in GitHub user; empty when `gh` could not tell.
+    pub viewer: String,
 }
 
 /// Changes to a pull request's reviewers, assignees and labels.
@@ -397,9 +401,8 @@ pub struct PullRequestDraft {
     pub body: String,
     pub base: String,
     pub head: String,
-    /// How many commits `head` has beyond `base`; `None` when neither the base nor its
-    /// remote-tracking branch exists locally, so it cannot be told.
-    pub commits_beyond: Option<u32>,
+    /// What a pull request of `head` into `base` would do.
+    pub readiness: PullRequestReadiness,
     /// Whether `head` is a main branch, which a pull request cannot be opened from: only
     /// when no other local branch exists to offer instead.
     pub protected: bool,
@@ -408,7 +411,46 @@ pub struct PullRequestDraft {
     pub heads: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What opening a pull request of one branch into another would do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReadiness {
+    /// How many commits the head has beyond the base; `None` when neither the base nor its
+    /// remote-tracking branch exists locally, so it cannot be told.
+    pub commits_beyond: Option<u32>,
+    /// Whether the head must be pushed before the pull request can be opened.
+    pub needs_push: bool,
+    /// The pull request already open for the same two branches; `None` also when GitHub could
+    /// not be asked.
+    pub open_pull_request: Option<PullRequest>,
+}
+
+/// One of the settings a new pull request can be given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PullRequestSetting {
+    Reviewers,
+    Assignees,
+    Labels,
+}
+
+/// A setting GitHub refused on a pull request it had already created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsetPullRequestSetting {
+    pub setting: PullRequestSetting,
+    pub reason: String,
+}
+
+/// A pull request just opened, with the chosen settings that could not be applied to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedPullRequest {
+    pub pull_request: PullRequest,
+    pub not_set: Vec<UnsetPullRequestSetting>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullRequestInput {
     pub title: String,
     pub body: String,
@@ -416,6 +458,9 @@ pub struct PullRequestInput {
     /// The local branch to open the pull request from; it need not be checked out.
     pub head: String,
     pub draft: bool,
+    pub reviewers: Vec<String>,
+    pub assignees: Vec<String>,
+    pub labels: Vec<String>,
 }
 
 /// One of the user's GitHub repositories, as offered for cloning.
@@ -942,8 +987,8 @@ const PR_DETAIL_EXTRA_FIELDS: &str = "body,headRefOid,comments,reviews,latestRev
 const REPO_SETTINGS_FIELDS: &str =
     "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,deleteBranchOnMerge,viewerPermission";
 
-/// The people and labels a pull request or an issue can be given.
-const REPO_PEOPLE_FIELDS: &str = "assignableUsers,labels";
+/// The people and labels a pull request or an issue can be given, and the repository's name.
+const REPO_PEOPLE_FIELDS: &str = "assignableUsers,labels,nameWithOwner";
 
 /// What the repository picker shows for each repository of the user.
 const REPO_LIST_FIELDS: &str = "nameWithOwner,description,isPrivate";
@@ -1230,14 +1275,14 @@ pub fn pull_request_draft(gh: &Gh, cwd: &Path, head: Option<&str>) -> Result<Pul
                 .join("\n"),
         ),
     };
-    let commits_beyond = git::commits_beyond(cwd, &head, &base);
+    let readiness = readiness_of(gh, cwd, &head, &base);
     Ok(PullRequestDraft {
         title,
         body,
         base,
         protected: git::is_protected(&head),
         head,
-        commits_beyond,
+        readiness,
         heads,
     })
 }
@@ -1267,13 +1312,42 @@ fn pull_request_head(cwd: &Path, head: &str) -> Result<String> {
     Ok(head)
 }
 
-/// How many commits the local branch `head` has beyond `base`, from local Git only
-/// (no network); `None` when `base` is not known locally. Both are validated as branch
-/// names and `head` must be an existing local branch. Starts `git`.
-pub fn pull_request_commits_beyond(cwd: &Path, head: &str, base: &str) -> Result<Option<u32>> {
+/// What opening a pull request of the local branch `head` into `base` would do. Both are
+/// validated as branch names and `head` must be an existing local branch. Starts `git`, and
+/// `gh` for the pull request already open between them.
+pub fn pull_request_readiness(
+    gh: &Gh,
+    cwd: &Path,
+    head: &str,
+    base: &str,
+) -> Result<PullRequestReadiness> {
     let base = git::valid_branch_name(base)?;
     let head = git::existing_local_branch(cwd, head)?;
-    Ok(git::commits_beyond(cwd, &head, base))
+    Ok(readiness_of(gh, cwd, &head, base))
+}
+
+/// [`pull_request_readiness`] of two names already validated.
+fn readiness_of(gh: &Gh, cwd: &Path, head: &str, base: &str) -> PullRequestReadiness {
+    PullRequestReadiness {
+        commits_beyond: git::commits_beyond(cwd, head, base),
+        needs_push: git::needs_push(cwd, head),
+        open_pull_request: open_pull_request(gh, cwd, head, base).unwrap_or_default(),
+    }
+}
+
+/// The open pull request of this repository's `head` into `base`.
+fn open_pull_request(gh: &Gh, cwd: &Path, head: &str, base: &str) -> Result<Option<PullRequest>> {
+    gh.require_ready(cwd)?;
+    let args = [
+        "pr", "list", "--head", head, "--base", base, "--state", "open", "--json", PR_FIELDS,
+    ];
+    let rows = parse(&gh.run(cwd, &args)?)?;
+    Ok(rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(pull_request_from)
+        .find(|pr| !pr.cross_repository))
 }
 
 /// `add-pr-surface` → `Add pr surface`.
@@ -1340,7 +1414,73 @@ pub fn create_pull_request(gh: &Gh, cwd: &Path, input: &PullRequestInput) -> Res
         .ok_or_else(|| {
             Error::Github("The pull request was created but could not be read.".into())
         })?;
-    gh.pull_request(RepoLocation::Local(cwd), number)
+    // It exists from here on: an error would make the user create it again.
+    Ok(gh
+        .pull_request(RepoLocation::Local(cwd), number)
+        .unwrap_or_else(|_| PullRequest {
+            number,
+            title: title.to_string(),
+            url: url.trim().to_string(),
+            draft: input.draft,
+            base: base.to_string(),
+            head: branch.clone(),
+            cross_repository: false,
+            author: viewer_login(gh, cwd).unwrap_or_default(),
+            created_at: String::new(),
+            status: None,
+        }))
+}
+
+/// Gives the just created pull request `number` the people and labels of `input`, and returns
+/// what GitHub refused. One call sets them all; only when it fails is each asked for alone, so
+/// one refusal does not cost the others.
+pub(crate) fn apply_new_pull_request_settings(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+    input: &PullRequestInput,
+) -> Vec<UnsetPullRequestSetting> {
+    let all = PullRequestEdit {
+        add_reviewers: input.reviewers.clone(),
+        add_assignees: input.assignees.clone(),
+        add_labels: input.labels.clone(),
+        ..Default::default()
+    };
+    if edit_pull_request(gh, loc, number, &all).is_ok() {
+        return Vec::new();
+    }
+    [
+        (
+            PullRequestSetting::Reviewers,
+            PullRequestEdit {
+                add_reviewers: all.add_reviewers,
+                ..Default::default()
+            },
+        ),
+        (
+            PullRequestSetting::Assignees,
+            PullRequestEdit {
+                add_assignees: all.add_assignees,
+                ..Default::default()
+            },
+        ),
+        (
+            PullRequestSetting::Labels,
+            PullRequestEdit {
+                add_labels: all.add_labels,
+                ..Default::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(setting, edit)| {
+        let refused = edit_pull_request(gh, loc, number, &edit).err()?;
+        Some(UnsetPullRequestSetting {
+            setting,
+            reason: refused.to_string(),
+        })
+    })
+    .collect()
 }
 
 /// The words of a search, keeping a quoted phrase (`label:"good first issue"`) together.
@@ -1795,6 +1935,8 @@ pub(crate) fn pull_request_candidates(
     Ok(PullRequestCandidates {
         users,
         labels: labels_from(&repo["labels"]),
+        repository: text(&repo["nameWithOwner"]),
+        viewer: viewer_login(gh, loc.cwd()).unwrap_or_default(),
     })
 }
 
@@ -2955,14 +3097,14 @@ pub(crate) fn create_issue(
     if title.is_empty() {
         return Err(Error::Github("Write an issue title.".into()));
     }
-    let assignees = assignees.join(",");
-    let labels = labels.join(",");
+    let joined_assignees = assignees.join(",");
+    let joined_labels = labels.join(",");
     let mut args = vec!["issue", "create", "--title", title, "--body", body];
     if !assignees.is_empty() {
-        args.extend(["--assignee", &assignees]);
+        args.extend(["--assignee", &joined_assignees]);
     }
     if !labels.is_empty() {
-        args.extend(["--label", &labels]);
+        args.extend(["--label", &joined_labels]);
     }
     let output = gh.run_loc(loc, &args)?;
     let url = output.trim();
@@ -2970,8 +3112,33 @@ pub(crate) fn create_issue(
         .rsplit('/')
         .next()
         .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let detail = issue_detail(gh, loc, number, false)?;
+        .ok_or_else(|| Error::Github("The issue was created but could not be read.".into()))?;
+    let Ok(detail) = issue_detail(gh, loc, number, false) else {
+        // It exists: an error would make the user create it again.
+        return Ok(IssueSummary {
+            number,
+            title: title.to_string(),
+            state: "OPEN".to_string(),
+            state_reason: String::new(),
+            author: viewer_login(gh, loc.cwd()).unwrap_or_default(),
+            url: url.to_string(),
+            comments_count: 0,
+            created_at: String::new(),
+            labels: labels
+                .iter()
+                .map(|name| PullRequestLabel {
+                    name: name.clone(),
+                    color: String::new(),
+                })
+                .collect(),
+            assignees: assignees.to_vec(),
+            parent: None,
+            sub_issues_total: 0,
+            sub_issues_completed: 0,
+            blocked_by_count: 0,
+            status: None,
+        });
+    };
     Ok(IssueSummary {
         number: detail.number,
         title: detail.title,

@@ -1,10 +1,11 @@
 //! What Core does with GitHub for a Project.
 
 use crate::{
-    Core, Error, GithubAccountStatus, GithubRepository, GithubTarget, IssueCloseReason,
-    IssueDetail, IssueEdit, IssueSummary, IssueTemplateFile, IssuesState, MergeMethod,
-    NewPullRequest, PullRequest, PullRequestCandidates, PullRequestDetail, PullRequestDraft,
-    PullRequestEdit, PullRequestInput, ReactionContent, Result, branch, github,
+    Core, CreatedPullRequest, Error, GithubAccountStatus, GithubRepository, GithubTarget,
+    IssueCloseReason, IssueDetail, IssueEdit, IssueSummary, IssueTemplateFile, IssuesState,
+    MergeMethod, NewPullRequest, PullRequest, PullRequestCandidates, PullRequestDetail,
+    PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestReadiness, ReactionContent,
+    Result, branch, github,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -560,40 +561,41 @@ impl Core {
         }
     }
 
-    /// How many commits the Project's local branch `head` has beyond `base`, from local Git
-    /// only; `None` when `base` is unknown locally. Both are validated as branch names and
-    /// `head` must exist locally. Starts `git`.
-    pub fn pull_request_commits_beyond(
+    /// What opening a pull request of the Project's local branch `head` into `base` would do.
+    /// Both are validated as branch names and `head` must exist locally. Starts `git` and `gh`.
+    pub fn pull_request_readiness(
         &self,
         project_id: u32,
         head: &str,
         base: &str,
-    ) -> Result<Option<u32>> {
-        self.pull_request_commits_beyond_for_target(&GithubTarget::Project(project_id), head, base)
+    ) -> Result<PullRequestReadiness> {
+        self.pull_request_readiness_for_target(&GithubTarget::Project(project_id), head, base)
     }
 
-    /// How many commits `head` has beyond `base` for `target`.
-    pub fn pull_request_commits_beyond_for_target(
+    /// What opening a pull request of `head` into `base` would do on `target`.
+    pub fn pull_request_readiness_for_target(
         &self,
         target: &GithubTarget,
         head: &str,
         base: &str,
-    ) -> Result<Option<u32>> {
+    ) -> Result<PullRequestReadiness> {
         match target {
             GithubTarget::Project(project_id) => {
-                github::pull_request_commits_beyond(&self.main_checkout(*project_id)?, head, base)
+                let cwd = self.main_checkout(*project_id)?;
+                github::pull_request_readiness(&self.gh, &cwd, head, base)
             }
-            GithubTarget::RemoteRepo(_) => Ok(None),
+            GithubTarget::RemoteRepo(_) => Ok(PullRequestReadiness::default()),
         }
     }
 
     /// Pushes the chosen head branch of the Project's folder if needed, without checking it
-    /// out, then opens a pull request for it.
+    /// out, then opens a pull request for it with its reviewers, assignees and labels. A
+    /// setting GitHub refuses is reported in the result: the pull request exists by then.
     pub fn create_pull_request(
         &self,
         project_id: u32,
         input: &PullRequestInput,
-    ) -> Result<PullRequest> {
+    ) -> Result<CreatedPullRequest> {
         self.create_pull_request_for_target(&GithubTarget::Project(project_id), input)
     }
 
@@ -602,12 +604,23 @@ impl Core {
         &self,
         target: &GithubTarget,
         input: &PullRequestInput,
-    ) -> Result<PullRequest> {
+    ) -> Result<CreatedPullRequest> {
         match target {
             GithubTarget::Project(project_id) => {
                 let cwd = self.main_checkout(*project_id)?;
-                self.git
-                    .mutate(&cwd, || github::create_pull_request(&self.gh, &cwd, input))
+                let pull_request = self
+                    .git
+                    .mutate(&cwd, || github::create_pull_request(&self.gh, &cwd, input))?;
+                let not_set = github::apply_new_pull_request_settings(
+                    &self.gh,
+                    github::RepoLocation::Local(&cwd),
+                    pull_request.number,
+                    input,
+                );
+                Ok(CreatedPullRequest {
+                    pull_request,
+                    not_set,
+                })
             }
             GithubTarget::RemoteRepo(_) => Err(Error::Github(
                 "Creating a pull request from a remote SSH terminal is not supported yet.".into(),

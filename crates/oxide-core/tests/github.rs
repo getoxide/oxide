@@ -7,7 +7,7 @@
 )]
 use oxide_core::{
     Core, GithubAvailability, IssueCloseReason, IssueEdit, ProjectSummary, PullRequestInput,
-    System, pull_request_link,
+    PullRequestSetting, System, pull_request_link,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -191,6 +191,7 @@ fn input_from(head: &str, title: &str, base: &str, draft: bool) -> PullRequestIn
         base: base.into(),
         head: head.into(),
         draft,
+        ..Default::default()
     }
 }
 
@@ -391,9 +392,10 @@ fn reloading_the_surface_reuses_auth_status_and_default_branch() {
         .iter()
         .map(|c| c[..2].join(" "))
         .collect();
+    // The draft looks for an open pull request of its branch, then the list is read.
     assert_eq!(
         again,
-        ["pr list"],
+        ["pr list", "pr list"],
         "auth status and the default branch are reused"
     );
 }
@@ -568,7 +570,7 @@ fn draft_counts_the_commits_beyond_the_default_branch() {
     install_gh(&f, &ok_state());
     git(&f.work, &["checkout", "-q", "-b", "feature"]);
     let empty = f.core.pull_request_draft(f.project.id, None).unwrap();
-    assert_eq!(empty.commits_beyond, Some(0));
+    assert_eq!(empty.readiness.commits_beyond, Some(0));
     assert!(!empty.protected);
 
     commit_file(&f.work, "b.txt", "b\n", "Add b");
@@ -577,13 +579,14 @@ fn draft_counts_the_commits_beyond_the_default_branch() {
         f.core
             .pull_request_draft(f.project.id, None)
             .unwrap()
+            .readiness
             .commits_beyond,
         Some(2)
     );
 }
 
 #[test]
-fn commits_beyond_any_base_are_counted_locally() {
+fn commits_beyond_any_base_are_counted_even_when_github_cannot_answer() {
     let f = fixture();
     install_gh(&f, &serde_json::json!({"auth": "logged_out"}));
     git(&f.work, &["checkout", "-q", "-b", "develop"]);
@@ -593,30 +596,32 @@ fn commits_beyond_any_base_are_counted_locally() {
 
     assert_eq!(
         f.core
-            .pull_request_commits_beyond(f.project.id, "feature", "main")
-            .unwrap(),
+            .pull_request_readiness(f.project.id, "feature", "main")
+            .unwrap()
+            .commits_beyond,
         Some(2)
     );
     assert_eq!(
         f.core
-            .pull_request_commits_beyond(f.project.id, "feature", "develop")
-            .unwrap(),
+            .pull_request_readiness(f.project.id, "feature", "develop")
+            .unwrap()
+            .commits_beyond,
         Some(1)
     );
     assert_eq!(
         f.core
-            .pull_request_commits_beyond(f.project.id, "feature", "feature")
-            .unwrap(),
+            .pull_request_readiness(f.project.id, "feature", "feature")
+            .unwrap()
+            .commits_beyond,
         Some(0)
     );
     assert_eq!(
         f.core
-            .pull_request_commits_beyond(f.project.id, "feature", "release/unknown")
-            .unwrap(),
+            .pull_request_readiness(f.project.id, "feature", "release/unknown")
+            .unwrap()
+            .commits_beyond,
         None
     );
-    // Local Git only: GitHub is never asked.
-    assert!(f.gh_calls().is_empty());
 }
 
 #[test]
@@ -647,7 +652,7 @@ fn commits_beyond_refuses_a_base_that_is_not_a_branch_name() {
     ] {
         let err = f
             .core
-            .pull_request_commits_beyond(f.project.id, "feature", base)
+            .pull_request_readiness(f.project.id, "feature", base)
             .unwrap_err();
         assert!(err.to_string().contains("branch name"), "{base:?}: {err}");
     }
@@ -660,7 +665,7 @@ fn commits_beyond_refuses_an_unknown_project() {
     install_gh(&f, &ok_state());
     assert!(
         f.core
-            .pull_request_commits_beyond(9999, "feature", "main")
+            .pull_request_readiness(9999, "feature", "main")
             .is_err()
     );
 }
@@ -672,7 +677,7 @@ fn draft_on_the_main_branch_reports_it_is_protected() {
     let draft = f.core.pull_request_draft(f.project.id, None).unwrap();
     assert_eq!(draft.head, "main");
     assert!(draft.protected);
-    assert_eq!(draft.commits_beyond, Some(0));
+    assert_eq!(draft.readiness.commits_beyond, Some(0));
 }
 
 #[test]
@@ -690,7 +695,8 @@ fn create_pushes_when_needed_and_calls_gh_with_the_chosen_title_base_and_draft()
     let pr = f
         .core
         .create_pull_request(f.project.id, &input("My PR", "main", true))
-        .unwrap();
+        .unwrap()
+        .pull_request;
 
     assert_eq!(pr.number, 7);
     assert!(pr.draft);
@@ -776,7 +782,8 @@ fn create_without_draft_omits_the_flag_and_skips_the_push_when_published() {
     let pr = f
         .core
         .create_pull_request(f.project.id, &input("Ready", "develop", false))
-        .unwrap();
+        .unwrap()
+        .pull_request;
 
     assert!(!pr.draft);
     assert_eq!(pr.base, "develop");
@@ -805,7 +812,8 @@ fn create_from_a_head_already_on_origin_opens_the_pull_request_without_pushing()
     let pr = f
         .core
         .create_pull_request(f.project.id, &input("Published", "main", false))
-        .unwrap();
+        .unwrap()
+        .pull_request;
 
     assert_eq!(pr.number, 7);
     assert_eq!(git(&f.remote, &["rev-parse", "feature"]), before);
@@ -891,7 +899,7 @@ fn draft_while_on_main_offers_local_feature_branches_most_recent_first() {
     assert_eq!(draft.head, "newer");
     assert!(!draft.protected);
     assert_eq!(draft.title, "Add newer");
-    assert_eq!(draft.commits_beyond, Some(1));
+    assert_eq!(draft.readiness.commits_beyond, Some(1));
     assert_eq!(git(&f.work, &["branch", "--show-current"]).trim(), "main");
 }
 
@@ -955,7 +963,8 @@ fn create_from_a_branch_not_checked_out_pushes_it_and_opens_its_pull_request() {
     let pr = f
         .core
         .create_pull_request(f.project.id, &input("From main", "main", false))
-        .unwrap();
+        .unwrap()
+        .pull_request;
 
     assert_eq!(pr.number, 7);
     assert_eq!(pr.head, "feature");
@@ -1018,14 +1027,16 @@ fn commits_beyond_counts_the_chosen_head_and_refuses_a_bad_one() {
     commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
     assert_eq!(
         f.core
-            .pull_request_commits_beyond(f.project.id, "feature", "main")
-            .unwrap(),
+            .pull_request_readiness(f.project.id, "feature", "main")
+            .unwrap()
+            .commits_beyond,
         Some(1)
     );
     assert_eq!(
         f.core
-            .pull_request_commits_beyond(f.project.id, "main", "feature")
-            .unwrap(),
+            .pull_request_readiness(f.project.id, "main", "feature")
+            .unwrap()
+            .commits_beyond,
         Some(0)
     );
     for head in [
@@ -1039,16 +1050,168 @@ fn commits_beyond_counts_the_chosen_head_and_refuses_a_bad_one() {
     ] {
         let err = f
             .core
-            .pull_request_commits_beyond(f.project.id, head, "main")
+            .pull_request_readiness(f.project.id, head, "main")
             .unwrap_err();
         assert!(err.to_string().contains("branch name"), "{head:?}: {err}");
     }
     let err = f
         .core
-        .pull_request_commits_beyond(f.project.id, "nope", "main")
+        .pull_request_readiness(f.project.id, "nope", "main")
         .unwrap_err();
     assert!(err.to_string().contains("no local branch"), "{err}");
-    assert!(f.gh_calls().is_empty());
+}
+
+#[test]
+fn readiness_says_whether_the_head_must_be_pushed_first() {
+    let f = fixture();
+    install_gh(&f, &ok_state());
+    commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
+    let needs_push = || {
+        f.core
+            .pull_request_readiness(f.project.id, "feature", "main")
+            .unwrap()
+            .needs_push
+    };
+    assert!(needs_push(), "origin has never seen the branch");
+    git(&f.work, &["push", "-q", "origin", "feature"]);
+    assert!(!needs_push());
+    commit_on(&f.work, "feature", "c.txt", "Add c", 1_800_000_100);
+    assert!(needs_push(), "origin misses the last commit");
+}
+
+#[test]
+fn readiness_finds_the_open_pull_request_of_the_same_two_branches() {
+    let f = fixture();
+    commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
+    let row = |number: u32, base: &str, state: &str, fork: bool| {
+        serde_json::json!({
+            "number": number, "title": format!("PR {number}"), "state": state,
+            "url": format!("https://github.com/fake/repo/pull/{number}"), "isDraft": false,
+            "baseRefName": base, "headRefName": "feature", "isCrossRepository": fork,
+        })
+    };
+    let mut state = ok_state();
+    state["prs"] = serde_json::json!({
+        "a": row(3, "main", "CLOSED", false),
+        "b": row(4, "develop", "OPEN", false),
+        "c": row(5, "main", "OPEN", true),
+        "d": row(6, "main", "OPEN", false),
+    });
+    install_gh(&f, &state);
+    let open = |base: &str| {
+        f.core
+            .pull_request_readiness(f.project.id, "feature", base)
+            .unwrap()
+            .open_pull_request
+            .map(|pr| pr.number)
+    };
+    // Not the closed one, not the one to another base, not a fork's branch of the same name.
+    assert_eq!(open("main"), Some(6));
+    assert_eq!(open("develop"), Some(4));
+    assert_eq!(open("release"), None);
+}
+
+#[test]
+fn a_new_pull_request_gets_its_reviewers_assignees_and_labels() {
+    let f = fixture();
+    install_gh(&f, &ok_state());
+    commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
+    let created = f
+        .core
+        .create_pull_request(
+            f.project.id,
+            &PullRequestInput {
+                reviewers: vec!["ana".into()],
+                assignees: vec!["me".into()],
+                labels: vec!["bug".into()],
+                ..input("With people", "main", false)
+            },
+        )
+        .unwrap();
+    assert!(created.not_set.is_empty());
+    let detail = f
+        .core
+        .pull_request_detail(f.project.id, created.pull_request.number)
+        .unwrap();
+    assert_eq!(detail.assignees, ["me"]);
+    assert_eq!(detail.labels[0].name, "bug");
+    assert_eq!(detail.reviewers[0].login, "ana");
+}
+
+#[test]
+fn a_setting_github_refuses_is_named_while_the_pull_request_and_the_others_stay() {
+    let f = fixture();
+    let mut state = ok_state();
+    state["pr_edit_refused"] = serde_json::json!({"--add-reviewer": "ana cannot review"});
+    install_gh(&f, &state);
+    commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
+    let created = f
+        .core
+        .create_pull_request(
+            f.project.id,
+            &PullRequestInput {
+                reviewers: vec!["ana".into()],
+                assignees: vec!["me".into()],
+                labels: vec!["bug".into()],
+                ..input("With people", "main", false)
+            },
+        )
+        .unwrap();
+    let refused: Vec<_> = created
+        .not_set
+        .iter()
+        .map(|unset| (unset.setting, unset.reason.as_str()))
+        .collect();
+    assert_eq!(
+        refused,
+        [(PullRequestSetting::Reviewers, "ana cannot review")]
+    );
+    let detail = f
+        .core
+        .pull_request_detail(f.project.id, created.pull_request.number)
+        .unwrap();
+    assert_eq!(detail.assignees, ["me"]);
+    assert_eq!(detail.labels[0].name, "bug");
+    assert_eq!(f.create_calls().len(), 1);
+}
+
+#[test]
+fn a_created_item_that_cannot_be_read_back_is_still_reported_as_created() {
+    let f = fixture();
+    let mut state = ok_state();
+    state["view_error"] = serde_json::json!("HTTP 502");
+    install_gh(&f, &state);
+    commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
+    let pr = f
+        .core
+        .create_pull_request(f.project.id, &input("Mine", "main", true))
+        .unwrap()
+        .pull_request;
+    assert_eq!((pr.number, pr.title.as_str(), pr.draft), (7, "Mine", true));
+    assert_eq!((pr.head.as_str(), pr.base.as_str()), ("feature", "main"));
+
+    let issue = f
+        .core
+        .create_issue(
+            f.project.id,
+            "Broken",
+            "Body",
+            &["me".into()],
+            &["bug".into()],
+        )
+        .unwrap();
+    assert_eq!((issue.number, issue.title.as_str()), (8, "Broken"));
+    assert_eq!(issue.assignees, ["me"]);
+    assert_eq!(issue.labels[0].name, "bug");
+}
+
+#[test]
+fn candidates_name_the_repository_and_the_signed_in_user() {
+    let f = fixture();
+    install_gh(&f, &ok_state());
+    let candidates = f.core.pull_request_candidates(f.project.id).unwrap();
+    assert_eq!(candidates.repository, "fake/repo");
+    assert_eq!(candidates.viewer, "me");
 }
 
 #[test]
