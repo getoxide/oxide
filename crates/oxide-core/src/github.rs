@@ -678,6 +678,13 @@ impl Gh {
                         .collect();
                     let refs: Vec<&str> = rewritten.iter().map(String::as_str).collect();
                     self.run_with_input(cwd, &refs, input)
+                } else if args.first() == Some(&"repo") && args.get(1) == Some(&"view") {
+                    // `gh repo view` takes `<repository>` as a positional argument, not `--repo`.
+                    let mut extended: Vec<&str> = Vec::with_capacity(args.len() + 1);
+                    extended.extend_from_slice(&args[..2]);
+                    extended.push(slug);
+                    extended.extend_from_slice(&args[2..]);
+                    self.run_with_input(cwd, &extended, input)
                 } else if matches!(args.first(), Some(&"issue" | &"pr" | &"repo")) {
                     let mut extended: Vec<&str> = args.to_vec();
                     extended.push("--repo");
@@ -783,9 +790,29 @@ impl Gh {
         } else {
             stderr
         };
-        Err(GhError::Failed(redact_url_credentials(message.trim())))
+        let summarized = summarize_gh_stderr(message.trim());
+        Err(GhError::Failed(redact_url_credentials(&summarized)))
     }
+}
 
+/// Strips trailing CLI help text (`USAGE`, `FLAGS`, etc.) that `gh` appends to usage errors so
+/// the UI shows the actual error line instead of a full man page.
+fn summarize_gh_stderr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let looks_like_usage_dump = trimmed.contains("\nUSAGE\n")
+        || trimmed.contains("\nFLAGS\n")
+        || trimmed.contains("\nINHERITED FLAGS\n")
+        || trimmed.contains("\nLEARN MORE\n");
+    if looks_like_usage_dump && let Some((head, _)) = trimmed.split_once("\n\n") {
+        let head = head.trim();
+        if !head.is_empty() {
+            return head.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+impl Gh {
     /// Runs `gh` for binary output, reading at most `cap` bytes of it: a child that writes more
     /// is stopped and the call fails. Its standard error is not read.
     fn run_bounded(
@@ -3108,5 +3135,17 @@ mod auth_status_tests {
             "conclusion": null,
         });
         assert_eq!(check_from(&actually_running).state, CheckState::Pending);
+    }
+
+    #[test]
+    fn summarize_gh_stderr_strips_cli_usage_dump() {
+        let dump = "unknown flag: --repo\n\nDisplay the description and the README of a GitHub repository.\n\nUSAGE\n  gh repo view [<repository>] [flags]\n\nFLAGS\n  -w, --web   Open a repository in the browser\n";
+        assert_eq!(summarize_gh_stderr(dump), "unknown flag: --repo");
+
+        let api_err = "gh: Not Found (HTTP 404)";
+        assert_eq!(summarize_gh_stderr(api_err), api_err);
+
+        let multiline = "error line 1\n\nmore details without usage section";
+        assert_eq!(summarize_gh_stderr(multiline), multiline);
     }
 }

@@ -571,7 +571,9 @@ impl IssuesSurface {
                         cx,
                     ))
                     .when_some(self.model.error.clone(), |col, err| {
-                        col.child(div().text_xs().text_color(palette.error).child(err))
+                        col.child(crate::widgets::error_banner::render_error_banner(
+                            err, &palette,
+                        ))
                     })
                     .child(
                         h_flex()

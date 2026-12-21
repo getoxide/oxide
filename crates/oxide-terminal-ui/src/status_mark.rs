@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, Bounds, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    PathBuilder, Pixels, Styled as _, TestSupportExt as _, TimedTransformation, Transformation,
-    Window, canvas, div, point, px, svg,
+    Animation, AnimationExt as _, AnyElement, Bounds, ElementId, Hsla, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, PathBuilder, Pixels, Styled as _, TestSupportExt as _,
+    Transformation, Window, canvas, div, percentage, point, px, svg,
 };
 
 use super::status::TerminalStatus;
@@ -52,8 +52,9 @@ pub fn status_mark(status: TerminalStatus, owner: u32, palette: &OxidePalette) -
             .child(Icon::new(glyph).with_size(px(SIZE)).text_color(color))
             .into_any_element();
     }
-    // Draw the static track as a vector path and rotate the 1:1 arc via `TimedTransformation`, so
-    // GPUI updates only the sprite transform on the GPU without re-rendering the view.
+    // Draw the static track as a vector path and rotate the 1:1 arc with `with_animation` (the
+    // same clock `MaterialSpinner` uses) so the mark keeps spinning smoothly while the active
+    // Terminal is selected and automatically respects `reduce_motion`.
     let track = canvas(
         |_, _, _| {},
         move |bounds, _, window, _| paint_track(bounds, color, window),
@@ -65,10 +66,11 @@ pub fn status_mark(status: TerminalStatus, owner: u32, palette: &OxidePalette) -
         .absolute()
         .size(px(SIZE))
         .text_color(color)
-        .with_timed_transformation(TimedTransformation::rotation(
-            SPIN_PERIOD,
-            Transformation::default(),
-        ));
+        .with_animation(
+            ElementId::from(("terminal-status-spin", owner)),
+            Animation::new(SPIN_PERIOD).repeat_synced(),
+            |arc, delta| arc.with_transformation(Transformation::rotate(percentage(delta))),
+        );
     mark.child(track).child(arc).into_any_element()
 }
 

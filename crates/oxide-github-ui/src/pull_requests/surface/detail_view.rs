@@ -438,14 +438,9 @@ impl PullRequestsSurface {
             .bg(palette.background)
             .child(nav)
             .when_some(self.model.error.clone(), |col, err| {
-                col.child(
-                    div()
-                        .px_3()
-                        .py_1p5()
-                        .text_xs()
-                        .text_color(palette.error)
-                        .child(err),
-                )
+                col.child(div().px_3().pt_2().child(
+                    crate::widgets::error_banner::render_error_banner(err, &palette),
+                ))
             })
             .children(header)
             .children(tabs)
