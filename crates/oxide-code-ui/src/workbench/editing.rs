@@ -365,6 +365,68 @@ impl CodeWorkbenchView {
         }
     }
 
+    pub(super) fn on_capture_move_home(
+        &mut self,
+        _: &MoveHome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_smart_home(false, window, cx);
+    }
+
+    pub(super) fn on_capture_select_to_start_of_line(
+        &mut self,
+        _: &SelectToStartOfLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_smart_home(true, window, cx);
+    }
+
+    fn apply_smart_home(&mut self, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((editor_state, _truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        let word_wrap = self.settings.word_wrap != WordWrapOption::Off;
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            let selections = state.selections();
+            if selections.is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let visual_line_starts: Vec<Option<usize>> = if word_wrap {
+                let display_map = state.display_map();
+                selections
+                    .iter()
+                    .map(|(range, reversed)| {
+                        let cursor = if *reversed { range.start } else { range.end };
+                        let display_row = display_map.offset_to_display_row(cursor, false);
+                        if display_map.is_spacer_row(display_row) {
+                            return None;
+                        }
+                        let buf_line = display_map.display_row_to_buffer_line(display_row);
+                        if display_map.visible_wrap_row_count_for_buffer_line(buf_line) <= 1 {
+                            return None;
+                        }
+                        Some(display_map.display_row_column_to_offset(display_row, 0))
+                    })
+                    .collect()
+            } else {
+                vec![None; selections.len()]
+            };
+            let next_selections =
+                compute_smart_home_selections(&text, &selections, extend, &visual_line_starts);
+            state.set_selections(next_selections, cx);
+            true
+        });
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
     /// Returns the active tab's `EditorState` and `truncated` flag iff that editor
     /// currently holds window focus (never matching Quick Open or search inputs).
     pub(super) fn active_focused_editor(
@@ -1225,6 +1287,130 @@ mod tests {
         window.update(|_win, cx| {
             let copied = cx.read_from_clipboard().and_then(|c| c.text());
             assert_eq!(copied.as_deref(), Some("beta\r\n"));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn smart_home_and_end_toggle_indentation_and_stay_on_line(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::input::{MoveEnd, MoveToEnd, MoveToStart};
+
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/main.rs", "fn a() {\n    let x = 1;\n}\n");
+        let line_start = 9;
+        let first_non_ws = 13;
+        let line_end = 23;
+
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(18..18, cx));
+        });
+
+        // First Home goes to first non-whitespace char (never doc offset 0).
+        window.dispatch_action(MoveHome);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), first_non_ws..first_non_ws);
+        });
+
+        // Second Home toggles to column 0 of the current line.
+        window.dispatch_action(MoveHome);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), line_start..line_start);
+        });
+
+        // Third Home toggles back to first non-whitespace char.
+        window.dispatch_action(MoveHome);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), first_non_ws..first_non_ws);
+        });
+
+        // End stays on the current line (never jumps to doc end).
+        window.dispatch_action(MoveEnd);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), line_end..line_end);
+        });
+
+        // Document start / end actions still reach offset 0 and text.len().
+        let doc_len = view.read_with(&window, |v, cx| {
+            v.active_tab()
+                .unwrap()
+                .buffer
+                .editor_state
+                .read(cx)
+                .value()
+                .len()
+        });
+        window.dispatch_action(MoveToStart);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 0..0);
+        });
+        window.dispatch_action(MoveToEnd);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), doc_len..doc_len);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn shift_home_and_end_extend_and_shrink_single_and_multiple_cursors(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::input::SelectToEndOfLine;
+
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/multi.rs", "  alpha\n    beta\n");
+
+        // Single cursor Shift+Home toggles between first non-ws (2) and col 0 (0).
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(7..7, cx));
+        });
+        window.dispatch_action(SelectToStartOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(2..7, true)]);
+        });
+        window.dispatch_action(SelectToStartOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(0..7, true)]);
+        });
+        window.dispatch_action(SelectToStartOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(2..7, true)]);
+        });
+
+        // Multiple cursors: Shift+Home extends both selections with Smart Home.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| {
+                s.set_selections(vec![(7..7, false), (16..16, false)], cx);
+            });
+        });
+        window.dispatch_action(SelectToStartOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(2..7, true), (12..16, true)]);
+        });
+
+        // Multiple cursors: Shift+End selects to end of each respective line.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| {
+                s.set_selections(vec![(4..4, false), (13..13, false)], cx);
+            });
+        });
+        window.dispatch_action(SelectToEndOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(4..7, false), (13..16, false)]);
         });
     }
 }
