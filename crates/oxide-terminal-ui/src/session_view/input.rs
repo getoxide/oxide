@@ -15,6 +15,22 @@ use crate::model::{KITTY_DISAMBIGUATE, translate_pty_key};
 use oxide_ui::bridge::run_core;
 use oxide_ui::shortcuts::{ParsedShortcut, ShortcutActionId, ShortcutsGlobal};
 
+/// Returns whether `keystroke` should copy the active terminal selection on `os`.
+///
+/// On macOS, `Cmd+C` and `Ctrl+Shift+C` copy; bare `Ctrl+C` always sends `0x03`.
+/// On Windows and Linux, bare `Ctrl+C` also copies when a selection is active (otherwise `on_key_down`
+/// falls through and sends `0x03`).
+pub(super) fn should_copy_on_keystroke(os: TerminalOs, keystroke: &gpui_kit::Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    if m.alt || !keystroke.key.eq_ignore_ascii_case("c") {
+        return false;
+    }
+    if m.platform || (m.control && m.shift) {
+        return true;
+    }
+    !matches!(os, TerminalOs::MacOs) && m.control && !m.platform && !m.shift
+}
+
 /// Puts `value` in the command line with the caret after it, where typing goes on (`set_value`
 /// alone leaves a multi-line editor's caret at the start).
 pub(super) fn set_command_line(
@@ -64,9 +80,7 @@ impl TerminalSessionView {
         }
         let parser_active = self.model.fullscreen_parser_active();
 
-        if (m.platform || (m.control && m.shift))
-            && !m.alt
-            && key.eq_ignore_ascii_case("c")
+        if should_copy_on_keystroke(TerminalOs::current(), &event.keystroke)
             && self.copy_selection(cx)
         {
             cx.stop_propagation();
@@ -432,5 +446,29 @@ impl TerminalSessionView {
         });
         self.history_modal = Some(modal);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::Keystroke;
+
+    #[test]
+    fn copy_shortcut_matches_os_conventions() {
+        let ctrl_c = Keystroke::parse("ctrl-c").expect("parse ctrl-c");
+        let ctrl_shift_c = Keystroke::parse("ctrl-shift-c").expect("parse ctrl-shift-c");
+        let cmd_c = Keystroke::parse("cmd-c").expect("parse cmd-c");
+        let alt_ctrl_c = Keystroke::parse("ctrl-alt-c").expect("parse ctrl-alt-c");
+
+        assert!(should_copy_on_keystroke(TerminalOs::Windows, &ctrl_c));
+        assert!(should_copy_on_keystroke(TerminalOs::Linux, &ctrl_c));
+        assert!(!should_copy_on_keystroke(TerminalOs::MacOs, &ctrl_c));
+
+        for os in [TerminalOs::MacOs, TerminalOs::Linux, TerminalOs::Windows] {
+            assert!(should_copy_on_keystroke(os, &ctrl_shift_c));
+            assert!(should_copy_on_keystroke(os, &cmd_c));
+            assert!(!should_copy_on_keystroke(os, &alt_ctrl_c));
+        }
     }
 }

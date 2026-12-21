@@ -197,7 +197,12 @@ impl SshManager {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 let mut exit_status = None;
-                while let Some(msg) = channel.wait().await {
+                let mut channel_closed = false;
+                loop {
+                    let Some(msg) = channel.wait().await else {
+                        channel_closed = true;
+                        break;
+                    };
                     match msg {
                         russh::ChannelMsg::Data { data } => {
                             let remaining = max_bytes.saturating_sub(stdout.len());
@@ -219,11 +224,20 @@ impl SshManager {
                         russh::ChannelMsg::ExitStatus { exit_status: code } => {
                             exit_status = Some(code);
                         }
-                        russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                        russh::ChannelMsg::Eof => break,
+                        russh::ChannelMsg::Close => {
+                            channel_closed = true;
+                            break;
+                        }
                         _ => {}
                     }
                 }
-                diag::best_effort("ssh exec channel close", channel.close().await);
+                if !channel_closed
+                    && let Err(err) = channel.close().await
+                    && !matches!(err, russh::Error::SendError)
+                {
+                    diag::best_effort::<(), _>("ssh exec channel close", Err(err));
+                }
                 Ok::<_, Error>(SshExecOutput {
                     stdout: String::from_utf8_lossy(&stdout).into_owned(),
                     stderr: crate::redact::redact_url_credentials(&String::from_utf8_lossy(
