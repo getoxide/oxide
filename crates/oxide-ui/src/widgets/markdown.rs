@@ -91,6 +91,14 @@ pub struct MarkdownImageHints {
     pub height: Option<u32>,
     pub centered: bool,
     pub link_href: Option<String>,
+    pub theme_sources: ImageThemeSources,
+}
+
+/// The `<picture>` sources that replace an image's own URL under a dark or a light theme.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageThemeSources {
+    pub dark: Option<String>,
+    pub light: Option<String>,
 }
 
 /// A link extracted from a centered HTML navigation bar (`<p align="center"><a href="...">...</a></p>`).
@@ -103,9 +111,30 @@ pub struct CenteredNavLink {
 /// A local Markdown segment paired with optional HTML layout hints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalMarkdownItem {
+    /// What the item shows when no theme source applies; draw [`Self::segment_for_theme`] instead.
     pub segment: MarkdownSegment,
     pub image_hints: MarkdownImageHints,
     pub centered_links: Option<(Vec<CenteredNavLink>, String)>,
+}
+
+impl LocalMarkdownItem {
+    /// The segment to show under a dark or a light theme: a `<picture>` image takes the URL of its
+    /// source for that theme, everything else is the same in both.
+    pub fn segment_for_theme(&self, is_dark: bool) -> MarkdownSegment {
+        let sources = &self.image_hints.theme_sources;
+        let source = if is_dark {
+            &sources.dark
+        } else {
+            &sources.light
+        };
+        match (&self.segment, source) {
+            (MarkdownSegment::Image { alt, .. }, Some(url)) => MarkdownSegment::Image {
+                alt: alt.clone(),
+                url: url.clone(),
+            },
+            (segment, _) => segment.clone(),
+        }
+    }
 }
 
 /// Content-derived identity for a retained Markdown segment.
@@ -946,6 +975,171 @@ fn is_tag_name_boundary(byte: Option<u8>) -> bool {
     matches!(byte, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
 }
 
+fn parse_html_image(attrs: &str) -> Option<(MarkdownSegment, MarkdownImageHints)> {
+    let url = extract_attr(attrs, "src");
+    if !is_https_url(&url) && !is_local_image_candidate(&url) {
+        return None;
+    }
+    let alt = extract_attr(attrs, "alt").replace(['[', ']', '\n'], "");
+    let hints = MarkdownImageHints {
+        width: parse_html_dimension(attrs, "width"),
+        height: parse_html_dimension(attrs, "height"),
+        ..Default::default()
+    };
+    Some((MarkdownSegment::Image { alt, url }, hints))
+}
+
+/// Byte offset of the first `tag` (such as `<img` or `</picture`) in `html`, in any letter case.
+fn find_html_tag(html: &str, tag: &str) -> Option<usize> {
+    html.match_indices('<')
+        .map(|(start, _)| start)
+        .find(|start| {
+            let end = start + tag.len();
+            html.get(*start..end)
+                .is_some_and(|found| found.eq_ignore_ascii_case(tag))
+                && is_tag_name_boundary(html.as_bytes().get(end).copied())
+        })
+}
+
+/// The attributes of each `tag` in `html`, in document order.
+fn html_tag_attrs<'a>(html: &'a str, tag: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut rest = html;
+    std::iter::from_fn(move || {
+        let start = find_html_tag(rest, tag)? + tag.len();
+        let end = start + rest[start..].find('>')?;
+        let attrs = &rest[start..end];
+        rest = &rest[end + 1..];
+        Some(attrs)
+    })
+}
+
+/// Reads the content of a `<picture>`: its `<img>`, with the first source for each colour scheme.
+///
+/// Only `prefers-color-scheme` is understood. A source with another condition, or with none, is
+/// skipped, so that it never hides the `<img>`. Of a `srcset`, the first URL is used.
+fn parse_html_picture(inner: &str) -> Option<(MarkdownSegment, MarkdownImageHints)> {
+    if !holds_only_html_tags(inner) {
+        return None;
+    }
+    let (segment, mut hints) = html_tag_attrs(inner, "<img").find_map(parse_html_image)?;
+    for attrs in html_tag_attrs(inner, "<source") {
+        let media: String = extract_attr(attrs, "media")
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .collect();
+        let slot = match media.as_str() {
+            "(prefers-color-scheme:dark)" => &mut hints.theme_sources.dark,
+            "(prefers-color-scheme:light)" => &mut hints.theme_sources.light,
+            _ => continue,
+        };
+        let srcset = extract_attr(attrs, "srcset");
+        let url = srcset
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(',');
+        if slot.is_none() && (is_https_url(url) || is_local_image_candidate(url)) {
+            *slot = Some(url.to_string());
+        }
+    }
+    Some((segment, hints))
+}
+
+/// Offset of a `<picture>` that `line` opens outside a code span and does not close.
+fn unclosed_picture_start(line: &str) -> Option<usize> {
+    let mut pos = 0;
+    while let Some(start) = find_html_tag(&line[pos..], "<picture").map(|start| pos + start) {
+        pos = start + "<picture".len();
+        if !is_inside_code_span(line, start) && find_html_tag(&line[pos..], "</picture").is_none() {
+            return Some(start);
+        }
+    }
+    None
+}
+
+/// Whether `line` has `offset` inside a code span: between two runs of the same number of backticks.
+fn is_inside_code_span(line: &str, offset: usize) -> bool {
+    let run_len = |at: usize| line[at..].bytes().take_while(|byte| *byte == b'`').count();
+    let mut pos = 0;
+    while let Some(open) = line[pos..].find('`').map(|found| pos + found) {
+        if open >= offset {
+            return false;
+        }
+        let len = run_len(open);
+        pos = open + len;
+        let mut search = pos;
+        while let Some(close) = line[search..].find('`').map(|found| search + found) {
+            let close_len = run_len(close);
+            search = close + close_len;
+            if close_len == len {
+                if offset < close {
+                    return true;
+                }
+                pos = search;
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `html` has nothing but tags and whitespace, so that no text is lost with it.
+fn holds_only_html_tags(html: &str) -> bool {
+    let mut rest = html.trim_start();
+    while !rest.is_empty() {
+        let Some(end) = rest.starts_with('<').then(|| rest.find('>')).flatten() else {
+            return false;
+        };
+        rest = rest[end + 1..].trim_start();
+    }
+    true
+}
+
+/// Puts each `<picture>` element on one line, since items are split line by line. An element that is
+/// never closed, holds text, or is interrupted by a code fence or another `<picture>`, stays as it
+/// is.
+fn join_picture_lines(src: &str) -> String {
+    let lines: Vec<&str> = src.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut in_fence = false;
+    let mut ix = 0;
+    while let Some(&line) = lines.get(ix) {
+        ix += 1;
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence && let Some(start) = unclosed_picture_start(line) {
+            let rest = &lines[ix..];
+            let close = rest
+                .iter()
+                .take_while(|next| {
+                    !next.trim_start().starts_with("```")
+                        && find_html_tag(next, "<picture").is_none()
+                })
+                .position(|next| find_html_tag(next, "</picture").is_some());
+            if let Some(close) = close {
+                let in_quote = line.trim_start().starts_with('>');
+                let mut joined = line.to_string();
+                for next in &rest[..=close] {
+                    let next = next.trim();
+                    let quoted = next.strip_prefix('>').filter(|_| in_quote);
+                    joined.push(' ');
+                    joined.push_str(quoted.unwrap_or(next).trim_start());
+                }
+                let element = &joined[start..];
+                if find_html_tag(element, "</picture")
+                    .is_some_and(|end| holds_only_html_tags(&element[..end]))
+                {
+                    out.push(joined);
+                    ix += close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
+}
+
 fn trim_edge_html_wrappers(mut chunk: &str) -> &str {
     loop {
         chunk = chunk.trim();
@@ -1149,9 +1343,10 @@ fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
 }
 
 /// Splits Code workspace Markdown into segments while preserving HTML image size and center-alignment
-/// hints (e.g. `<p align="center"><img width="128" height="128" .../></p>`).
+/// hints (e.g. `<p align="center"><img width="128" height="128" .../></p>`) and the dark and light
+/// sources of a `<picture>` (see [`LocalMarkdownItem::segment_for_theme`]).
 pub fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
-    let cleaned = clean_local_markdown_source_preserving_imgs(src);
+    let cleaned = join_picture_lines(&clean_local_markdown_source_preserving_imgs(src));
     let mut items: Vec<LocalMarkdownItem> = Vec::new();
     let mut text_buf = String::new();
     let mut in_fence = false;
@@ -1220,35 +1415,38 @@ pub fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
             if bytes[idx] == b'<' {
                 let rest_lower = &lower_line[idx..];
                 let rest_raw = &line_with_mentions[idx..];
-                if rest_lower.starts_with("<img")
+                let html_image = if rest_lower.starts_with("<img")
                     && is_tag_name_boundary(bytes.get(idx + 4).copied())
                     && let Some(end) = rest_raw[4..].find('>')
                 {
-                    let attrs = &rest_raw[4..4 + end];
-                    let url = extract_attr(attrs, "src");
-                    if is_https_url(&url) || is_local_image_candidate(&url) {
-                        let alt = extract_attr(attrs, "alt").replace(['[', ']', '\n'], "");
-                        let width = parse_html_dimension(attrs, "width");
-                        let height = parse_html_dimension(attrs, "height");
-                        let (stripped_anchor, link_href) =
-                            strip_trailing_open_anchor(&mut text_buf);
-                        if stripped_anchor {
-                            skip_next_close_anchor = true;
-                        }
-                        flush_text(&mut text_buf, &mut items);
-                        items.push(LocalMarkdownItem {
-                            segment: MarkdownSegment::Image { alt, url },
-                            image_hints: MarkdownImageHints {
-                                width,
-                                height,
-                                centered: center_depth > 0,
-                                link_href,
-                            },
-                            centered_links: None,
-                        });
-                        idx += 4 + end + 1;
-                        continue;
+                    parse_html_image(&rest_raw[4..4 + end]).map(|image| (image, 4 + end + 1))
+                } else if rest_lower.starts_with("<picture")
+                    && is_tag_name_boundary(bytes.get(idx + 8).copied())
+                    && !is_inside_code_span(&line_with_mentions, idx)
+                    && let Some(close) = find_html_tag(rest_raw, "</picture")
+                    && let Some(end) = rest_raw[close..].find('>')
+                {
+                    parse_html_picture(&rest_raw[..close]).map(|image| (image, close + end + 1))
+                } else {
+                    None
+                };
+                if let Some(((segment, hints), consumed)) = html_image {
+                    let (stripped_anchor, link_href) = strip_trailing_open_anchor(&mut text_buf);
+                    if stripped_anchor {
+                        skip_next_close_anchor = true;
                     }
+                    flush_text(&mut text_buf, &mut items);
+                    items.push(LocalMarkdownItem {
+                        segment,
+                        image_hints: MarkdownImageHints {
+                            centered: center_depth > 0,
+                            link_href,
+                            ..hints
+                        },
+                        centered_links: None,
+                    });
+                    idx += consumed;
+                    continue;
                 }
                 if skip_next_close_anchor
                     && rest_lower.starts_with("</a")
@@ -1311,10 +1509,9 @@ pub fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                 items.push(LocalMarkdownItem {
                     segment: MarkdownSegment::Image { alt, url },
                     image_hints: MarkdownImageHints {
-                        width: None,
-                        height: None,
                         centered: center_depth > 0,
                         link_href,
+                        ..Default::default()
                     },
                     centered_links: None,
                 });
@@ -3272,6 +3469,179 @@ First paragraph with [ref][r1].
         assert_eq!(items[3].image_hints.link_href, None);
     }
 
+    /// The image URLs `src` shows in Oxide Dark and in Oxide Light.
+    fn image_urls_by_theme(src: &str) -> (Vec<String>, Vec<String>) {
+        let items = split_local_markdown_items(src);
+        let urls = |is_dark| {
+            items
+                .iter()
+                .filter_map(|item| match item.segment_for_theme(is_dark) {
+                    MarkdownSegment::Image { url, .. } => Some(url),
+                    _ => None,
+                })
+                .collect()
+        };
+        (urls(true), urls(false))
+    }
+
+    #[test]
+    fn local_picture_takes_the_source_of_the_theme_and_the_hints_of_its_img() {
+        let src = r#"
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/light.svg" />
+    <img width="270" height="84" alt="Oxide" src="assets/neutral.svg" />
+  </picture>
+</p>
+
+After
+"#;
+        let items = split_local_markdown_items(src);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(
+            items[0].segment_for_theme(true),
+            MarkdownSegment::Image {
+                alt: "Oxide".to_string(),
+                url: "assets/dark.svg".to_string(),
+            }
+        );
+        assert_eq!(
+            items[0].segment_for_theme(false),
+            MarkdownSegment::Image {
+                alt: "Oxide".to_string(),
+                url: "assets/light.svg".to_string(),
+            }
+        );
+        assert_eq!(items[0].image_hints.width, Some(270));
+        assert_eq!(items[0].image_hints.height, Some(84));
+        assert!(items[0].image_hints.centered);
+        assert_eq!(items[1].segment, MarkdownSegment::Text("After".into()));
+    }
+
+    #[test]
+    fn local_picture_shows_its_img_when_no_source_matches_the_theme() {
+        for (sources, dark, light) in [
+            ("", "img.png", "img.png"),
+            (
+                r#"<source media="(prefers-color-scheme: dark)" srcset="dark.png">"#,
+                "dark.png",
+                "img.png",
+            ),
+            (
+                r#"<source media="(min-width: 600px)" srcset="wide.png">"#,
+                "img.png",
+                "img.png",
+            ),
+            (
+                r#"<source media="(prefers-color-scheme: dark) and (min-width: 600px)" srcset="wide.png">"#,
+                "img.png",
+                "img.png",
+            ),
+            (
+                r#"<source type="image/avif" srcset="modern.avif">"#,
+                "img.png",
+                "img.png",
+            ),
+            (
+                r#"<source media="(prefers-color-scheme: light)" srcset="">"#,
+                "img.png",
+                "img.png",
+            ),
+            (
+                r#"<source media="(min-width: 1px)" srcset="wide.png"><source srcset='light.png 2x, big.png 3x' media='(PREFERS-COLOR-SCHEME:light)'><source media="(prefers-color-scheme: light)" srcset="second.png">"#,
+                "img.png",
+                "light.png",
+            ),
+        ] {
+            let src = format!(r#"<picture>{sources}<img src="img.png"></picture>"#);
+            assert_eq!(
+                image_urls_by_theme(&src),
+                (vec![dark.to_string()], vec![light.to_string()]),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_picture_reads_tags_split_over_lines_and_keeps_the_text_around_it() {
+        let src = "Before\n<PICTURE>\n  <source\n    media=\"(prefers-color-scheme: dark)\"\n    srcset=\"dark.png\"\n  />\n\n  <img\n    alt=\"Logo\"\n    src=\"img.png\"\n  />\n</PICTURE> after\n\nLast";
+        assert_eq!(
+            image_urls_by_theme(src),
+            (vec!["dark.png".to_string()], vec!["img.png".to_string()])
+        );
+        let texts: Vec<_> = split_local_markdown_items(src)
+            .into_iter()
+            .filter_map(|item| match item.segment {
+                MarkdownSegment::Text(text) => Some(text.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Before", "after\n\nLast"]);
+    }
+
+    #[test]
+    fn local_picture_split_over_lines_in_a_quote_follows_the_theme() {
+        let src = "> <picture>\n>   <source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n>   <img src=\"img.png\">\n> </picture>";
+        assert_eq!(
+            image_urls_by_theme(src),
+            (vec!["dark.png".to_string()], vec!["img.png".to_string()])
+        );
+    }
+
+    #[test]
+    fn local_picture_in_code_or_never_closed_swallows_nothing() {
+        let picture = r#"<picture><source media="(prefers-color-scheme: dark)" srcset="dark.png"><img src="img.png"></picture>"#;
+
+        let fenced = format!("```html\n{picture}\n```");
+        assert_eq!(image_urls_by_theme(&fenced), (vec![], vec![]));
+
+        let mentioned = format!("Use `<picture>` here.\n\nMiddle\n\n{picture}");
+        let items = split_local_markdown_items(&mentioned);
+        assert_eq!(
+            items[0].segment,
+            MarkdownSegment::Text("Use `<picture>` here.\n\nMiddle".into())
+        );
+        assert_eq!(
+            image_urls_by_theme(&mentioned),
+            (vec!["dark.png".to_string()], vec!["img.png".to_string()])
+        );
+
+        for src in [
+            "<picture>\n\n# Title\n\nMiddle\n\n<img src=\"img.png\">\n\nClose it with `</picture>` please.",
+            "<picture>\n\nMiddle\n\n<img src=\"img.png\">\n</picture>",
+            "Write ``<picture>`` Middle <img src=\"img.png\"> then ``</picture>``.",
+        ] {
+            assert_eq!(
+                image_urls_by_theme(src),
+                (vec!["img.png".to_string()], vec!["img.png".to_string()]),
+                "{src}"
+            );
+            assert!(
+                split_local_markdown_items(src).iter().any(|item| {
+                    matches!(&item.segment, MarkdownSegment::Text(text) if text.contains("Middle"))
+                }),
+                "{src}"
+            );
+        }
+
+        let shown_as_code = format!("Write ``{picture}`` here.");
+        assert_eq!(
+            image_urls_by_theme(&shown_as_code),
+            (vec!["img.png".to_string()], vec!["img.png".to_string()]),
+            "an `<img>` in a code span is still read, its `<picture>` is not"
+        );
+
+        let unclosed = format!("<picture>\n\nMiddle\n\n{picture}");
+        assert_eq!(
+            image_urls_by_theme(&unclosed),
+            (vec!["dark.png".to_string()], vec!["img.png".to_string()])
+        );
+        assert!(split_local_markdown_items(&unclosed).iter().any(|item| {
+            matches!(&item.segment, MarkdownSegment::Text(text) if text.contains("Middle"))
+        }));
+    }
+
     #[test]
     fn parses_shields_io_badges_including_real_readme_badges() {
         let license = parse_shields_badge("https://img.shields.io/badge/license-MIT-blue.svg")
@@ -3309,20 +3679,24 @@ First paragraph with [ref][r1].
     }
 
     #[test]
-    fn real_readme_header_extracts_centered_logo_and_consecutive_badges() {
+    fn real_readme_header_follows_the_theme_and_keeps_consecutive_badges() {
         let readme = include_str!("../../../../README.md");
         let items = split_local_markdown_items(readme);
         assert!(matches!(
             &items[0].segment,
-            MarkdownSegment::Image { url, .. } if url == "assets/icons/oxide-app-icon.svg"
+            MarkdownSegment::Image { url, .. } if url == "assets/readme/oxide-header.svg"
         ));
         assert_eq!(
             items[0].image_hints,
             MarkdownImageHints {
-                width: Some(112),
-                height: Some(112),
+                width: Some(270),
+                height: Some(84),
                 centered: true,
-                ..Default::default()
+                link_href: None,
+                theme_sources: ImageThemeSources {
+                    dark: Some("assets/readme/oxide-header-dark.svg".to_string()),
+                    light: Some("assets/readme/oxide-header-light.svg".to_string()),
+                },
             }
         );
         let badge_start = items
@@ -3338,11 +3712,8 @@ First paragraph with [ref][r1].
             items[badge_start].image_hints.link_href.as_deref(),
             Some("https://github.com/getoxide/oxide/releases/latest")
         );
-        assert_eq!(
-            items[badge_start + 1].image_hints.link_href.as_deref(),
-            Some("LICENSE")
-        );
-        for offset in 0..3 {
+        assert_eq!(items[badge_start + 1].image_hints.link_href, None);
+        for offset in 0..2 {
             assert!(
                 matches!(
                     &items[badge_start + offset].segment,

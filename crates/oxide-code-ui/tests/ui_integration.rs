@@ -2167,6 +2167,109 @@ fn code_workbench_markdown_loads_local_raster_and_svg_and_opens_lightbox(cx: &mu
 }
 
 #[gpui_kit::test]
+fn code_workbench_markdown_picture_follows_the_theme(cx: &mut TestAppContext) {
+    use oxide_ui::theme::{
+        Appearance, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, THEME_SYSTEM, apply_theme,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-picture");
+    std::fs::create_dir_all(repo_dir.join("docs")).expect("create docs");
+    std::fs::create_dir_all(repo_dir.join("assets")).expect("create assets");
+    for name in ["dark", "light", "neutral", "plain"] {
+        std::fs::write(
+            repo_dir.join(format!("assets/{name}.svg")),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="540" height="168"><rect width="540" height="168" fill="red"/></svg>"#,
+        )
+        .expect("write SVG");
+    }
+    std::fs::write(
+        repo_dir.join("docs/README.md"),
+        r#"<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../assets/light.svg" />
+    <img width="270" height="84" alt="Header" src="../assets/neutral.svg" />
+  </picture>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="missing.svg">
+  <img alt="Broken" src="../assets/plain.svg">
+</picture>
+
+After the pictures
+"#,
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("docs/README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    for theme in [
+        THEME_OXIDE_DARK,
+        THEME_OXIDE_LIGHT,
+        THEME_SYSTEM,
+        THEME_OXIDE_DARK,
+    ] {
+        // No parking between the theme change and the frame: the image must change at once.
+        cx.update_window(handle, |_, window, cx| {
+            apply_theme(
+                Appearance {
+                    theme_name: theme.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            window.render_frame(cx);
+
+            let is_dark = OxideTheme::read(cx).palette.is_dark;
+            let (shown, hidden) = if is_dark {
+                ("dark", "light")
+            } else {
+                ("light", "dark")
+            };
+            let id = |name: &str| {
+                gpui_kit::SharedString::from(format!("markdown-local-image:../assets/{name}.svg:0"))
+            };
+            assert!(window.find(id(shown)).visible(), "{theme}");
+            assert!(window.try_find(id(hidden)).is_none(), "{theme}");
+            assert!(window.try_find(id("neutral")).is_none(), "{theme}");
+
+            let image = window.find(id(shown)).bounds();
+            assert_eq!(image.size.width, px(270.0), "{theme}");
+            assert_eq!(image.size.height, px(84.0), "{theme}");
+            let preview = window.find("markdown-preview").bounds();
+            assert!(
+                (f32::from(image.center().x) - f32::from(preview.center().x)).abs() < 1.0,
+                "{theme}: {image:?} is not centred in {preview:?}"
+            );
+
+            // A broken source fails like any other image, and only in the theme that picks it.
+            let broken = "markdown-local-image-fallback:missing.svg:0";
+            assert_eq!(window.try_find(broken).is_some(), is_dark, "{theme}");
+            assert_eq!(window.try_find(id("plain")).is_some(), !is_dark, "{theme}");
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn code_workbench_markdown_local_image_failures_have_safe_fallbacks(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
