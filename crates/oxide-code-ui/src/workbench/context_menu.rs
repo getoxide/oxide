@@ -106,12 +106,8 @@ pub fn editor_context_menu_items(state: &EditorContextMenuState) -> Vec<EditorCo
             EditorContextMenuAction::FormatSelection,
         ),
         EditorContextMenuItem::Separator,
-        item(
-            "Cut",
-            editable && state.has_selection,
-            EditorContextMenuAction::Cut,
-        ),
-        item("Copy", state.has_selection, EditorContextMenuAction::Copy),
+        item("Cut", editable, EditorContextMenuAction::Cut),
+        item("Copy", true, EditorContextMenuAction::Copy),
         item("Paste", editable, EditorContextMenuAction::Paste),
         EditorContextMenuItem::Separator,
         item("Copy Path", true, EditorContextMenuAction::CopyPath),
@@ -306,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_disables_format_selection_cut_and_copy_without_selection() {
+    fn context_menu_disables_format_selection_but_allows_line_cut_and_copy_without_selection() {
         let state = EditorContextMenuState {
             readonly: false,
             has_selection: false,
@@ -319,8 +315,23 @@ mod tests {
 
         assert!(!lookup("Format Document"));
         assert!(lookup("Format Selection"));
-        assert!(lookup("Cut"));
-        assert!(lookup("Copy"));
+        assert!(!lookup("Cut"));
+        assert!(!lookup("Copy"));
         assert!(!lookup("Paste"));
+    }
+
+    #[test]
+    fn context_menu_disables_cut_but_allows_copy_when_readonly_without_selection() {
+        let state = EditorContextMenuState {
+            readonly: true,
+            has_selection: false,
+            ..Default::default()
+        };
+        let states = item_states(&state);
+        let lookup = |name: &str| states.iter().find(|(l, _)| *l == name).unwrap().1;
+
+        assert!(lookup("Cut"));
+        assert!(!lookup("Copy"));
+        assert!(lookup("Paste"));
     }
 }

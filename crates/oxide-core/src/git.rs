@@ -824,7 +824,9 @@ pub fn git_diff_hunks_at(cwd: &Path, rel_path: &str) -> Result<Vec<GitDiffHunk>>
         return Ok(Vec::new());
     }
 
-    let full_path = cwd.join(&normalized);
+    let Ok(full_path) = crate::files::resolve(cwd, &normalized) else {
+        return Ok(Vec::new());
+    };
     let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
         return Ok(Vec::new());
     };

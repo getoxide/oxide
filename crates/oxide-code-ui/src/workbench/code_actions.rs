@@ -478,7 +478,7 @@ impl CodeWorkbenchView {
         let Some(srv) = self.server_language_for(&tab.effective_language()) else {
             return;
         };
-        let (current_text, sel, lsp_range) = {
+        let (current_text, lsp_range) = {
             let s = editor_state.read(cx);
             let sel = s.selected_range();
             if sel.is_empty() {
@@ -487,13 +487,8 @@ impl CodeWorkbenchView {
             let rope = s.text();
             let start = rope.offset_to_position(sel.start.min(rope.len()));
             let end = rope.offset_to_position(sel.end.min(rope.len()));
-            (
-                s.value().to_string(),
-                sel,
-                lsp_types::Range::new(start, end),
-            )
+            (s.value().to_string(), lsp_types::Range::new(start, end))
         };
-        let _ = sel;
         let (insert_spaces, tab_size) = self.active_indentation();
         let Some(task) = self.lsp.format_range(
             &srv,
