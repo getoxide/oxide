@@ -183,8 +183,10 @@ impl CodeWorkbenchView {
         }
         let document = extract_frontmatter(&tab.preview_state.content);
         let items = cached_local_markdown_items(&document.markdown);
-        let segments: Vec<MarkdownSegment> =
-            items.iter().map(|item| item.segment.clone()).collect();
+        let segments: Vec<MarkdownSegment> = items
+            .iter()
+            .map(|item| item.segment_for_theme(palette.is_dark))
+            .collect();
         let segment_ids = markdown_segment_ids(&segments);
 
         let is_inline_remote_item = |url: &str| {
@@ -255,7 +257,7 @@ impl CodeWorkbenchView {
                 idx += 1;
                 continue;
             }
-            match &item.segment {
+            match &segments[idx] {
                 MarkdownSegment::Text(markdown) => {
                     let key = SharedString::from(format!(
                         "code-markdown-preview:{}:{}",
@@ -340,7 +342,7 @@ impl CodeWorkbenchView {
                     let mut chips = Vec::new();
                     let mut any_centered = false;
                     while idx < items.len() {
-                        if let MarkdownSegment::Image { alt, url } = &items[idx].segment
+                        if let MarkdownSegment::Image { alt, url } = &segments[idx]
                             && is_inline_remote_item(url)
                         {
                             any_centered |= items[idx].image_hints.centered;
