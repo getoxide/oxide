@@ -47,32 +47,40 @@ impl ReleaseTags {
         cx.try_global::<ReleaseTagsGlobal>().map(|g| g.0.clone())
     }
 
-    /// What is known of the latest release of `repo`, asking for it when it was never read or is
-    /// old. While an old answer is read again it stays the one shown.
-    pub fn latest(repo: &str, cx: &mut App) -> ReleaseTag {
+    /// What is known of the latest release of `repo`. It never asks: see [`Self::request`].
+    pub fn known(repo: &str, cx: &App) -> ReleaseTag {
+        Self::try_entity(cx)
+            .and_then(|tags| {
+                tags.read(cx)
+                    .entries
+                    .get(repo)
+                    .map(|entry| entry.tag.clone())
+            })
+            .unwrap_or(ReleaseTag::Unavailable)
+    }
+
+    /// Asks for the latest release of `repo` when it was never read or is old. While an old
+    /// answer is read again it stays the one shown.
+    pub fn request(repo: &str, cx: &mut App) {
         let Some(tags) = Self::try_entity(cx) else {
-            return ReleaseTag::Unavailable;
+            return;
         };
-        let now = cx.background_executor().now();
-        let known = tags.read(cx).entries.get(repo);
-        if let Some(entry) = known
-            && now.saturating_duration_since(entry.asked_at) < REFRESH_AFTER
-        {
-            return entry.tag.clone();
-        }
-        let shown = known.map_or(ReleaseTag::Loading, |entry| entry.tag.clone());
         tags.update(cx, |this, cx| {
-            this.entries.insert(
-                repo.to_string(),
-                Entry {
-                    tag: shown.clone(),
-                    asked_at: now,
-                },
-            );
+            let now = cx.background_executor().now();
+            let known = this.entries.get(repo);
+            if this.queue.iter().any(|queued| queued == repo)
+                || known.is_some_and(|entry| {
+                    now.saturating_duration_since(entry.asked_at) < REFRESH_AFTER
+                })
+            {
+                return;
+            }
+            let tag = known.map_or(ReleaseTag::Loading, |entry| entry.tag.clone());
+            this.entries
+                .insert(repo.to_string(), Entry { tag, asked_at: now });
             this.queue.push_back(repo.to_string());
             this.read_next(cx);
         });
-        shown
     }
 
     /// Keeps the answer for `repo` and tells the views that show it.

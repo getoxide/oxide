@@ -1311,6 +1311,33 @@ fn parse_centered_html_link_bar(chunk: &str) -> Option<(Vec<CenteredNavLink>, St
     Some((links, separator.unwrap_or_else(|| "·".to_string())))
 }
 
+fn opens_centered_block(line: &str) -> bool {
+    let lower = line.trim_start().to_ascii_lowercase();
+    ["<p", "<div", "<h1", "<h2", "<h3", "<h4", "<h5", "<h6"]
+        .iter()
+        .any(|tag| {
+            lower.strip_prefix(tag).is_some_and(|rest| {
+                is_tag_name_boundary(rest.as_bytes().first().copied())
+                    && rest.split_once('>').is_some_and(|(attrs, _)| {
+                        extract_attr(attrs, "align").eq_ignore_ascii_case("center")
+                    })
+            })
+        })
+}
+
+/// Drops the breaks and HTML wrappers around a chunk: beside an image they separate nothing, and
+/// a leading break would turn the Markdown after it into raw HTML.
+fn trim_edge_breaks(chunk: &str) -> &str {
+    let mut chunk = trim_edge_html_wrappers(chunk);
+    while let Some(rest) = ["<br>", "<br/>", "<br />"]
+        .iter()
+        .find_map(|br| chunk.strip_prefix(br).or_else(|| chunk.strip_suffix(br)))
+    {
+        chunk = trim_edge_html_wrappers(rest.trim());
+    }
+    chunk
+}
+
 fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
     let normalized = normalize_markdown_source(src);
     let no_comments = strip_html_comments(&normalized);
@@ -1319,7 +1346,7 @@ fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
 
     let mut lines = Vec::new();
     let mut in_fence = false;
-    // An HTML block lasts until a blank line. A break in it stays a tag: as a newline it would
+    // A centered block lasts until a blank line. A break in it stays a tag: as a newline it would
     // end the block, and with it the alignment of the text after the break.
     let mut in_html_block = false;
     for line in with_times.lines() {
@@ -1331,7 +1358,7 @@ fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
         }
         if trimmed.is_empty() {
             in_html_block = false;
-        } else if !in_fence && is_html_block_line(line) {
+        } else if !in_fence && opens_centered_block(line) {
             in_html_block = true;
         }
         if !in_fence
@@ -1369,7 +1396,7 @@ pub fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
     let mut center_depth = 0usize;
 
     let flush_text = |buf: &mut String, out: &mut Vec<LocalMarkdownItem>| {
-        let trimmed = trim_edge_html_wrappers(buf);
+        let trimmed = trim_edge_breaks(buf);
         if !trimmed.is_empty() && !is_empty_html_wrapper_chunk(trimmed) {
             let centered_links = parse_centered_html_link_bar(trimmed);
             out.push(LocalMarkdownItem {
@@ -3807,6 +3834,30 @@ After
                 "One\ntwo",
             ]
         );
+    }
+
+    #[test]
+    fn breaks_beside_images_leave_no_segment_and_no_raw_markdown() {
+        let texts = |src: &str| -> Vec<String> {
+            split_local_markdown_items(src)
+                .iter()
+                .filter_map(|item| match &item.segment {
+                    MarkdownSegment::Text(text) => Some(text.trim().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            texts("<img src=\"a.png\"><br>\n## Title **one**\n"),
+            ["## Title **one**"]
+        );
+        assert_eq!(
+            texts("<a href=\"x\"><img src=\"a.png\"></a><br>\nText **one** [two](x)\n"),
+            ["Text **one** [two](x)"]
+        );
+        let badges =
+            "<p align=\"center\">\n<img src=\"a.png\"><br/>\n<img src=\"b.png\"><br/>\n</p>\n";
+        assert!(texts(badges).is_empty(), "{:?}", texts(badges));
     }
 
     #[test]

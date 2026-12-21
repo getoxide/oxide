@@ -1721,6 +1721,10 @@ const MAX_RELEASE_TAG_BYTES: u64 = 1024;
 /// `gh api repos/<owner>/<repo>/releases/latest`. Drafts and pre-releases never count.
 pub(crate) fn latest_release_tag(gh: &Gh, cwd: &Path, slug: &str) -> Result<String> {
     let (owner, repo) = validate_github_slug(slug).map_err(Error::Github)?;
+    // GitHub's own limits; the names come from a file nobody vetted.
+    if owner.len() > 39 || repo.len() > 100 {
+        return Err(Error::Github("The repository name is too long.".into()));
+    }
     gh.require_ready(cwd)?;
     gh.release_tags.get_or(&slug.to_ascii_lowercase(), || {
         let endpoint = format!("repos/{owner}/{repo}/releases/latest");
@@ -2151,6 +2155,8 @@ mod tests {
         assert!(latest_release_tag(&gh, cwd.path(), "fake/unreleased").is_err());
         assert!(latest_release_tag(&gh, cwd.path(), "../evil").is_err());
         assert!(latest_release_tag(&gh, cwd.path(), "-fake/repo").is_err());
+        let long = format!("fake/{}", "r".repeat(101));
+        assert!(latest_release_tag(&gh, cwd.path(), &long).is_err());
     }
 
     #[test]

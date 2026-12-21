@@ -806,7 +806,7 @@ impl CodeWorkbenchView {
             .map(|badge| (badge, alt.to_string()))
             .or_else(|| {
                 let release = parse_release_badge(url)?;
-                let badge = release.with_tag(&ReleaseTags::latest(&release.repo, cx));
+                let badge = release.with_tag(&ReleaseTags::known(&release.repo, cx));
                 // The alt text cannot know the version, so a screen reader hears both.
                 let name = match alt.trim() {
                     "" => String::new(),
