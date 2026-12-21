@@ -28,12 +28,12 @@ use oxide_terminal_ui::sidebar_drag::{
 };
 use oxide_terminal_ui::sidebar_entries::{
     SidebarEntry, SidebarFocusItem, SidebarTopKey, compute_drop_slot, drop_indicator_center_y,
-    sidebar_entries, sidebar_group_first_child, sidebar_parent_group, terminal_display_title,
-    visible_sidebar_items,
+    sidebar_entries, sidebar_group_first_child_for_item, sidebar_parent_focus_item, ssh_host_key,
+    terminal_display_title, visible_sidebar_items_with_ssh,
 };
 use oxide_terminal_ui::status::TerminalStatus;
 use oxide_terminal_ui::status_mark::{status_color, status_mark};
-use oxide_terminal_ui::tab::TerminalTab;
+use oxide_terminal_ui::tab::{SshConnectionState, TerminalTab};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::paths::readable_path;
 use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
@@ -54,13 +54,18 @@ impl Render for DragSidebarFiles {
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
+/// Opacity of black laid over the sidebar surface to tint the Files sheet, and of its upward
+/// shadow, in the dark and light themes.
+const FILES_SHEET_TINT: (f32, f32) = (0.14, 0.035);
+const FILES_SHEET_SHADOW: (f32, f32) = (0.3, 0.08);
+
 impl WorkspaceShell {
     fn begin_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
         self.hovered_terminal = None;
         self.renaming_tab = None;
         self.sidebar_drop_flash = None;
 
-        let (entries, tabs_len_for_project) = {
+        let (entries, group_len) = {
             let m = self.model.read(cx);
             let entries = sidebar_entries(&m.tabs, &m.projects);
             let group_len = match payload.item {
@@ -68,6 +73,15 @@ impl WorkspaceShell {
                     .tabs
                     .iter()
                     .filter(|t| t.project_id == Some(project_id))
+                    .count(),
+                SidebarDragItem::SshTerminal { host_key, .. } => m
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        t.ssh
+                            .as_ref()
+                            .is_some_and(|s| ssh_host_key(&s.connection_key) == host_key)
+                    })
                     .count(),
                 SidebarDragItem::TopLevel(_) => 0,
             };
@@ -98,7 +112,30 @@ impl WorkspaceShell {
                 };
                 let cached = cache.group_spans.get(&project_id);
                 let spans = if let Some(s) = cached
-                    && s.len() == tabs_len_for_project
+                    && s.len() == group_len
+                {
+                    s.clone()
+                } else {
+                    fallback_spans(tabs.len(), 30.0, 2.0)
+                };
+                (ix, spans)
+            }
+            SidebarDragItem::SshTerminal { host_key, tab_id } => {
+                let Some(SidebarEntry::SshGroup { tabs, .. }) = entries.iter().find(|e| {
+                    matches!(
+                        e,
+                        SidebarEntry::SshGroup { ssh, .. }
+                            if ssh_host_key(&ssh.connection_key) == host_key
+                    )
+                }) else {
+                    return;
+                };
+                let Some(ix) = tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                let cached = cache.ssh_group_spans.get(&host_key);
+                let spans = if let Some(s) = cached
+                    && s.len() == group_len
                 {
                     s.clone()
                 } else {
@@ -182,6 +219,37 @@ impl WorkspaceShell {
         ) {
             return;
         }
+        self.update_sidebar_drag_group_bounds(bounds, pos, cx);
+    }
+
+    fn update_sidebar_drag_ssh_group(
+        &mut self,
+        host_key: u64,
+        bounds: Bounds<Pixels>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.sidebar_drag.as_mut() else {
+            return;
+        };
+        if !matches!(
+            drag.item,
+            SidebarDragItem::SshTerminal { host_key: hk, .. } if hk == host_key
+        ) {
+            return;
+        }
+        self.update_sidebar_drag_group_bounds(bounds, pos, cx);
+    }
+
+    fn update_sidebar_drag_group_bounds(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.sidebar_drag.as_mut() else {
+            return;
+        };
         if !drag.pointer_in_viewport {
             if drag.target_slot.take().is_some() {
                 cx.notify();
@@ -221,6 +289,19 @@ impl WorkspaceShell {
                         m.reorder_project_terminal(project_id, tab_id, target_slot, cx)
                     })
                 }
+                SidebarDragItem::SshTerminal { host_key, tab_id } => {
+                    let key = self.model.read(cx).tabs.iter().find_map(|t| {
+                        t.ssh
+                            .as_ref()
+                            .filter(|s| ssh_host_key(&s.connection_key) == host_key)
+                            .map(|s| s.connection_key.clone())
+                    });
+                    key.is_some_and(|connection_key| {
+                        self.model.update(cx, |m, cx| {
+                            m.reorder_ssh_terminal(&connection_key, tab_id, target_slot, cx)
+                        })
+                    })
+                }
             };
             if reordered {
                 self.sidebar_drop_flash_gen = self.sidebar_drop_flash_gen.saturating_add(1);
@@ -252,15 +333,16 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (entries, folded, selected_tab_id) = {
+        let (entries, folded, folded_ssh, selected_tab_id) = {
             let m = self.model.read(cx);
             (
                 sidebar_entries(&m.tabs, &m.projects),
                 m.folded_projects.clone(),
+                m.folded_ssh_hosts.clone(),
                 m.selected_tab_id,
             )
         };
-        let visible = visible_sidebar_items(&entries, &folded);
+        let visible = visible_sidebar_items_with_ssh(&entries, &folded, &folded_ssh);
         self.sidebar_row_focus_handles
             .retain(|k, _| visible.contains(k));
         for &item in &visible {
@@ -272,7 +354,7 @@ impl WorkspaceShell {
             .iter()
             .filter_map(|e| match e {
                 SidebarEntry::Group { project, .. } => Some(project.id),
-                SidebarEntry::Terminal { .. } => None,
+                SidebarEntry::SshGroup { .. } | SidebarEntry::Terminal { .. } => None,
             })
             .collect();
         self.group_new_focus_handles
@@ -280,6 +362,20 @@ impl WorkspaceShell {
         for pid in group_pids {
             self.group_new_focus_handles
                 .entry(pid)
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+        let ssh_group_keys: Vec<u64> = entries
+            .iter()
+            .filter_map(|e| match e {
+                SidebarEntry::SshGroup { ssh, .. } => Some(ssh_host_key(&ssh.connection_key)),
+                SidebarEntry::Group { .. } | SidebarEntry::Terminal { .. } => None,
+            })
+            .collect();
+        self.ssh_group_new_focus_handles
+            .retain(|key, _| ssh_group_keys.contains(key));
+        for key in ssh_group_keys {
+            self.ssh_group_new_focus_handles
+                .entry(key)
                 .or_insert_with(|| cx.focus_handle().tab_stop(true));
         }
         self.sidebar_row_bounds
@@ -330,26 +426,26 @@ impl WorkspaceShell {
             if visible.contains(&candidate) {
                 return Some(candidate);
             }
-            if let Some(pid) = sidebar_parent_group(entries, tab_id) {
-                let group = SidebarFocusItem::ProjectGroup(pid);
-                if visible.contains(&group) {
-                    return Some(group);
-                }
+            if let Some(group) = sidebar_parent_focus_item(entries, tab_id)
+                && visible.contains(&group)
+            {
+                return Some(group);
             }
         }
         visible.first().copied()
     }
 
     pub(super) fn focus_terminals_view_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (entries, folded, selected_tab_id) = {
+        let (entries, folded, folded_ssh, selected_tab_id) = {
             let m = self.model.read(cx);
             (
                 sidebar_entries(&m.tabs, &m.projects),
                 m.folded_projects.clone(),
+                m.folded_ssh_hosts.clone(),
                 m.selected_tab_id,
             )
         };
-        let visible = visible_sidebar_items(&entries, &folded);
+        let visible = visible_sidebar_items_with_ssh(&entries, &folded, &folded_ssh);
         if visible.is_empty() {
             self.sidebar_focused_item = None;
             self.terminals_focus_handle.focus(window, cx);
@@ -445,43 +541,71 @@ impl WorkspaceShell {
         };
         let moved = match item {
             SidebarFocusItem::Terminal(tab_id) => {
-                if let Some(pid) = sidebar_parent_group(&entries, tab_id) {
-                    let Some(tabs) = entries.iter().find_map(|e| match e {
-                        SidebarEntry::Group { project, tabs } if project.id == pid => Some(tabs),
-                        _ => None,
-                    }) else {
-                        return;
-                    };
-                    let Some(from_ix) = tabs.iter().position(|t| t.id == tab_id) else {
-                        return;
-                    };
-                    let target_ix = from_ix as isize + delta;
-                    if target_ix < 0 || target_ix >= tabs.len() as isize {
-                        return;
-                    }
-                    let target_slot = if delta < 0 { from_ix - 1 } else { from_ix + 2 };
-                    self.model.update(cx, |m, cx| {
-                        m.reorder_project_terminal(pid, tab_id, target_slot, cx)
-                    })
-                } else {
-                    let Some((from_ix, top_key)) =
-                        entries.iter().enumerate().find_map(|(ix, e)| match e {
-                            SidebarEntry::Terminal { tab, .. } if tab.id == tab_id => {
-                                Some((ix, e.top_key()))
+                match sidebar_parent_focus_item(&entries, tab_id) {
+                    Some(SidebarFocusItem::ProjectGroup(pid)) => {
+                        let Some(tabs) = entries.iter().find_map(|e| match e {
+                            SidebarEntry::Group { project, tabs } if project.id == pid => {
+                                Some(tabs)
                             }
                             _ => None,
+                        }) else {
+                            return;
+                        };
+                        let Some(from_ix) = tabs.iter().position(|t| t.id == tab_id) else {
+                            return;
+                        };
+                        let target_ix = from_ix as isize + delta;
+                        if target_ix < 0 || target_ix >= tabs.len() as isize {
+                            return;
+                        }
+                        let target_slot = if delta < 0 { from_ix - 1 } else { from_ix + 2 };
+                        self.model.update(cx, |m, cx| {
+                            m.reorder_project_terminal(pid, tab_id, target_slot, cx)
                         })
-                    else {
-                        return;
-                    };
-                    let target_ix = from_ix as isize + delta;
-                    if target_ix < 0 || target_ix >= entries.len() as isize {
-                        return;
                     }
-                    let target_slot = if delta < 0 { from_ix - 1 } else { from_ix + 2 };
-                    self.model.update(cx, |m, cx| {
-                        m.reorder_sidebar_entry(top_key, target_slot, cx)
-                    })
+                    Some(SidebarFocusItem::SshGroup(host_key)) => {
+                        let Some((connection_key, tabs)) = entries.iter().find_map(|e| match e {
+                            SidebarEntry::SshGroup { ssh, tabs }
+                                if ssh_host_key(&ssh.connection_key) == host_key =>
+                            {
+                                Some((ssh.connection_key.clone(), tabs))
+                            }
+                            _ => None,
+                        }) else {
+                            return;
+                        };
+                        let Some(from_ix) = tabs.iter().position(|t| t.id == tab_id) else {
+                            return;
+                        };
+                        let target_ix = from_ix as isize + delta;
+                        if target_ix < 0 || target_ix >= tabs.len() as isize {
+                            return;
+                        }
+                        let target_slot = if delta < 0 { from_ix - 1 } else { from_ix + 2 };
+                        self.model.update(cx, |m, cx| {
+                            m.reorder_ssh_terminal(&connection_key, tab_id, target_slot, cx)
+                        })
+                    }
+                    _ => {
+                        let Some((from_ix, top_key)) =
+                            entries.iter().enumerate().find_map(|(ix, e)| match e {
+                                SidebarEntry::Terminal { tab, .. } if tab.id == tab_id => {
+                                    Some((ix, e.top_key()))
+                                }
+                                _ => None,
+                            })
+                        else {
+                            return;
+                        };
+                        let target_ix = from_ix as isize + delta;
+                        if target_ix < 0 || target_ix >= entries.len() as isize {
+                            return;
+                        }
+                        let target_slot = if delta < 0 { from_ix - 1 } else { from_ix + 2 };
+                        self.model.update(cx, |m, cx| {
+                            m.reorder_sidebar_entry(top_key, target_slot, cx)
+                        })
+                    }
                 }
             }
             SidebarFocusItem::ProjectGroup(pid) => {
@@ -497,6 +621,25 @@ impl WorkspaceShell {
                 let target_slot = if delta < 0 { from_ix - 1 } else { from_ix + 2 };
                 self.model.update(cx, |m, cx| {
                     m.reorder_sidebar_entry(SidebarTopKey::Project(pid), target_slot, cx)
+                })
+            }
+            SidebarFocusItem::SshGroup(host_key) => {
+                let Some(from_ix) = entries.iter().position(|e| {
+                    matches!(
+                        e,
+                        SidebarEntry::SshGroup { ssh, .. }
+                            if ssh_host_key(&ssh.connection_key) == host_key
+                    )
+                }) else {
+                    return;
+                };
+                let target_ix = from_ix as isize + delta;
+                if target_ix < 0 || target_ix >= entries.len() as isize {
+                    return;
+                }
+                let target_slot = if delta < 0 { from_ix - 1 } else { from_ix + 2 };
+                self.model.update(cx, |m, cx| {
+                    m.reorder_sidebar_entry(SidebarTopKey::SshHost(host_key), target_slot, cx)
                 })
             }
         };
@@ -547,14 +690,15 @@ impl WorkspaceShell {
             return;
         }
 
-        let (entries, folded) = {
+        let (entries, folded, folded_ssh) = {
             let m = self.model.read(cx);
             (
                 sidebar_entries(&m.tabs, &m.projects),
                 m.folded_projects.clone(),
+                m.folded_ssh_hosts.clone(),
             )
         };
-        let visible = visible_sidebar_items(&entries, &folded);
+        let visible = visible_sidebar_items_with_ssh(&entries, &folded, &folded_ssh);
 
         match key {
             "up" | "down" | "home" | "end" => {
@@ -589,22 +733,66 @@ impl WorkspaceShell {
                         self.model
                             .update(cx, |m, cx| m.toggle_project_fold(pid, cx));
                     }
+                    SidebarFocusItem::SshGroup(host_key) => {
+                        if let Some(key) = entries.iter().find_map(|e| match e {
+                            SidebarEntry::SshGroup { ssh, .. }
+                                if ssh_host_key(&ssh.connection_key) == host_key =>
+                            {
+                                Some(ssh.connection_key.clone())
+                            }
+                            _ => None,
+                        }) {
+                            self.model
+                                .update(cx, |m, cx| m.toggle_ssh_host_fold(&key, cx));
+                        }
+                    }
                 }
                 cx.stop_propagation();
             }
-            "right" => {
-                let Some(SidebarFocusItem::ProjectGroup(pid)) = self.focused_sidebar_item(window)
-                else {
-                    return;
-                };
-                if folded.contains(&pid) {
-                    self.model
-                        .update(cx, |m, cx| m.toggle_project_fold(pid, cx));
-                } else if let Some(first_child) = sidebar_group_first_child(&entries, pid) {
-                    self.focus_sidebar_item(SidebarFocusItem::Terminal(first_child), window, cx);
+            "right" => match self.focused_sidebar_item(window) {
+                Some(SidebarFocusItem::ProjectGroup(pid)) => {
+                    if folded.contains(&pid) {
+                        self.model
+                            .update(cx, |m, cx| m.toggle_project_fold(pid, cx));
+                    } else if let Some(first_child) = sidebar_group_first_child_for_item(
+                        &entries,
+                        SidebarFocusItem::ProjectGroup(pid),
+                    ) {
+                        self.focus_sidebar_item(
+                            SidebarFocusItem::Terminal(first_child),
+                            window,
+                            cx,
+                        );
+                    }
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
-            }
+                Some(SidebarFocusItem::SshGroup(host_key)) => {
+                    if let Some(key) = entries.iter().find_map(|e| match e {
+                        SidebarEntry::SshGroup { ssh, .. }
+                            if ssh_host_key(&ssh.connection_key) == host_key =>
+                        {
+                            Some(ssh.connection_key.clone())
+                        }
+                        _ => None,
+                    }) {
+                        if folded_ssh.contains(&key) {
+                            self.model
+                                .update(cx, |m, cx| m.toggle_ssh_host_fold(&key, cx));
+                        } else if let Some(first_child) = sidebar_group_first_child_for_item(
+                            &entries,
+                            SidebarFocusItem::SshGroup(host_key),
+                        ) {
+                            self.focus_sidebar_item(
+                                SidebarFocusItem::Terminal(first_child),
+                                window,
+                                cx,
+                            );
+                        }
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
+            },
             "left" => {
                 let Some(focused_item) = self.focused_sidebar_item(window) else {
                     return;
@@ -617,13 +805,24 @@ impl WorkspaceShell {
                         }
                         cx.stop_propagation();
                     }
+                    SidebarFocusItem::SshGroup(host_key) => {
+                        if let Some(key) = entries.iter().find_map(|e| match e {
+                            SidebarEntry::SshGroup { ssh, .. }
+                                if ssh_host_key(&ssh.connection_key) == host_key =>
+                            {
+                                Some(ssh.connection_key.clone())
+                            }
+                            _ => None,
+                        }) && !folded_ssh.contains(&key)
+                        {
+                            self.model
+                                .update(cx, |m, cx| m.toggle_ssh_host_fold(&key, cx));
+                        }
+                        cx.stop_propagation();
+                    }
                     SidebarFocusItem::Terminal(tab_id) => {
-                        if let Some(pid) = sidebar_parent_group(&entries, tab_id) {
-                            self.focus_sidebar_item(
-                                SidebarFocusItem::ProjectGroup(pid),
-                                window,
-                                cx,
-                            );
+                        if let Some(parent) = sidebar_parent_focus_item(&entries, tab_id) {
+                            self.focus_sidebar_item(parent, window, cx);
                             cx.stop_propagation();
                         }
                     }
@@ -682,7 +881,12 @@ impl WorkspaceShell {
             .as_ref()
             .is_some_and(|(id, _, _)| *id == tab_id);
         let title = terminal_display_title(tab);
-        let can_add_project = project_id.is_none() && tab.shell_id.is_some();
+        let can_add_project = project_id.is_none() && tab.ssh.is_none() && tab.shell_id.is_some();
+        let ssh_connection_key = tab.ssh.as_ref().map(|s| s.connection_key.clone());
+        let ssh_state = ssh_connection_key
+            .as_deref()
+            .map(|k| m.ssh_host_state(k))
+            .unwrap_or(SshConnectionState::Connected);
         let agent = tab.running.as_ref().and_then(|running| running.agent);
         let status = tab.status;
         // An alert tints the whole row; the selected row keeps the selection colour.
@@ -695,8 +899,15 @@ impl WorkspaceShell {
                 project_id: pid,
                 tab_id,
             }
+        } else if indented && let Some(key) = ssh_connection_key.as_deref() {
+            SidebarDragItem::SshTerminal {
+                host_key: ssh_host_key(key),
+                tab_id,
+            }
         } else if let Some(pid) = project_id {
             SidebarDragItem::TopLevel(SidebarTopKey::Project(pid))
+        } else if let Some(key) = ssh_connection_key.as_deref() {
+            SidebarDragItem::TopLevel(SidebarTopKey::SshHost(ssh_host_key(key)))
         } else {
             SidebarDragItem::TopLevel(SidebarTopKey::Terminal(tab_id))
         };
@@ -714,6 +925,7 @@ impl WorkspaceShell {
             subtitle: subtitle.clone().map(Into::into),
             agent,
             group_count: None,
+            is_ssh: tab.ssh.is_some(),
         };
         let shell_for_drag = cx.entity().downgrade();
 
@@ -864,9 +1076,10 @@ impl WorkspaceShell {
                     });
                 })
             })
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, _, cx| {
                 let weak_rename = shell_weak.clone();
                 let m_new = model_ctx_new.clone();
+                let m_mode = model_ctx_new.clone();
                 let m_add = model_ctx_add.clone();
                 let m_close = model_ctx_close.clone();
                 let f_copy = folder_ctx.clone();
@@ -882,17 +1095,110 @@ impl WorkspaceShell {
                     },
                 ))
                 .when(!indented, |m| {
+                    let weak_new = shell_weak.clone();
+                    let ssh_key_new = ssh_connection_key.clone();
+                    let weak_reconn = shell_weak.clone();
+                    let ssh_key_reconn = ssh_connection_key.clone();
+                    let weak_install = shell_weak.clone();
+                    let weak_edit = shell_weak.clone();
                     m.item(context_menu_item(
                         ("ctx-term-new", tab_id),
                         "New terminal here",
                         Some(IconName::Plus),
                         true,
-                        move |_, _, cx| {
-                            m_new.update(cx, |model, cx| {
-                                model.open_terminal(project_id, cx);
-                            });
+                        move |_, window, cx| {
+                            if let Some(key) = ssh_key_new.as_deref() {
+                                let _updated = weak_new.update(cx, |shell, cx| {
+                                    shell.open_ssh_terminal_on_host(key, window, cx);
+                                });
+                            } else {
+                                m_new.update(cx, |model, cx| {
+                                    model.open_terminal(project_id, cx);
+                                });
+                            }
                         },
                     ))
+                    .when_some(ssh_key_reconn, |m2, key| {
+                        let key_install = key.clone();
+                        let key_detach = key.clone();
+                        let weak_detach = weak_reconn.clone();
+                        let is_persistent = matches!(
+                            m_mode.read(cx).ssh_transport_mode(&key),
+                            Some(oxide_core::SshTransportMode::Persistent)
+                        );
+                        let install_label = if is_persistent {
+                            "Reinstall oxide-remote"
+                        } else {
+                            "Install oxide-remote"
+                        };
+                        let is_disconnected = ssh_state == SshConnectionState::Disconnected;
+                        let is_reconnecting = ssh_state == SshConnectionState::Reconnecting;
+                        m2.when(is_disconnected, |m3| {
+                            let k = key.clone();
+                            let w = weak_reconn.clone();
+                            m3.item(context_menu_item(
+                                ("ctx-term-ssh-conn", tab_id),
+                                "Reconnect",
+                                None,
+                                true,
+                                move |_, window, cx| {
+                                    let _updated = w.update(cx, |shell, cx| {
+                                        shell.reconnect_ssh_host(&k, true, window, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .when(!is_disconnected && is_persistent, |m3| {
+                            m3.item(context_menu_item(
+                                ("ctx-term-ssh-detach", tab_id),
+                                "Detach",
+                                None,
+                                !is_reconnecting,
+                                move |_, _, cx| {
+                                    let _updated = weak_detach.update(cx, |shell, cx| {
+                                        shell.disconnect_ssh_host(&key_detach, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .when(!is_disconnected, |m3| {
+                            let k = key.clone();
+                            let w = weak_reconn.clone();
+                            m3.item(context_menu_item(
+                                ("ctx-term-ssh-conn", tab_id),
+                                "Disconnect",
+                                None,
+                                !is_reconnecting,
+                                move |_, _, cx| {
+                                    let _updated = w.update(cx, |shell, cx| {
+                                        shell.disconnect_ssh_host_full(&k, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .item(context_menu_item(
+                            ("ctx-term-ssh-install-remote", tab_id),
+                            install_label,
+                            None,
+                            !is_reconnecting,
+                            move |_, window, cx| {
+                                let _updated = weak_install.update(cx, |shell, cx| {
+                                    shell.install_oxide_remote_on_host(&key_install, window, cx);
+                                });
+                            },
+                        ))
+                        .item(context_menu_item(
+                            ("ctx-term-ssh-edit", tab_id),
+                            "Edit host",
+                            None,
+                            true,
+                            move |_, window, cx| {
+                                let _updated = weak_edit.update(cx, |shell, cx| {
+                                    shell.open_ssh_hosts(window, cx);
+                                });
+                            },
+                        ))
+                    })
                     .when(can_add_project, |m2| {
                         let m_add = m_add.clone();
                         m2.item(context_menu_item(
@@ -952,22 +1258,35 @@ impl WorkspaceShell {
                 ))
             })
             .occlude(true)
-            .when(is_selected && !indented && project_id.is_some(), |row| {
-                row.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(6.0))
-                        .bottom(px(6.0))
-                        .w(px(3.0))
-                        .rounded_r(px(2.0))
-                        .bg(palette.accent),
-                )
-            })
+            .when(
+                is_selected && !indented && (project_id.is_some() || tab.ssh.is_some()),
+                |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(6.0))
+                            .bottom(px(6.0))
+                            .w(px(3.0))
+                            .rounded_r(px(2.0))
+                            .bg(palette.accent),
+                    )
+                },
+            )
             .child(if let Some(agent) = agent {
                 img(agent.asset_path)
                     .size(px(16.0))
                     .flex_shrink_0()
+                    .into_any_element()
+            } else if tab.ssh.is_some() {
+                Icon::new(LucideIcon::Server)
+                    .size(px(16.0))
+                    .flex_shrink_0()
+                    .text_color(if is_selected {
+                        palette.accent
+                    } else {
+                        palette.text_accent
+                    })
                     .into_any_element()
             } else {
                 Icon::new(IconName::SquareTerminal)
@@ -985,9 +1304,10 @@ impl WorkspaceShell {
                     .flex_1()
                     .min_w_0()
                     .when_some(subtitle, |col, sub| {
-                        let sub_color = if is_selected && project_id.is_some() {
+                        let is_group_sub = project_id.is_some() || tab.ssh.is_some();
+                        let sub_color = if is_selected && is_group_sub {
                             palette.text_accent
-                        } else if project_id.is_some() {
+                        } else if is_group_sub {
                             palette.text_muted
                         } else {
                             palette.text_disabled
@@ -996,8 +1316,8 @@ impl WorkspaceShell {
                             div()
                                 .text_size(px(11.0))
                                 .line_height(px(16.0))
-                                .when(project_id.is_some(), |d| d.font_semibold())
-                                .when(project_id.is_none(), |d| d.font_medium())
+                                .when(is_group_sub, |d| d.font_semibold())
+                                .when(!is_group_sub, |d| d.font_medium())
                                 .truncate()
                                 .text_color(sub_color)
                                 .child(sub),
@@ -1037,6 +1357,51 @@ impl WorkspaceShell {
                     })
                     .child(title)
                     .into_any_element()
+            })
+            .when_some(tab.ssh.as_ref().filter(|_| !indented), |row, ssh| {
+                let shell_click = cx.entity().downgrade();
+                let key = ssh.connection_key.clone();
+                let mode = self.model.read(cx).ssh_transport_mode(&key);
+                let is_fallback = matches!(
+                    mode,
+                    Some(oxide_core::SshTransportMode::DirectFallback { .. })
+                );
+                let is_persistent = matches!(mode, Some(oxide_core::SshTransportMode::Persistent));
+                let (chip_label, chip_color) = match ssh_state {
+                    SshConnectionState::Connected if is_persistent => ("Remote", palette.success),
+                    SshConnectionState::Connected if is_fallback => ("SSHv2", palette.accent),
+                    SshConnectionState::Connected => ("SSH", palette.accent),
+                    SshConnectionState::Reconnecting => ("Reconnecting…", palette.text_muted),
+                    SshConnectionState::Disconnected => ("Reconnect", palette.warning),
+                };
+                row.child(
+                    div()
+                        .id(("sidebar-ssh-host-chip", tab_id))
+                        .test_support()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(chip_color.opacity(0.15))
+                        .text_size(px(10.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(chip_color)
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            oxide_core::diag::best_effort(
+                                "handle ssh chip click",
+                                shell_click.update(cx, |shell, cx| {
+                                    if ssh_state == SshConnectionState::Disconnected {
+                                        shell.reconnect_ssh_host(&key, true, window, cx);
+                                    } else {
+                                        shell.open_ssh_hosts(window, cx);
+                                    }
+                                }),
+                            );
+                        })
+                        .child(chip_label),
+                )
             })
             .child(
                 // The close button takes room only under the pointer, so the status mark sits at
@@ -1097,13 +1462,25 @@ impl WorkspaceShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (files_fraction, folded_projects, entries, active_project_id) = {
+        let (
+            files_fraction,
+            folded_projects,
+            folded_ssh_hosts,
+            entries,
+            active_project_id,
+            active_ssh_key,
+            ssh_states,
+        ) = {
             let m = self.model.read(cx);
             (
                 m.files_fraction(),
                 m.folded_projects.clone(),
+                m.folded_ssh_hosts.clone(),
                 sidebar_entries(&m.tabs, &m.projects),
                 m.selected_project().map(|p| p.id),
+                m.selected_tab()
+                    .and_then(|t| t.ssh.as_ref().map(|s| s.connection_key.clone())),
+                m.ssh_states.clone(),
             )
         };
         let palette = OxideTheme::read(cx).palette;
@@ -1143,6 +1520,7 @@ impl WorkspaceShell {
                             let subtitle = project
                                 .as_ref()
                                 .map(|p| p.name.clone())
+                                .or_else(|| tab.ssh.as_ref().map(|s| s.alias.clone()))
                                 .or_else(|| tab.folder.as_deref().map(readable_path))
                                 // A Terminal outside any Project starts in the home folder.
                                 .or_else(|| Some("~".to_string()));
@@ -1190,6 +1568,7 @@ impl WorkspaceShell {
                                 subtitle: None,
                                 agent: None,
                                 group_count: Some(count),
+                                is_ssh: false,
                             };
                             let shell_for_group_drag = cx.entity().downgrade();
                             let layout_cache_group = Rc::clone(&self.sidebar_layout_cache);
@@ -1537,6 +1916,600 @@ impl WorkspaceShell {
                             })
                             .into_any_element()
                         }
+                        SidebarEntry::SshGroup { ssh, tabs } => {
+                            let connection_key = ssh.connection_key.clone();
+                            let host_key = ssh_host_key(&connection_key);
+                            let folded = folded_ssh_hosts.contains(&connection_key);
+                            let is_active_ssh =
+                                active_ssh_key.as_deref() == Some(connection_key.as_str());
+                            let ssh_state = ssh_states
+                                .get(&connection_key)
+                                .copied()
+                                .unwrap_or(SshConnectionState::Connected);
+                            let count = tabs.len();
+                            let group_drag_item =
+                                SidebarDragItem::TopLevel(SidebarTopKey::SshHost(host_key));
+                            let is_group_self_dragged = drag_snapshot
+                                .as_ref()
+                                .is_some_and(|d| d.item == group_drag_item);
+                            let group_drop_flash_gen = drop_flash
+                                .filter(|f| f.item == group_drag_item)
+                                .map(|f| f.generation);
+                            let is_group_child_dragging = matches!(
+                                drag_snapshot.as_ref().map(|d| d.item),
+                                Some(SidebarDragItem::SshTerminal { host_key: hk, .. })
+                                    if hk == host_key
+                            );
+                            let group_target_slot = if is_group_child_dragging {
+                                drag_snapshot.as_ref().and_then(|d| d.target_slot)
+                            } else {
+                                None
+                            };
+                            let group_indicator_y = if is_group_child_dragging {
+                                drag_snapshot.as_ref().and_then(|d| d.last_indicator_y)
+                            } else {
+                                None
+                            };
+                            let group_payload = SidebarDragPayload {
+                                item: group_drag_item,
+                                label: ssh.alias.clone().into(),
+                                subtitle: None,
+                                agent: None,
+                                group_count: Some(count),
+                                is_ssh: true,
+                            };
+                            let shell_for_group_drag = cx.entity().downgrade();
+                            let layout_cache_group = Rc::clone(&self.sidebar_layout_cache);
+
+                            let group_status = folded
+                                .then(|| {
+                                    TerminalStatus::most_urgent(
+                                        tabs.iter().filter_map(|t| t.status),
+                                    )
+                                })
+                                .flatten();
+                            let group_name: gpui_kit::SharedString =
+                                format!("sidebar-ssh-group-{host_key}").into();
+                            let model_fold = self.model.clone();
+                            let model_ctx_close_all = self.model.clone();
+                            let shell_new = cx.entity().downgrade();
+                            let shell_reconn = cx.entity().downgrade();
+                            let shell_ctx_new = cx.entity().downgrade();
+                            let shell_ctx_conn = cx.entity().downgrade();
+                            let shell_ctx_edit = cx.entity().downgrade();
+                            let key_fold = connection_key.clone();
+                            let key_new = connection_key.clone();
+                            let key_reconn = connection_key.clone();
+                            let key_ctx_new = connection_key.clone();
+                            let key_ctx_conn = connection_key.clone();
+                            let key_ctx_close = connection_key;
+
+                            let child_count = tabs.len();
+                            let child_rows: Vec<gpui_kit::AnyElement> = if folded {
+                                Vec::new()
+                            } else {
+                                tabs.iter()
+                                    .enumerate()
+                                    .map(|(child_ix, tab)| {
+                                        let row = self
+                                            .render_terminal_row(
+                                                tab,
+                                                None,
+                                                true,
+                                                None,
+                                                window,
+                                                cx,
+                                            )
+                                            .into_any_element();
+                                        wrap_parting_slot(
+                                            "sidebar-ssh-tab-mt",
+                                            "sidebar-ssh-tab-mb",
+                                            u64::from(tab.id),
+                                            child_ix,
+                                            child_count,
+                                            group_target_slot,
+                                            is_group_child_dragging,
+                                            row,
+                                        )
+                                    })
+                                    .collect()
+                            };
+
+                            let group_focus_handle = self
+                                .sidebar_row_focus_handles
+                                .get(&SidebarFocusItem::SshGroup(host_key));
+                            let is_group_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
+                                && self.sidebar_keyboard_focus_visible
+                                && group_focus_handle.is_some_and(|fh| fh.is_focused(window));
+                            let group_new_fh = self.ssh_group_new_focus_handles.get(&host_key);
+                            let is_group_new_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
+                                && group_new_fh.is_some_and(|fh| fh.is_focused(window));
+                            let group_bounds_cache = Rc::clone(&self.sidebar_row_bounds);
+
+                            v_flex()
+                                .w_full()
+                                .gap_0p5()
+                                .when(is_group_self_dragged, |col| col.opacity(0.35))
+                                .child(
+                                    h_flex()
+                                        .id(("sidebar-ssh-group", host_key))
+                                        .test_support()
+                                        .when_some(group_focus_handle, |el, fh| {
+                                            el.track_focus(fh).tab_stop(false)
+                                        })
+                                        .border_1()
+                                        .border_color(if is_group_focused {
+                                            palette.focus_ring
+                                        } else {
+                                            cx.theme().transparent
+                                        })
+                                        .group(group_name.clone())
+                                        .relative()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .gap(px(8.0))
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .when(is_active_ssh, |el| {
+                                            el.bg(palette.tint(palette.accent, 0.14))
+                                                .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
+                                        })
+                                        .when(!is_active_ssh, |el| {
+                                            el.hover(|s| s.bg(palette.elevated))
+                                        })
+                                        .active(|s| s.bg(palette.element_active))
+                                        .on_drag(group_payload, move |drag, _, _, cx| {
+                                            let _updated =
+                                                shell_for_group_drag.update(cx, |shell, cx| {
+                                                    shell.begin_sidebar_drag(drag, cx);
+                                                });
+                                            let payload = drag.clone();
+                                            cx.new(|_| SidebarDragGhost::new(payload))
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.sidebar_keyboard_focus_visible {
+                                                    this.sidebar_keyboard_focus_visible = false;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            model_fold.update(cx, |m, cx| {
+                                                m.toggle_ssh_host_fold(&key_fold, cx);
+                                            });
+                                        })
+                                        .context_menu(move |menu, _, cx| {
+                                            let s_new = shell_ctx_new.clone();
+                                            let s_conn = shell_ctx_conn.clone();
+                                            let s_install = shell_ctx_edit.clone();
+                                            let s_edit = shell_ctx_edit.clone();
+                                            let m_close = model_ctx_close_all.clone();
+                                            let k_new = key_ctx_new.clone();
+                                            let k_conn = key_ctx_conn.clone();
+                                            let k_install = key_ctx_conn.clone();
+                                            let k_close = key_ctx_close.clone();
+                                            let is_persistent = matches!(
+                                                m_close.read(cx).ssh_transport_mode(&k_install),
+                                                Some(oxide_core::SshTransportMode::Persistent)
+                                            );
+                                            let install_label = if is_persistent {
+                                                "Reinstall oxide-remote"
+                                            } else {
+                                                "Install oxide-remote"
+                                            };
+                                            let is_disconnected =
+                                                ssh_state == SshConnectionState::Disconnected;
+                                            let is_reconnecting =
+                                                ssh_state == SshConnectionState::Reconnecting;
+                                            let s_detach = s_conn.clone();
+                                            let k_detach = k_conn.clone();
+                                            menu.item(context_menu_item(
+                                                ("ctx-ssh-new", host_key),
+                                                "New terminal here",
+                                                Some(IconName::Plus),
+                                                true,
+                                                move |_, window, cx| {
+                                                    let _updated = s_new.update(cx, |shell, cx| {
+                                                        shell.open_ssh_terminal_on_host(
+                                                            &k_new, window, cx,
+                                                        );
+                                                    });
+                                                },
+                                            ))
+                                            .when(is_disconnected, |m3| {
+                                                let s = s_conn.clone();
+                                                let k = k_conn.clone();
+                                                m3.item(context_menu_item(
+                                                    ("ctx-ssh-conn", host_key),
+                                                    "Reconnect",
+                                                    None,
+                                                    true,
+                                                    move |_, window, cx| {
+                                                        let _updated = s.update(cx, |shell, cx| {
+                                                            shell.reconnect_ssh_host(
+                                                                &k, true, window, cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                            })
+                                            .when(!is_disconnected && is_persistent, |m3| {
+                                                m3.item(context_menu_item(
+                                                    ("ctx-ssh-detach", host_key),
+                                                    "Detach",
+                                                    None,
+                                                    !is_reconnecting,
+                                                    move |_, _, cx| {
+                                                        let _updated =
+                                                            s_detach.update(cx, |shell, cx| {
+                                                                shell.disconnect_ssh_host(
+                                                                    &k_detach, cx,
+                                                                );
+                                                            });
+                                                    },
+                                                ))
+                                            })
+                                            .when(!is_disconnected, |m3| {
+                                                let s = s_conn.clone();
+                                                let k = k_conn.clone();
+                                                m3.item(context_menu_item(
+                                                    ("ctx-ssh-conn", host_key),
+                                                    "Disconnect",
+                                                    None,
+                                                    !is_reconnecting,
+                                                    move |_, _, cx| {
+                                                        let _updated = s.update(cx, |shell, cx| {
+                                                            shell.disconnect_ssh_host_full(&k, cx);
+                                                        });
+                                                    },
+                                                ))
+                                            })
+                                            .item(context_menu_item(
+                                                ("ctx-ssh-install-remote", host_key),
+                                                install_label,
+                                                None,
+                                                !is_reconnecting,
+                                                move |_, window, cx| {
+                                                    let _updated =
+                                                        s_install.update(cx, |shell, cx| {
+                                                            shell.install_oxide_remote_on_host(
+                                                                &k_install, window, cx,
+                                                            );
+                                                        });
+                                                },
+                                            ))
+                                            .item(context_menu_item(
+                                                ("ctx-ssh-edit", host_key),
+                                                "Edit host",
+                                                None,
+                                                true,
+                                                move |_, window, cx| {
+                                                    let _updated =
+                                                        s_edit.update(cx, |shell, cx| {
+                                                            shell.open_ssh_hosts(window, cx);
+                                                        });
+                                                },
+                                            ))
+                                            .separator()
+                                            .item(context_menu_item(
+                                                ("ctx-ssh-close-all", host_key),
+                                                "Close all terminals",
+                                                Some(IconName::Close),
+                                                true,
+                                                move |_, window, cx| {
+                                                    m_close.update(cx, |m, cx| {
+                                                        m.request_close_ssh_terminals(
+                                                            &k_close, window, cx,
+                                                        );
+                                                    });
+                                                },
+                                            ))
+                                        })
+                                        .occlude(true)
+                                        .when(is_active_ssh, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top(px(6.0))
+                                                    .bottom(px(6.0))
+                                                    .w(px(3.0))
+                                                    .rounded_r(px(2.0))
+                                                    .bg(palette.accent),
+                                            )
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(px(8.0))
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(LucideIcon::Server)
+                                                        .size(px(16.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(if is_active_ssh {
+                                                            palette.text_accent
+                                                        } else if folded {
+                                                            palette.text_disabled
+                                                        } else {
+                                                            palette.text_bright
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(14.0))
+                                                        .line_height(px(20.0))
+                                                        .font_semibold()
+                                                        .text_color(if is_active_ssh {
+                                                            palette.text_bright
+                                                        } else {
+                                                            palette.text_muted
+                                                        })
+                                                        .child(ssh.alias),
+                                                )
+                                                .child(match ssh_state {
+                                                    SshConnectionState::Connected => {
+                                                        let mode = self
+                                                            .model
+                                                            .read(cx)
+                                                            .ssh_transport_mode(&key_reconn);
+                                                        let is_fallback = matches!(
+                                                            mode,
+                                                            Some(oxide_core::SshTransportMode::DirectFallback { .. })
+                                                        );
+                                                        let is_persistent = matches!(
+                                                            mode,
+                                                            Some(oxide_core::SshTransportMode::Persistent)
+                                                        );
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .id((
+                                                                        "ssh-state-connected",
+                                                                        host_key,
+                                                                    ))
+                                                                    .test_support()
+                                                                    .size(px(6.0))
+                                                                    .flex_shrink_0()
+                                                                    .rounded_full()
+                                                                    .bg(palette.success),
+                                                            )
+                                                            .when(is_persistent, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .id((
+                                                                            "ssh-state-persistent",
+                                                                            host_key,
+                                                                        ))
+                                                                        .test_support()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(4.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(palette.tint(
+                                                                            palette.success,
+                                                                            0.14,
+                                                                        ))
+                                                                        .text_size(px(9.0))
+                                                                        .text_color(
+                                                                            palette.success,
+                                                                        )
+                                                                        .child("Remote"),
+                                                                )
+                                                            })
+                                                            .when(is_fallback, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .id((
+                                                                            "ssh-state-fallback",
+                                                                            host_key,
+                                                                        ))
+                                                                        .test_support()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(4.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(palette.tint(
+                                                                            palette.text_muted,
+                                                                            0.14,
+                                                                        ))
+                                                                        .text_size(px(9.0))
+                                                                        .text_color(
+                                                                            palette.text_muted,
+                                                                        )
+                                                                        .child("SSHv2"),
+                                                                )
+                                                            })
+                                                            .into_any_element()
+                                                    }
+                                                    SshConnectionState::Reconnecting => div()
+                                                        .id(("ssh-state-reconnecting", host_key))
+                                                        .test_support()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(palette.tint(palette.accent, 0.16))
+                                                        .text_size(px(10.0))
+                                                        .text_color(palette.text_accent)
+                                                        .child("Reconnecting")
+                                                        .into_any_element(),
+                                                    SshConnectionState::Disconnected => div()
+                                                        .id(("ssh-state-disconnected", host_key))
+                                                        .test_support()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(palette.tint(palette.warning, 0.16))
+                                                        .text_size(px(10.0))
+                                                        .text_color(palette.warning)
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(move |_, window, cx| {
+                                                            cx.stop_propagation();
+                                                            let _updated = shell_reconn.update(
+                                                                cx,
+                                                                |shell, cx| {
+                                                                    shell.reconnect_ssh_host(
+                                                                        &key_reconn,
+                                                                        true,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        })
+                                                        .child("Reconnect")
+                                                        .into_any_element(),
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .when_some(group_status, |row, status| {
+                                                    row.child(status_mark(
+                                                        status,
+                                                        host_key as u32,
+                                                        &palette,
+                                                    ))
+                                                })
+                                                .when(folded, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id(("ssh-group-count", host_key))
+                                                            .test_support()
+                                                            .text_size(px(11.0))
+                                                            .text_color(palette.text_disabled)
+                                                            .group_hover(group_name.clone(), |s| {
+                                                                s.opacity(0.0)
+                                                            })
+                                                            .child(format!("{count}")),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .opacity(if is_group_new_focused {
+                                                            1.0
+                                                        } else {
+                                                            0.0
+                                                        })
+                                                        .group_hover(group_name, |s| s.opacity(1.0))
+                                                        .child(
+                                                            Button::new(("ssh-group-new", host_key))
+                                                                .when_some(
+                                                                    group_new_fh,
+                                                                    |b, fh| b.track_focus(fh),
+                                                                )
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::Plus)
+                                                                .tooltip("New terminal")
+                                                                .on_click(move |_, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    let _updated = shell_new.update(
+                                                                        cx,
+                                                                        |shell, cx| {
+                                                                            shell.open_ssh_terminal_on_host(
+                                                                                &key_new, window, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                        .when_some(group_drop_flash_gen, |header, gen_id| {
+                                            header.child(render_drop_flash(gen_id, &palette))
+                                        })
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    group_bounds_cache.borrow_mut().insert(
+                                                        SidebarFocusItem::SshGroup(host_key),
+                                                        bounds,
+                                                    );
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        ),
+                                )
+                                .when(!child_rows.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .relative()
+                                            .ml(px(14.0))
+                                            .my(px(2.0))
+                                            .pl(px(8.0))
+                                            .border_l_1()
+                                            .border_color(if is_group_child_dragging {
+                                                palette.accent.opacity(0.65)
+                                            } else {
+                                                palette.element_border
+                                            })
+                                            .on_drag_move::<SidebarDragPayload>(cx.listener(
+                                                move |this,
+                                                      ev: &gpui_kit::DragMoveEvent<
+                                                    SidebarDragPayload,
+                                                >,
+                                                      _,
+                                                      cx| {
+                                                    this.update_sidebar_drag_ssh_group(
+                                                        host_key,
+                                                        ev.bounds,
+                                                        ev.event.position,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap_0p5()
+                                                    .on_children_prepainted(move |bounds, _, _| {
+                                                        if !is_any_drag {
+                                                            layout_cache_group
+                                                                .borrow_mut()
+                                                                .ssh_group_spans
+                                                                .insert(
+                                                                    host_key,
+                                                                    spans_from_bounds(&bounds),
+                                                                );
+                                                        }
+                                                    })
+                                                    .children(child_rows),
+                                            )
+                                            .when(is_group_child_dragging, |wrap| {
+                                                wrap.when_some(group_indicator_y, |w, y| {
+                                                    w.child(render_drop_indicator(
+                                                        host_key.wrapping_add(1),
+                                                        y,
+                                                        group_target_slot.is_some(),
+                                                        &palette,
+                                                    ))
+                                                })
+                                            }),
+                                    )
+                                })
+                                .into_any_element()
+                        }
                     };
                     wrap_parting_slot(
                         "sidebar-top-mt",
@@ -1736,6 +2709,26 @@ impl WorkspaceShell {
                             .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
                             .border_t_1()
                             .border_color(palette.border)
+                            // The Files view is a sheet resting on the Terminals list: a hair
+                            // darker than the list, with an upward shadow, square corners.
+                            .bg(cx.theme().sidebar.blend(gpui_kit::black().opacity(
+                                if palette.is_dark {
+                                    FILES_SHEET_TINT.0
+                                } else {
+                                    FILES_SHEET_TINT.1
+                                },
+                            )))
+                            .shadow(vec![gpui_kit::BoxShadow {
+                                color: gpui_kit::black().opacity(if palette.is_dark {
+                                    FILES_SHEET_SHADOW.0
+                                } else {
+                                    FILES_SHEET_SHADOW.1
+                                }),
+                                offset: gpui_kit::point(px(0.0), px(-1.0)),
+                                blur_radius: px(6.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }])
                             .child(
                                 self.files_view
                                     .clone()

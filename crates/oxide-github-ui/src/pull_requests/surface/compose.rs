@@ -74,7 +74,7 @@ impl PullRequestsSurface {
 
     pub(super) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(NewCreate {
-            project_id: pid,
+            target: pid,
             parked,
         }) = self.model.begin_create()
         else {
@@ -99,15 +99,18 @@ impl PullRequestsSurface {
             .as_ref()
             .map(|p| p.head.clone())
             .filter(|h| !h.is_empty());
+        let pid_bg = pid.clone();
         run_core(
             cx,
             move |core| {
-                let draft = core.pull_request_draft(pid, head.as_deref())?;
-                let bases = core.pull_request_base_branches(pid).unwrap_or_default();
+                let draft = core.pull_request_draft_for_target(&pid_bg, head.as_deref())?;
+                let bases = core
+                    .pull_request_base_branches_for_target(&pid_bg)
+                    .unwrap_or_default();
                 Ok::<_, oxide_core::Error>((draft, bases))
             },
             move |this, result, cx| {
-                if this.model.project_id != Some(pid) || this.model.mode != PrMode::Create {
+                if this.model.target.as_ref() != Some(&pid) || this.model.mode != PrMode::Create {
                     return;
                 }
                 match result {
@@ -164,14 +167,14 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         self.model.create_head = head.clone();
         let window_handle = window.window_handle();
         run_core(
             cx,
-            move |core| core.pull_request_draft(pid, Some(&head)),
+            move |core| core.pull_request_draft_for_target(&pid, Some(&head)),
             move |this, result, cx| {
                 if let Ok(draft) = result {
                     this.model.commits_beyond = draft.commits_beyond;
@@ -192,14 +195,14 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn select_base_branch(&mut self, base: String, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         self.model.create_base = base.clone();
         let head = self.model.create_head.clone();
         run_core(
             cx,
-            move |core| core.pull_request_commits_beyond(pid, &head, &base),
+            move |core| core.pull_request_commits_beyond_for_target(&pid, &head, &base),
             |this, result, cx| {
                 if let Ok(beyond) = result {
                     this.model.commits_beyond = beyond;
@@ -210,7 +213,12 @@ impl PullRequestsSurface {
         .detach();
     }
 
-    pub(super) fn insert_created_pr(&mut self, pid: u32, pr: &PullRequest, cx: &mut Context<Self>) {
+    pub(super) fn insert_created_pr(
+        &mut self,
+        pid: &oxide_core::GithubTarget,
+        pr: &PullRequest,
+        cx: &mut Context<Self>,
+    ) {
         let search_empty = self.search_input.read(cx).value().trim().is_empty();
         self.model.insert_created(pid, pr, search_empty);
         if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -218,7 +226,7 @@ impl PullRequestsSurface {
                 let mut updated_lists = Vec::new();
                 for mine in [false, true] {
                     let key = (mine, String::new());
-                    if let Some((list, _)) = c.get_prs_list(pid, &key) {
+                    if let Some((list, _)) = c.get_prs_list_for_target(pid, &key) {
                         let mut next = list.clone();
                         if !next.iter().any(|existing| existing.number == pr.number) {
                             next.insert(0, pr.clone());
@@ -226,9 +234,9 @@ impl PullRequestsSurface {
                         updated_lists.push((key, next));
                     }
                 }
-                c.invalidate_prs_lists(pid);
+                c.invalidate_prs_lists_for_target(pid);
                 for (key, next) in updated_lists {
-                    c.put_prs_list(pid, key, next);
+                    c.put_prs_list_for_target(pid.clone(), key, next);
                 }
             });
         }
@@ -238,7 +246,7 @@ impl PullRequestsSurface {
         if self.model.submitting {
             return;
         }
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
         let title = self.create_title_input.read(cx).value();
@@ -249,18 +257,19 @@ impl PullRequestsSurface {
             return;
         };
         let terminal_id = self.model.terminal_id;
+        let pid_bg = pid.clone();
 
         run_core(
             cx,
-            move |core| core.create_pull_request(pid, &input),
+            move |core| core.create_pull_request_for_target(&pid_bg, &input),
             move |this, result, cx| {
                 this.model.submitting = false;
                 match result {
                     Ok(pr) => {
-                        if this.model.project_id == Some(pid) {
-                            this.insert_created_pr(pid, &pr, cx);
+                        if this.model.target.as_ref() == Some(&pid) {
+                            this.insert_created_pr(&pid, &pr, cx);
                         } else if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                            cache.update(cx, |c, _| c.invalidate_prs_lists_for_target(&pid));
                         }
                         if this.model.settle_created(terminal_id, pid, pr.number) {
                             this.open_detail(pr.number, cx);
@@ -277,18 +286,19 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn edit_pr(&mut self, number: u32, edit: PullRequestEdit, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(pid) = self.model.target.clone() else {
             return;
         };
+        let pid_bg = pid.clone();
         run_core(
             cx,
-            move |core| core.edit_pull_request(pid, number, &edit),
+            move |core| core.edit_pull_request_for_target(&pid_bg, number, &edit),
             move |this, result, cx| {
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
-                    this.refetch_if_open(pid, number, cx);
+                    this.refetch_if_open(&pid, number, cx);
                 }
             },
         )

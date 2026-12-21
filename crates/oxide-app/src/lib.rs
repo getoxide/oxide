@@ -163,29 +163,19 @@ pub fn main_window_options(
     display_id: Option<DisplayId>,
 ) -> WindowOptions {
     let base = TitleBar::window_options();
-    let (titlebar, window_decorations) = if cfg!(target_os = "macos") || cfg!(target_os = "windows")
-    {
-        (
-            Some(TitlebarOptions {
-                title: None,
-                appears_transparent: true,
-                // AppKit owns native traffic light placement inside the unified-compact toolbar
-                // so macOS 26/27 renders standard Liquid Glass window controls and transitions.
-                traffic_light_position: None,
-            }),
-            None,
-        )
+    let titlebar = Some(TitlebarOptions {
+        title: Some("Oxide".into()),
+        appears_transparent: true,
+        // AppKit owns native traffic light placement inside the unified-compact toolbar
+        // so macOS 26/27 renders standard Liquid Glass window controls and transitions.
+        traffic_light_position: None,
+    });
+    let window_decorations = if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+        None
     } else {
         // Explicit `Client` decorations enable CSD shadows, corner radii, resize hit zones, and
         // `TitleBar` controls on X11 and SSD-capable Wayland compositors (KDE/Sway/Hyprland).
-        (
-            Some(TitlebarOptions {
-                title: None,
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
-            Some(WindowDecorations::Client),
-        )
+        Some(WindowDecorations::Client)
     };
 
     WindowOptions {
@@ -378,6 +368,7 @@ mod tests {
         assert!(opts.app_owns_titlebar_drag);
 
         let tb = opts.titlebar.expect("titlebar options should be set");
+        assert_eq!(tb.title.as_deref(), Some("Oxide"));
         assert!(tb.appears_transparent);
 
         if cfg!(target_os = "macos") || cfg!(target_os = "windows") {

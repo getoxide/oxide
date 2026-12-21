@@ -15,11 +15,11 @@ use oxide_terminal_ui::sidebar_entries::{sidebar_entries, sidebar_order};
 use oxide_ui::preferences::OxygenMode;
 use oxide_ui::shortcuts::{
     CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,
-    FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion, FocusPreviousRegion,
-    FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument, GoToDefinition, GoToLine,
-    GoToSymbol, JumpToMatchingBracket, NavigateBack, NavigateForward, NewTerminal,
-    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab, NextProblem,
-    NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
+    DetachTerminal, FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion,
+    FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument,
+    GoToDefinition, GoToLine, GoToSymbol, JumpToMatchingBracket, NavigateBack, NavigateForward,
+    NewTerminal, NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab,
+    NextProblem, NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
     OpenPullRequests, OpenSettings, PinFileTab, PreviousFileTab, PreviousProblem, PreviousTerminal,
     QuickFix, QuickOpen, RenameSymbol, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal,
     ShowHover, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
@@ -74,6 +74,9 @@ impl WorkspaceShell {
             dialog
                 .title("Command Palette")
                 .w(px(600.0))
+                // `CommandPalette` owns Enter dispatch and closes via `close_dialog_slot`;
+                // suppress GPUI Kit 1.1's host fallback (`confirm_unclaimed_enter`).
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, window, cx| {
                     let restore = Rc::clone(&on_close_restore);
                     window.defer(cx, move |window, cx| restore(window, cx));
@@ -276,6 +279,13 @@ impl WorkspaceShell {
             "Close Terminal",
             hint(ShortcutActionId::CloseTerminal),
             Rc::new(|s, w, cx| s.on_close_terminal(&CloseTerminal, w, cx)),
+        ));
+        entries.push(shell_cmd(
+            "detach-terminal",
+            "Terminal",
+            "Detach Session",
+            hint(ShortcutActionId::DetachTerminal),
+            Rc::new(|s, w, cx| s.on_detach_terminal(&DetachTerminal, w, cx)),
         ));
         entries.push(shell_cmd(
             "previous-terminal",

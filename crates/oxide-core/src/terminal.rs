@@ -25,6 +25,14 @@ pub use blocks::{
     AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, normalize_vt_sequences,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSshHost {
+    pub connection_key: String,
+    pub alias: String,
+    pub endpoint: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSummary {
@@ -33,6 +41,23 @@ pub struct TerminalSummary {
     pub cwd: String,
     /// The shell the Terminal runs, as the header names it: `zsh`, `bash` or `PowerShell`.
     pub shell: String,
+    /// Present when this Terminal runs over a managed in-process SSHv2 PTY channel.
+    pub ssh: Option<TerminalSshHost>,
+    /// Persistent `oxide-remote` PTY session identifier when backed by `oxide-remote`.
+    pub remote_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RemoteShellInfo {
+    pub pid: Option<u32>,
+    pub tty: Option<String>,
+}
+
+/// Out-of-band state pushed by `oxide-remote` for a persistent SSH Terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteTerminalEvent {
+    ForegroundPrograms(Vec<String>),
+    Status(Option<oxide_remote::protocol::RemoteTerminalStatus>),
 }
 
 pub struct TerminalSession {
@@ -43,6 +68,14 @@ pub struct TerminalSession {
     live_cwd: Arc<Mutex<String>>,
     /// The token of the block that runs now: only its `end` marker may move `live_cwd`.
     block_token: Arc<Mutex<Option<String>>>,
+    /// Remote shell PID and TTY reported by the ephemeral SSH hook, for per-Terminal `ps` filtering.
+    remote_info: Arc<Mutex<RemoteShellInfo>>,
+    /// Out-of-band foreground programs reported by `oxide-remote`.
+    remote_foreground: Arc<Mutex<Vec<String>>>,
+    /// Out-of-band OSC 7501 status reported by `oxide-remote` (including offline replay on reattach).
+    remote_status: Arc<Mutex<Option<oxide_remote::protocol::RemoteTerminalStatus>>>,
+    /// Subscribers notified of out-of-band `oxide-remote` foreground/status updates.
+    remote_event_senders: Arc<Mutex<Vec<Sender<RemoteTerminalEvent>>>>,
     /// Where the Terminal is, worked out again each time `live_cwd` moves.
     pub place: Arc<PlaceTracker>,
     /// The branch of the repository it is in, worked out again at each prompt and whenever the
@@ -61,7 +94,29 @@ enum SessionCommand {
     Prompt,
     Interrupt(Sender<std::io::Result<()>>),
     Resize(PtySize, Sender<std::result::Result<(), String>>),
+    Detach(Sender<()>),
     Close(Sender<()>),
+}
+
+fn remote_branch_tracker(
+    cwd: &str,
+    connection_key: &str,
+    ssh_manager: Arc<crate::ssh_transport::SshManager>,
+) -> Arc<BranchTracker> {
+    let branch_key = connection_key.to_owned();
+    Arc::new(BranchTracker::new_remote(
+        cwd,
+        Arc::new(move |folder| {
+            crate::branch::read_remote_with_dirs(folder, &|cmd| {
+                ssh_manager.exec_command_bounded(
+                    &branch_key,
+                    cmd,
+                    256 * 1024,
+                    Duration::from_secs(3),
+                )
+            })
+        }),
+    ))
 }
 
 impl TerminalSession {
@@ -76,8 +131,12 @@ impl TerminalSession {
                 "Invalid command block or command exceeds 64 KiB.".into(),
             ));
         }
-        let script =
-            os::block_script(token, command).map_err(|error| Error::Terminal(error.to_string()))?;
+        let script = if self.summary.ssh.is_some() {
+            os::posix_block_script(token, command)
+        } else {
+            os::block_script(token, command)
+        }
+        .map_err(|error| Error::Terminal(error.to_string()))?;
         *self.block_token.lock_recover() = Some(token.to_string());
         self.send_input(script.into_bytes(), SessionCommand::Block)
     }
@@ -198,6 +257,7 @@ impl TerminalSession {
         let output_cwd = Arc::clone(&live_cwd);
         let block_token = Arc::new(Mutex::new(None::<String>));
         let output_token = Arc::clone(&block_token);
+        let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
         let (commands, receiver) = unbounded();
         let place = Arc::new(PlaceTracker::new(&start_cwd, projects));
         let branch = Arc::new(BranchTracker::new(&start_cwd));
@@ -205,6 +265,8 @@ impl TerminalSession {
             subscribers: output_subscribers,
             cwd: output_cwd,
             block_token: output_token,
+            is_ssh: false,
+            remote_info: Arc::clone(&remote_info),
             place: Arc::clone(&place),
             branch: Arc::clone(&branch),
         };
@@ -279,7 +341,7 @@ impl TerminalSession {
                         reply.tell(result);
                         false
                     }
-                    SessionCommand::Close(reply) => {
+                    SessionCommand::Detach(reply) | SessionCommand::Close(reply) => {
                         os::close_session(
                             process_group,
                             SHUTDOWN_GRACE,
@@ -310,15 +372,423 @@ impl TerminalSession {
                 pid,
                 cwd: start_cwd,
                 shell: shell_name,
+                ssh: None,
+                remote_session_id: None,
             },
             commands,
             subscribers,
             live_cwd,
             block_token,
+            remote_info,
+            remote_foreground: Arc::new(Mutex::new(Vec::new())),
+            remote_status: Arc::new(Mutex::new(None)),
+            remote_event_senders: Arc::new(Mutex::new(Vec::new())),
             place,
             branch,
             closed: AtomicBool::new(false),
         })
+    }
+
+    /// Starts a Terminal backed by an already-opened multiplexed SSH PTY channel.
+    ///
+    /// Installs non-invasive ephemeral POSIX shell integration hooks on session start (without
+    /// modifying remote user dotfiles) so Command blocks, remote `cwd` tracking, and `InputGate`
+    /// prompt gating work identically to local Terminals, while raw output bytes (including Kitty
+    /// Keyboard Protocol, OSC 633/7501/52, truecolor, and alternate-screen sequences) are
+    /// forwarded untouched.
+    pub(crate) fn start_ssh(
+        id: u32,
+        ssh: TerminalSshHost,
+        cwd: &str,
+        projects: KnownProjects,
+        mut channel: russh::Channel<russh::client::Msg>,
+        runtime: &tokio::runtime::Handle,
+        ssh_manager: Arc<crate::ssh_transport::SshManager>,
+    ) -> Self {
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
+        let output_subscribers = Arc::clone(&subscribers);
+        let live_cwd = Arc::new(Mutex::new(cwd.to_owned()));
+        let block_token = Arc::new(Mutex::new(None::<String>));
+        let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
+        let place = Arc::new(PlaceTracker::new_remote(cwd, projects));
+        let branch = remote_branch_tracker(cwd, &ssh.connection_key, ssh_manager);
+        let output = OutputState {
+            subscribers: Arc::clone(&output_subscribers),
+            cwd: Arc::clone(&live_cwd),
+            block_token: Arc::clone(&block_token),
+            is_ssh: true,
+            remote_info: Arc::clone(&remote_info),
+            place: Arc::clone(&place),
+            branch: Arc::clone(&branch),
+        };
+        let writer_token = Arc::clone(&block_token);
+        let (commands, receiver) = unbounded::<SessionCommand>();
+        let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<SessionCommand>();
+
+        std::thread::spawn(move || {
+            while let Ok(cmd) = receiver.recv() {
+                if async_tx.send(cmd).is_err() {
+                    break;
+                }
+            }
+        });
+
+        runtime.spawn(async move {
+            let mut markers = ShellMarkers::default();
+            let mut gate = InputGate::<Sender<std::io::Result<()>>>::default();
+            let mut give_up_at: Option<Instant> = None;
+
+            // Install ephemeral POSIX shell integration hooks on session start without touching
+            // remote user dotfiles.
+            diag::best_effort(
+                "install remote ssh shell hook",
+                channel
+                    .data(os::posix_remote_shell_hook().as_bytes())
+                    .await,
+            );
+
+            let flush_pending = async |pending: Vec<Pending<Sender<std::io::Result<()>>>>,
+                                       channel: &mut russh::Channel<russh::client::Msg>|
+                   -> bool {
+                let wrote = !pending.is_empty();
+                for (input, reply) in pending {
+                    let res = channel
+                        .data(&input[..])
+                        .await
+                        .map_err(|err| std::io::Error::other(err.to_string()));
+                    if let Some(reply) = reply {
+                        reply.tell(res);
+                    }
+                }
+                wrote
+            };
+
+            let cancel_waiting = |gate: &mut InputGate<Sender<std::io::Result<()>>>| {
+                for waiting in gate.cancel() {
+                    waiting.tell(Err(std::io::Error::other(
+                        "the Command block was stopped before the shell read it",
+                    )));
+                }
+                *writer_token.lock_recover() = None;
+            };
+
+            loop {
+                let next_deadline = give_up_at.map(tokio::time::Instant::from_std);
+                let wrote = tokio::select! {
+                    _ = async {
+                        if let Some(deadline) = next_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if next_deadline.is_some() => {
+                        let wrote = flush_pending(gate.give_up(), &mut channel).await;
+                        give_up_at = None;
+                        let _ = wrote;
+                        continue;
+                    }
+                    cmd = async_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            diag::best_effort("ssh channel eof", channel.eof().await);
+                            diag::best_effort("ssh channel close", channel.close().await);
+                            output_subscribers.lock_recover().end();
+                            break;
+                        };
+                        match cmd {
+                            SessionCommand::Write(input, reply) => {
+                                if gate.holds() && input.contains(&0x03) {
+                                    cancel_waiting(&mut gate);
+                                }
+                                flush_pending(gate.admit(input, false, reply), &mut channel).await
+                            }
+                            SessionCommand::Block(input, reply) => {
+                                flush_pending(gate.admit(input, true, reply), &mut channel).await
+                            }
+                            SessionCommand::Prompt => {
+                                flush_pending(gate.prompt(), &mut channel).await
+                            }
+                            SessionCommand::Interrupt(reply) => {
+                                if gate.holds() {
+                                    cancel_waiting(&mut gate);
+                                }
+                                let res = channel
+                                    .data(&[0x03][..])
+                                    .await
+                                    .map_err(|err| std::io::Error::other(err.to_string()));
+                                reply.tell(res);
+                                false
+                            }
+                            SessionCommand::Resize(size, reply) => {
+                                let res = channel
+                                    .window_change(u32::from(size.cols), u32::from(size.rows), 0, 0)
+                                    .await
+                                    .map_err(|err| err.to_string());
+                                reply.tell(res);
+                                false
+                            }
+                            SessionCommand::Detach(reply) | SessionCommand::Close(reply) => {
+                                diag::best_effort("ssh channel eof", channel.eof().await);
+                                diag::best_effort("ssh channel close", channel.close().await);
+                                output_subscribers.lock_recover().end();
+                                reply.tell(());
+                                break;
+                            }
+                        }
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(russh::ChannelMsg::Data { data })
+                            | Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                                let mut released = false;
+                                for marker in markers.push(&data) {
+                                    if matches!(
+                                        marker,
+                                        ShellMarker::Prompt { .. } | ShellMarker::End { .. }
+                                    ) {
+                                        released |= flush_pending(gate.prompt(), &mut channel).await;
+                                    }
+                                    follow(&output, marker);
+                                }
+                                deliver(&output_subscribers, &data);
+                                released
+                            }
+                            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                                output_subscribers.lock_recover().end();
+                                break;
+                            }
+                            Some(_) => false,
+                        }
+                    }
+                };
+                give_up_at = match give_up_at {
+                    _ if !gate.holds() => None,
+                    Some(_) if !wrote => give_up_at,
+                    Some(_) | None => Some(Instant::now() + PROMPT_WAIT),
+                };
+            }
+        });
+
+        Self {
+            summary: TerminalSummary {
+                id,
+                pid: 0,
+                cwd: cwd.to_owned(),
+                shell: ssh.alias.clone(),
+                ssh: Some(ssh),
+                remote_session_id: None,
+            },
+            commands,
+            subscribers,
+            live_cwd,
+            block_token,
+            remote_info,
+            remote_foreground: Arc::new(Mutex::new(Vec::new())),
+            remote_status: Arc::new(Mutex::new(None)),
+            remote_event_senders: Arc::new(Mutex::new(Vec::new())),
+            place,
+            branch,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Starts a Terminal backed by a persistent `oxide-remote` PTY session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_ssh_persistent(
+        id: u32,
+        ssh: TerminalSshHost,
+        remote_session_id: String,
+        cwd: &str,
+        initial_foreground: Vec<String>,
+        initial_status: Option<oxide_remote::protocol::RemoteTerminalStatus>,
+        projects: KnownProjects,
+        remote_client: Arc<crate::remote_daemon::RemoteSshClient>,
+        mut sink_rx: tokio::sync::mpsc::UnboundedReceiver<crate::remote_daemon::SessionSinkEvent>,
+        replay_bytes: Vec<u8>,
+        runtime: &tokio::runtime::Handle,
+        ssh_manager: Arc<crate::ssh_transport::SshManager>,
+    ) -> Self {
+        let subscribers = Arc::new(Mutex::new(Subscribers {
+            senders: Vec::new(),
+            ended: false,
+            pending_replay: (!replay_bytes.is_empty()).then_some(replay_bytes),
+        }));
+        let output_subscribers = Arc::clone(&subscribers);
+        let live_cwd = Arc::new(Mutex::new(cwd.to_owned()));
+        let output_cwd = Arc::clone(&live_cwd);
+        let block_token = Arc::new(Mutex::new(None::<String>));
+        let remote_info = Arc::new(Mutex::new(RemoteShellInfo::default()));
+        let remote_foreground = Arc::new(Mutex::new(initial_foreground));
+        let fg_for_actor = Arc::clone(&remote_foreground);
+        let remote_status = Arc::new(Mutex::new(initial_status));
+        let status_for_actor = Arc::clone(&remote_status);
+        let remote_event_senders = Arc::new(Mutex::new(Vec::<Sender<RemoteTerminalEvent>>::new()));
+        let events_for_actor = Arc::clone(&remote_event_senders);
+        let place = Arc::new(PlaceTracker::new_remote(cwd, projects));
+        let place_for_actor = Arc::clone(&place);
+        let branch = remote_branch_tracker(cwd, &ssh.connection_key, ssh_manager);
+        let output = OutputState {
+            subscribers: Arc::clone(&output_subscribers),
+            cwd: Arc::clone(&live_cwd),
+            block_token: Arc::clone(&block_token),
+            is_ssh: true,
+            remote_info: Arc::clone(&remote_info),
+            place: Arc::clone(&place),
+            branch: Arc::clone(&branch),
+        };
+        let (commands, receiver) = unbounded::<SessionCommand>();
+        let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<SessionCommand>();
+        let session_id = remote_session_id.clone();
+
+        std::thread::spawn(move || {
+            while let Ok(cmd) = receiver.recv() {
+                if async_tx.send(cmd).is_err() {
+                    break;
+                }
+            }
+        });
+
+        runtime.spawn(async move {
+            let mut markers = ShellMarkers::default();
+            loop {
+                tokio::select! {
+                    cmd = async_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            // Local actor dropped without explicit Close: detach only, keep remote PTY alive.
+                            output_subscribers.lock_recover().end();
+                            break;
+                        };
+                        match cmd {
+                            SessionCommand::Write(input, reply) | SessionCommand::Block(input, reply) => {
+                                let res = remote_client
+                                    .send_input(&session_id, input)
+                                    .map_err(|err| std::io::Error::other(err.to_string()));
+                                reply.tell(res);
+                            }
+                            SessionCommand::Prompt => {}
+                            SessionCommand::Interrupt(reply) => {
+                                let res = remote_client
+                                    .send_input(&session_id, vec![0x03])
+                                    .map_err(|err| std::io::Error::other(err.to_string()));
+                                reply.tell(res);
+                            }
+                            SessionCommand::Resize(size, reply) => {
+                                let res = remote_client
+                                    .send_resize(&session_id, size.cols, size.rows)
+                                    .map_err(|err| err.to_string());
+                                reply.tell(res);
+                            }
+                            SessionCommand::Detach(reply) => {
+                                // Detach leaves the remote PTY running inside oxide-remote.
+                                remote_client.send_detach(&session_id);
+                                output_subscribers.lock_recover().end();
+                                reply.tell(());
+                                break;
+                            }
+                            SessionCommand::Close(reply) => {
+                                // Explicit close terminates the remote PTY session inside oxide-remote.
+                                remote_client.send_close(&session_id);
+                                output_subscribers.lock_recover().end();
+                                reply.tell(());
+                                break;
+                            }
+                        }
+                    }
+                    event = sink_rx.recv() => {
+                        match event {
+                            Some(crate::remote_daemon::SessionSinkEvent::Output(data)) => {
+                                for marker in markers.push(&data) {
+                                    follow(&output, marker);
+                                }
+                                deliver(&output_subscribers, &data);
+                            }
+                            Some(crate::remote_daemon::SessionSinkEvent::CwdChanged(new_cwd)) => {
+                                if new_cwd.starts_with('/') {
+                                    *output_cwd.lock_recover() = new_cwd.clone();
+                                    place_for_actor.moved_to(&new_cwd);
+                                }
+                            }
+                            Some(crate::remote_daemon::SessionSinkEvent::ForegroundChanged(
+                                programs,
+                            )) => {
+                                *fg_for_actor.lock_recover() = programs.clone();
+                                broadcast_remote_event(
+                                    &events_for_actor,
+                                    &RemoteTerminalEvent::ForegroundPrograms(programs),
+                                );
+                            }
+                            Some(crate::remote_daemon::SessionSinkEvent::StatusChanged(
+                                status,
+                            )) => {
+                                *status_for_actor.lock_recover() = status;
+                                broadcast_remote_event(
+                                    &events_for_actor,
+                                    &RemoteTerminalEvent::Status(status),
+                                );
+                            }
+                            Some(crate::remote_daemon::SessionSinkEvent::Exited) | None => {
+                                output_subscribers.lock_recover().end();
+                                events_for_actor.lock_recover().clear();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            summary: TerminalSummary {
+                id,
+                pid: 0,
+                cwd: cwd.to_owned(),
+                shell: ssh.alias.clone(),
+                ssh: Some(ssh),
+                remote_session_id: Some(remote_session_id),
+            },
+            commands,
+            subscribers,
+            live_cwd,
+            block_token,
+            remote_info,
+            remote_foreground,
+            remote_status,
+            remote_event_senders,
+            place,
+            branch,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn remote_shell_info(&self) -> RemoteShellInfo {
+        self.remote_info.lock_recover().clone()
+    }
+
+    pub(crate) fn remote_foreground_programs(&self) -> Vec<String> {
+        self.remote_foreground.lock_recover().clone()
+    }
+
+    /// Subscribes to out-of-band `oxide-remote` foreground process and OSC 7501 status updates.
+    /// Immediately delivers any already-known foreground programs or replayed status.
+    pub fn subscribe_remote_events(&self) -> Receiver<RemoteTerminalEvent> {
+        let (tx, rx) = bounded(VIEW_BUFFER);
+        let fg = self.remote_foreground.lock_recover().clone();
+        if !fg.is_empty() {
+            diag::best_effort(
+                "seed remote foreground programs",
+                tx.try_send(RemoteTerminalEvent::ForegroundPrograms(fg)),
+            );
+        }
+        let status = *self.remote_status.lock_recover();
+        if status.is_some() {
+            diag::best_effort(
+                "seed remote OSC 7501 status",
+                tx.try_send(RemoteTerminalEvent::Status(status)),
+            );
+        }
+        if !self.output_ended() {
+            self.remote_event_senders.lock_recover().push(tx);
+        }
+        rx
     }
 
     /// The shell's current folder, as its last block `end` marker reported it.
@@ -400,6 +870,22 @@ impl TerminalSession {
             }
         }
         self.closed.store(true, Ordering::Release);
+    }
+
+    /// Detaches from a persistent `oxide-remote` SSH session without killing the remote PTY.
+    /// Returns `false` if this terminal is not backed by a persistent remote session.
+    pub fn detach(&self) -> bool {
+        if self.summary.remote_session_id.is_none() || self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (reply, result) = bounded(1);
+        if self.commands.send(SessionCommand::Detach(reply)).is_ok() {
+            match result.recv() {
+                Ok(()) | Err(_) => {}
+            }
+        }
+        self.closed.store(true, Ordering::Release);
+        true
     }
 }
 
@@ -489,11 +975,24 @@ fn deliver(subscribers: &Mutex<Subscribers>, chunk: &[u8]) {
         });
 }
 
+fn broadcast_remote_event(
+    senders: &Mutex<Vec<Sender<RemoteTerminalEvent>>>,
+    event: &RemoteTerminalEvent,
+) {
+    let mut guard = senders.lock_recover();
+    guard.retain(|sender| match sender.try_send(event.clone()) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+    });
+}
+
 /// What the output thread shares with the session.
 struct OutputState {
     subscribers: Arc<Mutex<Subscribers>>,
     cwd: Arc<Mutex<String>>,
     block_token: Arc<Mutex<Option<String>>>,
+    is_ssh: bool,
+    remote_info: Arc<Mutex<RemoteShellInfo>>,
     place: Arc<PlaceTracker>,
     branch: Arc<BranchTracker>,
 }
@@ -639,12 +1138,16 @@ fn read_output(
 struct Subscribers {
     senders: Vec<Sender<Vec<u8>>>,
     ended: bool,
+    pending_replay: Option<Vec<u8>>,
 }
 
 impl Subscribers {
     fn subscribe(&mut self) -> Receiver<Vec<u8>> {
         let (tx, rx) = bounded(VIEW_BUFFER);
         if !self.ended {
+            if let Some(replay) = self.pending_replay.take() {
+                diag::best_effort("deliver oxide-remote replay", tx.try_send(replay));
+            }
             self.senders.push(tx);
         }
         rx
@@ -660,6 +1163,15 @@ impl Subscribers {
 /// now, or at a prompt outside any block. A marker a program prints inside a block, without its
 /// random token, moves nothing.
 fn follow(state: &OutputState, marker: ShellMarker) {
+    if let ShellMarker::SshInfo { pid, tty } = marker {
+        if state.is_ssh {
+            *state.remote_info.lock_recover() = RemoteShellInfo {
+                pid: Some(pid),
+                tty: (!tty.is_empty()).then_some(tty),
+            };
+        }
+        return;
+    }
     let mut token = state.block_token.lock_recover();
     let folder = match marker {
         ShellMarker::Prompt { folder } => {
@@ -678,8 +1190,14 @@ fn follow(state: &OutputState, marker: ShellMarker) {
             *token = None;
             folder
         }
+        ShellMarker::SshInfo { .. } => unreachable!(),
     };
-    if Path::new(&folder).is_absolute() && Path::new(&folder).is_dir() {
+    let valid_folder = if state.is_ssh {
+        folder.starts_with('/')
+    } else {
+        Path::new(&folder).is_absolute() && Path::new(&folder).is_dir()
+    };
+    if valid_folder {
         *state.cwd.lock_recover() = folder.clone();
         state.place.moved_to(&folder);
         // Also in the same folder: the command may have committed, switched branch or edited.
@@ -694,6 +1212,7 @@ fn follow(state: &OutputState, marker: ShellMarker) {
 enum ShellMarker {
     End { token: String, folder: String },
     Prompt { folder: String },
+    SshInfo { pid: u32, tty: String },
 }
 
 /// Finds the `end` and `prompt` markers in PTY output, across reads.
@@ -725,6 +1244,15 @@ impl ShellMarkers {
                 found.push(ShellMarker::Prompt {
                     folder: folder.to_string(),
                 });
+            } else if let Some(rest) = marker.strip_prefix("ssh-info;") {
+                if let Some((pid_str, tty)) = rest.split_once(';')
+                    && let Ok(pid) = pid_str.parse::<u32>()
+                {
+                    found.push(ShellMarker::SshInfo {
+                        pid,
+                        tty: tty.to_string(),
+                    });
+                }
             } else {
                 let mut fields = marker.splitn(4, ';');
                 if let (Some(token), Some("end"), Some(_exit), Some(folder)) =
@@ -761,6 +1289,59 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 pub fn next_id(counter: &AtomicU32) -> u32 {
     counter.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Parses `ps -eo pid=,pgid=,tpgid=,tty=,comm=` output from a remote POSIX host into foreground
+/// program names, optionally filtered to a single remote shell's PID and TTY.
+fn parse_remote_ps_output(
+    output: &str,
+    remote_pid: Option<u32>,
+    remote_tty: Option<&str>,
+) -> Vec<String> {
+    let expected_tty = remote_tty
+        .map(|t| t.trim().trim_start_matches("/dev/"))
+        .filter(|t| !t.is_empty() && *t != "?" && *t != "??");
+    let mut programs = Vec::new();
+    for line in output.lines().take(65_536) {
+        let mut rest = line.trim_start();
+        let mut next_field = || -> Option<&str> {
+            let split = rest.find(char::is_whitespace)?;
+            let field = &rest[..split];
+            rest = rest[split..].trim_start();
+            Some(field)
+        };
+        let Some(pid) = next_field().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(pgid) = next_field().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Some(tpgid) = next_field().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Some(tty) = next_field() else {
+            continue;
+        };
+        let comm = rest.trim();
+        if comm.is_empty() || tpgid <= 0 || pgid != tpgid {
+            continue;
+        }
+        if remote_pid == Some(pid) {
+            continue;
+        }
+        if let Some(expected) = expected_tty {
+            let actual = tty.trim_start_matches("/dev/");
+            if actual != expected {
+                continue;
+            }
+        }
+        let base = comm.rsplit('/').next().unwrap_or(comm);
+        let name = base.strip_prefix('-').unwrap_or(base);
+        if !name.is_empty() {
+            programs.push(name.to_string());
+        }
+    }
+    programs
 }
 
 /// Validates an `http` or `https` link clicked in a Terminal (no whitespace, control characters,
@@ -914,6 +1495,71 @@ impl Core {
         Ok(summary)
     }
 
+    pub(crate) fn register_ssh_terminal(
+        &self,
+        ssh: TerminalSshHost,
+        cwd: &str,
+        channel: russh::Channel<russh::client::Msg>,
+        runtime: &tokio::runtime::Handle,
+        ssh_manager: Arc<crate::ssh_transport::SshManager>,
+    ) -> TerminalSummary {
+        let id = next_id(&self.next_terminal_id);
+        let session = Arc::new(TerminalSession::start_ssh(
+            id,
+            ssh,
+            cwd,
+            Arc::clone(&self.known_projects),
+            channel,
+            runtime,
+            ssh_manager,
+        ));
+        let summary = session.summary.clone();
+        self.terminals.lock_recover().insert(id, session);
+        summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_ssh_persistent_terminal(
+        &self,
+        ssh: TerminalSshHost,
+        remote_session_id: String,
+        cwd: &str,
+        initial_foreground: Vec<String>,
+        initial_status: Option<oxide_remote::protocol::RemoteTerminalStatus>,
+        remote_client: Arc<crate::remote_daemon::RemoteSshClient>,
+        sink_rx: tokio::sync::mpsc::UnboundedReceiver<crate::remote_daemon::SessionSinkEvent>,
+        replay_bytes: Vec<u8>,
+        runtime: &tokio::runtime::Handle,
+        ssh_manager: Arc<crate::ssh_transport::SshManager>,
+    ) -> TerminalSummary {
+        let id = next_id(&self.next_terminal_id);
+        let session = Arc::new(TerminalSession::start_ssh_persistent(
+            id,
+            ssh,
+            remote_session_id,
+            cwd,
+            initial_foreground,
+            initial_status,
+            Arc::clone(&self.known_projects),
+            remote_client,
+            sink_rx,
+            replay_bytes,
+            runtime,
+            ssh_manager,
+        ));
+        let summary = session.summary.clone();
+        self.terminals.lock_recover().insert(id, session);
+        summary
+    }
+
+    /// Subscribes to out-of-band `oxide-remote` foreground process and OSC 7501 status updates.
+    pub fn subscribe_terminal_remote_events(
+        &self,
+        terminal_id: u32,
+    ) -> Result<Receiver<RemoteTerminalEvent>> {
+        Ok(self.terminal(terminal_id)?.subscribe_remote_events())
+    }
+
     /// Where the Terminal is now: its folder, its Project and, outside every Project, the Git
     /// repository it is in.
     pub fn terminal_place(&self, terminal_id: u32) -> Result<TerminalPlace> {
@@ -927,19 +1573,57 @@ impl Core {
 
     /// The programs still running in the Terminals `terminal_ids` besides their shells, sorted and
     /// without duplicates (unknown and ended Terminals add none), so the app can ask before
-    /// closing them ends those programs. Reads the process table once (`ps` on Unix), so call it
-    /// off the UI thread.
+    /// closing them ends those programs. Reads the process table once (`ps` on Unix, or over the
+    /// SSH exec channel for managed remote Terminals), so call it off the UI thread.
     pub fn terminal_running_programs(&self, terminal_ids: &[u32]) -> Vec<String> {
-        let shells: Vec<u32> = terminal_ids
-            .iter()
-            .filter_map(|&id| self.terminal(id).ok())
-            .filter(|session| !session.output_ended())
-            .map(|session| session.summary.pid)
-            .collect();
-        if shells.is_empty() {
-            return Vec::new();
+        let mut local_shells = Vec::new();
+        let mut ssh_sessions = Vec::new();
+        let mut remote_persistent_programs = Vec::new();
+        for &id in terminal_ids {
+            let Ok(session) = self.terminal(id) else {
+                continue;
+            };
+            if session.output_ended() {
+                continue;
+            }
+            if let Some(ssh) = session.summary.ssh.clone() {
+                if session.summary.remote_session_id.is_some() {
+                    remote_persistent_programs.extend(session.remote_foreground_programs());
+                } else {
+                    ssh_sessions.push((ssh.connection_key, session.remote_shell_info()));
+                }
+            } else {
+                local_shells.push(session.summary.pid);
+            }
         }
-        oxide_platform::terminal::running_programs(&shells)
+        let mut programs = if local_shells.is_empty() {
+            Vec::new()
+        } else {
+            oxide_platform::terminal::running_programs(&local_shells)
+        };
+        programs.extend(remote_persistent_programs);
+        for (connection_key, info) in ssh_sessions {
+            programs.extend(self.remote_running_programs(&connection_key, &info));
+        }
+        programs.sort_unstable();
+        programs.dedup();
+        programs
+    }
+
+    fn remote_running_programs(&self, connection_key: &str, info: &RemoteShellInfo) -> Vec<String> {
+        const REMOTE_PS_CMD: &str = "LC_ALL=C ps -eo pid=,pgid=,tpgid=,tty=,comm= 2>/dev/null || LC_ALL=C ps -A -o pid=,pgid=,tpgid=,tty=,comm= 2>/dev/null";
+        const REMOTE_PS_MAX_BYTES: usize = 256 * 1024;
+        const REMOTE_PS_TIMEOUT: Duration = Duration::from_secs(3);
+
+        let Ok(output) = self.exec_ssh_command_bounded(
+            connection_key,
+            REMOTE_PS_CMD,
+            REMOTE_PS_MAX_BYTES,
+            REMOTE_PS_TIMEOUT,
+        ) else {
+            return Vec::new();
+        };
+        parse_remote_ps_output(&output, info.pid, info.tty.as_deref())
     }
 
     pub fn close_terminal(&self, terminal_id: u32) -> Result<()> {
@@ -953,6 +1637,31 @@ impl Core {
             .retain(|(terminal, _)| *terminal != terminal_id);
         session.close();
         Ok(())
+    }
+
+    /// Detaches a persistent `oxide-remote` SSH terminal without stopping its remote process.
+    /// Returns `Ok(true)` if detached, or `Ok(false)` if the terminal is not a persistent session.
+    pub fn detach_terminal(&self, terminal_id: u32) -> Result<bool> {
+        let is_persistent = self
+            .terminals
+            .lock_recover()
+            .get(&terminal_id)
+            .ok_or_else(|| Error::Terminal(format!("unknown terminal {terminal_id}")))?
+            .summary
+            .remote_session_id
+            .is_some();
+        if !is_persistent {
+            return Ok(false);
+        }
+        let session = self
+            .terminals
+            .lock_recover()
+            .remove(&terminal_id)
+            .ok_or_else(|| Error::Terminal(format!("unknown terminal {terminal_id}")))?;
+        self.acted_terminals
+            .lock_recover()
+            .retain(|(terminal, _)| *terminal != terminal_id);
+        Ok(session.detach())
     }
 
     /// Opens an `http` or `https` link explicitly clicked by the user in a Terminal.
@@ -1095,9 +1804,25 @@ mod tests {
             subscribers: Arc::default(),
             cwd: Arc::new(Mutex::new("start".into())),
             block_token: Arc::new(Mutex::new(token.map(str::to_string))),
+            is_ssh: false,
+            remote_info: Arc::default(),
             place: Arc::new(PlaceTracker::new("start", Arc::default())),
             branch: Arc::new(BranchTracker::new("start")),
         }
+    }
+
+    #[test]
+    fn parse_remote_ps_output_filters_by_foreground_tty_and_shell_pid() {
+        let ps = "\
+  100   100   100 pts/7    -zsh\n\
+  201   201   201 /dev/pts/7 /usr/local/bin/claude\n\
+  301   301   301 pts/8    vim\n\
+  401   401   500 pts/7    node\n\
+  501   501   501 ?        sshd\n";
+        assert_eq!(
+            parse_remote_ps_output(ps, Some(100), Some("pts/7")),
+            vec!["claude".to_string()]
+        );
     }
 
     #[test]

@@ -123,6 +123,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                         .xsmall()
                         .single()
                         .accessibility_label("Markdown editor mode")
+                        .accessibility_id(format!("{id_prefix}-mode-toggle"))
                         .child(
                             Toggle::new(SharedString::from(format!("{id_prefix}-tab-write")))
                                 .label("Write")

@@ -8,6 +8,7 @@ rules:
       - ci.yml
       - build.yml
       - release.yml
+      - oxide-remote.yml
   secrets-inherit:
     ignore:
       # The `release` environment's secrets are read by the job inside build.yml

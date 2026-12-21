@@ -195,6 +195,14 @@ const STATUS_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/status-icons/issue-in-review.svg"),
     ),
     (
+        "status-icons/oxide-mark.svg",
+        include_bytes!("../assets/status-icons/oxide-mark.svg"),
+    ),
+    (
+        "status-icons/oxide-wordmark.svg",
+        include_bytes!("../assets/status-icons/oxide-wordmark.svg"),
+    ),
+    (
         "status-icons/oxygen.svg",
         include_bytes!("../assets/status-icons/oxygen.svg"),
     ),

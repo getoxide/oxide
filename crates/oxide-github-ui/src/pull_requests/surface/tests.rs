@@ -136,7 +136,7 @@ fn a_late_merge_or_change_leaves_the_pull_request_opened_since(cx: &mut gpui_kit
             s.open_detail(12, cx);
             s.finish_pr_merge(10, cx);
             assert_eq!(s.open_number(), Some(12));
-            s.refetch_if_open(1, 10, cx);
+            s.refetch_if_open(&oxide_core::GithubTarget::Project(1), 10, cx);
             assert_eq!(s.open_number(), Some(12));
             s.finish_pr_merge(12, cx);
             assert_eq!(s.open_number(), None);
@@ -236,8 +236,9 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
         });
         let req_2 = surface.read(cx).model.detail_request_id;
 
+        let p1 = oxide_core::GithubTarget::Project(1);
         surface.update(cx, |s, cx| {
-            s.apply_detail_result(req_1, 1, 10, Ok((d1, None)), cx);
+            s.apply_detail_result(req_1, &p1, 10, Ok((d1, None)), cx);
         });
         window.render_frame(cx);
 
@@ -248,7 +249,7 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
         assert!(window.try_find("pr-detail-loaded").is_none());
 
         surface.update(cx, |s, cx| {
-            s.apply_detail_result(req_2, 1, 11, Ok((d2, None)), cx);
+            s.apply_detail_result(req_2, &p1, 11, Ok((d2, None)), cx);
         });
         window.render_frame(cx);
 
@@ -719,7 +720,11 @@ fn insert_created_pr_updates_list_and_cache_immediately(cx: &mut gpui_kit::TestA
 
         surface.update(cx, |s, cx| {
             s.set_project(Some(1), cx);
-            s.insert_created_pr(1, &sample_pr(2, "PR Two"), cx);
+            s.insert_created_pr(
+                &oxide_core::GithubTarget::Project(1),
+                &sample_pr(2, "PR Two"),
+                cx,
+            );
         });
         window.render_frame(cx);
 
@@ -786,7 +791,13 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
 
         // Identical refresh finishes: clears `detail_refreshing` without pulsing.
         surface.update(cx, |s, cx| {
-            s.apply_detail_result(req_id, 1, 10, Ok((d1.clone(), None)), cx);
+            s.apply_detail_result(
+                req_id,
+                &oxide_core::GithubTarget::Project(1),
+                10,
+                Ok((d1.clone(), None)),
+                cx,
+            );
         });
         window.render_frame(cx);
         {
@@ -842,7 +853,11 @@ fn updating_pr_list_pulses_only_when_entries_change(cx: &mut gpui_kit::TestAppCo
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.list_refresh_pulse_gen, 0);
 
-        let key = (Some(1), false, String::new());
+        let key = (
+            Some(oxide_core::GithubTarget::Project(1)),
+            false,
+            String::new(),
+        );
         surface.update(cx, |s, cx| {
             let now = cx.background_executor().now();
             s.model.replace_list(vec![p1.clone()], key.clone(), now);
@@ -1301,6 +1316,87 @@ fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppCont
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, PrMode::List);
         assert!(window.try_find("back-swipe-indicator").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn remote_repo_context_loads_cached_prs_and_unlinked_shows_empty_state(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    let remote_target = oxide_core::GithubTarget::RemoteRepo("octo/remote-app".to_string());
+
+    cx.update_window(handle, |_, window, cx| {
+        GithubProjectCache::try_entity(cx)
+            .expect("cache global")
+            .update(cx, |cache, _| {
+                cache.put_state_for_target(
+                    remote_target.clone(),
+                    IssuesState {
+                        availability: GithubAvailability::Ready,
+                        guidance: None,
+                    },
+                );
+                cache.put_prs_list_for_target(
+                    remote_target.clone(),
+                    (false, String::new()),
+                    vec![sample_pr(7, "Remote PR")],
+                );
+            });
+
+        surface.update(cx, |s, cx| {
+            s.set_github_context(
+                Some(7),
+                &crate::GithubContext::RemoteRepo("octo/remote-app".to_string()),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert!(window.try_find("pr-row-7").is_some());
+        assert!(!surface.read(cx).model.remote_unlinked);
+
+        surface.update(cx, |s, cx| {
+            s.set_github_context(Some(7), &crate::GithubContext::RemoteUnlinked, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(window.try_find("pr-row-7").is_none());
+        assert!(surface.read(cx).model.remote_unlinked);
+        assert!(surface.read(cx).model.target.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pr_description_edit_button_opens_editor_and_cancel_restores_description(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    let d = sample_pr_detail(10, "PR Ten", "Original PR description");
+    cx.update_window(handle, |_, window, cx| {
+        surface.update(cx, |s, cx| {
+            s.model.target = Some(oxide_core::GithubTarget::Project(1));
+            s.model.mode = PrMode::Detail(10);
+            s.model.set_detail(d);
+            s.model.detail_tab = PrDetailTab::Description;
+            s.sync_detail_slots();
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        window.click("pr-body-edit-btn", cx);
+        window.render_frame(cx);
+        assert!(surface.read(cx).model.editing_body);
+        assert_eq!(
+            surface.read(cx).edit_body_input.read(cx).value(),
+            "Original PR description"
+        );
+
+        window.click("pr-body-cancel", cx);
+        window.render_frame(cx);
+        assert!(!surface.read(cx).model.editing_body);
     })
     .unwrap();
 }

@@ -316,7 +316,7 @@ fn people_picker_popover_keyboard_arrow_and_enter_activation(cx: &mut TestAppCon
                 .child(render_people_card(
                     PeopleCardProps {
                         id_prefix: "test",
-                        project_id: None,
+                        target: None,
                         editable: true,
                         busy: false,
                         viewer: "alice",
@@ -491,8 +491,10 @@ fn markdown_editor_preserves_undo_across_failed_submit_and_guards_duplicate_subm
             let entity_submit = cx.entity();
             let md = MarkdownContext {
                 project_id: None,
+                repo_slug: None,
                 signed_images: &[],
                 text_views: None,
+                on_link_click: None,
             };
             div().size_full().p_4().child(render_markdown_editor(
                 MarkdownEditorProps {
@@ -653,8 +655,10 @@ fn markdown_editor_write_preview_toggle_group_switches_and_exposes_a11y_label(
             let entity = cx.entity();
             let md = MarkdownContext {
                 project_id: None,
+                repo_slug: None,
                 signed_images: &[],
                 text_views: None,
+                on_link_click: None,
             };
             div()
                 .size_full()
@@ -915,7 +919,7 @@ fn timeline_cards_contain_text_selection(cx: &mut TestAppContext) {
                 .child(render_timeline(
                     &TimelineRenderProps {
                         id_prefix: "test-tl",
-                        project_id: None,
+                        target: None,
                         root_author: "alice",
                         viewer: "bob",
                         items: &self.items,

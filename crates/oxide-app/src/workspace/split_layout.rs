@@ -22,6 +22,7 @@ pub enum SplitMode {
 pub enum CodeTarget {
     Project(u32),
     Folder(String),
+    SshHost(String),
 }
 
 pub fn split_mode(terminals_open: bool, code_open: bool) -> SplitMode {

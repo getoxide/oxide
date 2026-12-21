@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui_kit::base::test_support::{TextSnapshot, texts};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Role, TestAppContext, WindowBounds,
-    WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
+    px, size,
 };
-use oxide_core::{Core, SshHost};
+use oxide_core::{Core, SshAuthMode, SshHost};
 use oxide_footer_ui::FooterView;
 use oxide_ui::storage::UiStorage;
 
@@ -222,11 +222,11 @@ fn client_validation_errors_appear_inline_on_fields_and_clear_on_correction(
         let port_err = find_rendered_text(window, "Port must be a number from 1 to 65535.")
             .expect("port field error should be rendered");
         let port_bounds = window.find("ssh-host-port").bounds();
-        let key_bounds = window.find("ssh-host-key").bounds();
+        let auth_bounds = window.find("ssh-host-auth-mode").bounds();
         assert!(
             port_err.bounds().top() >= port_bounds.bottom()
-                && port_err.bounds().bottom() <= key_bounds.top(),
-            "port error should sit between port and key inputs"
+                && port_err.bounds().bottom() <= auth_bounds.top(),
+            "port error should sit between port and authentication inputs"
         );
     });
     assert_eq!(harness.saved(), []);
@@ -242,20 +242,26 @@ fn client_validation_errors_appear_inline_on_fields_and_clear_on_correction(
     });
 
     harness.press(cx, "enter");
+    let saved = harness.saved();
     assert_eq!(
-        harness.saved(),
+        saved,
         [SshHost {
+            id: saved[0].id.clone(),
             alias: "box".into(),
             address: "localhost".into(),
             user: None,
             port: 2222,
+            auth_mode: SshAuthMode::Agent,
             key_file: None,
+            jump_host: None,
+            default_remote_folder: None,
+            persistent_session: true,
         }]
     );
 }
 
 #[gpui_kit::test]
-fn core_errors_render_with_alert_role_and_preserve_field_values(cx: &mut TestAppContext) {
+fn duplicate_config_alias_shows_inline_error_and_preserves_field_values(cx: &mut TestAppContext) {
     let harness = harness(cx);
     harness.open_add_form(cx);
 
@@ -270,11 +276,13 @@ fn core_errors_render_with_alert_role_and_preserve_field_values(cx: &mut TestApp
     harness.press(cx, "enter");
 
     harness.update(cx, |window, _| {
-        let error = window.find("ssh-host-error");
-        assert_eq!(error.role(), Some(Role::Alert));
-        assert_eq!(
-            error.label(),
-            Some("Alias \"prod\" is already used by a host in ~/.ssh/config.")
+        assert!(
+            find_rendered_text(
+                window,
+                "Alias \"prod\" is already used by a host in ~/.ssh/config."
+            )
+            .is_some(),
+            "duplicate ~/.ssh/config alias must show an inline Field::error"
         );
         assert_eq!(
             input_value(window, "ssh-host-alias").as_deref(),

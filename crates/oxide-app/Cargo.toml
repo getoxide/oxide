@@ -30,13 +30,18 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tar = "0.4"
 url = "2"
+zeroize = { workspace = true }
 
 [dev-dependencies]
 oxide-code = { path = "../oxide-code", features = ["test-support"] }
 oxide-terminal-ui = { path = "../oxide-terminal-ui", default-features = false, features = ["test-support"] }
 oxide-ui = { path = "../oxide-ui", default-features = false, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
+rand = "0.10.3"
+russh = { workspace = true }
+russh-sftp = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }
 
 [build-dependencies]
 embed-resource = "3.0.12"

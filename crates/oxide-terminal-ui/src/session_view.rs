@@ -72,6 +72,21 @@ pub struct SshUploadChanged;
 
 impl EventEmitter<SshUploadChanged> for TerminalSessionView {}
 
+/// Emitted when an SSH terminal attaches to or creates a persistent `oxide-remote` session.
+pub struct SshRemoteSessionAttached {
+    pub connection_key: String,
+    pub remote_session_id: Option<String>,
+}
+
+impl EventEmitter<SshRemoteSessionAttached> for TerminalSessionView {}
+
+/// Emitted when an SSH terminal's output stream ends (exit or unexpected network drop).
+pub struct SshShellEnded {
+    pub connection_key: String,
+}
+
+impl EventEmitter<SshShellEnded> for TerminalSessionView {}
+
 pub fn format_ssh_upload_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -84,12 +99,15 @@ pub fn format_ssh_upload_bytes(bytes: u64) -> String {
 
 /// Opens a local file a link in the output names.
 pub type OpenLocalFileCallback = Rc<dyn Fn(PathBuf, &mut Window, &mut App) + 'static>;
+pub type SshHostClickCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 
 /// Retained terminal view for one sidebar Terminal tab.
 pub struct TerminalSessionView {
     model: TerminalModel,
     pty_resize_sink: Option<PtyResizeSink>,
     on_open_file: Option<OpenLocalFileCallback>,
+    on_ssh_host_click: Option<SshHostClickCallback>,
+    on_restart_ssh_shell: Option<SshHostClickCallback>,
     /// The command line is being set from the history, which is not typing.
     navigating_history: bool,
     history_modal: Option<Entity<TerminalHistoryModal>>,
@@ -258,6 +276,8 @@ impl TerminalSessionView {
             model,
             pty_resize_sink: None,
             on_open_file: None,
+            on_ssh_host_click: None,
+            on_restart_ssh_shell: None,
             navigating_history: false,
             history_modal: None,
             refocus_composer: false,
@@ -336,6 +356,10 @@ impl TerminalSessionView {
         self.model.shell_id
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.model.closed
+    }
+
     pub fn is_branch_popover_open(&self) -> bool {
         self.branch_popover_open
     }
@@ -350,6 +374,108 @@ impl TerminalSessionView {
         self.model.shell_id = Some(shell_id);
         self.model.branch = Some(branch);
         cx.notify();
+    }
+
+    pub fn set_on_ssh_host_click(
+        &mut self,
+        callback: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_ssh_host_click = Some(Rc::new(callback));
+    }
+
+    pub fn set_on_restart_ssh_shell(
+        &mut self,
+        callback: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_restart_ssh_shell = Some(Rc::new(callback));
+    }
+
+    pub fn set_ssh(&mut self, ssh: Option<oxide_core::TerminalSshHost>, cx: &mut Context<Self>) {
+        self.model.ssh = ssh;
+        cx.notify();
+    }
+
+    pub fn start_ssh_shell(&mut self, connection_key: String, cx: &mut Context<Self>) {
+        self.attach_ssh_shell_in_cwd(connection_key, None, None, cx);
+    }
+
+    pub fn attach_ssh_shell(
+        &mut self,
+        connection_key: String,
+        remote_session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_ssh_shell_in_cwd(connection_key, remote_session_id, None, cx);
+    }
+
+    pub fn attach_ssh_shell_in_cwd(
+        &mut self,
+        connection_key: String,
+        remote_session_id: Option<String>,
+        initial_cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old_id) = self.forget_shell(cx) {
+            let core = Arc::clone(&CoreGlobal::read(cx).core);
+            cx.background_executor()
+                .spawn(async move {
+                    diag::best_effort("close old terminal", core.close_terminal(old_id));
+                })
+                .detach();
+        }
+
+        let cols = self.model.pty_cols.max(1);
+        let rows = self.model.pty_rows.max(1);
+        run_core(
+            cx,
+            move |core| {
+                let summary = match remote_session_id {
+                    Some(sid) => core
+                        .attach_ssh_terminal(&connection_key, &sid, cols, rows)
+                        .or_else(|_| {
+                            core.open_ssh_terminal_in_cwd(
+                                &connection_key,
+                                cols,
+                                rows,
+                                initial_cwd.clone(),
+                            )
+                        })?,
+                    None => {
+                        core.open_ssh_terminal_in_cwd(&connection_key, cols, rows, initial_cwd)?
+                    }
+                };
+                let out_rx = core.subscribe_terminal(summary.id)?;
+                let place_rx = core.subscribe_terminal_place(summary.id)?;
+                let branch_rx = core.subscribe_terminal_branch(summary.id)?;
+                let remote_rx = summary
+                    .remote_session_id
+                    .is_some()
+                    .then(|| core.subscribe_terminal_remote_events(summary.id))
+                    .transpose()?;
+                Ok::<_, oxide_core::Error>((summary, out_rx, place_rx, branch_rx, remote_rx))
+            },
+            |this, result, cx| match result {
+                Ok((summary, out_rx, place_rx, branch_rx, remote_rx)) => {
+                    this.model.ssh = summary.ssh.clone();
+                    this.model.is_persistent_ssh = summary.remote_session_id.is_some();
+                    if let Some(ssh) = &summary.ssh {
+                        cx.emit(SshRemoteSessionAttached {
+                            connection_key: ssh.connection_key.clone(),
+                            remote_session_id: summary.remote_session_id.clone(),
+                        });
+                    }
+                    this.attach_shell_streams(
+                        summary.id, out_rx, place_rx, branch_rx, remote_rx, cx,
+                    );
+                }
+                Err(err) => {
+                    this.model.shell_failed_to_start(err.to_string());
+                    this.apply_effects(cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
     }
 
     pub fn start_shell(&mut self, cx: &mut Context<Self>) {
@@ -374,31 +500,7 @@ impl TerminalSessionView {
             },
             |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx)) => {
-                    this.shell_started(summary.id, cx);
-
-                    let out_task = bridge_byte_channel_until_end(
-                        out_rx,
-                        cx,
-                        |this, chunk, cx| {
-                            this.process_pty_bytes(chunk, cx);
-                        },
-                        move |this, cx| this.output_channel_ended(summary.id, cx),
-                    );
-                    let place_task = bridge_channel(place_rx, cx, |this, places, cx| {
-                        if let Some(place) = places.into_iter().last() {
-                            this.model.enter_place(&place);
-                            (this.on_place_change)(place, cx);
-                            cx.notify();
-                        }
-                    });
-                    let branch_task = bridge_channel(branch_rx, cx, |this, branches, cx| {
-                        if let Some(branch) = branches.into_iter().last() {
-                            this.model.branch = branch;
-                            cx.notify();
-                        }
-                    });
-                    this._bridge_tasks = vec![out_task, place_task, branch_task];
-                    cx.notify();
+                    this.attach_shell_streams(summary.id, out_rx, place_rx, branch_rx, None, cx);
                 }
                 Err(err) => {
                     this.model.shell_failed_to_start(err.to_string());
@@ -408,6 +510,59 @@ impl TerminalSessionView {
             },
         )
         .detach();
+    }
+
+    fn attach_shell_streams(
+        &mut self,
+        shell_id: u32,
+        out_rx: crossbeam_channel::Receiver<Vec<u8>>,
+        place_rx: crossbeam_channel::Receiver<TerminalPlace>,
+        branch_rx: crossbeam_channel::Receiver<Option<TerminalBranch>>,
+        remote_rx: Option<crossbeam_channel::Receiver<oxide_core::RemoteTerminalEvent>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_started(shell_id, cx);
+        let out_task = bridge_byte_channel_until_end(
+            out_rx,
+            cx,
+            |this, chunk, cx| {
+                this.process_pty_bytes(chunk, cx);
+            },
+            move |this, cx| this.output_channel_ended(shell_id, cx),
+        );
+        let place_task = bridge_channel(place_rx, cx, |this, places, cx| {
+            if let Some(place) = places.into_iter().last() {
+                this.model.enter_place(&place);
+                (this.on_place_change)(place, cx);
+                cx.notify();
+            }
+        });
+        let branch_task = bridge_channel(branch_rx, cx, |this, branches, cx| {
+            if let Some(branch) = branches.into_iter().last() {
+                this.model.branch = branch;
+                cx.notify();
+            }
+        });
+        let mut bridge_tasks = vec![out_task, place_task, branch_task];
+        if let Some(remote_rx) = remote_rx {
+            let remote_task = bridge_channel(remote_rx, cx, |this, events, cx| {
+                for event in events {
+                    match event {
+                        oxide_core::RemoteTerminalEvent::ForegroundPrograms(programs) => {
+                            this.model.apply_remote_foreground_programs(&programs);
+                        }
+                        oxide_core::RemoteTerminalEvent::Status(status) => {
+                            this.model.apply_remote_status(status);
+                        }
+                    }
+                }
+                this.apply_effects(cx);
+                cx.notify();
+            });
+            bridge_tasks.push(remote_task);
+        }
+        self._bridge_tasks = bridge_tasks;
+        cx.notify();
     }
 
     /// The shell just started: types into it what waited for it.
@@ -507,7 +662,10 @@ impl TerminalSessionView {
     }
 
     /// Shows a command as running once it has lasted, and with `probe` looks at its processes.
+    /// Persistent `oxide-remote` sessions receive foreground process trees out-of-band, so they
+    /// skip periodic SSH exec `ps` probes.
     fn follow_running_command(&mut self, probe: bool, cx: &mut Context<Self>) {
+        let should_probe = probe && !self.model.is_persistent_ssh;
         self._indicator_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(RUNNING_INDICATOR_DELAY)
@@ -515,13 +673,13 @@ impl TerminalSessionView {
             let _updated = this.update(cx, |this, cx| {
                 if this.model.show_running_command() {
                     this.apply_effects(cx);
-                    if probe {
+                    if should_probe {
                         this.probe_foreground_programs(cx);
                     }
                     cx.notify();
                 }
             });
-            if probe {
+            if should_probe {
                 cx.background_executor().timer(AGENT_PROCESS_RECHECK).await;
                 let _updated = this.update(cx, |this, cx| this.probe_foreground_programs(cx));
             }
@@ -548,6 +706,11 @@ impl TerminalSessionView {
     fn shell_exited(&mut self, cx: &mut Context<Self>) {
         self.model.shell_exited();
         self.apply_effects(cx);
+        if let Some(ssh) = &self.model.ssh {
+            cx.emit(SshShellEnded {
+                connection_key: ssh.connection_key.clone(),
+            });
+        }
         cx.notify();
     }
 

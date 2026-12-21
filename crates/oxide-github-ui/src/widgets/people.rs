@@ -17,9 +17,11 @@ use gpui_kit::{
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
     Styled as _, TestSupportExt as _, div, px,
 };
-use oxide_core::{PullRequestCandidates, PullRequestLabel, PullRequestReviewer, ReviewState};
+use oxide_core::{
+    GithubTarget, PullRequestCandidates, PullRequestLabel, PullRequestReviewer, ReviewState,
+};
 
-use super::avatar::render_avatar;
+use super::avatar::render_avatar_for_target;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::loading::render_compact_spinner;
@@ -73,7 +75,7 @@ pub type SimpleActionCallback = Rc<dyn Fn(&mut App)>;
 
 pub struct PeopleCardProps<'a> {
     pub id_prefix: &'a str,
-    pub project_id: Option<u32>,
+    pub target: Option<GithubTarget>,
     pub editable: bool,
     pub busy: bool,
     pub viewer: &'a str,
@@ -98,7 +100,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
     let radius_lg = cx.theme().radius_lg;
     let palette = OxideTheme::read(cx).palette;
     let id_prefix = props.id_prefix;
-    let pid = props.project_id;
+    let pid = props.target.as_ref();
     let editable = props.editable;
     let busy = props.busy;
 
@@ -116,7 +118,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             Some(render_user_picker_popover(
                 format!("{id_prefix}-reviewers"),
                 "Request review from",
-                pid,
+                pid.cloned(),
                 busy,
                 Arc::clone(cand),
                 Some(props.author.to_string()),
@@ -153,7 +155,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.element)
-                    .child(render_avatar(&r.login, 14.0, pid, cx))
+                    .child(render_avatar_for_target(&r.login, 14.0, pid, cx))
                     .child(
                         div()
                             .text_xs()
@@ -212,7 +214,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
         Some(render_user_picker_popover(
             format!("{id_prefix}-assignees"),
             "Assign up to 10 people",
-            pid,
+            pid.cloned(),
             busy,
             Arc::clone(cand),
             None,
@@ -267,7 +269,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(render_avatar(login, 16.0, pid, cx))
+                    .child(render_avatar_for_target(login, 16.0, pid, cx))
                     .child(
                         div()
                             .text_xs()
@@ -399,7 +401,7 @@ fn render_picker_header(title: &'static str, busy: bool, cx: &App) -> AnyElement
 fn render_user_picker_popover(
     id_prefix: String,
     title: &'static str,
-    project_id: Option<u32>,
+    project_id: Option<GithubTarget>,
     busy: bool,
     candidates: Arc<PullRequestCandidates>,
     exclude_user: Option<String>,
@@ -495,7 +497,12 @@ fn render_user_picker_popover(
                                     )
                                 }),
                         )
-                        .child(render_avatar(&user, 18.0, project_id, cx))
+                        .child(render_avatar_for_target(
+                            &user,
+                            18.0,
+                            project_id.as_ref(),
+                            cx,
+                        ))
                         .child(
                             div()
                                 .flex_1()

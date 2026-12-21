@@ -55,6 +55,104 @@ const UNIX_FALLBACK_DIRS: [&str; 4] = [
 /// Commits listed when prefilling a pull request.
 const MAX_PREFILL_COMMITS: usize = 50;
 
+/// Which repository a GitHub operation targets: a local Project or a resolved `owner/repo` slug.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GithubTarget {
+    /// A local Project's checkout.
+    Project(u32),
+    /// A resolved `owner/repo` slug (for example from an SSH Terminal's GitHub remote).
+    RemoteRepo(String),
+}
+
+impl From<u32> for GithubTarget {
+    fn from(project_id: u32) -> Self {
+        Self::Project(project_id)
+    }
+}
+
+/// Where `gh` resolves its target repository: a local checkout directory or an explicit
+/// `owner/repo` slug with an existing local working directory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RepoLocation<'a> {
+    Local(&'a Path),
+    Remote { cwd: &'a Path, slug: &'a str },
+}
+
+impl<'a> RepoLocation<'a> {
+    pub(crate) fn cwd(self) -> &'a Path {
+        match self {
+            Self::Local(cwd) | Self::Remote { cwd, .. } => cwd,
+        }
+    }
+
+    fn cache_key(self) -> String {
+        match self {
+            Self::Local(cwd) => cwd.to_string_lossy().into_owned(),
+            Self::Remote { slug, .. } => format!("remote:{slug}"),
+        }
+    }
+}
+
+/// Extracts a safe `owner/repo` slug from a GitHub remote URL (`https://`, `ssh://`, `git://`,
+/// or SCP-style `git@github.com:owner/repo.git`). Returns `None` for non-GitHub URLs or invalid
+/// slugs.
+pub(crate) fn parse_github_owner_repo(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let path = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+        .or_else(|| trimmed.strip_prefix("git://"))
+    {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        let host = host_port.split(':').next()?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    } else if let Some((user_host, path)) = trimmed.split_once(':') {
+        let host = user_host.rsplit_once('@').map_or(user_host, |(_, h)| h);
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    } else {
+        return None;
+    };
+
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+pub(crate) fn validate_github_slug(slug: &str) -> std::result::Result<(&str, &str), String> {
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return Err(format!("Invalid GitHub repository '{slug}'."));
+    };
+    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) || owner.starts_with('-') {
+        return Err(format!("Invalid GitHub repository '{slug}'."));
+    }
+    Ok((owner, repo))
+}
+
+fn is_safe_github_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains("..")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GithubAvailability {
@@ -368,9 +466,9 @@ struct RepoMergeSettings {
 pub struct Gh {
     search_path: Mutex<Option<Vec<PathBuf>>>,
     auth_check: AuthCheck,
-    default_branches: Cached<PathBuf, String>,
-    merge_settings: Cached<PathBuf, RepoMergeSettings>,
-    default_merge_methods: Cached<PathBuf, Option<MergeMethod>>,
+    default_branches: Cached<String, String>,
+    merge_settings: Cached<String, RepoMergeSettings>,
+    default_merge_methods: Cached<String, Option<MergeMethod>>,
     viewer_logins: Cached<PathBuf, Option<String>>,
     bot_avatars: Cached<(PathBuf, String), String>,
     timeline_pages: timeline::LaterPages,
@@ -543,6 +641,53 @@ impl Gh {
 
     fn run(&self, cwd: &Path, args: &[&str]) -> std::result::Result<String, GhError> {
         self.run_with_input(cwd, args, None)
+    }
+
+    fn run_loc(
+        &self,
+        loc: RepoLocation<'_>,
+        args: &[&str],
+    ) -> std::result::Result<String, GhError> {
+        self.run_loc_with_input(loc, args, None)
+    }
+
+    fn run_loc_with_input(
+        &self,
+        loc: RepoLocation<'_>,
+        args: &[&str],
+        input: Option<&str>,
+    ) -> std::result::Result<String, GhError> {
+        match loc {
+            RepoLocation::Local(cwd) => self.run_with_input(cwd, args, input),
+            RepoLocation::Remote { cwd, slug } => {
+                let (owner, repo) = validate_github_slug(slug).map_err(GhError::Failed)?;
+                if args.first() == Some(&"api") {
+                    let rewritten: Vec<String> = args
+                        .iter()
+                        .map(|arg| {
+                            if arg.contains("{owner}/{repo}") {
+                                arg.replace("{owner}/{repo}", slug)
+                            } else if *arg == "owner={owner}" {
+                                format!("owner={owner}")
+                            } else if *arg == "name={repo}" {
+                                format!("name={repo}")
+                            } else {
+                                (*arg).to_string()
+                            }
+                        })
+                        .collect();
+                    let refs: Vec<&str> = rewritten.iter().map(String::as_str).collect();
+                    self.run_with_input(cwd, &refs, input)
+                } else if matches!(args.first(), Some(&"issue" | &"pr" | &"repo")) {
+                    let mut extended: Vec<&str> = args.to_vec();
+                    extended.push("--repo");
+                    extended.push(slug);
+                    self.run_with_input(cwd, &extended, input)
+                } else {
+                    self.run_with_input(cwd, args, input)
+                }
+            }
+        }
     }
 
     /// The one hardened `gh` command (ADR-0016): found on the search path, with the hardened
@@ -735,9 +880,10 @@ impl Gh {
         }
     }
 
-    fn default_branch(&self, cwd: &Path) -> Result<String> {
-        self.default_branches.get_or(&cwd.to_path_buf(), || {
-            let json = self.run(cwd, &["repo", "view", "--json", REPO_DEFAULT_BRANCH_FIELDS])?;
+    fn default_branch(&self, loc: RepoLocation<'_>) -> Result<String> {
+        self.default_branches.get_or(&loc.cache_key(), || {
+            let json =
+                self.run_loc(loc, &["repo", "view", "--json", REPO_DEFAULT_BRANCH_FIELDS])?;
             let value: serde_json::Value = parse(&json)?;
             value["defaultBranchRef"]["name"]
                 .as_str()
@@ -747,9 +893,9 @@ impl Gh {
     }
 
     /// The pull request numbered `number`.
-    fn pull_request(&self, cwd: &Path, number: u32) -> Result<PullRequest> {
+    fn pull_request(&self, loc: RepoLocation<'_>, number: u32) -> Result<PullRequest> {
         let number = number.to_string();
-        let json = self.run(cwd, &["pr", "view", &number, "--json", PR_FIELDS])?;
+        let json = self.run_loc(loc, &["pr", "view", &number, "--json", PR_FIELDS])?;
         Ok(pull_request_from(&parse(&json)?))
     }
 }
@@ -987,10 +1133,10 @@ fn parse(json: &str) -> Result<serde_json::Value> {
 
 /// Branches that exist in the GitHub repository, including pages beyond the first.
 /// Local-only branches cannot receive a pull request.
-pub fn pull_request_base_branches(gh: &Gh, cwd: &Path) -> Result<Vec<String>> {
-    gh.require_ready(cwd)?;
-    let names = gh.run(
-        cwd,
+pub(crate) fn pull_request_base_branches(gh: &Gh, loc: RepoLocation<'_>) -> Result<Vec<String>> {
+    gh.require_ready(loc.cwd())?;
+    let names = gh.run_loc(
+        loc,
         &[
             "api",
             "repos/{owner}/{repo}/branches?per_page=100",
@@ -1025,7 +1171,7 @@ pub fn pull_request_draft(gh: &Gh, cwd: &Path, head: Option<&str>) -> Result<Pul
         Some(head) => head,
         None => default_head(cwd, &heads)?,
     };
-    let base = gh.default_branch(cwd)?;
+    let base = gh.default_branch(RepoLocation::Local(cwd))?;
     let tip = format!("refs/heads/{head}");
     let range = match git::base_reference(cwd, &base) {
         Some(reference) => format!("{reference}..{tip}"),
@@ -1165,7 +1311,7 @@ pub fn create_pull_request(gh: &Gh, cwd: &Path, input: &PullRequestInput) -> Res
         .ok_or_else(|| {
             Error::Github("The pull request was created but could not be read.".into())
         })?;
-    gh.pull_request(cwd, number)
+    gh.pull_request(RepoLocation::Local(cwd), number)
 }
 
 /// The words of a search, keeping a quoted phrase (`label:"good first issue"`) together.
@@ -1246,13 +1392,13 @@ fn search_rows(
 
 /// Open pull requests of the repository, optionally only the user's own and
 /// narrowed by a search (see [`search_rows`]).
-pub fn list_pull_requests(
+pub(crate) fn list_pull_requests(
     gh: &Gh,
-    cwd: &Path,
+    loc: RepoLocation<'_>,
     mine: bool,
     search: &str,
 ) -> Result<Vec<PullRequest>> {
-    gh.require_ready(cwd)?;
+    gh.require_ready(loc.cwd())?;
     let fields = format!("{PR_FIELDS},{PR_LIST_EXTRA_FIELDS}");
     let mut args = vec![
         "pr", "list", "--state", "open", "--limit", MAX_LISTED, "--json", &fields,
@@ -1267,19 +1413,19 @@ pub fn list_pull_requests(
         }
         // On a large repository GitHub can time out computing CI and conflicts for 100 pull
         // requests; the list then comes without them rather than not at all.
-        match gh.run(cwd, &args) {
+        match gh.run_loc(loc, &args) {
             Ok(out) => parse(&out),
             Err(_) => {
                 let args = args
                     .iter()
                     .map(|a| if *a == fields { PR_FIELDS } else { a })
                     .collect::<Vec<_>>();
-                parse(&gh.run(cwd, &args)?)
+                parse(&gh.run_loc(loc, &args)?)
             }
         }
     })?;
     // The settings are cached per checkout; when they cannot be read the viewer counts as a non-admin.
-    let viewer_is_admin = merge_settings(gh, cwd).is_ok_and(|s| s.viewer_is_admin);
+    let viewer_is_admin = merge_settings(gh, loc).is_ok_and(|s| s.viewer_is_admin);
     Ok(list
         .iter()
         .map(|v| {
@@ -1302,25 +1448,25 @@ fn join<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
 /// One pull request with its description, checks, conversation, the merge
 /// methods the repository allows and its changed-file count. A `poll` reads only the first page
 /// of the Activity Timeline (see [`timeline::timeline`]).
-pub fn pull_request_detail(
+pub(crate) fn pull_request_detail(
     gh: &Gh,
-    cwd: &Path,
+    loc: RepoLocation<'_>,
     number: u32,
     poll: bool,
 ) -> Result<PullRequestDetail> {
-    gh.require_ready(cwd)?;
+    gh.require_ready(loc.cwd())?;
     let n = number.to_string();
     let fields = format!("{PR_FIELDS},{PR_DETAIL_EXTRA_FIELDS}");
     // Independent round trips to GitHub: run them side by side.
     let (view, settings, default_method, viewer, required, timeline) =
         std::thread::scope(|scope| {
-            let required = scope.spawn(|| required_check_names(gh, cwd, number));
+            let required = scope.spawn(|| required_check_names(gh, loc, number));
             let timeline =
-                scope.spawn(|| timeline::timeline(gh, cwd, Subject::PullRequest, number, poll));
-            let settings = scope.spawn(|| merge_settings(gh, cwd));
-            let default_method = scope.spawn(|| viewer_default_merge_method(gh, cwd));
-            let viewer = scope.spawn(|| viewer_login(gh, cwd));
-            let view = gh.run(cwd, &["pr", "view", &n, "--json", &fields]);
+                scope.spawn(|| timeline::timeline(gh, loc, Subject::PullRequest, number, poll));
+            let settings = scope.spawn(|| merge_settings(gh, loc));
+            let default_method = scope.spawn(|| viewer_default_merge_method(gh, loc));
+            let viewer = scope.spawn(|| viewer_login(gh, loc.cwd()));
+            let view = gh.run_loc(loc, &["pr", "view", &n, "--json", &fields]);
             (
                 view,
                 join(settings),
@@ -1398,7 +1544,7 @@ pub fn pull_request_detail(
 
 /// The names of the checks branch protection requires of this pull request, from the latest
 /// commit's rollup. Empty when GitHub does not say, so every check then counts.
-fn required_check_names(gh: &Gh, cwd: &Path, number: u32) -> Vec<String> {
+fn required_check_names(gh: &Gh, loc: RepoLocation<'_>, number: u32) -> Vec<String> {
     let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){\
         pullRequest(number:$number){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{\
         __typename ... on CheckRun{name isRequired(pullRequestNumber:$number)} \
@@ -1407,8 +1553,8 @@ fn required_check_names(gh: &Gh, cwd: &Path, number: u32) -> Vec<String> {
         | select(.isRequired) | .name // .context";
     let number = format!("number={number}");
     let query = format!("query={query}");
-    gh.run(
-        cwd,
+    gh.run_loc(
+        loc,
         &[
             "api",
             "graphql",
@@ -1429,21 +1575,21 @@ fn required_check_names(gh: &Gh, cwd: &Path, number: u32) -> Vec<String> {
 }
 
 /// The method the web merge box preselects for the signed-in user, if GitHub says.
-fn viewer_default_merge_method(gh: &Gh, cwd: &Path) -> Option<MergeMethod> {
+fn viewer_default_merge_method(gh: &Gh, loc: RepoLocation<'_>) -> Option<MergeMethod> {
     gh.default_merge_methods
-        .get_or(&cwd.to_path_buf(), || {
-            read_viewer_default_merge_method(gh, cwd)
+        .get_or(&loc.cache_key(), || {
+            read_viewer_default_merge_method(gh, loc)
         })
         .ok()?
 }
 
 fn read_viewer_default_merge_method(
     gh: &Gh,
-    cwd: &Path,
+    loc: RepoLocation<'_>,
 ) -> std::result::Result<Option<MergeMethod>, GhError> {
     let out = gh
-        .run(
-            cwd,
+        .run_loc(
+            loc,
             &[
                 "api",
                 "graphql",
@@ -1540,28 +1686,40 @@ pub fn fetch_github_avatar(gh: &Gh, cwd: &Path, login: &str, size_px: u32) -> Re
 }
 
 /// Moves a pull request out of draft, or back into it.
-pub fn set_pull_request_draft(gh: &Gh, cwd: &Path, number: u32, draft: bool) -> Result<()> {
-    gh.require_ready(cwd)?;
+pub(crate) fn set_pull_request_draft(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+    draft: bool,
+) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
     let n = number.to_string();
     let mut args = vec!["pr", "ready", &n];
     if draft {
         args.push("--undo");
     }
-    gh.run(cwd, &args)?;
+    gh.run_loc(loc, &args)?;
     Ok(())
 }
 
 /// Merges the base branch into the pull request's branch.
-pub fn update_pull_request_branch(gh: &Gh, cwd: &Path, number: u32) -> Result<()> {
-    gh.require_ready(cwd)?;
-    gh.run(cwd, &["pr", "update-branch", &number.to_string()])?;
+pub(crate) fn update_pull_request_branch(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
+    gh.run_loc(loc, &["pr", "update-branch", &number.to_string()])?;
     Ok(())
 }
 
 /// Who can review or be assigned, and the labels the repository has.
-pub fn pull_request_candidates(gh: &Gh, cwd: &Path) -> Result<PullRequestCandidates> {
-    gh.require_ready(cwd)?;
-    let repo = parse(&gh.run(cwd, &["repo", "view", "--json", REPO_PEOPLE_FIELDS])?)?;
+pub(crate) fn pull_request_candidates(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+) -> Result<PullRequestCandidates> {
+    gh.require_ready(loc.cwd())?;
+    let repo = parse(&gh.run_loc(loc, &["repo", "view", "--json", REPO_PEOPLE_FIELDS])?)?;
     let mut users: Vec<String> = repo["assignableUsers"]
         .as_array()
         .into_iter()
@@ -1576,8 +1734,13 @@ pub fn pull_request_candidates(gh: &Gh, cwd: &Path) -> Result<PullRequestCandida
 }
 
 /// Applies the changes to reviewers, assignees and labels in one `gh` call.
-pub fn edit_pull_request(gh: &Gh, cwd: &Path, number: u32, edit: &PullRequestEdit) -> Result<()> {
-    gh.require_ready(cwd)?;
+pub(crate) fn edit_pull_request(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+    edit: &PullRequestEdit,
+) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
     let n = number.to_string();
     let joined: Vec<(&str, String)> = [
         ("--add-reviewer", &edit.add_reviewers),
@@ -1598,7 +1761,7 @@ pub fn edit_pull_request(gh: &Gh, cwd: &Path, number: u32, edit: &PullRequestEdi
     for (flag, value) in &joined {
         args.extend([*flag, value.as_str()]);
     }
-    gh.run(cwd, &args)?;
+    gh.run_loc(loc, &args)?;
     Ok(())
 }
 
@@ -1965,13 +2128,18 @@ mod tests {
 }
 
 /// Adds a conversation comment.
-pub fn comment_pull_request(gh: &Gh, cwd: &Path, number: u32, body: &str) -> Result<()> {
+pub(crate) fn comment_pull_request(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+    body: &str,
+) -> Result<()> {
     let body = body.trim();
     if body.is_empty() {
         return Err(Error::Github("Write a comment first.".into()));
     }
-    gh.require_ready(cwd)?;
-    gh.run(cwd, &["pr", "comment", &number.to_string(), "--body", body])?;
+    gh.require_ready(loc.cwd())?;
+    gh.run_loc(loc, &["pr", "comment", &number.to_string(), "--body", body])?;
     Ok(())
 }
 
@@ -2036,13 +2204,13 @@ pub fn delete_comment(gh: &Gh, cwd: &Path, id: &str) -> Result<()> {
 
 /// The merge methods the repository allows, whether it deletes merged
 /// branches on its own, and whether the viewer has write/maintain/admin permission.
-fn merge_settings(gh: &Gh, cwd: &Path) -> Result<RepoMergeSettings> {
+fn merge_settings(gh: &Gh, loc: RepoLocation<'_>) -> Result<RepoMergeSettings> {
     gh.merge_settings
-        .get_or(&cwd.to_path_buf(), || read_merge_settings(gh, cwd))
+        .get_or(&loc.cache_key(), || read_merge_settings(gh, loc))
 }
 
-fn read_merge_settings(gh: &Gh, cwd: &Path) -> Result<RepoMergeSettings> {
-    let repo = parse(&gh.run(cwd, &["repo", "view", "--json", REPO_SETTINGS_FIELDS])?)?;
+fn read_merge_settings(gh: &Gh, loc: RepoLocation<'_>) -> Result<RepoMergeSettings> {
+    let repo = parse(&gh.run_loc(loc, &["repo", "view", "--json", REPO_SETTINGS_FIELDS])?)?;
     let allowed = |key: &str| repo[key].as_bool().unwrap_or(false);
     let methods = [
         ("mergeCommitAllowed", MergeMethod::Merge),
@@ -2069,25 +2237,25 @@ fn read_merge_settings(gh: &Gh, cwd: &Path) -> Result<RepoMergeSettings> {
 /// auto-merge: GitHub merges once the required checks pass, and deletes the
 /// branch itself if the repository is set to. The caller holds the checkout's
 /// Git lock: deleting the branch may move the checkout off it.
-pub fn merge_pull_request(
+pub(crate) fn merge_pull_request(
     gh: &Gh,
-    cwd: &Path,
+    loc: RepoLocation<'_>,
     number: u32,
     method: MergeMethod,
     delete_branch: bool,
     auto: bool,
 ) -> Result<()> {
-    gh.require_ready(cwd)?;
+    gh.require_ready(loc.cwd())?;
     // Cached settings may predate a change on GitHub: read them again once before refusing.
     // Settings just read are current, so they are not read twice.
-    let key = cwd.to_path_buf();
+    let key = loc.cache_key();
     let (settings, cached) = gh
         .merge_settings
-        .get_or_report(&key, || read_merge_settings(gh, cwd))?;
+        .get_or_report(&key, || read_merge_settings(gh, loc))?;
     let mut ok = settings.methods.contains(&method);
     if !ok && cached {
         gh.merge_settings.remove(&key);
-        ok = merge_settings(gh, cwd)?.methods.contains(&method);
+        ok = merge_settings(gh, loc)?.methods.contains(&method);
     }
     if !ok {
         return Err(Error::Github(format!(
@@ -2102,23 +2270,23 @@ pub fn merge_pull_request(
     } else if delete_branch {
         args.push("--delete-branch");
     }
-    gh.run(cwd, &args)?;
+    gh.run_loc(loc, &args)?;
     // GitHub now preselects the method just used: read it again for the next pull request.
-    gh.default_merge_methods.remove(&cwd.to_path_buf());
+    gh.default_merge_methods.remove(&key);
     Ok(())
 }
 
 /// Disables auto-merge on a pull request.
-pub fn disable_auto_merge(gh: &Gh, cwd: &Path, number: u32) -> Result<()> {
-    gh.require_ready(cwd)?;
-    gh.run(cwd, &["pr", "merge", &number.to_string(), "--disable-auto"])?;
+pub(crate) fn disable_auto_merge(gh: &Gh, loc: RepoLocation<'_>, number: u32) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
+    gh.run_loc(loc, &["pr", "merge", &number.to_string(), "--disable-auto"])?;
     Ok(())
 }
 
 /// Closes a pull request without merging it, leaving the base branch alone.
-pub fn close_pull_request(gh: &Gh, cwd: &Path, number: u32) -> Result<()> {
-    gh.require_ready(cwd)?;
-    gh.run(cwd, &["pr", "close", &number.to_string()])?;
+pub(crate) fn close_pull_request(gh: &Gh, loc: RepoLocation<'_>, number: u32) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
+    gh.run_loc(loc, &["pr", "close", &number.to_string()])?;
     Ok(())
 }
 
@@ -2342,14 +2510,14 @@ pub fn issues_state(gh: &Gh, cwd: &Path) -> IssuesState {
 
 /// Issues of the repository, open or closed, optionally only those the user opened and
 /// narrowed by a search (see [`search_rows`]).
-pub fn list_issues(
+pub(crate) fn list_issues(
     gh: &Gh,
-    cwd: &Path,
+    loc: RepoLocation<'_>,
     closed: bool,
     mine: bool,
     search: &str,
 ) -> Result<Vec<IssueSummary>> {
-    gh.require_ready(cwd)?;
+    gh.require_ready(loc.cwd())?;
     let mut args = vec![
         "issue",
         "list",
@@ -2368,17 +2536,17 @@ pub fn list_issues(
         if let Some(query) = query {
             args.extend(["--search", query]);
         }
-        parse(&gh.run(cwd, &args)?)
+        parse(&gh.run_loc(loc, &args)?)
     })?;
     let mut summaries: Vec<IssueSummary> = list.iter().map(issue_summary_from).collect();
-    enrich_issue_list_relationships(gh, cwd, &mut summaries);
+    enrich_issue_list_relationships(gh, loc, &mut summaries);
     Ok(summaries)
 }
 
 /// Best-effort GraphQL enrichment of `parent`, `subIssuesSummary`, open `blockedBy` count and
 /// status for the listed issues in a single round trip; leaves fields empty/zero if unavailable.
 /// A host without issue statuses refuses the whole query, which is then asked without them.
-fn enrich_issue_list_relationships(gh: &Gh, cwd: &Path, summaries: &mut [IssueSummary]) {
+fn enrich_issue_list_relationships(gh: &Gh, loc: RepoLocation<'_>, summaries: &mut [IssueSummary]) {
     if summaries.is_empty() {
         return;
     }
@@ -2398,8 +2566,8 @@ fn enrich_issue_list_relationships(gh: &Gh, cwd: &Path, summaries: &mut [IssueSu
         let query = format!(
             "query=query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{fields}}}}}"
         );
-        let out = gh.run(
-            cwd,
+        let out = gh.run_loc(
+            loc,
             &[
                 "api",
                 "graphql",
@@ -2456,12 +2624,16 @@ fn issue_status_from(v: &serde_json::Value) -> Option<IssueStatus> {
 
 /// The status of an issue and, when the signed-in user can change it, the ones to choose from.
 /// Best effort: a host without issue statuses gives neither.
-fn issue_statuses(gh: &Gh, cwd: &Path, number: u32) -> (Option<IssueStatus>, Vec<IssueStatus>) {
+fn issue_statuses(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+) -> (Option<IssueStatus>, Vec<IssueStatus>) {
     const QUERY: &str = "query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){planningStatuses(first:50){nodes{id name}} issue(number:$number){viewerCanSetStatus status{id name}}}}";
     let number = format!("number={number}");
     let result = gh
-        .run(
-            cwd,
+        .run_loc(
+            loc,
             &[
                 "api",
                 "graphql",
@@ -2500,22 +2672,22 @@ fn issue_statuses(gh: &Gh, cwd: &Path, number: u32) -> (Option<IssueStatus>, Vec
 
 /// Sets the status of an issue; a closing status closes it. `duplicate_of` names the issue a
 /// duplicate repeats.
-pub fn set_issue_status(
+pub(crate) fn set_issue_status(
     gh: &Gh,
-    cwd: &Path,
+    loc: RepoLocation<'_>,
     number: u32,
     status_id: &str,
     duplicate_of: Option<u32>,
 ) -> Result<()> {
-    gh.require_ready(cwd)?;
+    gh.require_ready(loc.cwd())?;
     let ids = format!(
         "query=query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{issue(number:{number}){{id}}{}}}}}",
         duplicate_of
             .map(|other| format!(" duplicate:issue(number:{other}){{id}}"))
             .unwrap_or_default()
     );
-    let repo = parse(&gh.run(
-        cwd,
+    let repo = parse(&gh.run_loc(
+        loc,
         &[
             "api",
             "graphql",
@@ -2545,17 +2717,17 @@ pub fn set_issue_status(
         args.extend(["-f", duplicate]);
     }
     args.extend(["-f", mutation]);
-    gh.run(cwd, &args)?;
+    gh.run_loc(loc, &args)?;
     Ok(())
 }
 
 /// The issue templates the repository offers on GitHub, as the files they are written in.
 /// [`parse_issue_templates`] reads them: the YAML forms and Markdown templates are the web's format.
-pub fn issue_templates(gh: &Gh, cwd: &Path) -> Result<Vec<IssueTemplateFile>> {
-    gh.require_ready(cwd)?;
+pub(crate) fn issue_templates(gh: &Gh, loc: RepoLocation<'_>) -> Result<Vec<IssueTemplateFile>> {
+    gh.require_ready(loc.cwd())?;
     const DIR: &str = "repos/{owner}/{repo}/contents/.github/ISSUE_TEMPLATE";
-    let listing = match gh.run(
-        cwd,
+    let listing = match gh.run_loc(
+        loc,
         &[
             "api",
             DIR,
@@ -2588,8 +2760,8 @@ pub fn issue_templates(gh: &Gh, cwd: &Path) -> Result<Vec<IssueTemplateFile>> {
             .map(|name| {
                 scope.spawn(move || {
                     let path = format!("{DIR}/{name}");
-                    let content = gh.run(
-                        cwd,
+                    let content = gh.run_loc(
+                        loc,
                         &[
                             "api",
                             &path,
@@ -2619,14 +2791,19 @@ pub fn issue_templates(gh: &Gh, cwd: &Path) -> Result<Vec<IssueTemplateFile>> {
 
 /// One issue with its description and Activity Timeline; a `poll` reads only the first page
 /// of the timeline (see [`timeline::timeline`]).
-pub fn issue_detail(gh: &Gh, cwd: &Path, number: u32, poll: bool) -> Result<IssueDetail> {
-    gh.require_ready(cwd)?;
+pub(crate) fn issue_detail(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+    poll: bool,
+) -> Result<IssueDetail> {
+    gh.require_ready(loc.cwd())?;
     let n = number.to_string();
     let (view, viewer, timeline, statuses) = std::thread::scope(|scope| {
-        let viewer = scope.spawn(|| viewer_login(gh, cwd));
-        let statuses = scope.spawn(|| issue_statuses(gh, cwd, number));
-        let timeline = scope.spawn(|| timeline::timeline(gh, cwd, Subject::Issue, number, poll));
-        let view = gh.run(cwd, &["issue", "view", &n, "--json", ISSUE_DETAIL_FIELDS]);
+        let viewer = scope.spawn(|| viewer_login(gh, loc.cwd()));
+        let statuses = scope.spawn(|| issue_statuses(gh, loc, number));
+        let timeline = scope.spawn(|| timeline::timeline(gh, loc, Subject::Issue, number, poll));
+        let view = gh.run_loc(loc, &["issue", "view", &n, "--json", ISSUE_DETAIL_FIELDS]);
         (view, join(viewer), join(timeline), join(statuses))
     });
     let v = parse(&view?)?;
@@ -2677,15 +2854,15 @@ pub fn issue_detail(gh: &Gh, cwd: &Path, number: u32, poll: bool) -> Result<Issu
     })
 }
 
-pub fn create_issue(
+pub(crate) fn create_issue(
     gh: &Gh,
-    cwd: &Path,
+    loc: RepoLocation<'_>,
     title: &str,
     body: &str,
     assignees: &[String],
     labels: &[String],
 ) -> Result<IssueSummary> {
-    gh.require_ready(cwd)?;
+    gh.require_ready(loc.cwd())?;
     let title = title.trim();
     if title.is_empty() {
         return Err(Error::Github("Write an issue title.".into()));
@@ -2699,14 +2876,14 @@ pub fn create_issue(
     if !labels.is_empty() {
         args.extend(["--label", &labels]);
     }
-    let output = gh.run(cwd, &args)?;
+    let output = gh.run_loc(loc, &args)?;
     let url = output.trim();
     let number = url
         .rsplit('/')
         .next()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
-    let detail = issue_detail(gh, cwd, number, false)?;
+    let detail = issue_detail(gh, loc, number, false)?;
     Ok(IssueSummary {
         number: detail.number,
         title: detail.title,
@@ -2726,28 +2903,28 @@ pub fn create_issue(
     })
 }
 
-pub fn comment_issue(gh: &Gh, cwd: &Path, number: u32, body: &str) -> Result<()> {
+pub(crate) fn comment_issue(gh: &Gh, loc: RepoLocation<'_>, number: u32, body: &str) -> Result<()> {
     let body = body.trim();
     if body.is_empty() {
         return Err(Error::Github("Write a comment first.".into()));
     }
-    gh.require_ready(cwd)?;
-    gh.run(
-        cwd,
+    gh.require_ready(loc.cwd())?;
+    gh.run_loc(
+        loc,
         &["issue", "comment", &number.to_string(), "--body", body],
     )?;
     Ok(())
 }
 
 /// Closes an issue with a reason, and a comment when there is one to leave.
-pub fn close_issue(
+pub(crate) fn close_issue(
     gh: &Gh,
-    cwd: &Path,
+    loc: RepoLocation<'_>,
     number: u32,
     reason: IssueCloseReason,
     comment: &str,
 ) -> Result<()> {
-    gh.require_ready(cwd)?;
+    gh.require_ready(loc.cwd())?;
     let n = number.to_string();
     let comment = comment.trim();
     let mut args = vec![
@@ -2763,19 +2940,24 @@ pub fn close_issue(
     if !comment.is_empty() {
         args.extend(["--comment", comment]);
     }
-    gh.run(cwd, &args)?;
+    gh.run_loc(loc, &args)?;
     Ok(())
 }
 
-pub fn reopen_issue(gh: &Gh, cwd: &Path, number: u32) -> Result<()> {
-    gh.require_ready(cwd)?;
-    gh.run(cwd, &["issue", "reopen", &number.to_string()])?;
+pub(crate) fn reopen_issue(gh: &Gh, loc: RepoLocation<'_>, number: u32) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
+    gh.run_loc(loc, &["issue", "reopen", &number.to_string()])?;
     Ok(())
 }
 
 /// Applies the changes to title, description, assignees and labels in one `gh` call.
-pub fn edit_issue(gh: &Gh, cwd: &Path, number: u32, edit: &IssueEdit) -> Result<()> {
-    gh.require_ready(cwd)?;
+pub(crate) fn edit_issue(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+    edit: &IssueEdit,
+) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
     let n = number.to_string();
     let title = edit.title.as_deref().map(str::trim);
     if title == Some("") {
@@ -2805,7 +2987,20 @@ pub fn edit_issue(gh: &Gh, cwd: &Path, number: u32, edit: &IssueEdit) -> Result<
     for (flag, value) in &flags {
         args.extend([*flag, value.as_str()]);
     }
-    gh.run(cwd, &args)?;
+    gh.run_loc(loc, &args)?;
+    Ok(())
+}
+
+/// Updates a pull request's description body via `gh pr edit`.
+pub fn edit_pull_request_body(
+    gh: &Gh,
+    loc: RepoLocation<'_>,
+    number: u32,
+    body: &str,
+) -> Result<()> {
+    gh.require_ready(loc.cwd())?;
+    let n = number.to_string();
+    gh.run_loc(loc, &["pr", "edit", &n, "--body", body])?;
     Ok(())
 }
 

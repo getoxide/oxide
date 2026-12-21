@@ -11,6 +11,7 @@ import {
   INSTALLERS, RELEASE_MANIFEST, UPDATER_PLATFORMS, UPDATE_SECRETS, R2_SECRETS, buildMatrix, buildUpdateFeed, buildWebsiteManifest, checkPublishedFeeds, checkUpdaterSignature, extractUpdatePublicKey, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, r2Deliverables, r2StaleReleaseKeys, releaseChecksums, stagePlan, verifyUpdaterPackages,
   APT_REPOSITORY_FILES, REPOSITORY_KEY_FILES, REPOSITORY_SECRETS, aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, aptSourceFile, APT_KEYRING_PATH, APT_SOURCE_PATH, DNF_REPO_PATH, isRepositoryAsset, missingPresent, repositoryPlan,
   RUST_CACHE_SLOTS, cachePrunePlan,
+  OXIDE_REMOTE_TARGETS, checkRemoteBinarySignature, verifyRemotePackages,
 } from "./policy.mjs";
 
 const ALL_PLATFORMS = RELEASE_MANIFEST.map((entry) => entry.platform);
@@ -939,7 +940,7 @@ describe("the repository pipeline", () => {
     assert.ok(job.indexOf("require-secrets") > 0 && job.indexOf("require-secrets") < job.indexOf("sign-repositories.sh"), "the secrets are checked before anything is signed");
     for (const secret of REPOSITORY_SECRETS) assert.ok(job.includes(`secrets.${secret}`), secret);
     const publish = release.slice(release.indexOf("\n  publish:"));
-    assert.match(publish, /needs: \[build, repositories\]/);
+    assert.match(publish, /needs: \[build, remote, repositories\]/);
     for (const secret of REPOSITORY_SECRETS) assert.ok(!publish.includes(secret), `${secret} reaches the publish job`);
     assert.ok(publish.indexOf("gh release create") > publish.indexOf("repository-release"), "the signed files are in the draft");
     for (const secret of REPOSITORY_SECRETS) assert.ok(!read("verify-release.yml").includes(secret), `${secret} reaches verify-release.yml`);
@@ -1554,5 +1555,103 @@ describe("pipeline docs and workflow vocabulary", () => {
     const devops = readRepo("docs/devops.md");
     assert.match(devops, /startup-check\.mjs/);
     assert.match(devops, /OXIDE_STARTUP_CHECK/);
+  });
+});
+
+describe("oxide-remote release pipeline", () => {
+  const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+  const readRepo = (rel) => readFileSync(join(repoRoot, rel), "utf8");
+
+  test("OXIDE_REMOTE_TARGETS covers linux-x86_64, linux-aarch64, macos-arm64, and macos-x86_64", () => {
+    assert.deepEqual(
+      OXIDE_REMOTE_TARGETS.map((entry) => entry.target),
+      ["linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64"],
+    );
+    for (const entry of OXIDE_REMOTE_TARGETS) {
+      assert.ok(entry.rustTarget, `${entry.target} missing rustTarget`);
+      assert.ok(entry.runner, `${entry.target} missing runner`);
+      assert.equal(entry.artifact, `oxide-remote-${entry.target}`);
+    }
+  });
+
+  test("checkRemoteBinarySignature and verifyRemotePackages validate minisign signature, trusted comment, and sha256", async () => {
+    const { createHash } = await import("node:crypto");
+    const keys = generateMinisignKeypair({ password: "secret" });
+    const data = Buffer.from("oxide-remote-elf-binary");
+    const sha256 = createHash("sha256").update(data).digest("hex");
+    const signature = signUpdaterPackage({
+      secretKey: keys.secretKey,
+      password: "secret",
+      data,
+      fileName: "oxide-remote-linux-x86_64",
+      version: "1.0.6",
+    });
+
+    assert.equal(
+      checkRemoteBinarySignature({
+        pubkey: keys.publicKey,
+        signature,
+        sha256,
+        data,
+        target: "linux-x86_64",
+        version: "1.0.6",
+      }).ok,
+      true,
+    );
+    assert.equal(
+      checkRemoteBinarySignature({
+        pubkey: keys.publicKey,
+        signature,
+        sha256: "0".repeat(64),
+        data,
+        target: "linux-x86_64",
+        version: "1.0.6",
+      }).ok,
+      false,
+    );
+    assert.equal(
+      checkRemoteBinarySignature({
+        pubkey: keys.publicKey,
+        signature,
+        sha256,
+        data,
+        target: "linux-aarch64",
+        version: "1.0.6",
+      }).ok,
+      false,
+    );
+    assert.equal(
+      checkRemoteBinarySignature({
+        pubkey: keys.publicKey,
+        signature,
+        sha256,
+        data,
+        target: "linux-x86_64",
+        version: "1.0.7",
+      }).ok,
+      false,
+    );
+    assert.equal(
+      verifyRemotePackages({
+        pubkey: keys.publicKey,
+        version: "1.0.6",
+        packages: [{ target: "linux-x86_64", data, signature, sha256 }],
+      }).ok,
+      true,
+    );
+  });
+
+  test("oxide-remote.yml, release.yml, and docs/devops.md wire oxide-remote build, minisign signing, and verification", () => {
+    const oxideRemote = readRepo(".github/workflows/oxide-remote.yml");
+    const release = readRepo(".github/workflows/release.yml");
+    const devops = readRepo("docs/devops.md");
+    assert.match(oxideRemote, /sign-remote/);
+    assert.match(oxideRemote, /verify-remote/);
+    for (const target of ["macos-x86_64", "macos-arm64", "linux-x86_64", "linux-aarch64"]) {
+      assert.match(oxideRemote, new RegExp(`target: ${target}`));
+    }
+    assert.match(release, /verify-remote/);
+    assert.match(release, /oxide-remote-/);
+    assert.match(devops, /oxide-remote/);
   });
 });

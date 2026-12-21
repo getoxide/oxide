@@ -188,11 +188,5 @@ pub fn llvm_dirs() -> Vec<std::path::PathBuf> {
 /// Linux uses GPUI's client/server decorations directly.
 pub fn configure_hybrid_window() {}
 
-/// Linux delivers external file drops directly through GPUI.
-pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::PathBuf>> {
-    let (_tx, rx) = crossbeam_channel::bounded(0);
-    rx
-}
-
 /// Linux does not flash a global macOS-style menu bar.
 pub fn flash_menu_bar_title(_title: &str) {}

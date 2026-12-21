@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 
 use super::TerminalSessionView;
+use super::clipboard::TerminalOs;
 use crate::completion_menu::CompletionMenu;
 use crate::history_modal::TerminalHistoryModal;
 use crate::model::{KITTY_DISAMBIGUATE, translate_pty_key};
@@ -72,20 +73,8 @@ impl TerminalSessionView {
             return;
         }
 
-        let is_paste_shortcut =
-            ((m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v"))
-                || (m.shift && !m.control && !m.alt && !m.platform && key == "insert");
-        if is_paste_shortcut {
-            let pty_active = self.model.running || parser_active;
-            let allow_composer_text = (m.control && m.shift) || (m.shift && key == "insert");
-            if self.paste_from_clipboard(window, cx, allow_composer_text) || pty_active {
-                cx.stop_propagation();
-                return;
-            }
-        }
-
-        if self.handle_windows_ctrl_v(
-            cfg!(windows),
+        if self.handle_paste_keystroke_for_os(
+            TerminalOs::current(),
             &event.keystroke,
             self.model.running || parser_active,
             window,

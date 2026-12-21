@@ -5,5 +5,7 @@
 pub(crate) mod env;
 pub(crate) mod fs;
 pub(crate) mod process;
+pub(crate) mod remote;
 pub(crate) mod signal;
+pub(crate) mod ssh;
 pub(crate) mod terminal;

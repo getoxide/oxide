@@ -6,7 +6,7 @@ use super::*;
 const CONFLICTS_RECOMPUTE_WINDOW_SECS: u64 = 60;
 
 /// The project, "Mine" filter and search a list belongs to.
-pub(in crate::pull_requests) type ListKey = (Option<u32>, bool, String);
+pub(in crate::pull_requests) type ListKey = (Option<GithubTarget>, bool, String);
 
 /// A pull request merged from here, still shown in its row for a while.
 pub(in crate::pull_requests) struct RecentlyMergedPr {
@@ -290,11 +290,11 @@ impl PullRequestsModel {
     /// Puts a pull request just opened at the top of the list, unless a search is on.
     pub(in crate::pull_requests) fn insert_created(
         &mut self,
-        pid: u32,
+        target: &GithubTarget,
         pr: &PullRequest,
         search_empty: bool,
     ) {
-        if self.project_id == Some(pid)
+        if self.target.as_ref() == Some(target)
             && search_empty
             && !self.prs.iter().any(|existing| existing.number == pr.number)
         {

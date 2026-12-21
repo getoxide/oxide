@@ -64,6 +64,7 @@ fn repository_root(folder: &Path) -> Option<PathBuf> {
 /// sent to every subscriber each time it changes.
 pub struct PlaceTracker {
     projects: KnownProjects,
+    remote: bool,
     /// Held while a place is worked out, so a move and a refresh that race cannot leave the place
     /// of a folder the shell already left. `current` is only held to read or replace it, so
     /// readers (each keystroke checks the Terminal's Project) never wait on the file system.
@@ -77,6 +78,22 @@ impl PlaceTracker {
         let place = locate(folder, &projects.lock_recover());
         Self {
             projects,
+            remote: false,
+            updating: Mutex::new(()),
+            current: Mutex::new(place),
+            subscribers: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn new_remote(folder: &str, projects: KnownProjects) -> Self {
+        let place = TerminalPlace {
+            folder: folder.to_string(),
+            project_id: None,
+            repository: None,
+        };
+        Self {
+            projects,
+            remote: true,
             updating: Mutex::new(()),
             current: Mutex::new(place),
             subscribers: Mutex::new(Vec::new()),
@@ -112,8 +129,16 @@ impl PlaceTracker {
     fn update(&self, folder: Option<&str>) {
         let _updating = self.updating.lock_recover();
         let before = self.current();
-        let projects = Arc::clone(&self.projects.lock_recover());
-        let place = locate(folder.unwrap_or(&before.folder), &projects);
+        let place = if self.remote {
+            TerminalPlace {
+                folder: folder.unwrap_or(&before.folder).to_string(),
+                project_id: None,
+                repository: None,
+            }
+        } else {
+            let projects = Arc::clone(&self.projects.lock_recover());
+            locate(folder.unwrap_or(&before.folder), &projects)
+        };
         if before == place {
             return;
         }

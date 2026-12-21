@@ -6,9 +6,10 @@ use gpui_kit::{
     StyledImage as _, div, img, px,
 };
 
+use oxide_core::GithubTarget;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::images::{
-    GithubImageCache, ImageEntry, avatar_cache_key, request_cached_avatar,
+    GithubImageCache, ImageEntry, avatar_cache_key, request_cached_avatar_for_target,
 };
 
 /// Renders a circular GitHub user avatar (`size_px` diameter), fetching via [`GithubImageCache`]
@@ -17,6 +18,17 @@ pub fn render_avatar(
     login: &str,
     size_px: f32,
     project_id: Option<u32>,
+    cx: &mut App,
+) -> AnyElement {
+    let target = project_id.map(GithubTarget::Project);
+    render_avatar_for_target(login, size_px, target.as_ref(), cx)
+}
+
+/// Renders a circular GitHub user avatar (`size_px` diameter) for `target`.
+pub fn render_avatar_for_target(
+    login: &str,
+    size_px: f32,
+    target: Option<&GithubTarget>,
     cx: &mut App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
@@ -34,7 +46,7 @@ pub fn render_avatar(
                 .unwrap_or_else(|| "?".to_string())
         });
 
-    if let (Some(pid), Some((cache_key, _))) = (project_id, parsed)
+    if let (Some(target), Some((cache_key, _))) = (target, parsed)
         && let Some(cache) = GithubImageCache::try_entity(cx)
     {
         let entry = cache.read(cx).get(&cache_key).cloned();
@@ -50,7 +62,13 @@ pub fn render_avatar(
             }
             Some(ImageEntry::Loading | ImageEntry::Failed) => {}
             None => {
-                request_cached_avatar(pid, cache_key, login.trim().to_string(), size_px as u32, cx);
+                request_cached_avatar_for_target(
+                    target.clone(),
+                    cache_key,
+                    login.trim().to_string(),
+                    size_px as u32,
+                    cx,
+                );
             }
         }
     }

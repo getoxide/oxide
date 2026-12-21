@@ -1072,3 +1072,54 @@ export function cachePrunePlan(caches) {
     totalDeletedBytes: sumBytes(del),
   };
 }
+
+/** Supported remote server targets for `oxide-remote` (mirrors `RemoteTarget` in `crates/oxide-core/src/remote_daemon.rs`). */
+export const OXIDE_REMOTE_TARGETS = [
+  { target: "linux-x86_64", rustTarget: "x86_64-unknown-linux-gnu", runner: "ubuntu-22.04", artifact: "oxide-remote-linux-x86_64" },
+  { target: "linux-aarch64", rustTarget: "aarch64-unknown-linux-gnu", runner: "ubuntu-22.04-arm", artifact: "oxide-remote-linux-aarch64" },
+  { target: "macos-arm64", rustTarget: "aarch64-apple-darwin", runner: "macos-26", artifact: "oxide-remote-macos-arm64" },
+  { target: "macos-x86_64", rustTarget: "x86_64-apple-darwin", runner: "macos-26", artifact: "oxide-remote-macos-x86_64" },
+];
+
+/**
+ * Verifies an `oxide-remote` binary against its `.minisig` signature, `.sha256` digest,
+ * expected target, and expected version, matching `verify_remote_binary_with_key`.
+ */
+export function checkRemoteBinarySignature({ pubkey, signature, sha256, data, target, version }) {
+  const entry = OXIDE_REMOTE_TARGETS.find((candidate) => candidate.target === target);
+  if (!entry) return { ok: false, message: `Unknown oxide-remote target "${target}".` };
+  const actualSha = createHash("sha256").update(data).digest("hex");
+  if (actualSha !== String(sha256 ?? "").trim().toLowerCase()) {
+    return { ok: false, message: `${entry.artifact} SHA-256 mismatch: expected ${String(sha256 ?? "").trim()}, got ${actualSha}.` };
+  }
+  const sigCheck = checkUpdaterSignature({ pubkey, signature, data, name: entry.artifact });
+  if (!sigCheck.ok) return sigCheck;
+
+  const lines = Buffer.from(String(signature ?? "").trim(), "base64").toString("utf8").split("\n");
+  const trusted = lines[2] ?? "";
+  const comment = trusted.slice("trusted comment: ".length);
+  const fields = Object.fromEntries(
+    comment.split("\t").map((part) => {
+      const idx = part.indexOf(":");
+      return idx >= 0 ? [part.slice(0, idx), part.slice(idx + 1).trim()] : ["", ""];
+    }),
+  );
+  if (fields.file !== entry.artifact) {
+    return { ok: false, message: `${entry.artifact} signature artifact "${fields.file ?? ""}" does not match "${entry.artifact}".` };
+  }
+  if (fields.version !== version) {
+    return { ok: false, message: `${entry.artifact} signature version "${fields.version ?? ""}" does not match "${version}".` };
+  }
+  return { ok: true, message: `Verified ${entry.artifact} (${version}, sha256 ${actualSha.slice(0, 12)}...).` };
+}
+
+/** Verifies every `{ target, data, signature, sha256 }` `oxide-remote` deliverable against `pubkey` and `version`. */
+export function verifyRemotePackages({ pubkey, version, packages }) {
+  const failures = [];
+  for (const pkg of packages) {
+    const check = checkRemoteBinarySignature({ pubkey, version, ...pkg });
+    if (!check.ok) failures.push(check.message);
+  }
+  if (failures.length > 0) return { ok: false, message: failures.join("\n") };
+  return { ok: true, message: `Verified ${packages.length} oxide-remote binary package(s).` };
+}

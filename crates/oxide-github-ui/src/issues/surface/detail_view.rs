@@ -28,7 +28,7 @@ use super::look::{
 };
 use super::{IssueHeaderProps, IssuesSurface};
 use crate::issues::model::detail::{IssueDetailCache, IssueDetailSlot, IssueDetailTab};
-use crate::widgets::avatar::render_avatar;
+use crate::widgets::avatar::render_avatar_for_target;
 use crate::widgets::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
 use crate::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::widgets::people::{PeopleCardProps, render_people_card};
@@ -36,14 +36,16 @@ use crate::widgets::reactions::render_reaction_bar;
 use crate::widgets::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::widgets::state_badge::CARD_ROW_HEIGHT;
 use crate::widgets::timeline::{
-    TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
+    TimelineCallbacks, TimelineItemProps, github_markdown_link_handler, render_timeline_item,
+    render_timeline_truncated_row,
 };
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::links::open_external_link;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::loading::{ButtonLoadingExt as _, render_issue_detail_skeleton};
 use oxide_ui::widgets::markdown::{
-    MarkdownBlock, MarkdownContext, format_opened_ago, render_markdown_block,
+    MarkdownBlock, MarkdownContext, format_opened_ago, github_repo_slug_from_url,
+    render_markdown_block,
 };
 
 impl IssueDetailTab {
@@ -97,7 +99,7 @@ impl IssuesSurface {
         let mono_font = cx.theme().mono_font_family.clone();
         let radius_lg = cx.theme().radius_lg;
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
 
         Collapsible::new()
             .open(open && !items.is_empty())
@@ -243,7 +245,7 @@ impl IssuesSurface {
                                         item.assignees
                                             .iter()
                                             .take(2)
-                                            .map(|u| render_avatar(u, 16.0, pid, cx)),
+                                            .map(|u| render_avatar_for_target(u, 16.0, pid, cx)),
                                     ),
                                 )
                             })
@@ -436,7 +438,7 @@ impl IssuesSurface {
                             .items_center()
                             .text_xs()
                             .text_color(palette.text_muted)
-                            .child(render_avatar(author, 16.0, pid, cx))
+                            .child(render_avatar_for_target(author, 16.0, pid, cx))
                             .child(
                                 div()
                                     .min_w_0()
@@ -701,7 +703,7 @@ impl IssuesSurface {
     ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
         // Strictly gate detail rendering so a previous issue's detail can never render here.
         let detail = self
             .model
@@ -1149,14 +1151,23 @@ impl IssuesSurface {
         ) else {
             return div().id(("issue-slot-empty", ix)).into_any_element();
         };
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
 
         match slot {
             IssueDetailSlot::DescriptionEditor => {
+                let repo_slug = github_repo_slug_from_url(&d.url);
                 let md_ctx = MarkdownContext {
-                    project_id: pid,
+                    project_id: pid.and_then(|t| match t {
+                        oxide_core::GithubTarget::Project(id) => Some(*id),
+                        oxide_core::GithubTarget::RemoteRepo(_) => None,
+                    }),
+                    repo_slug,
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
+                    on_link_click: Some(github_markdown_link_handler(
+                        repo_slug,
+                        Arc::clone(&callbacks.on_open_reference),
+                    )),
                 };
                 let entity_body_preview = cx.entity();
                 let entity_body_save = cx.entity();
@@ -1268,10 +1279,19 @@ impl IssuesSurface {
                 } else {
                     px(8.0)
                 };
+                let repo_slug = github_repo_slug_from_url(&d.url);
                 let md_ctx = MarkdownContext {
-                    project_id: pid,
+                    project_id: pid.and_then(|t| match t {
+                        oxide_core::GithubTarget::Project(id) => Some(*id),
+                        oxide_core::GithubTarget::RemoteRepo(_) => None,
+                    }),
+                    repo_slug,
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
+                    on_link_click: Some(github_markdown_link_handler(
+                        repo_slug,
+                        Arc::clone(&callbacks.on_open_reference),
+                    )),
                 };
                 let block_id = SharedString::from(format!("issue-desc-md-{number}-{block_idx}"));
                 let sel_id = SharedString::from(format!("issue-desc-sel-{number}-{block_idx}"));
@@ -1408,7 +1428,7 @@ impl IssuesSurface {
                     .child(render_people_card(
                         PeopleCardProps {
                             id_prefix: "issue-detail",
-                            project_id: pid,
+                            target: pid.cloned(),
                             editable: true,
                             busy: self.model.submitting,
                             viewer: &d.viewer,
@@ -1452,9 +1472,11 @@ impl IssuesSurface {
                         self.edit_comment_preview,
                     )
                 });
+                let repo_slug = github_repo_slug_from_url(&d.url);
                 let item_props = TimelineItemProps {
                     id_prefix: "issue-tl",
-                    project_id: pid,
+                    target: pid.cloned(),
+                    repo_slug,
                     root_author: &d.author,
                     viewer: &d.viewer,
                     signed_images: &d.signed_images,
@@ -1506,11 +1528,21 @@ impl IssuesSurface {
         let Some(d) = self.model.open.detail.as_ref() else {
             return div().into_any_element();
         };
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
+        let repo_slug = github_repo_slug_from_url(&d.url);
+        let callbacks = self.timeline_callbacks(cx);
         let md_ctx = MarkdownContext {
-            project_id: pid,
+            project_id: pid.and_then(|t| match t {
+                oxide_core::GithubTarget::Project(id) => Some(*id),
+                oxide_core::GithubTarget::RemoteRepo(_) => None,
+            }),
+            repo_slug,
             signed_images: &d.signed_images,
             text_views: Some(Rc::clone(&self.markdown_views)),
+            on_link_click: Some(github_markdown_link_handler(
+                repo_slug,
+                Arc::clone(&callbacks.on_open_reference),
+            )),
         };
         let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
         let entity_comment_preview = cx.entity();
@@ -1529,7 +1561,7 @@ impl IssuesSurface {
                     div()
                         .mt(px(4.0))
                         .flex_shrink_0()
-                        .child(render_avatar(&d.viewer, 24.0, pid, cx)),
+                        .child(render_avatar_for_target(&d.viewer, 24.0, pid, cx)),
                 )
             })
             .child(

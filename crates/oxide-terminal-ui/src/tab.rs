@@ -1,7 +1,18 @@
 //! A Terminal's tab, as the sidebar lists it, and the program running in it.
 
+use oxide_core::TerminalSshHost;
+
 use crate::agent_icons::CliAgent;
 use crate::status::TerminalStatus;
+
+/// Live connection state of a managed SSH host in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SshConnectionState {
+    #[default]
+    Connected,
+    Reconnecting,
+    Disconnected,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalTab {
@@ -10,6 +21,8 @@ pub struct TerminalTab {
     pub project_id: Option<u32>,
     pub folder: Option<String>,
     pub repository: Option<String>,
+    pub ssh: Option<TerminalSshHost>,
+    pub remote_session_id: Option<String>,
     pub name: String,
     pub custom_name: bool,
     pub running: Option<RunningProgram>,

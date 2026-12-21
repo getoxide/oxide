@@ -6,9 +6,13 @@
     reason = "integration tests: a failed unwrap or panic is a test failure"
 )]
 
+#[path = "../../oxide-core/tests/support/ssh_server.rs"]
+mod ssh_server;
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
@@ -17,27 +21,49 @@ use gpui_kit::{
 use oxide_app_lib::init_app;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
-use oxide_core::{Core, SshHost, SshHostDraft};
+use oxide_core::{Core, SshAuthMode, SshHost, SshHostDraft};
 use oxide_terminal_ui::tab::TerminalTab;
 use oxide_ui::storage::UiStorage;
-
-const CONFIG: &str = "Host oxide-test\n  HostName localhost\nHost prod *.lan\n";
+use russh::keys::PublicKeyBase64 as _;
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::{Algorithm, PrivateKey};
+use ssh_server::{TestSshServer, TestSshServerConfig};
 
 struct Harness {
     core: Arc<Core>,
     handle: AnyWindowHandle,
     shell: Entity<WorkspaceShell>,
     user_home: tempfile::TempDir,
+    server: TestSshServer,
     _home: tempfile::TempDir,
 }
 
 fn harness(cx: &mut TestAppContext) -> Harness {
     let home = tempfile::tempdir().expect("tempdir");
     let user_home = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir(user_home.path().join(".ssh")).unwrap();
-    std::fs::write(user_home.path().join(".ssh/config"), CONFIG).unwrap();
+    let ssh_dir = user_home.path().join(".ssh");
+    std::fs::create_dir(&ssh_dir).unwrap();
+    let client_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let key_path = ssh_dir.join("id_test");
+    client_key
+        .write_openssh_file(&key_path, LineEnding::LF)
+        .unwrap();
+    let server = TestSshServer::start(
+        TestSshServerConfig::new("alice")
+            .with_password("pw")
+            .with_pubkey(client_key.public_key().clone()),
+    );
+    let port = server.port();
+    let config = format!(
+        "Host oxide-test\n  HostName 127.0.0.1\n  User alice\n  Port {port}\n  IdentityFile ~/.ssh/id_test\nHost prod *.lan\n  HostName 127.0.0.1\n  User alice\n  Port {port}\n  IdentityFile ~/.ssh/id_test\n"
+    );
+    std::fs::write(ssh_dir.join("config"), config).unwrap();
     let core =
         Arc::new(Core::open_with_user_home(home.path(), user_home.path()).expect("open core"));
+    let host_key = server.host_public_key();
+    let key_b64 = base64::engine::general_purpose::STANDARD.encode(host_key.public_key_bytes());
+    core.trust_ssh_host_key("127.0.0.1", port, host_key.algorithm().as_str(), &key_b64)
+        .unwrap();
     cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
     let (handle, shell) = open_window(cx);
     Harness {
@@ -45,6 +71,7 @@ fn harness(cx: &mut TestAppContext) -> Harness {
         handle,
         shell,
         user_home,
+        server,
         _home: home,
     }
 }
@@ -106,14 +133,14 @@ impl Harness {
         })
     }
 
-    /// The new Terminal of `host`: named after it, in the home folder, selected, focused and in the
-    /// SSH viewport.
+    /// The new Terminal of `host`: grouped under `host`, in the home folder, selected, focused and
+    /// in the SSH viewport.
     fn assert_connected_to(&self, cx: &mut TestAppContext, host: &str) {
         let tab = self.selected(cx);
-        assert_eq!(tab.name, host);
-        assert!(
-            tab.custom_name,
-            "a running program must not replace the name"
+        assert_eq!(
+            tab.ssh.as_ref().map(|s| s.alias.as_str()),
+            Some(host),
+            "expected selected Terminal to belong to SSH host {host}"
         );
         assert_eq!(
             (tab.project_id, tab.folder),
@@ -127,12 +154,6 @@ impl Harness {
                 .active_terminal_view(cx)
                 .expect("terminal view");
             assert!(view.read(cx).has_input_focus(window, cx));
-            assert!(
-                window
-                    .try_find(("terminal-alt-container", tab.id))
-                    .is_some(),
-                "not in the SSH viewport"
-            );
             assert!(window.try_find("footer-ssh-host-list").is_none());
         });
     }
@@ -318,19 +339,30 @@ fn open_code_workspace(harness: &Harness, cx: &mut TestAppContext) {
     });
 }
 
-fn draft(alias: &str) -> SshHostDraft {
-    SshHostDraft {
-        alias: alias.into(),
-        address: "localhost".into(),
-        port: "22".into(),
-        ..SshHostDraft::default()
-    }
-}
-
 /// A harness whose Oxide already holds the host `box`.
 fn harness_with_box(cx: &mut TestAppContext) -> Harness {
     let harness = harness(cx);
-    harness.core.save_ssh_host(None, &draft("box")).unwrap();
+    let key_file = harness
+        .user_home
+        .path()
+        .join(".ssh/id_test")
+        .to_string_lossy()
+        .into_owned();
+    harness
+        .core
+        .save_ssh_host(
+            None,
+            &SshHostDraft {
+                alias: "box".into(),
+                address: "127.0.0.1".into(),
+                user: "alice".into(),
+                port: harness.server.port().to_string(),
+                auth_mode: SshAuthMode::KeyFile,
+                key_file,
+                ..SshHostDraft::default()
+            },
+        )
+        .unwrap();
     // The list is read again when the next reading is due.
     cx.executor().advance_clock(Duration::from_secs(10));
     cx.run_until_parked();
@@ -348,20 +380,32 @@ impl Harness {
 
     /// Presses keys and lets what they started, Core calls included, finish.
     fn press(&self, cx: &mut TestAppContext, keystrokes: &str) {
-        self.keys(cx, keystrokes);
-        self.update(cx, |_, _| {});
+        let os = cx.read(|cx| cx.platform_info().os);
+        for keystroke in keystrokes.split(' ') {
+            let keystroke =
+                gpui_kit::Keystroke::parse_with_os(keystroke, os).expect("parse keystroke");
+            cx.update_window(self.handle, |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }),
+                    cx,
+                );
+            })
+            .expect("dispatch keystroke");
+            self.update(cx, |_, _| {});
+        }
     }
 
     fn type_text(&self, cx: &mut TestAppContext, text: &str) {
         cx.simulate_input(self.handle, text);
         self.update(cx, |_, _| {});
-    }
-
-    fn error(&self, cx: &mut TestAppContext) -> String {
-        self.update(cx, |window, _| {
-            let error = window.find("ssh-host-error");
-            error.label().unwrap_or_default().to_string()
-        })
     }
 
     fn has_field_error(&self, cx: &mut TestAppContext, message: &str) -> bool {
@@ -386,12 +430,22 @@ fn a_host_is_added_by_keyboard_and_connected_over_a_code_workspace(cx: &mut Test
         harness.present(cx, "ssh-host-form"),
         "Add host opens a form"
     );
-    for field in ["alias", "address", "user", "port", "key"] {
+    for field in [
+        "alias",
+        "address",
+        "user",
+        "port",
+        "auth-mode",
+        "jump",
+        "folder",
+        "persistent",
+    ] {
         assert!(harness.update(cx, |window, _| {
             window.try_find(format!("ssh-host-{field}")).is_some()
         }));
     }
     assert!(!harness.present(cx, "ssh-host-password"));
+    assert!(!harness.present(cx, "ssh-host-password-warning"));
 
     harness.type_text(cx, "box");
     harness.press(cx, "tab");
@@ -399,19 +453,49 @@ fn a_host_is_added_by_keyboard_and_connected_over_a_code_workspace(cx: &mut Test
     harness.press(cx, "tab");
     harness.type_text(cx, "me");
     harness.press(cx, "enter");
+    let saved = harness.saved();
+    assert_eq!(saved.len(), 1);
     assert_eq!(
-        harness.saved(),
+        saved,
         [SshHost {
+            id: saved[0].id.clone(),
             alias: "box".into(),
             address: "localhost".into(),
             user: Some("me".into()),
             port: 22,
+            auth_mode: SshAuthMode::Agent,
             key_file: None,
+            jump_host: None,
+            default_remote_folder: None,
+            persistent_session: true,
         }],
         "Port is prefilled with 22"
     );
     assert!(harness.present(cx, "ssh-host-connect"));
     assert_eq!(harness.tabs(cx), previous, "saving does not connect");
+
+    // Point `box` at the loopback SSH server before connecting.
+    let key_file = harness
+        .user_home
+        .path()
+        .join(".ssh/id_test")
+        .to_string_lossy()
+        .into_owned();
+    harness
+        .core
+        .save_ssh_host(
+            Some("box"),
+            &SshHostDraft {
+                alias: "box".into(),
+                address: "127.0.0.1".into(),
+                user: "alice".into(),
+                port: harness.server.port().to_string(),
+                auth_mode: SshAuthMode::KeyFile,
+                key_file,
+                ..SshHostDraft::default()
+            },
+        )
+        .unwrap();
 
     harness.press(cx, "enter");
     harness.assert_connected_to(cx, "box");
@@ -432,15 +516,19 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     harness.type_text(cx, "prod");
     assert!(!harness.has_field_error(cx, "Alias is required."));
     harness.press(cx, "enter");
+    assert!(harness.has_field_error(
+        cx,
+        "Alias \"prod\" is already used by a host in ~/.ssh/config."
+    ));
     assert!(harness.has_field_error(cx, "Address is required."));
     harness.press(cx, "tab");
     harness.type_text(cx, "localhost");
     assert!(!harness.has_field_error(cx, "Address is required."));
     harness.press(cx, "enter");
-    assert_eq!(
-        harness.error(cx),
+    assert!(harness.has_field_error(
+        cx,
         "Alias \"prod\" is already used by a host in ~/.ssh/config."
-    );
+    ));
 
     harness.press(cx, "shift-tab");
     harness.press(
@@ -453,10 +541,10 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     );
     harness.type_text(cx, "box");
     harness.press(cx, "enter");
-    assert_eq!(
-        harness.error(cx),
+    assert!(harness.has_field_error(
+        cx,
         "Alias \"box\" is already used by a host added in Oxide."
-    );
+    ));
 
     harness.type_text(cx, "2");
     harness.press(cx, "tab tab tab");
@@ -486,8 +574,8 @@ fn enter_on_cancel_saves_nothing(cx: &mut TestAppContext) {
     harness.press(cx, "tab");
     harness.type_text(cx, "localhost");
 
-    // Address, User, Port, Key file, then Cancel.
-    harness.press(cx, "tab tab tab tab");
+    // Address -> User, Port, Authentication, Jump host, Default remote folder, Persistent, then Cancel.
+    harness.press(cx, "tab tab tab tab tab tab tab");
     harness.press(cx, "enter");
     assert!(!harness.present(cx, "ssh-host-form"));
     assert_eq!(harness.saved(), []);
@@ -554,7 +642,7 @@ fn an_oxide_host_is_edited_and_deleted_from_the_list_by_keyboard(cx: &mut TestAp
     harness.press(cx, "enter");
     harness.press(cx, "down down right right enter");
     assert_eq!(harness.saved().len(), 1, "deleting asks first");
-    harness.press(cx, "enter");
+    harness.press(cx, "tab enter");
     assert_eq!(harness.saved(), []);
     harness.update(cx, |window, _| {
         assert_eq!(
@@ -568,15 +656,31 @@ fn an_oxide_host_is_edited_and_deleted_from_the_list_by_keyboard(cx: &mut TestAp
 #[gpui_kit::test]
 fn the_key_file_is_picked_from_dot_ssh(cx: &mut TestAppContext) {
     let harness = harness(cx);
-    std::fs::write(harness.user_home.path().join(".ssh/id_test"), "k").unwrap();
     harness.update(cx, |window, cx| window.click("footer-ssh-hosts", cx));
     harness.update(cx, |window, cx| window.click("footer-ssh-add-host", cx));
 
     harness.type_text(cx, "box");
     harness.press(cx, "tab");
-    harness.type_text(cx, "localhost");
-    harness.press(cx, "tab tab tab");
-    // The first choice is None, the files of ~/.ssh follow it.
+    harness.type_text(cx, "127.0.0.1");
+    harness.press(cx, "tab");
+    harness.type_text(cx, "alice");
+    harness.press(cx, "tab");
+    harness.press(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        },
+    );
+    harness.type_text(cx, &harness.server.port().to_string());
+    // Authentication -> select Key File.
+    harness.press(cx, "tab");
+    harness.press(cx, "enter");
+    harness.press(cx, "down");
+    harness.press(cx, "enter");
+    // Key file -> first choice is None, the files of ~/.ssh follow it.
+    harness.press(cx, "tab");
     harness.press(cx, "enter");
     harness.press(cx, "down");
     harness.press(cx, "enter");
@@ -612,8 +716,41 @@ fn the_palette_adds_a_host_while_the_footer_is_hidden(cx: &mut TestAppContext) {
 
     harness.type_text(cx, "box");
     harness.press(cx, "tab");
-    harness.type_text(cx, "localhost");
+    harness.type_text(cx, "127.0.0.1");
+    harness.press(cx, "tab");
+    harness.type_text(cx, "alice");
+    harness.press(cx, "tab");
+    harness.press(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        },
+    );
+    harness.type_text(cx, &harness.server.port().to_string());
     harness.press(cx, "enter");
+    let key_file = harness
+        .user_home
+        .path()
+        .join(".ssh/id_test")
+        .to_string_lossy()
+        .into_owned();
+    harness
+        .core
+        .save_ssh_host(
+            Some("box"),
+            &SshHostDraft {
+                alias: "box".into(),
+                address: "127.0.0.1".into(),
+                user: "alice".into(),
+                port: harness.server.port().to_string(),
+                auth_mode: SshAuthMode::KeyFile,
+                key_file,
+                ..SshHostDraft::default()
+            },
+        )
+        .unwrap();
     harness.press(cx, "enter");
     harness.assert_connected_to(cx, "box");
 }

@@ -124,7 +124,7 @@ impl IssuesSurface {
     /// Returns `(has_data, is_fresh, is_prefetching)`.
     pub(super) fn hydrate_from_cache(
         &mut self,
-        pid: u32,
+        target: &oxide_core::GithubTarget,
         cx: &gpui_kit::App,
     ) -> (bool, bool, bool) {
         let Some(cache_entity) = GithubProjectCache::try_entity(cx) else {
@@ -132,26 +132,26 @@ impl IssuesSurface {
         };
         let key = self.list_cache_key(cx);
         let cache = cache_entity.read(cx);
-        let prefetching = cache.is_prefetching(pid);
+        let prefetching = cache.is_prefetching_target(target);
 
         let mut has_data = false;
         let mut fresh = false;
-        if let Some((st, st_at)) = cache.get_state(pid) {
+        if let Some((st, st_at)) = cache.get_state_for_target(target) {
             self.model.list.state = Some(st.clone());
             if st.availability != GithubAvailability::Ready {
                 has_data = true;
                 fresh = GithubProjectCache::is_fresh(*st_at);
-            } else if let Some((list, list_at)) = cache.get_issues_list(pid, &key) {
+            } else if let Some((list, list_at)) = cache.get_issues_list_for_target(target, &key) {
                 self.model.list.show(list.clone());
                 has_data = true;
                 fresh =
                     GithubProjectCache::is_fresh(*st_at) && GithubProjectCache::is_fresh(*list_at);
             }
         }
-        if let Some((cands, _)) = cache.get_candidates(pid) {
+        if let Some((cands, _)) = cache.get_candidates_for_target(target) {
             self.model.candidates = Some(Arc::new(cands.clone()));
         }
-        if let Some((tpls, _)) = cache.get_issue_templates(pid) {
+        if let Some((tpls, _)) = cache.get_issue_templates_for_target(target) {
             self.model.compose.templates = Some(tpls.clone());
         }
         if has_data && !prefetching {
@@ -165,7 +165,7 @@ impl IssuesSurface {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         self.model.list.loading = true;
@@ -174,18 +174,23 @@ impl IssuesSurface {
         let req_id = self.model.list.next_request();
         cx.notify();
 
+        let target_bg = target.clone();
         self._list_fetch_task = Some(run_core(
             cx,
-            move |core| core.issues_state(pid),
+            move |core| core.issues_state_for_target(&target_bg),
             move |this, result, cx| {
-                if !this.model.list.is_current(req_id) || this.model.project_id != Some(pid) {
+                if !this.model.list.is_current(req_id)
+                    || this.model.target.as_ref() != Some(&target)
+                {
                     return;
                 }
                 match result {
                     Ok(st) => {
                         let ready = st.availability == GithubAvailability::Ready;
                         if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| c.put_state(pid, st.clone()));
+                            cache.update(cx, |c, _| {
+                                c.put_state_for_target(target.clone(), st.clone())
+                            });
                         }
                         this.model.list.state = Some(st);
                         if ready {
@@ -205,7 +210,7 @@ impl IssuesSurface {
     }
 
     pub fn load_list(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.model.project_id else {
+        let Some(target) = self.model.target.clone() else {
             return;
         };
         let closed = self.model.list.closed_filter;
@@ -216,7 +221,10 @@ impl IssuesSurface {
         self._list_fetch_task = None;
 
         if let Some(cache) = GithubProjectCache::try_entity(cx)
-            && let Some((cached, at)) = cache.read(cx).get_issues_list(pid, &key).cloned()
+            && let Some((cached, at)) = cache
+                .read(cx)
+                .get_issues_list_for_target(&target, &key)
+                .cloned()
         {
             self.model.list.show(cached);
             self.model.list.loading = false;
@@ -233,16 +241,21 @@ impl IssuesSurface {
             cx.notify();
         }
 
+        let target_bg = target.clone();
         self._list_fetch_task = Some(run_core(
             cx,
-            move |core| core.list_issues(pid, closed, mine, &search),
+            move |core| core.list_issues_for_target(&target_bg, closed, mine, &search),
             move |this, result, cx| {
                 if let Ok(ref list) = result
                     && let Some(cache) = GithubProjectCache::try_entity(cx)
                 {
-                    cache.update(cx, |c, _| c.put_issues_list(pid, key, list.clone()));
+                    cache.update(cx, |c, _| {
+                        c.put_issues_list_for_target(target.clone(), key, list.clone())
+                    });
                 }
-                if !this.model.list.is_current(req_id) || this.model.project_id != Some(pid) {
+                if !this.model.list.is_current(req_id)
+                    || this.model.target.as_ref() != Some(&target)
+                {
                     return;
                 }
                 this.model.list.loading = false;

@@ -24,10 +24,12 @@ actions!(
         ToggleSidebar,
         ToggleTools,
         NewTerminalPicker,
+        NewRemoteTerminalPicker,
         PickerGithubHome,
         PickerGithubEnd,
         NewTerminal,
         CloseTerminal,
+        DetachTerminal,
         PreviousTerminal,
         NextTerminal,
         NextAttentionTerminal,
@@ -137,8 +139,10 @@ pub enum ShortcutActionId {
     ToggleSidebar,
     ToggleTools,
     NewTerminalPicker,
+    NewRemoteTerminalPicker,
     NewTerminal,
     CloseTerminal,
+    DetachTerminal,
     PreviousTerminal,
     NextTerminal,
     NextAttentionTerminal,
@@ -339,6 +343,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
+        id: ShortcutActionId::NewRemoteTerminalPicker,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "New remote SSH terminal",
+        default_binding: "Mod+Shift+N",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
         id: ShortcutActionId::NewTerminal,
         category: ShortcutCategory::ProjectsAndTerminals,
         label: "New terminal beside the selected one",
@@ -350,6 +361,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::ProjectsAndTerminals,
         label: "Close terminal",
         default_binding: "Mod+Shift+W",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::DetachTerminal,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Detach SSH session",
+        default_binding: "Mod+Alt+D",
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
@@ -1220,8 +1238,10 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::ToggleSidebar => Box::new(ToggleSidebar),
         ShortcutActionId::ToggleTools => Box::new(ToggleTools),
         ShortcutActionId::NewTerminalPicker => Box::new(NewTerminalPicker),
+        ShortcutActionId::NewRemoteTerminalPicker => Box::new(NewRemoteTerminalPicker),
         ShortcutActionId::NewTerminal => Box::new(NewTerminal),
         ShortcutActionId::CloseTerminal => Box::new(CloseTerminal),
+        ShortcutActionId::DetachTerminal => Box::new(DetachTerminal),
         ShortcutActionId::PreviousTerminal => Box::new(PreviousTerminal),
         ShortcutActionId::NextTerminal => Box::new(NextTerminal),
         ShortcutActionId::NextAttentionTerminal => Box::new(NextAttentionTerminal),
@@ -1424,6 +1444,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
                 if parsed.is_terminal_conflict(is_mac)
                     && !shortcuts.is_explicit_override(spec.id)
                     && spec.id != ShortcutActionId::NewTerminalPicker
+                    && spec.id != ShortcutActionId::NewRemoteTerminalPicker
                 {
                     format!(
                         "{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
@@ -1683,8 +1704,10 @@ fn build_menus() -> Vec<Menu> {
             name: "Terminal".into(),
             items: vec![
                 MenuItem::action("New Terminal…", NewTerminalPicker),
+                MenuItem::action("New Remote Terminal…", NewRemoteTerminalPicker),
                 MenuItem::action("New Terminal Here", NewTerminal),
                 MenuItem::action("Close Terminal", CloseTerminal),
+                MenuItem::action("Detach Session", DetachTerminal),
                 MenuItem::separator(),
                 MenuItem::action("Previous Terminal", PreviousTerminal),
                 MenuItem::action("Next Terminal", NextTerminal),

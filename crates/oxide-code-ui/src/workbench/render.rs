@@ -504,6 +504,7 @@ impl Render for CodeWorkbenchView {
                                                 .single()
                                                 .xsmall()
                                                 .accessibility_label("File view mode")
+                                                .accessibility_id("file-view-mode-toggle-group")
                                                 .child(
                                                     Toggle::new("code-view-mode")
                                                         .px_1p5()
@@ -608,12 +609,13 @@ impl Render for CodeWorkbenchView {
                 self.active_breadcrumb_parts(cx)
                     .filter(|(segments, symbol_chain)| {
                         active_view_mode == Some(FileViewMode::Code)
-                            && (segments.len() > 1 || !symbol_chain.is_empty())
+                            && (self.ssh_host.is_some()
+                                || segments.len() > 1
+                                || !symbol_chain.is_empty())
                     }),
                 |this, (segments, symbol_chain)| {
                     this.child(
-                        Breadcrumb::new()
-                            .id("code-breadcrumb-bar")
+                        h_flex()
                             .w_full()
                             .h(px(24.0))
                             .px_3()
@@ -623,11 +625,48 @@ impl Render for CodeWorkbenchView {
                             .border_b_1()
                             .border_color(theme.border)
                             .bg(theme.background)
-                            .text_xs()
-                            .children(segments.into_iter().map(BreadcrumbItem::new))
-                            .children(symbol_chain.into_iter().map(|(name, kind)| {
-                                BreadcrumbItem::new(format!("{kind} {name}"))
-                            })),
+                            .when_some(self.ssh_host.clone(), |bar, ssh| {
+                                bar.child(
+                                    h_flex()
+                                        .id("code-breadcrumb-ssh-badge")
+                                        .test_support()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .mr_1()
+                                        .rounded(theme.radius)
+                                        .bg(theme.secondary)
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Icon::new(LucideIcon::Server)
+                                                .size(px(11.0))
+                                                .text_color(theme.primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child(ssh.alias),
+                                        ),
+                                )
+                            })
+                            .child(
+                                Breadcrumb::new()
+                                    .id("code-breadcrumb-bar")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .gap_1()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .children(segments.into_iter().map(BreadcrumbItem::new))
+                                    .children(symbol_chain.into_iter().map(|(name, kind)| {
+                                        BreadcrumbItem::new(format!("{kind} {name}"))
+                                    })),
+                            ),
                     )
                 },
             )
@@ -1279,6 +1318,33 @@ impl Render for CodeWorkbenchView {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(msg),
+                                )
+                            })
+                            .when_some(self.ssh_host.clone(), |el, ssh| {
+                                el.child(
+                                    h_flex()
+                                        .id("code-status-ssh-badge")
+                                        .test_support()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(theme.radius)
+                                        .bg(theme.secondary)
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Icon::new(LucideIcon::Server)
+                                                .size(px(11.0))
+                                                .text_color(theme.primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child(ssh.alias),
+                                        ),
                                 )
                             })
                             .when_some(active_delimited_status, |el, status| {

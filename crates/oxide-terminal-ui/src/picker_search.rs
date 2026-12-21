@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use oxide_core::ProjectSummary;
+use oxide_core::{ProjectSummary, RemoteProject, SshHostTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteActionId {
@@ -38,9 +38,20 @@ pub const PALETTE_ACTIONS: &[PaletteAction] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerSshHost {
+    pub target: SshHostTarget,
+    pub connection_key: String,
+    pub alias: String,
+    pub detail: String,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerRow {
     Home,
+    RemoteProject(RemoteProject),
     Project(ProjectSummary),
+    SshHost(PickerSshHost),
 }
 
 /// Lower is better; `None` when `query` is not found (prefix -> substring -> subsequence).
@@ -75,6 +86,26 @@ fn by_recency(a: &ProjectSummary, b: &ProjectSummary) -> Ordering {
 
 /// Returns picker rows for `query`: Home first, then MRU visible/present Projects, then never-used alphabetically.
 pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
+    picker_rows_with_ssh(projects, &[], query)
+}
+
+/// Returns picker rows for `query`: Home first, then MRU Projects, then SSH hosts (connected first).
+pub fn picker_rows_with_ssh(
+    projects: &[ProjectSummary],
+    ssh_hosts: &[PickerSshHost],
+    query: &str,
+) -> Vec<PickerRow> {
+    picker_rows_with_remote(projects, &[], ssh_hosts, query)
+}
+
+/// Returns picker rows including discovered remote SSH projects. When `remote_projects` is
+/// non-empty, they appear right after Home (before local Projects and SSH hosts).
+pub fn picker_rows_with_remote(
+    projects: &[ProjectSummary],
+    remote_projects: &[RemoteProject],
+    ssh_hosts: &[PickerSshHost],
+    query: &str,
+) -> Vec<PickerRow> {
     let q = query.trim().to_ascii_lowercase();
     let mut candidates: Vec<&ProjectSummary> = projects
         .iter()
@@ -82,24 +113,62 @@ pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
         .collect();
     candidates.sort_by(|a, b| by_recency(a, b));
 
+    let mut ssh_candidates: Vec<&PickerSshHost> = ssh_hosts.iter().collect();
+    ssh_candidates.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| {
+                a.alias
+                    .to_ascii_lowercase()
+                    .cmp(&b.alias.to_ascii_lowercase())
+            })
+            .then_with(|| a.connection_key.cmp(&b.connection_key))
+    });
+
     if q.is_empty() {
-        let mut rows = Vec::with_capacity(1 + candidates.len());
+        let mut rows =
+            Vec::with_capacity(1 + remote_projects.len() + candidates.len() + ssh_candidates.len());
         rows.push(PickerRow::Home);
+        rows.extend(
+            remote_projects
+                .iter()
+                .cloned()
+                .map(PickerRow::RemoteProject),
+        );
         rows.extend(candidates.into_iter().cloned().map(PickerRow::Project));
+        rows.extend(ssh_candidates.into_iter().cloned().map(PickerRow::SshHost));
         return rows;
     }
 
     let home_match = score("home", &q).or_else(|| score("~", &q));
-    let mut matched: Vec<(usize, usize, PickerRow)> = candidates
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, project)| {
-            let by_name = score(&project.name, &q);
-            let by_path = score(&project.path, &q);
-            let rank = by_name.or_else(|| by_path.map(|r| 10 + r))?;
-            Some((rank, index, PickerRow::Project(project.clone())))
-        })
-        .collect();
+    let mut matched: Vec<(usize, usize, PickerRow)> = Vec::new();
+    for (index, project) in remote_projects.iter().enumerate() {
+        let by_name = score(&project.name, &q);
+        let by_path = score(&project.path, &q);
+        if let Some(rank) = by_name.or_else(|| by_path.map(|r| 10 + r)) {
+            matched.push((rank, index, PickerRow::RemoteProject(project.clone())));
+        }
+    }
+    let local_offset = remote_projects.len() + 500;
+    for (index, project) in candidates.into_iter().enumerate() {
+        let by_name = score(&project.name, &q);
+        let by_path = score(&project.path, &q);
+        if let Some(rank) = by_name.or_else(|| by_path.map(|r| 10 + r)) {
+            matched.push((
+                rank,
+                local_offset + index,
+                PickerRow::Project(project.clone()),
+            ));
+        }
+    }
+    let ssh_offset = local_offset + candidates_len_hint(projects) + 1000;
+    for (index, host) in ssh_candidates.into_iter().enumerate() {
+        let by_alias = score(&host.alias, &q);
+        let by_detail = score(&host.detail, &q);
+        if let Some(rank) = by_alias.or_else(|| by_detail.map(|r| 10 + r)) {
+            matched.push((rank, ssh_offset + index, PickerRow::SshHost(host.clone())));
+        }
+    }
     matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut rows = Vec::with_capacity(matched.len() + usize::from(home_match.is_some()));
@@ -108,6 +177,10 @@ pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
     }
     rows.extend(matched.into_iter().map(|(_, _, row)| row));
     rows
+}
+
+fn candidates_len_hint(projects: &[ProjectSummary]) -> usize {
+    projects.len()
 }
 
 /// Projects shown in the empty-terminal centre state: recently opened visible/present Projects
@@ -133,12 +206,31 @@ pub fn empty_state_projects(
 /// The row highlighted when the picker opens: the Project of the selected Terminal, so a new
 /// Terminal there is one Enter away, else the first row (Home).
 pub fn initial_highlight(rows: &[PickerRow], current_project: Option<u32>) -> usize {
-    current_project
-        .and_then(|id| {
-            rows.iter()
-                .position(|row| matches!(row, PickerRow::Project(p) if p.id == id))
-        })
-        .unwrap_or(0)
+    initial_highlight_with_ssh(rows, current_project, None)
+}
+
+/// The row highlighted when the picker opens: the Project or SSH host of the selected Terminal,
+/// else the first row (Home).
+pub fn initial_highlight_with_ssh(
+    rows: &[PickerRow],
+    current_project: Option<u32>,
+    current_ssh_key: Option<&str>,
+) -> usize {
+    if let Some(id) = current_project
+        && let Some(ix) = rows
+            .iter()
+            .position(|row| matches!(row, PickerRow::Project(p) if p.id == id))
+    {
+        return ix;
+    }
+    if let Some(key) = current_ssh_key
+        && let Some(ix) = rows
+            .iter()
+            .position(|row| matches!(row, PickerRow::SshHost(h) if h.connection_key == key))
+    {
+        return ix;
+    }
+    0
 }
 
 pub fn match_actions(query: &str) -> Vec<PaletteAction> {
@@ -243,5 +335,47 @@ mod tests {
         let (has_recent, list) = empty_state_projects(&[], 8);
         assert!(!has_recent);
         assert!(list.is_empty());
+    }
+
+    fn ssh_host(alias: &str, detail: &str, connected: bool) -> PickerSshHost {
+        let target = SshHostTarget::Oxide(alias.to_string());
+        PickerSshHost {
+            connection_key: target.connection_key(),
+            target,
+            alias: alias.to_string(),
+            detail: detail.to_string(),
+            connected,
+        }
+    }
+
+    #[test]
+    fn includes_ssh_hosts_filters_and_highlights_current_ssh_host() {
+        let projects = vec![project(1, "oxide", None)];
+        let ssh_hosts = vec![
+            ssh_host("zeta-box", "alice@10.0.0.2", false),
+            ssh_host("prod-api", "ubuntu@10.0.0.1", true),
+        ];
+        let rows = picker_rows_with_ssh(&projects, &ssh_hosts, "");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], PickerRow::Home);
+        assert_eq!(rows[1], PickerRow::Project(projects[0].clone()));
+        // Connected SSH host comes before disconnected SSH host
+        assert_eq!(rows[2], PickerRow::SshHost(ssh_hosts[1].clone()));
+        assert_eq!(rows[3], PickerRow::SshHost(ssh_hosts[0].clone()));
+
+        // Highlight current SSH host when inside an SSH Terminal
+        assert_eq!(
+            initial_highlight_with_ssh(&rows, None, Some("oxide:prod-api")),
+            2
+        );
+
+        // Filter matches SSH host by alias or detail
+        let filtered = picker_rows_with_ssh(&projects, &ssh_hosts, "prod");
+        assert_eq!(filtered, vec![PickerRow::SshHost(ssh_hosts[1].clone())]);
+        let filtered_detail = picker_rows_with_ssh(&projects, &ssh_hosts, "10.0.0.2");
+        assert_eq!(
+            filtered_detail,
+            vec![PickerRow::SshHost(ssh_hosts[0].clone())]
+        );
     }
 }

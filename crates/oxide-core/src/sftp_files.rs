@@ -1,0 +1,509 @@
+//! Remote SFTP file operations with ADR-0016 path-confinement and size-cap enforcement.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use crate::{
+    BinaryFileContent, BinaryFileRead, Error, FileContent, FileEntry, MAX_FILE_BYTES,
+    MAX_MEDIA_BYTES, Result,
+};
+
+fn sftp_err(context: &str, err: impl std::fmt::Display) -> Error {
+    Error::SshHost(format!("{context}: {err}"))
+}
+
+fn trim_trailing_slash(path: &str) -> String {
+    if path == "/" {
+        "/".to_owned()
+    } else {
+        path.trim_end_matches('/').to_owned()
+    }
+}
+
+fn join_posix(base: &str, rel: &str) -> String {
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() {
+        base.to_owned()
+    } else if base == "/" {
+        format!("/{rel}")
+    } else {
+        format!("{base}/{rel}")
+    }
+}
+
+fn is_confined(canonical_root: &str, canonical_target: &str) -> bool {
+    if canonical_root == "/" {
+        canonical_target.starts_with('/')
+    } else {
+        canonical_target == canonical_root
+            || canonical_target
+                .strip_prefix(canonical_root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn validate_relative_components(relative: &str) -> Result<Vec<&str>> {
+    if relative.starts_with('/') || relative.contains('\0') {
+        return Err(Error::InvalidPath(relative.to_owned()));
+    }
+    let mut parts = Vec::new();
+    for seg in relative.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return Err(Error::InvalidPath(relative.to_owned())),
+            other => parts.push(other),
+        }
+    }
+    Ok(parts)
+}
+
+pub(crate) async fn resolve_sftp_root(sftp: &SftpSession, live_cwd: &str) -> Result<String> {
+    let raw = if live_cwd.is_empty() || live_cwd == "." {
+        "."
+    } else {
+        live_cwd
+    };
+    let canonical = sftp
+        .canonicalize(raw)
+        .await
+        .map_err(|e| sftp_err("resolve remote folder", e))?;
+    Ok(trim_trailing_slash(&canonical))
+}
+
+/// Resolves `relative` inside `root` over SFTP, refusing `..`, absolute paths, and symlinks
+/// escaping `root` (ADR-0016). Returns `(canonical_root, canonical_target, normalized_relative)`.
+pub(crate) async fn resolve_sftp_path(
+    sftp: &SftpSession,
+    root: &str,
+    relative: &str,
+) -> Result<(String, String, String)> {
+    let canonical_root = resolve_sftp_root(sftp, root).await?;
+    let parts = validate_relative_components(relative)?;
+    if parts.is_empty() {
+        return Ok((canonical_root.clone(), canonical_root, String::new()));
+    }
+    let clean_rel = parts.join("/");
+    let joined = join_posix(&canonical_root, &clean_rel);
+    let canonical_target = sftp
+        .canonicalize(&joined)
+        .await
+        .map_err(|e| sftp_err("resolve remote path", e))?;
+    let canonical_target = trim_trailing_slash(&canonical_target);
+    if !is_confined(&canonical_root, &canonical_target) {
+        return Err(Error::InvalidPath(relative.to_owned()));
+    }
+    let rel_out = if canonical_target == canonical_root {
+        String::new()
+    } else if canonical_root == "/" {
+        canonical_target.trim_start_matches('/').to_owned()
+    } else {
+        canonical_target
+            .strip_prefix(&format!("{canonical_root}/"))
+            .unwrap_or(&clean_rel)
+            .to_owned()
+    };
+    Ok((canonical_root, canonical_target, rel_out))
+}
+
+pub(crate) async fn list_sftp_dir(
+    sftp: &SftpSession,
+    root: &str,
+    relative: &str,
+) -> Result<(String, Vec<FileEntry>)> {
+    let (canonical_root, dir_path, prefix) = resolve_sftp_path(sftp, root, relative).await?;
+    let read = sftp
+        .read_dir(&dir_path)
+        .await
+        .map_err(|e| sftp_err("list remote directory", e))?;
+    let mut entries = Vec::new();
+    for entry in read {
+        let name = entry.file_name();
+        if name == "." || name == ".." || name == ".git" {
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let is_dir = entry.file_type().is_dir();
+        entries.push(FileEntry { name, path, is_dir });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok((canonical_root, entries))
+}
+
+async fn resolve_sftp_new_target(
+    sftp: &SftpSession,
+    root: &str,
+    relative: &str,
+) -> Result<(String, String, String)> {
+    let parts = validate_relative_components(relative)?;
+    let Some((&name, parent_parts)) = parts.split_last() else {
+        return Err(Error::InvalidPath(relative.to_owned()));
+    };
+    let parent_rel = parent_parts.join("/");
+    let (canonical_root, canonical_parent, parent_norm) =
+        resolve_sftp_path(sftp, root, &parent_rel).await?;
+    let target_path = join_posix(&canonical_parent, name);
+    let clean_rel = if parent_norm.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent_norm}/{name}")
+    };
+    Ok((canonical_root, target_path, clean_rel))
+}
+
+async fn resolve_sftp_non_root(
+    sftp: &SftpSession,
+    root: &str,
+    relative: &str,
+) -> Result<(String, String, String)> {
+    let (canonical_root, target, rel) = resolve_sftp_path(sftp, root, relative).await?;
+    if target == canonical_root {
+        return Err(Error::InvalidPath(relative.to_owned()));
+    }
+    Ok((canonical_root, target, rel))
+}
+
+pub(crate) async fn create_sftp_file(sftp: &SftpSession, root: &str, relative: &str) -> Result<()> {
+    let (_root, path, _rel) = resolve_sftp_new_target(sftp, root, relative).await?;
+    let mut file = sftp
+        .open_with_flags(
+            &path,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+        )
+        .await
+        .map_err(|e| sftp_err("create remote file", e))?;
+    file.shutdown()
+        .await
+        .map_err(|e| sftp_err("close new remote file", e))?;
+    Ok(())
+}
+
+pub(crate) async fn create_sftp_dir(sftp: &SftpSession, root: &str, relative: &str) -> Result<()> {
+    let (_root, path, _rel) = resolve_sftp_new_target(sftp, root, relative).await?;
+    sftp.create_dir(&path)
+        .await
+        .map_err(|e| sftp_err("create remote directory", e))
+}
+
+pub(crate) async fn rename_sftp_entry(
+    sftp: &SftpSession,
+    root: &str,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    let (_root, from_path, _) = resolve_sftp_non_root(sftp, root, from).await?;
+    let (_root, to_path, _) = resolve_sftp_new_target(sftp, root, to).await?;
+    if from_path != to_path && sftp.symlink_metadata(&to_path).await.is_ok() {
+        return Err(Error::SshHost(
+            "An entry with that name already exists.".to_owned(),
+        ));
+    }
+    sftp.rename(&from_path, &to_path)
+        .await
+        .map_err(|e| sftp_err("rename remote entry", e))
+}
+
+pub(crate) async fn delete_sftp_entry(
+    sftp: &SftpSession,
+    root: &str,
+    relative: &str,
+) -> Result<()> {
+    let (_root, path, _) = resolve_sftp_non_root(sftp, root, relative).await?;
+    delete_sftp_path_recursive(sftp, &path).await
+}
+
+fn delete_sftp_path_recursive<'a>(
+    sftp: &'a SftpSession,
+    path: &'a str,
+) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+    Box::pin(async move {
+        let meta = sftp
+            .symlink_metadata(path)
+            .await
+            .map_err(|e| sftp_err("stat remote entry", e))?;
+        if meta.is_dir() {
+            let entries = sftp
+                .read_dir(path)
+                .await
+                .map_err(|e| sftp_err("list remote directory", e))?;
+            for entry in entries {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child = join_posix(path, &name);
+                delete_sftp_path_recursive(sftp, &child).await?;
+            }
+            sftp.remove_dir(path)
+                .await
+                .map_err(|e| sftp_err("remove remote directory", e))
+        } else {
+            sftp.remove_file(path)
+                .await
+                .map_err(|e| sftp_err("remove remote file", e))
+        }
+    })
+}
+
+async fn read_bounded(sftp: &SftpSession, path: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut file = sftp
+        .open(path)
+        .await
+        .map_err(|e| sftp_err("open remote file", e))?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 32 * 1024];
+    while (out.len() as u64) < limit {
+        let max_read = ((limit - out.len() as u64) as usize).min(chunk.len());
+        let n = file
+            .read(&mut chunk[..max_read])
+            .await
+            .map_err(|e| sftp_err("read remote file", e))?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn read_sftp_file(
+    sftp: &SftpSession,
+    root: &str,
+    relative: &str,
+) -> Result<FileContent> {
+    let (_root, path, _rel) = resolve_sftp_non_root(sftp, root, relative).await?;
+    let meta = sftp
+        .metadata(&path)
+        .await
+        .map_err(|e| sftp_err("stat remote file", e))?;
+    if meta.is_dir() {
+        return Err(Error::Editor(
+            "Only regular files can be opened or saved here.".into(),
+        ));
+    }
+    let stat_size = meta.size.unwrap_or(0);
+    let mut bytes = read_bounded(sftp, &path, MAX_FILE_BYTES + 1).await?;
+    let truncated = (bytes.len() as u64) > MAX_FILE_BYTES || stat_size > MAX_FILE_BYTES;
+    if (bytes.len() as u64) > MAX_FILE_BYTES {
+        bytes.truncate(MAX_FILE_BYTES as usize);
+    }
+    let size = stat_size.max(bytes.len() as u64);
+    if bytes[..bytes.len().min(8192)].contains(&0)
+        || (!truncated && std::str::from_utf8(&bytes).is_err())
+    {
+        return Ok(FileContent {
+            content: String::new(),
+            size,
+            truncated: false,
+            binary: true,
+        });
+    }
+    Ok(FileContent {
+        content: String::from_utf8_lossy(&bytes).into_owned(),
+        size,
+        truncated,
+        binary: false,
+    })
+}
+
+pub(crate) async fn read_sftp_binary_file(
+    sftp: &SftpSession,
+    root: &str,
+    relative: &str,
+) -> Result<BinaryFileRead> {
+    let (_root, path, _rel) = resolve_sftp_non_root(sftp, root, relative).await?;
+    let meta = sftp
+        .metadata(&path)
+        .await
+        .map_err(|e| sftp_err("stat remote binary file", e))?;
+    if meta.is_dir() {
+        return Err(Error::Editor(
+            "Only regular files can be opened or saved here.".into(),
+        ));
+    }
+    let stat_size = meta.size.unwrap_or(0);
+    if stat_size > MAX_MEDIA_BYTES {
+        return Ok(BinaryFileRead::TooLarge {
+            size: stat_size,
+            limit: MAX_MEDIA_BYTES,
+        });
+    }
+    let bytes = read_bounded(sftp, &path, MAX_MEDIA_BYTES + 1).await?;
+    if (bytes.len() as u64) > MAX_MEDIA_BYTES {
+        return Ok(BinaryFileRead::TooLarge {
+            size: stat_size.max(bytes.len() as u64),
+            limit: MAX_MEDIA_BYTES,
+        });
+    }
+    let size = stat_size.max(bytes.len() as u64);
+    Ok(BinaryFileRead::Loaded(BinaryFileContent::new(bytes, size)))
+}
+
+pub(crate) async fn write_sftp_file(
+    sftp: &SftpSession,
+    root: &str,
+    relative: &str,
+    expected: &str,
+    content: &str,
+) -> Result<()> {
+    let (_root, path, _rel) = resolve_sftp_non_root(sftp, root, relative).await?;
+    let meta = sftp
+        .metadata(&path)
+        .await
+        .map_err(|e| sftp_err("stat remote file before save", e))?;
+    if meta.is_dir() {
+        return Err(Error::Editor(
+            "Only regular files can be opened or saved here.".into(),
+        ));
+    }
+    let stat_size = meta.size.unwrap_or(0);
+    if stat_size > MAX_FILE_BYTES || (content.len() as u64) > MAX_FILE_BYTES {
+        return Err(Error::Editor(
+            "The editor supports complete text files up to 1 MiB.".into(),
+        ));
+    }
+    if let Some(perms) = meta.permissions
+        && (perms & 0o222) == 0
+    {
+        return Err(Error::Editor("This file is read-only on disk.".into()));
+    }
+    let current = read_bounded(sftp, &path, MAX_FILE_BYTES + 1).await?;
+    if current != expected.as_bytes() {
+        return Err(Error::Editor(
+            "This file changed on disk. Reload it or compare your changes before saving.".into(),
+        ));
+    }
+
+    let (parent, filename) = path.rsplit_once('/').unwrap_or(("/", &path));
+    let parent_dir = if parent.is_empty() { "/" } else { parent };
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_path = join_posix(
+        parent_dir,
+        &format!(".oxide-save-{}-{unique}-{filename}", std::process::id()),
+    );
+
+    let write_res: Result<()> = async {
+        let mut tmp_file = sftp
+            .open_with_flags(
+                &tmp_path,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|e| sftp_err("create remote temp file", e))?;
+        tmp_file
+            .write_all(content.as_bytes())
+            .await
+            .map_err(|e| sftp_err("write remote temp file", e))?;
+        tmp_file
+            .shutdown()
+            .await
+            .map_err(|e| sftp_err("flush remote temp file", e))?;
+        if let Some(perms) = meta.permissions {
+            let attrs = FileAttributes {
+                permissions: Some(perms & 0o7777),
+                ..Default::default()
+            };
+            sftp.set_metadata(&tmp_path, attrs)
+                .await
+                .map_err(|e| sftp_err("preserve remote file permissions", e))?;
+        }
+        // Recheck current file content right before rename.
+        let recheck = read_bounded(sftp, &path, MAX_FILE_BYTES + 1).await?;
+        if recheck != expected.as_bytes() {
+            return Err(Error::Editor(
+                "This file changed on disk while saving. Reload it before saving again.".into(),
+            ));
+        }
+        if let Err(err) = sftp.rename(&tmp_path, &path).await {
+            // SFTP v3 rename may fail when destination exists on some servers; remove and retry.
+            sftp.remove_file(&path)
+                .await
+                .map_err(|_| sftp_err("replace remote file", &err))?;
+            sftp.rename(&tmp_path, &path)
+                .await
+                .map_err(|e| sftp_err("replace remote file", e))?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if write_res.is_err() {
+        crate::diag::best_effort("remove remote temp file", sftp.remove_file(&tmp_path).await);
+    }
+    write_res
+}
+
+pub(crate) async fn list_sftp_files_bounded(
+    sftp: &SftpSession,
+    root: &str,
+    limit: usize,
+) -> Result<(Vec<String>, bool)> {
+    let canonical_root = resolve_sftp_root(sftp, root).await?;
+    let mut paths = Vec::new();
+    let mut complete = true;
+    let mut queue = VecDeque::new();
+    queue.push_back((canonical_root.clone(), String::new(), 0usize));
+    let mut dirs_visited = 0usize;
+    const MAX_DIRS: usize = 2_000;
+    const MAX_DEPTH: usize = 16;
+
+    while let Some((abs_dir, rel_dir, depth)) = queue.pop_front() {
+        if dirs_visited >= MAX_DIRS {
+            complete = false;
+            break;
+        }
+        dirs_visited += 1;
+        let Ok(entries) = sftp.read_dir(&abs_dir).await else {
+            continue;
+        };
+        for entry in entries {
+            let name = entry.file_name();
+            if name == "." || name == ".." || name == ".git" {
+                continue;
+            }
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if entry.file_type().is_dir() {
+                if depth < MAX_DEPTH {
+                    queue.push_back((join_posix(&abs_dir, &name), rel, depth + 1));
+                } else {
+                    complete = false;
+                }
+            } else {
+                if paths.len() >= limit {
+                    complete = false;
+                    return Ok((paths, complete));
+                }
+                paths.push(rel);
+            }
+        }
+    }
+    Ok((paths, complete))
+}
+
+pub(crate) async fn find_sftp_files(
+    sftp: &SftpSession,
+    root: &str,
+    query: &str,
+) -> Result<Vec<String>> {
+    let query_lower = query.to_lowercase();
+    let (all, _) = list_sftp_files_bounded(sftp, root, 2_000).await?;
+    Ok(all
+        .into_iter()
+        .filter(|p| p.to_lowercase().contains(&query_lower))
+        .take(100)
+        .collect())
+}

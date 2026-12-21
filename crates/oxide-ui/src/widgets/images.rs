@@ -65,7 +65,7 @@ enum FetchSource {
 
 #[derive(Clone)]
 struct PendingFetch {
-    project_id: u32,
+    target: oxide_core::GithubTarget,
     cache_key: String,
     source: FetchSource,
 }
@@ -121,13 +121,28 @@ impl GithubImageCache {
         fetch_url: String,
         cx: &mut Context<Self>,
     ) {
+        self.retry_for_target(
+            oxide_core::GithubTarget::Project(project_id),
+            cache_key,
+            fetch_url,
+            cx,
+        );
+    }
+
+    pub fn retry_for_target(
+        &mut self,
+        target: oxide_core::GithubTarget,
+        cache_key: String,
+        fetch_url: String,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(self.entries.get(&cache_key), Some(ImageEntry::Failed)) {
             self.entries.remove(&cache_key);
             if let Some(pos) = self.failed_order.iter().position(|k| k == &cache_key) {
                 self.failed_order.remove(pos);
             }
         }
-        self.request(project_id, cache_key, fetch_url, cx);
+        self.request_for_target(target, cache_key, fetch_url, cx);
     }
 
     pub fn request(
@@ -137,7 +152,22 @@ impl GithubImageCache {
         fetch_url: String,
         cx: &mut Context<Self>,
     ) {
-        self.enqueue(project_id, cache_key, FetchSource::ImageUrl(fetch_url), cx);
+        self.request_for_target(
+            oxide_core::GithubTarget::Project(project_id),
+            cache_key,
+            fetch_url,
+            cx,
+        );
+    }
+
+    pub fn request_for_target(
+        &mut self,
+        target: oxide_core::GithubTarget,
+        cache_key: String,
+        fetch_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue(target, cache_key, FetchSource::ImageUrl(fetch_url), cx);
     }
 
     pub fn request_avatar(
@@ -148,8 +178,25 @@ impl GithubImageCache {
         size_px: u32,
         cx: &mut Context<Self>,
     ) {
+        self.request_avatar_for_target(
+            oxide_core::GithubTarget::Project(project_id),
+            cache_key,
+            login,
+            size_px,
+            cx,
+        );
+    }
+
+    pub fn request_avatar_for_target(
+        &mut self,
+        target: oxide_core::GithubTarget,
+        cache_key: String,
+        login: String,
+        size_px: u32,
+        cx: &mut Context<Self>,
+    ) {
         self.enqueue(
-            project_id,
+            target,
             cache_key,
             FetchSource::Avatar { login, size_px },
             cx,
@@ -158,7 +205,7 @@ impl GithubImageCache {
 
     fn enqueue(
         &mut self,
-        project_id: u32,
+        target: oxide_core::GithubTarget,
         cache_key: String,
         source: FetchSource,
         cx: &mut Context<Self>,
@@ -168,7 +215,7 @@ impl GithubImageCache {
         }
         self.entries.insert(cache_key.clone(), ImageEntry::Loading);
         self.queue.push_back(PendingFetch {
-            project_id,
+            target,
             cache_key,
             source,
         });
@@ -184,17 +231,17 @@ impl GithubImageCache {
             let core = Arc::clone(&CoreGlobal::read(cx).core);
             cx.spawn(async move |weak, cx| {
                 let source = req.source.clone();
-                let pid = req.project_id;
+                let target = req.target.clone();
                 let decoded = cx
                     .background_executor()
                     .spawn(async move {
                         let data_url = match &source {
-                            FetchSource::ImageUrl(fetch_url) => {
-                                core.fetch_github_image(pid, fetch_url).ok()?
-                            }
-                            FetchSource::Avatar { login, size_px } => {
-                                core.fetch_github_avatar(pid, login, *size_px).ok()?
-                            }
+                            FetchSource::ImageUrl(fetch_url) => core
+                                .fetch_github_image_for_target(&target, fetch_url)
+                                .ok()?,
+                            FetchSource::Avatar { login, size_px } => core
+                                .fetch_github_avatar_for_target(&target, login, *size_px)
+                                .ok()?,
                         };
                         decode_data_url_image_with_meta(&data_url)
                     })
@@ -303,15 +350,49 @@ impl Default for GithubImageCache {
 
 /// Requests an image into the global [`GithubImageCache`] without calling `cx.notify()` synchronously.
 pub fn request_cached_image(project_id: u32, cache_key: String, fetch_url: String, cx: &mut App) {
+    request_cached_image_for_target(
+        oxide_core::GithubTarget::Project(project_id),
+        cache_key,
+        fetch_url,
+        cx,
+    );
+}
+
+/// Requests an image for `target` into the global [`GithubImageCache`].
+pub fn request_cached_image_for_target(
+    target: oxide_core::GithubTarget,
+    cache_key: String,
+    fetch_url: String,
+    cx: &mut App,
+) {
     if let Some(cache) = GithubImageCache::try_entity(cx) {
-        cache.update(cx, |c, cx| c.request(project_id, cache_key, fetch_url, cx));
+        cache.update(cx, |c, cx| {
+            c.request_for_target(target, cache_key, fetch_url, cx)
+        });
     }
 }
 
 /// Retries a failed image load in the global [`GithubImageCache`].
 pub fn retry_cached_image(project_id: u32, cache_key: String, fetch_url: String, cx: &mut App) {
+    retry_cached_image_for_target(
+        oxide_core::GithubTarget::Project(project_id),
+        cache_key,
+        fetch_url,
+        cx,
+    );
+}
+
+/// Retries a failed image load for `target` in the global [`GithubImageCache`].
+pub fn retry_cached_image_for_target(
+    target: oxide_core::GithubTarget,
+    cache_key: String,
+    fetch_url: String,
+    cx: &mut App,
+) {
     if let Some(cache) = GithubImageCache::try_entity(cx) {
-        cache.update(cx, |c, cx| c.retry(project_id, cache_key, fetch_url, cx));
+        cache.update(cx, |c, cx| {
+            c.retry_for_target(target, cache_key, fetch_url, cx)
+        });
     }
 }
 
@@ -351,9 +432,26 @@ pub fn request_cached_avatar(
     size_px: u32,
     cx: &mut App,
 ) {
+    request_cached_avatar_for_target(
+        oxide_core::GithubTarget::Project(project_id),
+        cache_key,
+        login,
+        size_px,
+        cx,
+    );
+}
+
+/// Requests a GitHub user or bot avatar for `target` into [`GithubImageCache`].
+pub fn request_cached_avatar_for_target(
+    target: oxide_core::GithubTarget,
+    cache_key: String,
+    login: String,
+    size_px: u32,
+    cx: &mut App,
+) {
     if let Some(cache) = GithubImageCache::try_entity(cx) {
         cache.update(cx, |this, cx| {
-            this.request_avatar(project_id, cache_key, login, size_px, cx);
+            this.request_avatar_for_target(target, cache_key, login, size_px, cx);
         });
     }
 }

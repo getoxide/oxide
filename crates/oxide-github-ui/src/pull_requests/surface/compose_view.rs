@@ -10,9 +10,14 @@ impl PullRequestsSurface {
         let protected = draft.as_ref().is_some_and(|d| d.protected);
         let bases = self.model.base_branches.clone();
         let md_ctx = MarkdownContext {
-            project_id: self.model.project_id,
+            project_id: self.model.target.as_ref().and_then(|t| match t {
+                oxide_core::GithubTarget::Project(id) => Some(*id),
+                oxide_core::GithubTarget::RemoteRepo(_) => None,
+            }),
+            repo_slug: None,
             signed_images: &[],
             text_views: None,
+            on_link_click: None,
         };
         let same_branch =
             !self.model.create_head.is_empty() && self.model.create_head == self.model.create_base;

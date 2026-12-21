@@ -2,13 +2,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use oxide_core::ProjectSummary;
+use oxide_core::{ProjectSummary, TerminalSshHost};
 
 use crate::tab::TerminalTab;
+
+/// Computes a deterministic 64-bit group key for an SSH host's `connection_key`,
+/// tagged in bit 62 so [`SidebarTopKey::element_key`] never collides with Project or Terminal IDs.
+pub fn ssh_host_key(connection_key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in connection_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (1u64 << 62) | (hash & !(3u64 << 62))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebarTopKey {
     Project(u32),
+    SshHost(u64),
     Terminal(u32),
 }
 
@@ -17,12 +29,17 @@ impl SidebarTopKey {
     pub fn element_key(self) -> u64 {
         match self {
             Self::Project(id) => u64::from(id),
+            Self::SshHost(key) => (1u64 << 62) | (key & !(3u64 << 62)),
             Self::Terminal(id) => (1u64 << 32) | u64::from(id),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Terminal variant carries one inline TerminalTab; boxing would churn every sidebar caller"
+)]
 pub enum SidebarEntry {
     Terminal {
         tab: TerminalTab,
@@ -32,17 +49,28 @@ pub enum SidebarEntry {
         project: ProjectSummary,
         tabs: Vec<TerminalTab>,
     },
+    SshGroup {
+        ssh: TerminalSshHost,
+        tabs: Vec<TerminalTab>,
+    },
 }
 
 impl SidebarEntry {
     pub fn top_key(&self) -> SidebarTopKey {
         match self {
             Self::Group { project, .. } => SidebarTopKey::Project(project.id),
+            Self::SshGroup { ssh, .. } => SidebarTopKey::SshHost(ssh_host_key(&ssh.connection_key)),
             Self::Terminal {
                 project: Some(project),
                 ..
             } => SidebarTopKey::Project(project.id),
-            Self::Terminal { tab, project: None } => SidebarTopKey::Terminal(tab.id),
+            Self::Terminal { tab, project: None } => {
+                if let Some(ssh) = &tab.ssh {
+                    SidebarTopKey::SshHost(ssh_host_key(&ssh.connection_key))
+                } else {
+                    SidebarTopKey::Terminal(tab.id)
+                }
+            }
         }
     }
 }
@@ -88,23 +116,12 @@ pub fn drop_indicator_center_y(spans: &[SlotSpan], slot: usize, part_gap_px: f32
     Some((spans[slot - 1].bottom + spans[slot].top + part_gap_px) * 0.5)
 }
 
-/// Reorders a Terminal within its Project group (`target_slot` is in `0..=group_len`),
-/// preserving the Project group's top-level position and all other Terminals.
-pub fn reorder_project_terminal(
+fn reorder_group_terminal(
     tabs: &mut [TerminalTab],
-    projects: &[ProjectSummary],
-    project_id: u32,
+    group_positions: Vec<usize>,
     tab_id: u32,
     target_slot: usize,
 ) -> bool {
-    if !projects.iter().any(|p| p.id == project_id && !p.hidden) {
-        return false;
-    }
-    let group_positions: Vec<usize> = tabs
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, tab)| (tab.project_id == Some(project_id)).then_some(ix))
-        .collect();
     if group_positions.len() < 2 {
         return false;
     }
@@ -130,6 +147,47 @@ pub fn reorder_project_terminal(
         tabs[pos] = tab;
     }
     true
+}
+
+/// Reorders a Terminal within its Project group (`target_slot` is in `0..=group_len`),
+/// preserving the Project group's top-level position and all other Terminals.
+pub fn reorder_project_terminal(
+    tabs: &mut [TerminalTab],
+    projects: &[ProjectSummary],
+    project_id: u32,
+    tab_id: u32,
+    target_slot: usize,
+) -> bool {
+    if !projects.iter().any(|p| p.id == project_id && !p.hidden) {
+        return false;
+    }
+    let group_positions: Vec<usize> = tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, tab)| (tab.project_id == Some(project_id)).then_some(ix))
+        .collect();
+    reorder_group_terminal(tabs, group_positions, tab_id, target_slot)
+}
+
+/// Reorders a Terminal within its SSH host group (`target_slot` is in `0..=group_len`),
+/// preserving the SSH host group's top-level position and all other Terminals.
+pub fn reorder_ssh_terminal(
+    tabs: &mut [TerminalTab],
+    connection_key: &str,
+    tab_id: u32,
+    target_slot: usize,
+) -> bool {
+    let group_positions: Vec<usize> = tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, tab)| {
+            tab.ssh
+                .as_ref()
+                .is_some_and(|ssh| ssh.connection_key == connection_key)
+                .then_some(ix)
+        })
+        .collect();
+    reorder_group_terminal(tabs, group_positions, tab_id, target_slot)
 }
 
 /// Reorders a top-level sidebar entry (a Project group, a single-Terminal Project, or a
@@ -163,45 +221,73 @@ pub fn reorder_top_level_entry(
     true
 }
 
-/// Groups Terminals by their known, non-hidden Project in creation order.
+/// Groups Terminals by their known, non-hidden Project or SSH host in creation order.
 pub fn sidebar_entries(tabs: &[TerminalTab], projects: &[ProjectSummary]) -> Vec<SidebarEntry> {
     let project_of = |tab: &TerminalTab| -> Option<&ProjectSummary> {
         let pid = tab.project_id?;
         projects.iter().find(|p| p.id == pid && !p.hidden)
     };
 
-    let mut members: BTreeMap<u32, Vec<TerminalTab>> = BTreeMap::new();
+    let mut project_members: BTreeMap<u32, Vec<TerminalTab>> = BTreeMap::new();
+    let mut ssh_members: BTreeMap<String, Vec<TerminalTab>> = BTreeMap::new();
     for tab in tabs {
         if let Some(project) = project_of(tab) {
-            members.entry(project.id).or_default().push(tab.clone());
+            project_members
+                .entry(project.id)
+                .or_default()
+                .push(tab.clone());
+        } else if let Some(ssh) = &tab.ssh {
+            ssh_members
+                .entry(ssh.connection_key.clone())
+                .or_default()
+                .push(tab.clone());
         }
     }
 
     let mut entries = Vec::new();
-    let mut placed = BTreeSet::new();
+    let mut placed_projects = BTreeSet::new();
+    let mut placed_ssh = BTreeSet::new();
     for tab in tabs {
-        let Some(project) = project_of(tab) else {
+        if let Some(project) = project_of(tab) {
+            if !placed_projects.insert(project.id) {
+                continue;
+            }
+            let group = project_members
+                .remove(&project.id)
+                .unwrap_or_else(|| vec![tab.clone()]);
+            if group.len() > 1 {
+                entries.push(SidebarEntry::Group {
+                    project: project.clone(),
+                    tabs: group,
+                });
+            } else {
+                entries.push(SidebarEntry::Terminal {
+                    tab: group.into_iter().next().unwrap_or_else(|| tab.clone()),
+                    project: Some(project.clone()),
+                });
+            }
+        } else if let Some(ssh) = &tab.ssh {
+            if !placed_ssh.insert(ssh.connection_key.clone()) {
+                continue;
+            }
+            let group = ssh_members
+                .remove(&ssh.connection_key)
+                .unwrap_or_else(|| vec![tab.clone()]);
+            if group.len() > 1 {
+                entries.push(SidebarEntry::SshGroup {
+                    ssh: ssh.clone(),
+                    tabs: group,
+                });
+            } else {
+                entries.push(SidebarEntry::Terminal {
+                    tab: group.into_iter().next().unwrap_or_else(|| tab.clone()),
+                    project: None,
+                });
+            }
+        } else {
             entries.push(SidebarEntry::Terminal {
                 tab: tab.clone(),
                 project: None,
-            });
-            continue;
-        };
-        if !placed.insert(project.id) {
-            continue;
-        }
-        let group = members
-            .remove(&project.id)
-            .unwrap_or_else(|| vec![tab.clone()]);
-        if group.len() > 1 {
-            entries.push(SidebarEntry::Group {
-                project: project.clone(),
-                tabs: group,
-            });
-        } else {
-            entries.push(SidebarEntry::Terminal {
-                tab: group.into_iter().next().unwrap_or_else(|| tab.clone()),
-                project: Some(project.clone()),
             });
         }
     }
@@ -214,7 +300,9 @@ pub fn sidebar_order(entries: &[SidebarEntry]) -> Vec<TerminalTab> {
     for entry in entries {
         match entry {
             SidebarEntry::Terminal { tab, .. } => out.push(tab.clone()),
-            SidebarEntry::Group { tabs, .. } => out.extend(tabs.iter().cloned()),
+            SidebarEntry::Group { tabs, .. } | SidebarEntry::SshGroup { tabs, .. } => {
+                out.extend(tabs.iter().cloned())
+            }
         }
     }
     out
@@ -225,12 +313,22 @@ pub fn sidebar_order(entries: &[SidebarEntry]) -> Vec<TerminalTab> {
 pub enum SidebarFocusItem {
     Terminal(u32),
     ProjectGroup(u32),
+    SshGroup(u64),
 }
 
-/// Returns all currently visible Project group headers and Terminal rows in sidebar display order.
+/// Returns all currently visible group headers and Terminal rows in sidebar display order.
 pub fn visible_sidebar_items(
     entries: &[SidebarEntry],
     folded_projects: &BTreeSet<u32>,
+) -> Vec<SidebarFocusItem> {
+    visible_sidebar_items_with_ssh(entries, folded_projects, &BTreeSet::new())
+}
+
+/// Returns all currently visible Project/SSH group headers and Terminal rows in sidebar display order.
+pub fn visible_sidebar_items_with_ssh(
+    entries: &[SidebarEntry],
+    folded_projects: &BTreeSet<u32>,
+    folded_ssh: &BTreeSet<String>,
 ) -> Vec<SidebarFocusItem> {
     let mut items = Vec::new();
     for entry in entries {
@@ -241,6 +339,16 @@ pub fn visible_sidebar_items(
             SidebarEntry::Group { project, tabs } => {
                 items.push(SidebarFocusItem::ProjectGroup(project.id));
                 if !folded_projects.contains(&project.id) {
+                    for tab in tabs {
+                        items.push(SidebarFocusItem::Terminal(tab.id));
+                    }
+                }
+            }
+            SidebarEntry::SshGroup { ssh, tabs } => {
+                items.push(SidebarFocusItem::SshGroup(ssh_host_key(
+                    &ssh.connection_key,
+                )));
+                if !folded_ssh.contains(&ssh.connection_key) {
                     for tab in tabs {
                         items.push(SidebarFocusItem::Terminal(tab.id));
                     }
@@ -261,10 +369,41 @@ pub fn sidebar_parent_group(entries: &[SidebarEntry], tab_id: u32) -> Option<u32
     })
 }
 
+/// Returns the parent group focus item (Project or SSH host) if `tab_id` is inside a multi-Terminal group.
+pub fn sidebar_parent_focus_item(
+    entries: &[SidebarEntry],
+    tab_id: u32,
+) -> Option<SidebarFocusItem> {
+    entries.iter().find_map(|entry| match entry {
+        SidebarEntry::Group { project, tabs } if tabs.iter().any(|t| t.id == tab_id) => {
+            Some(SidebarFocusItem::ProjectGroup(project.id))
+        }
+        SidebarEntry::SshGroup { ssh, tabs } if tabs.iter().any(|t| t.id == tab_id) => Some(
+            SidebarFocusItem::SshGroup(ssh_host_key(&ssh.connection_key)),
+        ),
+        _ => None,
+    })
+}
+
 /// Returns the first child Terminal ID of a Project group, if `project_id` is a multi-Terminal group.
 pub fn sidebar_group_first_child(entries: &[SidebarEntry], project_id: u32) -> Option<u32> {
-    entries.iter().find_map(|entry| match entry {
-        SidebarEntry::Group { project, tabs } if project.id == project_id => {
+    sidebar_group_first_child_for_item(entries, SidebarFocusItem::ProjectGroup(project_id))
+}
+
+/// Returns the first child Terminal ID of a Project or SSH group.
+pub fn sidebar_group_first_child_for_item(
+    entries: &[SidebarEntry],
+    group: SidebarFocusItem,
+) -> Option<u32> {
+    entries.iter().find_map(|entry| match (entry, group) {
+        (SidebarEntry::Group { project, tabs }, SidebarFocusItem::ProjectGroup(pid))
+            if project.id == pid =>
+        {
+            tabs.first().map(|t| t.id)
+        }
+        (SidebarEntry::SshGroup { ssh, tabs }, SidebarFocusItem::SshGroup(host_key))
+            if ssh_host_key(&ssh.connection_key) == host_key =>
+        {
             tabs.first().map(|t| t.id)
         }
         _ => None,
@@ -303,6 +442,8 @@ mod tests {
             project_id,
             folder: None,
             repository: None,
+            ssh: None,
+            remote_session_id: None,
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,
@@ -561,6 +702,126 @@ mod tests {
             vec![
                 SidebarFocusItem::Terminal(1),
                 SidebarFocusItem::ProjectGroup(10),
+                SidebarFocusItem::Terminal(4),
+            ]
+        );
+    }
+
+    fn ssh_tab(id: u32, connection_key: &str, alias: &str) -> TerminalTab {
+        TerminalTab {
+            id,
+            shell_id: None,
+            project_id: None,
+            folder: None,
+            repository: None,
+            ssh: Some(TerminalSshHost {
+                connection_key: connection_key.to_string(),
+                alias: alias.to_string(),
+                endpoint: format!("alice@{alias}"),
+            }),
+            remote_session_id: None,
+            name: format!("Terminal {id}"),
+            custom_name: false,
+            running: None,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn groups_ssh_hosts_from_single_row_to_foldable_group_and_reorders() {
+        let projects = vec![project(10, "oxide")];
+        let prod_key = "oxide:prod";
+        let staging_key = "config:staging";
+
+        // 1 SSH terminal -> SidebarEntry::Terminal with SshHost top_key
+        let single = vec![ssh_tab(1, prod_key, "prod"), tab(2, Some(10))];
+        let entries = sidebar_entries(&single, &projects);
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(&entries[0], SidebarEntry::Terminal { tab, .. } if tab.id == 1));
+        assert_eq!(
+            entries[0].top_key(),
+            SidebarTopKey::SshHost(ssh_host_key(prod_key))
+        );
+
+        // 2+ SSH terminals on same host -> SidebarEntry::SshGroup at oldest position
+        let mut tabs = vec![
+            ssh_tab(1, prod_key, "prod"),
+            tab(2, Some(10)),
+            ssh_tab(3, prod_key, "prod"),
+            ssh_tab(4, staging_key, "staging"),
+            ssh_tab(5, prod_key, "prod"),
+        ];
+        let entries = sidebar_entries(&tabs, &projects);
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(
+            &entries[0],
+            SidebarEntry::SshGroup { ssh, tabs } if ssh.connection_key == prod_key && tabs.len() == 3
+        ));
+        assert_eq!(entries[1].top_key(), SidebarTopKey::Project(10));
+        assert_eq!(
+            entries[2].top_key(),
+            SidebarTopKey::SshHost(ssh_host_key(staging_key))
+        );
+
+        // Reorder within SSH group
+        assert!(reorder_ssh_terminal(&mut tabs, prod_key, 1, 3));
+        let entries = sidebar_entries(&tabs, &projects);
+        match &entries[0] {
+            SidebarEntry::SshGroup { tabs, .. } => {
+                let ids: Vec<u32> = tabs.iter().map(|t| t.id).collect();
+                assert_eq!(ids, vec![3, 5, 1]);
+            }
+            _ => panic!("expected SshGroup"),
+        }
+
+        // Reorder SSH group at top level after Project(10)
+        assert!(reorder_top_level_entry(
+            &mut tabs,
+            &projects,
+            SidebarTopKey::SshHost(ssh_host_key(prod_key)),
+            2,
+        ));
+        let top: Vec<SidebarTopKey> = sidebar_entries(&tabs, &projects)
+            .iter()
+            .map(SidebarEntry::top_key)
+            .collect();
+        assert_eq!(
+            top,
+            vec![
+                SidebarTopKey::Project(10),
+                SidebarTopKey::SshHost(ssh_host_key(prod_key)),
+                SidebarTopKey::SshHost(ssh_host_key(staging_key)),
+            ]
+        );
+
+        // Visible items and fold support for SSH group
+        let entries = sidebar_entries(&tabs, &projects);
+        let folded_projects = BTreeSet::new();
+        let mut folded_ssh = BTreeSet::new();
+        let prod_focus = SidebarFocusItem::SshGroup(ssh_host_key(prod_key));
+        assert_eq!(
+            visible_sidebar_items_with_ssh(&entries, &folded_projects, &folded_ssh),
+            vec![
+                SidebarFocusItem::Terminal(2),
+                prod_focus,
+                SidebarFocusItem::Terminal(3),
+                SidebarFocusItem::Terminal(5),
+                SidebarFocusItem::Terminal(1),
+                SidebarFocusItem::Terminal(4),
+            ]
+        );
+        assert_eq!(sidebar_parent_focus_item(&entries, 3), Some(prod_focus));
+        assert_eq!(
+            sidebar_group_first_child_for_item(&entries, prod_focus),
+            Some(3)
+        );
+
+        folded_ssh.insert(prod_key.to_string());
+        assert_eq!(
+            visible_sidebar_items_with_ssh(&entries, &folded_projects, &folded_ssh),
+            vec![
+                SidebarFocusItem::Terminal(2),
+                prod_focus,
                 SidebarFocusItem::Terminal(4),
             ]
         );

@@ -29,8 +29,37 @@ pub mod widgets;
 
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{AnyWindowHandle, App, Entity};
+use oxide_core::GithubTarget;
 
 use crate::github_cache::GithubProjectCache;
+
+/// Which repository context the Issues and Pull Requests Surfaces show.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GithubContext {
+    /// No Project or SSH Terminal selected.
+    #[default]
+    None,
+    /// A local Project checkout.
+    Project(u32),
+    /// A remote SSH Terminal whose folder resolved to a GitHub `owner/repo` slug.
+    RemoteRepo(String),
+    /// A remote SSH Terminal whose folder is outside Git or has no GitHub remote.
+    RemoteUnlinked,
+}
+
+impl GithubContext {
+    pub fn target(&self) -> Option<GithubTarget> {
+        match self {
+            Self::Project(id) => Some(GithubTarget::Project(*id)),
+            Self::RemoteRepo(slug) => Some(GithubTarget::RemoteRepo(slug.clone())),
+            Self::None | Self::RemoteUnlinked => None,
+        }
+    }
+
+    pub fn is_remote_unlinked(&self) -> bool {
+        matches!(self, Self::RemoteUnlinked)
+    }
+}
 
 /// Initializes what the GitHub Surfaces share: the Project cache.
 pub fn init(cx: &mut App) {

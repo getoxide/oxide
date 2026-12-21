@@ -8227,7 +8227,7 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
         assert!(win.try_find("code-editor-view").is_some());
     });
 
-    // Re-open Unsaved changes dialog and press Enter -> activates Save & Close.
+    // Re-open Unsaved changes dialog; Cancel is focused first, so Tab twice to Save & Close then Enter.
     window.update(|win, cx| {
         wb.update(cx, |view, cx| {
             view.request_close_tab("main.rs", win, cx);
@@ -8236,6 +8236,10 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
         assert!(win.has_active_dialog(cx));
     });
 
+    window.simulate_keystrokes("tab tab");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+    });
     let enter = gpui_kit::Keystroke::parse("enter").expect("enter");
     window.update(|win, cx| {
         win.dispatch_event(
@@ -8950,5 +8954,72 @@ fn code_workbench_tsx_syntax_highlighting_produces_highlight_styles(cx: &mut Tes
             lang_label.starts_with("TSX"),
             "Language button must display TSX, got {lang_label:?}"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_toggle_line_comment_undoes_in_one_step_and_restores_selection(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("undo-group-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let original = "let alpha = 1;\nlet beta = 2;\n";
+    std::fs::write(repo_dir.join("main.rs"), original).expect("write main.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    let orig_range = 4..9; // "alpha"
+    window.update(|win, cx| {
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        editor.update(cx, |state, cx| {
+            state.focus(win, cx);
+            state.set_selected_range(orig_range.clone(), cx);
+        });
+        win.render_frame(cx);
+    });
+    window.dispatch_action(oxide_ui::shortcuts::ToggleLineComment);
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        assert_eq!(
+            editor.read(cx).value().to_string(),
+            "// let alpha = 1;\nlet beta = 2;\n"
+        );
+    });
+
+    window.dispatch_action(gpui_kit::component::input::Undo);
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        assert_eq!(editor.read(cx).value().to_string(), original);
+        assert_eq!(editor.read(cx).selected_range(), orig_range);
     });
 }

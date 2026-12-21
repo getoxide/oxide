@@ -5482,7 +5482,7 @@ fn dialog_traps_tab_activates_enter_and_restores_focus_on_escape(cx: &mut TestAp
     })
     .expect("escape restored");
 
-    // Re-open with Space, press Enter to activate primary Confirm action.
+    // Re-open with Space; AlertDialog::confirm() focuses Cancel first, so Tab to Confirm then Enter.
     press_key(cx, handle, "space");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -5490,6 +5490,7 @@ fn dialog_traps_tab_activates_enter_and_restores_focus_on_escape(cx: &mut TestAp
     })
     .expect("reopened");
 
+    press_key(cx, handle, "tab");
     press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(300));

@@ -42,7 +42,7 @@ impl PrDetailTab {
 
 #[derive(Clone, Copy)]
 pub(super) struct PrHeaderProps<'a> {
-    pub(super) pid: Option<u32>,
+    pub(super) pid: Option<&'a oxide_core::GithubTarget>,
     pub(super) phase: PullRequestPhase,
     pub(super) title: &'a str,
     pub(super) author: &'a str,
@@ -98,7 +98,7 @@ impl PullRequestsSurface {
                             .items_center()
                             .text_xs()
                             .text_color(palette.text_muted)
-                            .child(render_avatar(author, 16.0, pid, cx))
+                            .child(render_avatar_for_target(author, 16.0, pid, cx))
                             .child(
                                 div()
                                     .min_w_0()
@@ -221,7 +221,7 @@ impl PullRequestsSurface {
     ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
         // Strictly gate detail rendering so a previous PR's detail can never render here.
         let detail = self
             .model
@@ -468,10 +468,98 @@ impl PullRequestsSurface {
         else {
             return div().id(("pr-slot-empty", ix)).into_any_element();
         };
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
         let pr = &d.pull_request;
 
         match slot {
+            PrDetailSlot::DescriptionEditor => {
+                let repo_slug = github_repo_slug_from_url(&pr.url);
+                let md_ctx = MarkdownContext {
+                    project_id: pid.and_then(|t| match t {
+                        oxide_core::GithubTarget::Project(id) => Some(*id),
+                        oxide_core::GithubTarget::RemoteRepo(_) => None,
+                    }),
+                    repo_slug,
+                    signed_images: &d.signed_images,
+                    text_views: Some(Rc::clone(&self.markdown_views)),
+                    on_link_click: Some(github_markdown_link_handler(
+                        repo_slug,
+                        Arc::clone(&callbacks.on_open_reference),
+                    )),
+                };
+                let entity_body_preview = cx.entity();
+                let entity_body_save = cx.entity();
+                div()
+                    .id(("pr-slot-desc-editor", number as usize))
+                    .w_full()
+                    .px_3()
+                    .pb_3()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(render_markdown_editor(
+                                MarkdownEditorProps {
+                                    id_prefix: "pr-body-edit-md",
+                                    textarea: &self.edit_body_input,
+                                    preview_active: self.edit_body_preview,
+                                    disabled: self.model.submitting,
+                                    md: md_ctx,
+                                    on_toggle_preview: Arc::new(move |preview, _, cx| {
+                                        entity_body_preview.update(cx, |this, cx| {
+                                            this.edit_body_preview = preview;
+                                            this.remeasure_slot(PrDetailSlot::DescriptionEditor);
+                                            cx.notify();
+                                        });
+                                    }),
+                                    on_submit: Some(Arc::new(move |_, cx| {
+                                        entity_body_save.update(cx, |this, cx| {
+                                            this.save_body_edit(number, cx);
+                                        });
+                                    })),
+                                },
+                                cx,
+                            ))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .justify_end()
+                                    .child(
+                                        Button::new("pr-body-cancel")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.model.editing_body = false;
+                                                this.sync_detail_slots();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("pr-body-save")
+                                            .primary()
+                                            .xsmall()
+                                            .disabled(self.model.submitting)
+                                            .material_loading(
+                                                "pr-body-save-spinner",
+                                                self.model.submitting,
+                                                None,
+                                                if self.model.submitting {
+                                                    "Saving…"
+                                                } else {
+                                                    "Save"
+                                                },
+                                                Size::XSmall,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.save_body_edit(number, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
             PrDetailSlot::DescriptionEmpty => div()
                 .id("pr-desc-empty")
                 .test_support()
@@ -507,10 +595,19 @@ impl PullRequestsSurface {
                 } else {
                     px(8.0)
                 };
+                let repo_slug = github_repo_slug_from_url(&pr.url);
                 let md_ctx = MarkdownContext {
-                    project_id: pid,
+                    project_id: pid.and_then(|t| match t {
+                        oxide_core::GithubTarget::Project(id) => Some(*id),
+                        oxide_core::GithubTarget::RemoteRepo(_) => None,
+                    }),
+                    repo_slug,
                     signed_images: &d.signed_images,
                     text_views: Some(Rc::clone(&self.markdown_views)),
+                    on_link_click: Some(github_markdown_link_handler(
+                        repo_slug,
+                        Arc::clone(&callbacks.on_open_reference),
+                    )),
                 };
                 let block_id = SharedString::from(format!("pr-desc-md-{number}-{block_idx}"));
                 let sel_id = SharedString::from(format!("pr-desc-sel-{number}-{block_idx}"));
@@ -529,20 +626,43 @@ impl PullRequestsSurface {
                 }
             }
 
-            PrDetailSlot::DescriptionReactions => div()
-                .id("pr-desc-reactions")
-                .test_support()
-                .w_full()
-                .px_3()
-                .pb_3()
-                .child(render_reaction_bar(
-                    "pr-desc",
-                    &d.node_id,
-                    &d.reactions,
-                    &callbacks.on_toggle_reaction,
-                    cx,
-                ))
-                .into_any_element(),
+            PrDetailSlot::DescriptionFooter => {
+                let body = d.body.clone();
+                h_flex()
+                    .id("pr-desc-reactions")
+                    .test_support()
+                    .w_full()
+                    .px_3()
+                    .pb_3()
+                    .gap_2()
+                    .items_start()
+                    .justify_between()
+                    .child(div().flex_1().min_w_0().child(render_reaction_bar(
+                        "pr-desc",
+                        &d.node_id,
+                        &d.reactions,
+                        &callbacks.on_toggle_reaction,
+                        cx,
+                    )))
+                    .child(
+                        Button::new("pr-body-edit-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(LucideIcon::Pencil)
+                            .label("Edit description")
+                            .disabled(self.model.submitting)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let body = body.clone();
+                                this.edit_body_input
+                                    .update(cx, |s, cx| s.set_value(body, window, cx));
+                                this.model.editing_body = true;
+                                this.edit_body_preview = false;
+                                this.sync_detail_slots();
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            }
 
             PrDetailSlot::MergeBox => match cache.merge_box.as_ref() {
                 Some(mb) => self.render_merge_box_card(number, mb, cache, window, cx),
@@ -567,7 +687,7 @@ impl PullRequestsSurface {
                     .child(render_people_card(
                         PeopleCardProps {
                             id_prefix: "pr-detail",
-                            project_id: pid,
+                            target: pid.cloned(),
                             editable: live,
                             busy: self.model.submitting,
                             viewer: &d.viewer,
@@ -634,9 +754,11 @@ impl PullRequestsSurface {
                     .editing_comment
                     .as_ref()
                     .map(|(id, input)| (id.as_str(), input, self.edit_comment_preview));
+                let repo_slug = github_repo_slug_from_url(&pr.url);
                 let item_props = TimelineItemProps {
                     id_prefix: "pr-tl",
-                    project_id: pid,
+                    target: pid.cloned(),
+                    repo_slug,
                     root_author: &pr.author,
                     viewer: &d.viewer,
                     signed_images: &d.signed_images,
@@ -688,11 +810,21 @@ impl PullRequestsSurface {
         let Some(d) = self.model.detail.as_ref() else {
             return div().into_any_element();
         };
-        let pid = self.model.project_id;
+        let pid = self.model.target.as_ref();
+        let repo_slug = github_repo_slug_from_url(&d.pull_request.url);
+        let callbacks = self.timeline_callbacks(cx);
         let md_ctx = MarkdownContext {
-            project_id: pid,
+            project_id: pid.and_then(|t| match t {
+                oxide_core::GithubTarget::Project(id) => Some(*id),
+                oxide_core::GithubTarget::RemoteRepo(_) => None,
+            }),
+            repo_slug,
             signed_images: &d.signed_images,
             text_views: Some(Rc::clone(&self.markdown_views)),
+            on_link_click: Some(github_markdown_link_handler(
+                repo_slug,
+                Arc::clone(&callbacks.on_open_reference),
+            )),
         };
         let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
         let entity_comment_preview = cx.entity();
@@ -711,7 +843,7 @@ impl PullRequestsSurface {
                     div()
                         .mt(px(4.0))
                         .flex_shrink_0()
-                        .child(render_avatar(&d.viewer, 24.0, pid, cx)),
+                        .child(render_avatar_for_target(&d.viewer, 24.0, pid, cx)),
                 )
             })
             .child(

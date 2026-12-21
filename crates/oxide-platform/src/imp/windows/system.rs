@@ -198,11 +198,5 @@ pub fn llvm_dirs() -> Vec<std::path::PathBuf> {
 /// Windows uses GPUI's native titlebar directly.
 pub fn configure_hybrid_window() {}
 
-/// Windows delivers external file drops directly through GPUI.
-pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::PathBuf>> {
-    let (_tx, rx) = crossbeam_channel::bounded(0);
-    rx
-}
-
 /// Windows does not flash a global macOS-style menu bar.
 pub fn flash_menu_bar_title(_title: &str) {}

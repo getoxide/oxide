@@ -145,7 +145,10 @@ pub fn switch(
     on: bool,
     on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let id = id.into();
+    let a11y_id = id.to_string();
     Switch::new(id)
+        .accessibility_id(a11y_id)
         .checked(on)
         .small()
         .color(p.accent)

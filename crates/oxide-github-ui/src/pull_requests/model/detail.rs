@@ -17,9 +17,10 @@ pub(in crate::pull_requests) enum PrDetailTab {
 /// One row of the virtualized content of the open tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::pull_requests) enum PrDetailSlot {
+    DescriptionEditor,
     DescriptionEmpty,
     DescriptionBlock(usize),
-    DescriptionReactions,
+    DescriptionFooter,
     MergeBox,
     People,
     Timeline(usize),
@@ -49,7 +50,9 @@ pub(in crate::pull_requests) struct PrDetailCache {
 
 impl PrDetailCache {
     fn from_detail(d: &PullRequestDetail) -> Self {
-        let description_blocks = cached_markdown_blocks(&d.body);
+        let repo_slug = oxide_ui::widgets::markdown::github_repo_slug_from_url(&d.pull_request.url);
+        let description_blocks =
+            oxide_ui::widgets::markdown::cached_markdown_blocks_for_repo(&d.body, repo_slug);
         let deduped_checks = dedupe_checks(&d.checks);
         let has_required_checks = d.checks.iter().any(|c| c.required);
         let live = is_live(d.phase);
@@ -121,6 +124,7 @@ impl PullRequestsModel {
     /// Back to the Overview tab, with nothing collapsed and no merge choice made.
     pub(in crate::pull_requests) fn reset_detail_choices(&mut self) {
         self.detail_tab = PrDetailTab::Overview;
+        self.editing_body = false;
         self.collapsed_comments.clear();
         self.auto_merge = false;
         self.manual_merge_chosen = false;
@@ -168,11 +172,11 @@ impl PullRequestsModel {
     pub(in crate::pull_requests) fn is_current_fetch(
         &self,
         request_id: u64,
-        pid: u32,
+        target: &GithubTarget,
         number: u32,
     ) -> bool {
         request_id == self.detail_request_id
-            && self.project_id == Some(pid)
+            && self.target.as_ref() == Some(target)
             && self.mode == PrMode::Detail(number)
     }
 
@@ -224,6 +228,7 @@ impl PullRequestsModel {
     pub(in crate::pull_requests) fn clear_detail(&mut self) {
         self.detail = None;
         self.detail_cache = None;
+        self.editing_body = false;
         self.collapsed_comments.clear();
     }
 
@@ -255,14 +260,18 @@ impl PullRequestsModel {
                 slots.push(PrDetailSlot::People);
             }
             PrDetailTab::Description => {
-                if d.body.trim().is_empty() || cache.description_blocks.is_empty() {
-                    slots.push(PrDetailSlot::DescriptionEmpty);
+                if self.editing_body {
+                    slots.push(PrDetailSlot::DescriptionEditor);
                 } else {
-                    slots.extend(
-                        (0..cache.description_blocks.len()).map(PrDetailSlot::DescriptionBlock),
-                    );
+                    if d.body.trim().is_empty() || cache.description_blocks.is_empty() {
+                        slots.push(PrDetailSlot::DescriptionEmpty);
+                    } else {
+                        slots.extend(
+                            (0..cache.description_blocks.len()).map(PrDetailSlot::DescriptionBlock),
+                        );
+                    }
+                    slots.push(PrDetailSlot::DescriptionFooter);
                 }
-                slots.push(PrDetailSlot::DescriptionReactions);
             }
             PrDetailTab::Conversation => {
                 slots.extend((0..d.timeline.len()).map(PrDetailSlot::Timeline));
@@ -338,14 +347,14 @@ impl PullRequestsModel {
         &mut self,
         take_current: impl FnOnce() -> UnsentText,
     ) -> Option<UnsentText> {
-        let (Some(pid), PrMode::Detail(number)) = (self.project_id, self.mode) else {
+        let (Some(target), PrMode::Detail(number)) = (self.target.clone(), self.mode) else {
             return None;
         };
-        let key = (pid, number);
-        if self.inputs_for == Some(key) {
+        let key = (target, number);
+        if self.inputs_for.as_ref() == Some(&key) {
             return None;
         }
-        if let Some(previous) = self.inputs_for.replace(key) {
+        if let Some(previous) = self.inputs_for.replace(key.clone()) {
             self.unsent.insert(previous, take_current());
         }
         Some(self.unsent.remove(&key).unwrap_or_default())
