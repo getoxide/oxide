@@ -257,6 +257,8 @@ impl Render for CodeWorkbenchView {
             .capture_action(cx.listener(Self::on_capture_copy))
             .capture_action(cx.listener(Self::on_capture_cut))
             .capture_action(cx.listener(Self::on_capture_paste))
+            .capture_action(cx.listener(Self::on_capture_move_home))
+            .capture_action(cx.listener(Self::on_capture_select_to_start_of_line))
             .on_action(cx.listener(Self::on_code_backspace_action))
             .on_action(cx.listener(Self::on_code_indent_action))
             .on_action(cx.listener(Self::on_code_outdent_action))

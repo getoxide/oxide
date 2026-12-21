@@ -724,6 +724,137 @@ pub fn all_occurrences(text: &str, needle: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// Return the `(line_start, content_end)` byte range for the logical line containing `offset`,
+/// excluding `\r\n` or `\n` from `content_end`.
+fn logical_line_at(text: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(text.len());
+    let bounds = line_bounds(text);
+    let idx = line_index_at(&bounds, clamped);
+    bounds[idx]
+}
+
+/// Compute the target byte offset for VS Code-style Smart Home on the line containing `cursor`.
+///
+/// - When soft wrap is active and `visual_line_start` is a wrapped continuation row
+///   (`visual_start > line_start`), the first press stops at `visual_start`, and a second press
+///   already at `visual_start` proceeds to the logical Smart Home position.
+/// - On an indented line, pressing Home moves to the first non-whitespace byte of the line;
+///   pressing Home again while already there toggles to column 0 (and back on subsequent presses).
+/// - On empty or whitespace-only lines, Home moves to column 0 of the current line.
+/// - Never jumps to document offset 0 from another line.
+pub fn smart_home_target(text: &str, cursor: usize, visual_line_start: Option<usize>) -> usize {
+    let cursor = cursor.min(text.len());
+    let (line_start, line_end) = logical_line_at(text, cursor);
+
+    if let Some(vs) = visual_line_start
+        && vs > line_start
+        && vs <= line_end
+        && cursor != vs
+    {
+        return vs;
+    }
+
+    let line = &text[line_start..line_end];
+    let ws_len = leading_ws_bytes(line);
+    if ws_len == line.len() {
+        return line_start;
+    }
+
+    let first_non_ws = line_start + ws_len;
+    if cursor == first_non_ws {
+        line_start
+    } else {
+        first_non_ws
+    }
+}
+
+/// Compute the target byte offset for Smart End on the line containing `cursor`.
+///
+/// - When soft wrap is active and `visual_line_end` is before `line_end`, the first press stops
+///   at `visual_line_end`, and a second press already there moves to the logical line end
+///   (excluding `\r\n` or `\n`).
+/// - Never jumps to the end of the document from another line.
+pub fn smart_end_target(text: &str, cursor: usize, visual_line_end: Option<usize>) -> usize {
+    let cursor = cursor.min(text.len());
+    let (line_start, line_end) = logical_line_at(text, cursor);
+
+    if let Some(ve) = visual_line_end
+        && ve >= line_start
+        && ve < line_end
+        && cursor != ve
+    {
+        return ve;
+    }
+
+    line_end
+}
+
+fn apply_nav_target(
+    selection: &(Range<usize>, bool),
+    target: usize,
+    extend: bool,
+) -> (Range<usize>, bool) {
+    if !extend {
+        return (target..target, false);
+    }
+    let anchor = if selection.1 {
+        selection.0.end
+    } else {
+        selection.0.start
+    };
+    if target < anchor {
+        (target..anchor, true)
+    } else if target > anchor {
+        (anchor..target, false)
+    } else {
+        (anchor..anchor, false)
+    }
+}
+
+/// Apply VS Code-style Smart Home to one or more `(range, is_reversed)` selections.
+///
+/// `visual_line_starts` supplies an optional soft-wrapped visual line start per selection
+/// (entries past the end default to `None`).
+pub fn compute_smart_home_selections(
+    text: &str,
+    selections: &[(Range<usize>, bool)],
+    extend: bool,
+    visual_line_starts: &[Option<usize>],
+) -> Vec<(Range<usize>, bool)> {
+    selections
+        .iter()
+        .enumerate()
+        .map(|(i, sel)| {
+            let cursor = if sel.1 { sel.0.start } else { sel.0.end };
+            let visual_start = visual_line_starts.get(i).copied().flatten();
+            let target = smart_home_target(text, cursor, visual_start);
+            apply_nav_target(sel, target, extend)
+        })
+        .collect()
+}
+
+/// Apply Smart End to one or more `(range, is_reversed)` selections.
+///
+/// `visual_line_ends` supplies an optional soft-wrapped visual line end per selection
+/// (entries past the end default to `None`).
+pub fn compute_smart_end_selections(
+    text: &str,
+    selections: &[(Range<usize>, bool)],
+    extend: bool,
+    visual_line_ends: &[Option<usize>],
+) -> Vec<(Range<usize>, bool)> {
+    selections
+        .iter()
+        .enumerate()
+        .map(|(i, sel)| {
+            let cursor = if sel.1 { sel.0.start } else { sel.0.end };
+            let visual_end = visual_line_ends.get(i).copied().flatten();
+            let target = smart_end_target(text, cursor, visual_end);
+            apply_nav_target(sel, target, extend)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,5 +1162,111 @@ mod tests {
             "alpha\r\nNEW\r\nbeta\r\n"
         );
         assert_eq!(crlf_edit.new_selections, vec![14..14]);
+    }
+
+    #[test]
+    fn smart_home_toggles_between_first_non_whitespace_and_column_zero() {
+        // Second line starts at byte 6: "    let x = 1;"
+        let src = "line0\n    let x = 1;\nline2";
+        let line_start = 6;
+        let first_non_ws = 10;
+
+        // From middle of line -> first non-whitespace (never doc offset 0).
+        assert_eq!(smart_home_target(src, 15, None), first_non_ws);
+        // Pressing Home again while at first non-whitespace -> column 0 of current line.
+        assert_eq!(smart_home_target(src, first_non_ws, None), line_start);
+        // Pressing Home again while at column 0 -> back to first non-whitespace.
+        assert_eq!(smart_home_target(src, line_start, None), first_non_ws);
+        // From inside leading indentation -> first non-whitespace.
+        assert_eq!(smart_home_target(src, line_start + 2, None), first_non_ws);
+
+        // Tabs count as indentation too.
+        let tabs = "a\n\t\tfoo";
+        assert_eq!(smart_home_target(tabs, 6, None), 4);
+        assert_eq!(smart_home_target(tabs, 4, None), 2);
+        assert_eq!(smart_home_target(tabs, 2, None), 4);
+
+        // Non-indented line always lands on column 0.
+        assert_eq!(smart_home_target(src, 24, None), 21);
+        assert_eq!(smart_home_target(src, 21, None), 21);
+    }
+
+    #[test]
+    fn smart_home_handles_empty_whitespace_only_crlf_and_utf8_lines() {
+        // Empty line stays at line start.
+        let empty = "a\n\nb";
+        assert_eq!(smart_home_target(empty, 2, None), 2);
+
+        // Whitespace-only line goes to column 0 of that line.
+        let ws_only = "a\n    \nb";
+        assert_eq!(smart_home_target(ws_only, 6, None), 2);
+        assert_eq!(smart_home_target(ws_only, 4, None), 2);
+        assert_eq!(smart_home_target(ws_only, 2, None), 2);
+
+        // CRLF line endings.
+        let crlf = "first\r\n  café\r\nend";
+        let line_start = 7;
+        let first_non_ws = 9;
+        let line_end = 14; // "café" is 5 UTF-8 bytes
+        assert_eq!(smart_home_target(crlf, line_end, None), first_non_ws);
+        assert_eq!(smart_home_target(crlf, first_non_ws, None), line_start);
+        assert_eq!(smart_home_target(crlf, line_start, None), first_non_ws);
+    }
+
+    #[test]
+    fn smart_home_and_end_respect_soft_wrap_visual_boundaries_first() {
+        let src = "a\n    hello world wrapped line\nz";
+        // Logical line 1: start=2, first_non_ws=6, end=30.
+        // Suppose it wraps into [2..16) and [16..30).
+        // Home on row 1 stops at visual start (16) first, then first_non_ws (6), then col 0 (2).
+        assert_eq!(smart_home_target(src, 22, Some(16)), 16);
+        assert_eq!(smart_home_target(src, 16, Some(16)), 6);
+        assert_eq!(smart_home_target(src, 6, Some(2)), 2);
+        assert_eq!(smart_home_target(src, 2, Some(2)), 6);
+
+        // End on row 0 stops at visual end (16) first, then logical end (30), never doc end (32).
+        assert_eq!(smart_end_target(src, 8, Some(16)), 16);
+        assert_eq!(smart_end_target(src, 16, Some(16)), 30);
+        assert_eq!(smart_end_target(src, 30, Some(30)), 30);
+
+        // End without soft wrap goes straight to logical line end (excluding CRLF).
+        let crlf = "one\r\ntwo\r\nthree";
+        assert_eq!(smart_end_target(crlf, 5, None), 8);
+        assert_eq!(smart_end_target(crlf, 8, None), 8);
+    }
+
+    #[test]
+    fn smart_home_and_end_extend_shrink_and_support_multiple_cursors() {
+        let src = "  alpha\n    beta\n";
+        // Single cursor Shift+Home from end of line 0 (7) with empty selection:
+        // selects from first non-ws (2) to anchor (7), reversed.
+        let s1 = compute_smart_home_selections(src, &[(7..7, false)], true, &[None]);
+        assert_eq!(s1, vec![(2..7, true)]);
+
+        // Pressing Shift+Home again extends to column 0 (0..7, reversed).
+        let s2 = compute_smart_home_selections(src, &s1, true, &[None]);
+        assert_eq!(s2, vec![(0..7, true)]);
+
+        // Pressing Shift+Home again shrinks back to first non-ws (2..7, reversed).
+        let s3 = compute_smart_home_selections(src, &s2, true, &[None]);
+        assert_eq!(s3, vec![(2..7, true)]);
+
+        // Forward selection (anchor=0, active=7) pressing Shift+Home collapses toward anchor (0..2).
+        let s4 = compute_smart_home_selections(src, &[(0..7, false)], true, &[None]);
+        assert_eq!(s4, vec![(0..2, false)]);
+
+        // Multiple cursors: line 0 at 7, line 1 at 16.
+        let multi =
+            compute_smart_home_selections(src, &[(7..7, false), (16..16, false)], true, &[None]);
+        assert_eq!(multi, vec![(2..7, true), (12..16, true)]);
+
+        // Shift+End from inside line 0 (4) and inside line 1 (13).
+        let multi_end =
+            compute_smart_end_selections(src, &[(4..4, false), (13..13, false)], true, &[None]);
+        assert_eq!(multi_end, vec![(4..7, false), (13..16, false)]);
+
+        // Non-extending Home collapses selection to target.
+        let collapsed = compute_smart_home_selections(src, &[(3..7, false)], false, &[None]);
+        assert_eq!(collapsed, vec![(2..2, false)]);
     }
 }

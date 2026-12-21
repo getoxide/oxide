@@ -131,6 +131,7 @@ pub const CODE_CONTEXT: &str = "OxideCode";
 pub const SETTINGS_CONTEXT: &str = "OxideSettings";
 pub const SHORTCUT_RECORDER_CONTEXT: &str = "OxideShortcutRecorder";
 pub const COMMAND_PALETTE_CONTEXT: &str = "OxideCommandPalette";
+pub const PICKER_CLONE_GITHUB_CONTEXT: &str = "OxidePickerCloneGithub";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1541,8 +1542,36 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
-    bindings.push(KeyBinding::new("home", PickerGithubHome, Some("Input")));
-    bindings.push(KeyBinding::new("end", PickerGithubEnd, Some("Input")));
+    let picker_github_input_ctx = format!("{PICKER_CLONE_GITHUB_CONTEXT} && Input");
+    for (keystroke, action) in [
+        ("home", Box::new(PickerGithubHome) as Box<dyn Action>),
+        ("end", Box::new(PickerGithubEnd)),
+    ] {
+        if let Ok(binding) = KeyBinding::load(
+            keystroke,
+            action.boxed_clone(),
+            KeyBindingContextPredicate::parse(&picker_github_input_ctx)
+                .ok()
+                .map(Rc::new),
+            false,
+            None,
+            cx,
+        ) {
+            bindings.push(binding);
+        }
+        if let Ok(binding) = KeyBinding::load(
+            keystroke,
+            action,
+            KeyBindingContextPredicate::parse(PICKER_CLONE_GITHUB_CONTEXT)
+                .ok()
+                .map(Rc::new),
+            false,
+            None,
+            cx,
+        ) {
+            bindings.push(binding);
+        }
+    }
 
     let palette_input_ctx = format!("{COMMAND_PALETTE_CONTEXT} && Input");
     for (keystroke, action) in [
@@ -2520,6 +2549,44 @@ mod tests {
                 predicate.to_string(),
                 format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn picker_github_home_end_are_scoped_to_clone_github_context(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            for action_name in [PickerGithubHome.name(), PickerGithubEnd.name()] {
+                let matches: Vec<_> = key_bindings
+                    .bindings()
+                    .filter(|b| b.action().name() == action_name)
+                    .collect();
+                assert!(
+                    !matches.is_empty(),
+                    "{action_name} must remain registered for the New Terminal picker"
+                );
+                for binding in matches {
+                    let predicate = binding
+                        .predicate()
+                        .expect("picker github home/end must be scoped")
+                        .to_string();
+                    assert!(
+                        predicate.contains(PICKER_CLONE_GITHUB_CONTEXT),
+                        "{action_name} must be scoped to {PICKER_CLONE_GITHUB_CONTEXT}, got {predicate}"
+                    );
+                    assert_ne!(
+                        predicate, "Input",
+                        "{action_name} must not be bound globally on bare Input"
+                    );
+                }
+            }
         });
     }
 }
