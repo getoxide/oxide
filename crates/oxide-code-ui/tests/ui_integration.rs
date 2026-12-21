@@ -6469,9 +6469,10 @@ fn treesitter_syntax_diagnostics_fallback_appears_clears_on_fix_and_suppresses_o
         })
         .unwrap()
     });
-    cx.background_executor.advance_clock(Duration::from_millis(
-        oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
-    ));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
+        ));
     wait_until(cx, "tree-sitter diagnostic appears on bad.json", |cx| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -6494,9 +6495,10 @@ fn treesitter_syntax_diagnostics_fallback_appears_clears_on_fix_and_suppresses_o
     })
     .unwrap();
     cx.run_until_parked();
-    cx.background_executor.advance_clock(Duration::from_millis(
-        oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
-    ));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
+        ));
     wait_until(
         cx,
         "tree-sitter diagnostic clears when JSON is valid",
@@ -6524,9 +6526,10 @@ fn treesitter_syntax_diagnostics_fallback_appears_clears_on_fix_and_suppresses_o
         })
         .unwrap()
     });
-    cx.background_executor.advance_clock(Duration::from_millis(
-        oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
-    ));
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
+        ));
     wait_until(
         cx,
         "tree-sitter diagnostic appears on main.py in Restricted Mode",
