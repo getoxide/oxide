@@ -23,13 +23,13 @@ use oxide_ui::shortcuts::{
     NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab, NextProblem,
     NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
     OpenPullRequests, OpenSettings, PinFileTab, PreviousFileTab, PreviousProblem, PreviousTerminal,
-    QuickFix, QuickOpen, RenameSymbol, RevealInFilesView, SaveAllFiles, SaveFile,
-    SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal,
-    ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch,
-    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf,
-    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus,
-    ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold,
-    UnfoldAll, format_shortcut,
+    QuickFix, QuickOpen, RenameSymbol, ReplaceInFiles, RevealInFilesView, SaveAllFiles, SaveFile,
+    SearchInFiles, SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId,
+    ShortcutsGlobal, ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending,
+    SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment,
+    ToggleCentreHalf, ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar,
+    ToggleSplitFocus, ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp,
+    UndoCursor, Unfold, UnfoldAll, format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -517,6 +517,18 @@ impl WorkspaceShell {
             "Find and Replace",
             ShortcutActionId::FindAndReplace,
             Rc::new(FindAndReplace),
+        ));
+        entries.push(code_cmd(
+            "code-search-in-files",
+            "Search in Files",
+            ShortcutActionId::SearchInFiles,
+            Rc::new(SearchInFiles),
+        ));
+        entries.push(code_cmd(
+            "code-replace-in-files",
+            "Replace in Files",
+            ShortcutActionId::ReplaceInFiles,
+            Rc::new(ReplaceInFiles),
         ));
         entries.push(code_cmd(
             "code-goto-line",

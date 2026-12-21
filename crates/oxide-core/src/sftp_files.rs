@@ -507,3 +507,155 @@ pub(crate) async fn find_sftp_files(
         .take(100)
         .collect())
 }
+
+/// Bounded, path-confined content search over SFTP (ADR-0016, ADR-0038).
+pub(crate) async fn search_sftp_files(
+    sftp: &SftpSession,
+    root: &str,
+    options: &crate::search::SearchOptions,
+    cancel: &crate::search::SearchCancel,
+) -> Result<crate::search::SearchResults> {
+    let matcher = crate::search::compile_matcher(options)?;
+    let include = crate::search::compile_glob_set(&options.include_globs)?;
+    let exclude = crate::search::compile_glob_set(&options.exclude_globs)?;
+    let (files, list_complete) = list_sftp_files_bounded(sftp, root, 2_000).await?;
+
+    let mut results = crate::search::SearchResults::default();
+    let max_results = options.max_results.max(1);
+    let max_per_file = options.max_matches_per_file.max(1);
+    let max_bytes = options.max_file_bytes;
+
+    for rel in files {
+        if cancel.is_cancelled() {
+            results.cancelled = true;
+            break;
+        }
+        if !options.include_ignored
+            && rel
+                .split('/')
+                .any(|seg| seg.starts_with('.') && seg != "." && seg != "..")
+        {
+            continue;
+        }
+        if !crate::search::path_matches_filters(&rel, include.as_ref(), exclude.as_ref()) {
+            continue;
+        }
+        let Ok((_, remote_path, _)) = resolve_sftp_path(sftp, root, &rel).await else {
+            continue;
+        };
+        let Ok(bytes) = read_bounded(sftp, &remote_path, max_bytes.saturating_add(1)).await else {
+            continue;
+        };
+        if bytes.len() as u64 > max_bytes {
+            results.skipped_large += 1;
+            continue;
+        }
+        if crate::search::is_binary_bytes(&bytes) {
+            results.skipped_binary += 1;
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            results.skipped_binary += 1;
+            continue;
+        };
+        results.searched_files += 1;
+        let remaining = max_results.saturating_sub(results.total_matches);
+        if remaining == 0 {
+            results.truncated = true;
+            break;
+        }
+        let (matches, hit_file_cap) =
+            crate::search::search_text(text, &matcher, max_per_file.min(remaining));
+        if matches.is_empty() {
+            continue;
+        }
+        results.total_matches += matches.len();
+        let hit_total = results.total_matches >= max_results;
+        results.files.push(crate::search::FileSearchResults {
+            path: rel,
+            matches,
+            truncated: hit_file_cap && !hit_total,
+        });
+        if hit_total {
+            results.truncated = true;
+            break;
+        }
+    }
+
+    if !list_complete && !results.cancelled {
+        results.truncated = true;
+    }
+    results.files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(results)
+}
+
+/// Replaces matches across remote files over SFTP with pre-write validation and rollback.
+pub(crate) async fn replace_sftp_files(
+    sftp: &SftpSession,
+    root: &str,
+    paths: &[String],
+    options: &crate::search::SearchOptions,
+    replacement: &str,
+    single_match: Option<(u32, u32)>,
+) -> Result<crate::search::ReplaceResult> {
+    let matcher = crate::search::compile_matcher(options)?;
+    let max_bytes = options.max_file_bytes;
+    let mut prepared: Vec<(String, String, String, usize)> = Vec::new();
+
+    for rel in paths {
+        let (_, remote_path, _) = resolve_sftp_path(sftp, root, rel).await?;
+        let bytes = read_bounded(sftp, &remote_path, max_bytes.saturating_add(1)).await?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(Error::Editor(format!(
+                "File exceeds the replace size limit: {rel}"
+            )));
+        }
+        if crate::search::is_binary_bytes(&bytes) {
+            return Err(Error::Editor(format!("Cannot replace binary file: {rel}")));
+        }
+        let original = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::Editor(format!("File is not valid UTF-8: {rel}")))?
+            .to_owned();
+        let (updated, count) = crate::search::replace_in_text_with_matcher(
+            &original,
+            &matcher,
+            options.is_regex,
+            replacement,
+            single_match,
+        );
+        if count == 0 {
+            continue;
+        }
+        if updated.len() as u64 > max_bytes {
+            return Err(Error::Editor(format!(
+                "Replaced content exceeds size limit: {rel}"
+            )));
+        }
+        prepared.push((rel.clone(), original, updated, count));
+    }
+
+    let mut written: Vec<usize> = Vec::new();
+    for (idx, (rel, original, updated, _)) in prepared.iter().enumerate() {
+        if let Err(err) = write_sftp_file(sftp, root, rel, original, updated).await {
+            for prev_idx in written.into_iter().rev() {
+                let (prev_rel, prev_orig, prev_updated, _) = &prepared[prev_idx];
+                crate::diag::best_effort(
+                    "rollback remote replaced file",
+                    write_sftp_file(sftp, root, prev_rel, prev_updated, prev_orig).await,
+                );
+            }
+            return Err(err);
+        }
+        written.push(idx);
+    }
+
+    let mut result = crate::search::ReplaceResult::default();
+    for (rel, _, _, count) in prepared {
+        result.total_replaced += count;
+        result.files.push(crate::search::FileReplaceOutcome {
+            path: rel,
+            replaced_count: count,
+        });
+    }
+    Ok(result)
+}

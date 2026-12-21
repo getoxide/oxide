@@ -120,10 +120,10 @@ use oxide_ui::shortcuts::{
     JumpToMatchingBracket, MoveLineDown, MoveLineUp, MoveTabToOtherGroup, NavigateBack,
     NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover, OpenLanguagePopover,
     PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
-    RevealInFilesView, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectFileTab1,
-    SelectFileTab2, SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7,
-    SelectFileTab8, SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover, ShrinkSelection,
-    SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
+    ReplaceInFiles, RevealInFilesView, SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences,
+    SelectFileTab1, SelectFileTab2, SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6,
+    SelectFileTab7, SelectFileTab8, SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover,
+    ShrinkSelection, SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
     ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
     TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
 };
@@ -158,6 +158,7 @@ mod navigation;
 mod previews;
 mod quick_open;
 mod render;
+mod search;
 mod tabs;
 
 /// What the view keeps for a tab's buffer.
@@ -284,6 +285,7 @@ pub struct CodeWorkbenchView {
     problems_open: bool,
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
+    search_state: search::ProjectSearchState,
     language_popover_open: bool,
     indentation_popover_open: bool,
     line_ending_popover_open: bool,
@@ -630,6 +632,7 @@ impl CodeWorkbenchView {
             problems_open: false,
             problems_severity_filter: ProblemsSeverityFilter::default(),
             problems_scope_filter: ProblemsScopeFilter::default(),
+            search_state: search::ProjectSearchState::default(),
             language_popover_open: false,
             indentation_popover_open: false,
             line_ending_popover_open: false,

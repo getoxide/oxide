@@ -40,6 +40,7 @@ mod project_setup;
 mod projects;
 mod redact;
 mod remote_daemon;
+mod search;
 mod sftp_files;
 mod ssh_config;
 mod ssh_hosts;
@@ -93,6 +94,12 @@ pub use place::TerminalPlace;
 pub use projects::{ProjectSummary, ProjectTrustState};
 pub use remote_daemon::{
     RemoteTarget, SshTransportMode, verify_remote_binary, verify_remote_binary_with_key,
+};
+pub use search::{
+    DEFAULT_MAX_MATCHES_PER_FILE, DEFAULT_MAX_SEARCH_FILE_BYTES, DEFAULT_MAX_SEARCH_RESULTS,
+    FileReplaceOutcome, FileSearchResults, MAX_SEARCH_LINE_CHARS, ReplaceResult, SearchCancel,
+    SearchMatch, SearchOptions, SearchResults, parse_glob_list, replace_in_files, replace_in_text,
+    search_in_dir,
 };
 pub use ssh_config::SshConfigHost;
 pub use ssh_hosts::{
