@@ -469,8 +469,24 @@ fn entry(pid: u32, port: u16) -> String {
 
 /// Sends the keystrokes one at a time, drawing a frame after each.
 fn press(harness: &Harness, cx: &mut TestAppContext, keystrokes: &str) {
+    let os = cx.read(|cx| cx.platform_info().os);
     for keystroke in keystrokes.split(' ') {
-        cx.simulate_keystrokes(harness.handle, keystroke);
+        let keystroke = gpui_kit::Keystroke::parse_with_os(keystroke, os).expect("parse keystroke");
+        cx.update_window(harness.handle, |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }),
+                cx,
+            );
+        })
+        .expect("dispatch keystroke");
         harness.update(cx, |_, _| {});
     }
 }
@@ -824,7 +840,7 @@ fn stop_is_confirmed_or_cancelled_with_the_keyboard_and_is_not_offered_outside_o
 
     press(&harness, cx, "space right right right space");
     assert!(stop_prompt(&harness, cx).is_some());
-    press(&harness, cx, "enter");
+    press(&harness, cx, "tab enter");
 
     assert_eq!(stop_prompt(&harness, cx), None);
     assert_eq!(
@@ -893,7 +909,7 @@ fn stop_is_reached_from_the_list_of_a_hidden_footer(cx: &mut TestAppContext) {
 
     assert!(stop_prompt(&harness, cx).is_some());
     assert!(harness.processes.interrupted.lock_recover().is_empty());
-    press(&harness, cx, "enter");
+    press(&harness, cx, "tab enter");
 
     assert_eq!(
         *harness.processes.interrupted.lock_recover(),

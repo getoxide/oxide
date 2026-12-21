@@ -29,7 +29,6 @@ use serde::de::DeserializeOwned;
 use super::components::{
     ButtonKind, ClickHandler, PillKind, block, button, button_focus_handle, card, controls,
     error_text, group_title, keyed_focus_handle, label, note_text, pill, row, switch,
-    switch_focus_handle,
 };
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core};
@@ -315,6 +314,7 @@ pub struct SettingsView {
     _copy_reset_task: Option<Task<()>>,
 
     focus_handle: FocusHandle,
+    content_focus_handle: FocusHandle,
     record_focus: FocusHandle,
     recording_return_focus: Option<FocusHandle>,
     theme_focus: [FocusHandle; 3],
@@ -819,6 +819,7 @@ impl SettingsView {
                 cx.focus_handle().tab_stop(true),
             ],
             section_entry_focus: None,
+            content_focus_handle: cx.focus_handle().tab_stop(false),
             on_close,
             on_code_settings_changed,
             _subscriptions: subscriptions,
@@ -868,6 +869,9 @@ impl SettingsView {
     fn focus_section_content(&self, window: &mut Window, cx: &mut App) {
         if let Some(handle) = &self.section_entry_focus {
             handle.focus(window, cx);
+        } else {
+            self.content_focus_handle.focus(window, cx);
+            window.focus_next(cx);
         }
     }
 
@@ -1454,7 +1458,6 @@ impl SettingsView {
         note: Option<&'static str>,
         checked: bool,
         set: fn(&mut CodeEditorSettings, bool),
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let on_toggle = Self::toggle(cx, move |this, value, window, cx| {
@@ -1462,7 +1465,7 @@ impl SettingsView {
         });
         row(
             label(p, title, note.map(SharedString::from), TOGGLE_NOTE_WIDTH),
-            controls().child(switch(p, id, checked, on_toggle, window, cx)),
+            controls().child(switch(p, id, checked, on_toggle)),
         )
     }
 
@@ -1730,8 +1733,6 @@ impl SettingsView {
                             cx.notify();
                         }
                     }),
-                    window,
-                    cx,
                 )),
         );
 
@@ -1764,8 +1765,6 @@ impl SettingsView {
                     set_footer_shown(shown, cx);
                     cx.notify();
                 }),
-                window,
-                cx,
             ),
         );
 
@@ -1967,12 +1966,7 @@ impl SettingsView {
         card(p, rows)
     }
 
-    fn render_terminal(
-        &mut self,
-        p: OxidePalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_terminal(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
         self.section_entry_focus = Some(self.shell_select.read(cx).focus_handle(cx));
         let current = self.terminal_settings;
         let mut rows = vec![
@@ -2009,8 +2003,6 @@ impl SettingsView {
                         next.load_user_config = value;
                         this.save_terminal_settings(next, cx);
                     }),
-                    window,
-                    cx,
                 )),
             ),
             row(
@@ -2068,7 +2060,6 @@ impl SettingsView {
                     Some("Insert spaces instead of tab characters when pressing Tab."),
                     s.insert_spaces,
                     |c, v| c.insert_spaces = v,
-                    window,
                     cx,
                 ),
             ],
@@ -2092,7 +2083,6 @@ impl SettingsView {
                     None,
                     s.bracket_pair_colorization,
                     |c, v| c.bracket_pair_colorization = v,
-                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -2102,7 +2092,6 @@ impl SettingsView {
                     Some("Show vertical indentation guides in the editor."),
                     s.indent_guides,
                     |c, v| c.indent_guides = v,
-                    window,
                     cx,
                 ),
                 Self::select_row(p, "Line height", None, &sel.line_height, 120.0),
@@ -2119,7 +2108,6 @@ impl SettingsView {
                     None,
                     s.auto_closing_brackets,
                     |c, v| c.auto_closing_brackets = v,
-                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -2129,7 +2117,6 @@ impl SettingsView {
                     None,
                     s.auto_closing_quotes,
                     |c, v| c.auto_closing_quotes = v,
-                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -2139,7 +2126,6 @@ impl SettingsView {
                     None,
                     s.format_on_paste,
                     |c, v| c.format_on_paste = v,
-                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -2149,7 +2135,6 @@ impl SettingsView {
                     None,
                     s.format_on_save,
                     |c, v| c.format_on_save = v,
-                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -2159,7 +2144,6 @@ impl SettingsView {
                     None,
                     s.scroll_beyond_last_line,
                     |c, v| c.scroll_beyond_last_line = v,
-                    window,
                     cx,
                 ),
             ],
@@ -2374,17 +2358,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn render_session(
-        &mut self,
-        p: OxidePalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.section_entry_focus = Some(switch_focus_handle(
-            "settings-restore-session-switch",
-            window,
-            cx,
-        ));
+    fn render_session(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
         let toggle = Self::toggle(cx, |this, value, _, cx| {
             let storage = CoreGlobal::read(cx).storage.clone();
             preferences::set_restore_session(&storage, value);
@@ -2412,8 +2386,6 @@ impl SettingsView {
                         "settings-restore-session-switch",
                         self.restore_session,
                         toggle,
-                        window,
-                        cx,
                     )),
             )],
         )
@@ -2987,8 +2959,6 @@ impl SettingsView {
                                 "settings-auto-open-pull-requests-switch",
                                 self.auto_open_pull_requests,
                                 auto_open,
-                                window,
-                                cx,
                             )),
                     )
                     .into_any_element(),
@@ -3264,9 +3234,9 @@ impl Render for SettingsView {
         let body = match section {
             SettingsSectionId::Appearance => self.render_appearance(p, window, cx),
             SettingsSectionId::Projects => self.render_projects(p, window, cx),
-            SettingsSectionId::Terminal => self.render_terminal(p, window, cx),
+            SettingsSectionId::Terminal => self.render_terminal(p, cx),
             SettingsSectionId::Code => self.render_code(p, window, cx),
-            SettingsSectionId::Session => self.render_session(p, window, cx),
+            SettingsSectionId::Session => self.render_session(p, cx),
             SettingsSectionId::Shortcuts => self.render_shortcuts(p, window, cx),
             SettingsSectionId::Github => self.render_github(p, window, cx),
             SettingsSectionId::Updates => self.render_updates(p, window, cx),
@@ -3483,9 +3453,14 @@ impl Render for SettingsView {
                             .gap(px(28.0))
                             .child(nav)
                             .child(
-                                div().flex_1().min_w_0().h_full().child(
-                                    v_flex().size_full().overflow_y_scrollbar().child(content),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .track_focus(&self.content_focus_handle)
+                                    .child(
+                                        v_flex().size_full().overflow_y_scrollbar().child(content),
+                                    ),
                             ),
                     ),
             )

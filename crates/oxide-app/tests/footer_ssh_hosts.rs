@@ -380,8 +380,27 @@ impl Harness {
 
     /// Presses keys and lets what they started, Core calls included, finish.
     fn press(&self, cx: &mut TestAppContext, keystrokes: &str) {
-        self.keys(cx, keystrokes);
-        self.update(cx, |_, _| {});
+        let os = cx.read(|cx| cx.platform_info().os);
+        for keystroke in keystrokes.split(' ') {
+            let keystroke =
+                gpui_kit::Keystroke::parse_with_os(keystroke, os).expect("parse keystroke");
+            cx.update_window(self.handle, |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }),
+                    cx,
+                );
+            })
+            .expect("dispatch keystroke");
+            self.update(cx, |_, _| {});
+        }
     }
 
     fn type_text(&self, cx: &mut TestAppContext, text: &str) {
@@ -389,11 +408,11 @@ impl Harness {
         self.update(cx, |_, _| {});
     }
 
-    fn field_error(&self, cx: &mut TestAppContext, field: &str) -> String {
-        let id = format!("ssh-host-{field}-error");
-        self.update(cx, move |window, _| {
-            let error = window.find(id);
-            error.label().unwrap_or_default().to_string()
+    fn has_field_error(&self, cx: &mut TestAppContext, message: &str) -> bool {
+        self.update(cx, |window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .any(|snapshot| snapshot.visible() && snapshot.text() == message)
         })
     }
 }
@@ -492,22 +511,24 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     harness.update(cx, |window, cx| window.click("footer-ssh-add-host", cx));
 
     harness.press(cx, "enter");
-    assert_eq!(harness.field_error(cx, "alias"), "Alias is required.");
-    assert_eq!(harness.field_error(cx, "address"), "Address is required.");
+    assert!(harness.has_field_error(cx, "Alias is required."));
+    assert!(harness.has_field_error(cx, "Address is required."));
     harness.type_text(cx, "prod");
+    assert!(!harness.has_field_error(cx, "Alias is required."));
     harness.press(cx, "enter");
-    assert_eq!(
-        harness.field_error(cx, "alias"),
+    assert!(harness.has_field_error(
+        cx,
         "Alias \"prod\" is already used by a host in ~/.ssh/config."
-    );
-    assert_eq!(harness.field_error(cx, "address"), "Address is required.");
+    ));
+    assert!(harness.has_field_error(cx, "Address is required."));
     harness.press(cx, "tab");
     harness.type_text(cx, "localhost");
+    assert!(!harness.has_field_error(cx, "Address is required."));
     harness.press(cx, "enter");
-    assert_eq!(
-        harness.field_error(cx, "alias"),
+    assert!(harness.has_field_error(
+        cx,
         "Alias \"prod\" is already used by a host in ~/.ssh/config."
-    );
+    ));
 
     harness.press(cx, "shift-tab");
     harness.press(
@@ -520,10 +541,10 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     );
     harness.type_text(cx, "box");
     harness.press(cx, "enter");
-    assert_eq!(
-        harness.field_error(cx, "alias"),
+    assert!(harness.has_field_error(
+        cx,
         "Alias \"box\" is already used by a host added in Oxide."
-    );
+    ));
 
     harness.type_text(cx, "2");
     harness.press(cx, "tab tab tab");
@@ -537,10 +558,7 @@ fn the_form_says_why_it_refuses_a_host(cx: &mut TestAppContext) {
     );
     harness.type_text(cx, "70000");
     harness.press(cx, "enter");
-    assert_eq!(
-        harness.field_error(cx, "port"),
-        "Port must be a number from 1 to 65535."
-    );
+    assert!(harness.has_field_error(cx, "Port must be a number from 1 to 65535."));
     assert_eq!(harness.saved().len(), 1);
 
     harness.press(cx, "escape");
@@ -624,7 +642,7 @@ fn an_oxide_host_is_edited_and_deleted_from_the_list_by_keyboard(cx: &mut TestAp
     harness.press(cx, "enter");
     harness.press(cx, "down down right right enter");
     assert_eq!(harness.saved().len(), 1, "deleting asks first");
-    harness.press(cx, "enter");
+    harness.press(cx, "tab enter");
     assert_eq!(harness.saved(), []);
     harness.update(cx, |window, _| {
         assert_eq!(

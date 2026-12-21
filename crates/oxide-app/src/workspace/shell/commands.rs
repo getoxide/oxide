@@ -74,6 +74,9 @@ impl WorkspaceShell {
             dialog
                 .title("Command Palette")
                 .w(px(600.0))
+                // `CommandPalette` owns Enter dispatch and closes via `close_dialog_slot`;
+                // suppress GPUI Kit 1.1's host fallback (`confirm_unclaimed_enter`).
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, window, cx| {
                     let restore = Rc::clone(&on_close_restore);
                     window.defer(cx, move |window, cx| restore(window, cx));

@@ -463,3 +463,540 @@ fn people_picker_popover_keyboard_arrow_and_enter_activation(cx: &mut TestAppCon
     })
     .expect("labels popover closed");
 }
+
+#[gpui_kit::test]
+fn markdown_editor_preserves_undo_across_failed_submit_and_guards_duplicate_submit(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::input::TextareaState;
+    use oxide_github_ui::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
+    use oxide_ui::widgets::markdown::MarkdownContext;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct EditorHost {
+        textarea: Entity<TextareaState>,
+        preview: bool,
+        disabled: bool,
+        submit_count: usize,
+    }
+
+    impl Render for EditorHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity_preview = cx.entity();
+            let entity_submit = cx.entity();
+            let md = MarkdownContext {
+                project_id: None,
+                repo_slug: None,
+                signed_images: &[],
+                text_views: None,
+                on_link_click: None,
+            };
+            div().size_full().p_4().child(render_markdown_editor(
+                MarkdownEditorProps {
+                    id_prefix: "test-md",
+                    textarea: &self.textarea,
+                    preview_active: self.preview,
+                    disabled: self.disabled,
+                    md,
+                    on_toggle_preview: Arc::new(move |preview, _, cx| {
+                        entity_preview.update(cx, |this, cx| {
+                            this.preview = preview;
+                            cx.notify();
+                        });
+                    }),
+                    on_submit: Some(Arc::new(move |_, cx| {
+                        entity_submit.update(cx, |this, cx| {
+                            this.submit_count += 1;
+                            this.disabled = true;
+                            cx.notify();
+                        });
+                    })),
+                },
+                cx,
+            ))
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<EditorHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 700.0, 400.0, move |window, cx| {
+        let textarea = cx.new(|cx| TextareaState::new(window, cx));
+        let view = cx.new(|_| EditorHost {
+            textarea,
+            preview: false,
+            disabled: false,
+            submit_count: 0,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("editor host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ta = view.read(cx).textarea.clone();
+        ta.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+    })
+    .expect("focus textarea");
+
+    cx.simulate_keystrokes(handle, "first");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "second");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(view.read(cx).textarea.read(cx).value(), "firstsecond");
+    })
+    .expect("typed text");
+
+    let mod_enter = if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+    let mod_redo = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-y"
+    };
+
+    // First submit enters disabled/submitting state.
+    cx.simulate_keystrokes(handle, mod_enter);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).submit_count, 1);
+        assert!(view.read(cx).disabled);
+    })
+    .expect("first submit recorded");
+
+    // Duplicate submit while in flight is blocked.
+    cx.simulate_keystrokes(handle, mod_enter);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).submit_count,
+            1,
+            "duplicate Mod+Enter submit while disabled must be ignored"
+        );
+    })
+    .expect("duplicate submit blocked");
+
+    // Simulate submission failure: re-enable editor without touching textarea.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| {
+            this.disabled = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .expect("re-enable after failed submit");
+
+    let mod_undo = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    // Undo must still reverse the prior edit made before submission, and Redo must restore it.
+    cx.simulate_keystrokes(handle, mod_undo);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let value = view.read(cx).textarea.read(cx).value();
+        assert_ne!(
+            value, "firstsecond",
+            "Undo after failed submit must still revert prior edits (got {value:?})"
+        );
+    })
+    .expect("undo preserved");
+
+    cx.simulate_keystrokes(handle, mod_redo);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).textarea.read(cx).value(),
+            "firstsecond",
+            "Redo after failed submit must restore prior edits"
+        );
+    })
+    .expect("redo preserved");
+}
+
+#[gpui_kit::test]
+fn markdown_editor_write_preview_toggle_group_switches_and_exposes_a11y_label(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::InteractiveElement as _;
+    use gpui_kit::VisualContext as _;
+    use gpui_kit::component::Root;
+    use gpui_kit::component::input::TextareaState;
+    use oxide_github_ui::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
+    use oxide_ui::widgets::markdown::MarkdownContext;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct ToggleHost {
+        root_focus: gpui_kit::FocusHandle,
+        textarea: Entity<TextareaState>,
+        preview: bool,
+    }
+
+    impl Render for ToggleHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            let md = MarkdownContext {
+                project_id: None,
+                repo_slug: None,
+                signed_images: &[],
+                text_views: None,
+                on_link_click: None,
+            };
+            div()
+                .size_full()
+                .p_4()
+                .track_focus(&self.root_focus)
+                .child(render_markdown_editor(
+                    MarkdownEditorProps {
+                        id_prefix: "test-tg",
+                        textarea: &self.textarea,
+                        preview_active: self.preview,
+                        disabled: false,
+                        md,
+                        on_toggle_preview: Arc::new(move |preview, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.preview = preview;
+                                cx.notify();
+                            });
+                        }),
+                        on_submit: None,
+                    },
+                    cx,
+                ))
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<ToggleHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (_, visual_cx) = cx.add_window_view(move |window, cx| {
+        let textarea = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx);
+            state.set_value("**hello**", window, cx);
+            state
+        });
+        let view = cx.new(|cx| ToggleHost {
+            root_focus: cx.focus_handle(),
+            textarea,
+            preview: false,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = view_slot.borrow().clone().expect("toggle host");
+    let handle = visual_cx.window_handle();
+
+    visual_cx.simulate_accessibility_activation();
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+        let write_btn = window.find("test-tg-tab-write");
+        assert!(
+            write_btn
+                .path()
+                .iter()
+                .any(|id| format!("{id:?}").contains("test-tg-mode-toggle")),
+            "Write toggle must live inside test-tg-mode-toggle ToggleGroup"
+        );
+        let tree = window
+            .debug_a11y_tree_json()
+            .expect("accessibility tree captured");
+        assert!(
+            tree.contains("\"Toolbar\"") && tree.contains("\"Markdown editor mode\""),
+            "ToggleGroup must expose Toolbar role and accessibility label: {tree}"
+        );
+        assert!(window.try_find("test-tg-preview-box").is_none());
+        let rf = view.read(cx).root_focus.clone();
+        rf.focus(window, cx);
+        window.render_frame(cx);
+    });
+
+    // Switch to Preview via keyboard (Tab to Preview toggle and press Enter).
+    for _ in 0..8 {
+        visual_cx.simulate_keystrokes("tab");
+        let mut focused = false;
+        visual_cx.update(|window, cx| {
+            window.render_frame(cx);
+            focused = window.find("test-tg-tab-preview").focused() == Some(true);
+        });
+        if focused {
+            break;
+        }
+    }
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("test-tg-tab-preview").focused(), Some(true));
+    });
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).preview);
+        assert!(window.try_find("test-tg-preview-box").is_some());
+    })
+    .expect("switched to preview");
+
+    // Switch back to Write via click.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("test-tg-tab-write", cx);
+        window.render_frame(cx);
+    })
+    .expect("click write toggle");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).preview);
+        assert!(window.try_find("test-tg-preview-box").is_none());
+    })
+    .expect("switched back to write");
+}
+
+#[gpui_kit::test]
+fn detail_tabs_has_single_tab_stop(cx: &mut TestAppContext) {
+    use gpui_kit::InteractiveElement as _;
+    use gpui_kit::component::Root;
+    use gpui_kit::component::button::Button;
+    use oxide_github_ui::widgets::detail_tabs::{DetailTab, DetailTabsProps, render_detail_tabs};
+    use oxide_ui::assets::LucideIcon;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct TabsHost {
+        tabs_focus: gpui_kit::FocusHandle,
+        surface_focus: gpui_kit::FocusHandle,
+        selected: usize,
+    }
+
+    impl Render for TabsHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let e_select = cx.entity();
+            div()
+                .size_full()
+                .p_4()
+                .track_focus(&self.surface_focus)
+                .child(Button::new("before-tabs").label("Before"))
+                .child(render_detail_tabs(
+                    DetailTabsProps {
+                        id: "test-detail-tabs",
+                        tabs: vec![
+                            DetailTab {
+                                id: "tab-0",
+                                icon_id: "tab-0-icon",
+                                icon: LucideIcon::ListChecks,
+                                label: "Overview",
+                                count: None,
+                            },
+                            DetailTab {
+                                id: "tab-1",
+                                icon_id: "tab-1-icon",
+                                icon: LucideIcon::BookMarked,
+                                label: "Description",
+                                count: None,
+                            },
+                        ],
+                        selected: self.selected,
+                        compact: false,
+                        focus: self.tabs_focus.clone(),
+                        surface_focus: self.surface_focus.clone(),
+                        on_select: Rc::new(move |ix, cx| {
+                            e_select.update(cx, |this, cx| {
+                                this.selected = ix;
+                                cx.notify();
+                            });
+                        }),
+                        on_compact_change: Rc::new(|_, _| {}),
+                    },
+                    window,
+                    cx,
+                ))
+                .child(Button::new("after-tabs").label("After"))
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<TabsHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 700.0, 400.0, move |window, cx| {
+        let view = cx.new(|cx| TabsHost {
+            tabs_focus: cx.focus_handle().tab_stop(true),
+            surface_focus: cx.focus_handle(),
+            selected: 0,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("tabs host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let sf = view.read(cx).surface_focus.clone();
+        sf.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("focus surface");
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("before-tabs").focused(), Some(true));
+    })
+    .expect("focus before-tabs");
+
+    // First Tab enters the outer detail tabs focus wrapper.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("test-detail-tabs").focused(), Some(true));
+    })
+    .expect("first Tab focuses outer detail tabs");
+
+    // Right arrow switches tab on the outer focus wrapper.
+    cx.simulate_keystrokes(handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).selected, 1);
+    })
+    .expect("Right arrow selects second tab");
+
+    // Next Tab must jump directly to after-tabs with no redundant inner tab stop.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("after-tabs").focused(),
+            Some(true),
+            "Tab from test-detail-tabs must land directly on after-tabs without an inner tab stop"
+        );
+    })
+    .expect("single tab stop verified");
+}
+
+#[gpui_kit::test]
+fn timeline_cards_contain_text_selection(cx: &mut TestAppContext) {
+    use gpui_kit::base::TextSelectionLayer;
+    use gpui_kit::{Modifiers, MouseButton};
+    use oxide_core::{TimelineComment, TimelineItem};
+    use oxide_github_ui::widgets::timeline::{
+        TimelineCallbacks, TimelineRenderProps, render_timeline,
+    };
+    use oxide_ui::widgets::markdown::MarkdownViewCache;
+    use std::collections::HashSet;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct TimelineHost {
+        items: Vec<TimelineItem>,
+        collapsed: HashSet<String>,
+        text_views: Rc<RefCell<MarkdownViewCache>>,
+        callbacks: TimelineCallbacks,
+    }
+
+    impl Render for TimelineHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .p_4()
+                .child(TextSelectionLayer)
+                .child(render_timeline(
+                    &TimelineRenderProps {
+                        id_prefix: "test-tl",
+                        target: None,
+                        root_author: "alice",
+                        viewer: "bob",
+                        items: &self.items,
+                        truncated: false,
+                        root_url: "",
+                        signed_images: &[],
+                        text_views: Some(Rc::clone(&self.text_views)),
+                        editing_comment: None,
+                        collapsed_comments: &self.collapsed,
+                        submitting: false,
+                        callbacks: &self.callbacks,
+                    },
+                    cx,
+                ))
+        }
+    }
+
+    let (_, window) = cx.add_window_view(|_, _| TimelineHost {
+        items: vec![
+            TimelineItem::Comment(TimelineComment {
+                id: "c1".to_string(),
+                author: "alice".to_string(),
+                body: "Alpha comment unique text".to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                reactions: None,
+            }),
+            TimelineItem::Comment(TimelineComment {
+                id: "c2".to_string(),
+                author: "bob".to_string(),
+                body: "Beta comment forbidden text".to_string(),
+                created_at: "2026-01-01T00:01:00Z".to_string(),
+                reactions: None,
+            }),
+        ],
+        collapsed: HashSet::new(),
+        text_views: Rc::new(RefCell::new(MarkdownViewCache::default())),
+        callbacks: TimelineCallbacks {
+            on_toggle_reaction: Arc::new(|_, _, _, _| {}),
+            on_start_edit_comment: Arc::new(|_, _, _, _| {}),
+            on_save_edit_comment: Arc::new(|_, _, _| {}),
+            on_cancel_edit_comment: Arc::new(|_| {}),
+            on_toggle_edit_preview: Arc::new(|_, _, _| {}),
+            on_delete_comment: Arc::new(|_, _| {}),
+            on_toggle_comment_collapse: Arc::new(|_, _, _| {}),
+            on_open_reference: Arc::new(|_, _, _| {}),
+        },
+    });
+
+    let mut first_bounds = Bounds::default();
+    let mut second_bounds = Bounds::default();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        first_bounds = window.find("test-tl-body-0").bounds();
+        second_bounds = window.find("test-tl-body-1").bounds();
+    });
+
+    let start = gpui_kit::point(first_bounds.left() + px(12.0), first_bounds.center().y);
+    let end = gpui_kit::point(second_bounds.right() - px(12.0), second_bounds.center().y);
+
+    window.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+
+    let copy_key = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    window.simulate_keystrokes(copy_key);
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    let copied_text = copied.unwrap_or_default();
+    assert!(
+        copied_text.contains("Alpha"),
+        "Selection starting inside first card must select its text (got {copied_text:?})"
+    );
+    assert!(
+        !copied_text.contains("Beta"),
+        "Selection starting inside first card must not leak into second card (got {copied_text:?})"
+    );
+}

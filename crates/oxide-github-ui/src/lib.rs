@@ -27,7 +27,8 @@ pub mod issues;
 pub mod pull_requests;
 pub mod widgets;
 
-use gpui_kit::App;
+use gpui_kit::component::input::TextareaState;
+use gpui_kit::{AnyWindowHandle, App, Entity};
 use oxide_core::GithubTarget;
 
 use crate::github_cache::GithubProjectCache;
@@ -64,6 +65,23 @@ impl GithubContext {
 pub fn init(cx: &mut App) {
     let cache = GithubProjectCache::init(cx);
     cx.set_global(cache);
+}
+
+/// Clears a [`TextareaState`] via a captured window handle, ignoring if the window closed while
+/// the async request was in flight.
+pub(crate) fn clear_textarea_in_window(
+    window_handle: AnyWindowHandle,
+    input: &Entity<TextareaState>,
+    cx: &mut App,
+) {
+    if window_handle
+        .update(cx, |_, window, cx| {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        })
+        .is_err()
+    {
+        // Window closed while the request was in flight.
+    }
 }
 
 /// What the crate's tests start from.

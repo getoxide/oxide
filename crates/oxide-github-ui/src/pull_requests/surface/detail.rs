@@ -307,6 +307,9 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.model.submitting {
+            return;
+        }
         let Some(pid) = self.model.target.clone() else {
             return;
         };
@@ -316,8 +319,7 @@ impl PullRequestsSurface {
         }
         self.model.submitting = true;
         self.comment_preview = false;
-        self.comment_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        let window_handle = window.window_handle();
         cx.notify();
 
         let pid_bg = pid.clone();
@@ -330,6 +332,7 @@ impl PullRequestsSurface {
                     this.model.error = Some(err.to_string());
                     cx.notify();
                 } else {
+                    crate::clear_textarea_in_window(window_handle, &this.comment_input, cx);
                     this.refetch_if_open(&pid, number, cx);
                 }
             },
@@ -369,6 +372,9 @@ impl PullRequestsSurface {
     }
 
     pub(super) fn save_body_edit(&mut self, number: u32, cx: &mut Context<Self>) {
+        if self.model.submitting {
+            return;
+        }
         let Some(target) = self.model.target.clone() else {
             return;
         };
@@ -381,12 +387,12 @@ impl PullRequestsSurface {
             move |core| core.edit_pull_request_body_for_target(&target_for_core, number, &next),
             move |this, result, cx| {
                 this.model.submitting = false;
-                this.model.editing_body = false;
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     this.sync_detail_slots();
                     cx.notify();
                 } else {
+                    this.model.editing_body = false;
                     this.refetch_if_open(&target, number, cx);
                 }
             },
@@ -559,23 +565,30 @@ impl PullRequestsSurface {
             }),
             on_save_edit_comment: Arc::new(move |id, body, cx| {
                 let _updated = weak_save.update(cx, |this, cx| {
+                    if this.model.submitting {
+                        return;
+                    }
                     let Some(pid) = this.model.target.clone() else {
                         return;
                     };
                     let PrMode::Detail(number) = this.model.mode else {
                         return;
                     };
-                    this.remeasure_editing_comment_slot(&id);
-                    this.editing_comment = None;
+                    this.model.submitting = true;
+                    cx.notify();
                     let pid_bg = pid.clone();
                     run_core(
                         cx,
                         move |core| core.edit_comment_for_target(&pid_bg, &id, &body),
                         move |this, res, cx| {
+                            this.model.submitting = false;
                             if let Err(e) = res {
                                 this.model.error = Some(e.to_string());
                                 cx.notify();
                             } else {
+                                if let Some((cid, _)) = this.editing_comment.take() {
+                                    this.remeasure_editing_comment_slot(&cid);
+                                }
                                 this.refetch_if_open(&pid, number, cx);
                             }
                         },

@@ -3,6 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::Input;
@@ -1293,6 +1294,7 @@ impl IssuesSurface {
                     )),
                 };
                 let block_id = SharedString::from(format!("issue-desc-md-{number}-{block_idx}"));
+                let sel_id = SharedString::from(format!("issue-desc-sel-{number}-{block_idx}"));
                 let body = div()
                     .w_full()
                     .px_3()
@@ -1301,9 +1303,10 @@ impl IssuesSurface {
                 if block_idx == 0 {
                     body.id("issue-detail-description")
                         .test_support()
+                        .contain_text_selection(sel_id)
                         .into_any_element()
                 } else {
-                    body.into_any_element()
+                    body.contain_text_selection(sel_id).into_any_element()
                 }
             }
 

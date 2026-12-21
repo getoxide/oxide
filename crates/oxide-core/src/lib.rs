@@ -97,6 +97,7 @@ pub use remote_daemon::{
 pub use ssh_config::SshConfigHost;
 pub use ssh_hosts::{
     SSH_SECRET_SERVICE, SshAuthMode, SshHost, SshHostDraft, SshHostValidation, SshKeyFile,
+    parse_ssh_host_port, validate_ssh_host_address, validate_ssh_host_alias,
 };
 pub use ssh_known_hosts::HostKeyVerification;
 pub use ssh_transport::{

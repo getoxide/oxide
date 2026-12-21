@@ -31,8 +31,8 @@ unused_result_ok = "deny"
 base64 = "0.23.1"
 crossbeam-channel = "0.5.17"
 # The UI framework, for `oxide-ui` and the crates above it (ADR-0036).
-gpui-kit = { version = "0.13.0", default-features = false, features = [
-    "gpui-pre",
+gpui-kit = { version = "1.1.0", default-features = false, features = [
+    "gpui-fast",
     "component",
     "assets",
     "web-threads",
@@ -79,8 +79,8 @@ russh = { version = "0.66.2", default-features = false, features = [
     "hash-sha1",
 ] }
 russh-sftp = "4.0.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "io-util", "sync", "time", "rt-multi-thread", "macros"] }

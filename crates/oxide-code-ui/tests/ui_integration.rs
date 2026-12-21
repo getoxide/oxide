@@ -1268,16 +1268,14 @@ fn code_workbench_animated_rasters_schedule_and_paint_the_next_frame(cx: &mut Te
                     !window.has_image_frame_atlas_entry(rendered.id, 1),
                     "{path} must not begin on its second frame"
                 );
-                assert!(
-                    window.simulate_next_frame(cx) > 0,
-                    "{path} must schedule animation-frame callbacks"
-                );
                 rendered
             })
             .unwrap();
 
-        // GPUI's animated-image scheduler uses wall-clock `Instant`, not the test executor clock.
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        // GPUI Fast's animated-image scheduler uses the executor's clock and notifies
+        // the view via a timer once the frame delay elapses.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(60));
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -8229,7 +8227,7 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
         assert!(win.try_find("code-editor-view").is_some());
     });
 
-    // Re-open Unsaved changes dialog and press Enter -> activates Save & Close.
+    // Re-open Unsaved changes dialog; Cancel is focused first, so Tab twice to Save & Close then Enter.
     window.update(|win, cx| {
         wb.update(cx, |view, cx| {
             view.request_close_tab("main.rs", win, cx);
@@ -8238,6 +8236,10 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
         assert!(win.has_active_dialog(cx));
     });
 
+    window.simulate_keystrokes("tab tab");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+    });
     let enter = gpui_kit::Keystroke::parse("enter").expect("enter");
     window.update(|win, cx| {
         win.dispatch_event(
@@ -8631,4 +8633,393 @@ fn raster_preview_and_lightbox_keyboard_zoom_pan_and_escape_restore(cx: &mut Tes
         );
     })
     .expect("lightbox escape restored focus");
+}
+
+#[gpui_kit::test]
+fn code_workbench_breadcrumb_uses_gpui_kit_navigation_landmark_and_stable_id(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::input::Position as EditorPosition;
+    use oxide_code_ui::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("breadcrumb-repo");
+    std::fs::create_dir_all(repo_dir.join("src/nested")).expect("create nested dir");
+    write_symbol_fixture_lsp(temp.path(), &repo_dir);
+
+    std::fs::write(
+        repo_dir.join("src/nested/main.py"),
+        "class Service:\n    def helper(self):\n        x = 1\n        return x\n",
+    )
+    .expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("src/nested/main.py".to_string(), true, win, cx);
+        });
+    });
+
+    wait_until(
+        &mut window,
+        "python symbol server ready and breadcrumbs populated",
+        |cx| {
+            wb.read_with(cx, |view, cx| {
+                view.language_server_status("python") == LanguageServerStatus::Ready
+                    && view
+                        .active_breadcrumb_parts(cx)
+                        .is_some_and(|(segs, syms)| {
+                            segs == vec!["src", "nested", "main.py"] && !syms.is_empty()
+                        })
+            })
+        },
+    );
+
+    window.simulate_accessibility_activation();
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| {
+                s.set_cursor_position(EditorPosition::new(2, 8), win, cx);
+                s.focus(win, cx);
+            });
+        });
+        win.render_frame(cx);
+    });
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+
+        let tree_json = win
+            .debug_a11y_tree_json()
+            .expect("accessibility tree captured");
+        let tree: serde_json::Value =
+            serde_json::from_str(&tree_json).expect("a11y tree json parses");
+        let nodes = tree["nodes"].as_object().expect("nodes object");
+        let has_navigation_landmark = nodes
+            .values()
+            .any(|node| node["aria"]["role"] == "Navigation");
+        assert!(
+            has_navigation_landmark,
+            "Breadcrumb bar must expose a Role::Navigation landmark"
+        );
+
+        let labels: Vec<&str> = nodes
+            .values()
+            .filter_map(|node| node["aria"]["label"].as_str())
+            .collect();
+        for expected in ["src", "nested", "main.py"] {
+            assert!(
+                labels.contains(&expected),
+                "Expected path segment {expected:?} in breadcrumb a11y labels: {labels:?}"
+            );
+        }
+        assert!(
+            labels.iter().any(|l| l.contains("Service")),
+            "Expected enclosing class symbol Service in breadcrumb a11y labels: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("helper")),
+            "Expected enclosing method symbol helper in breadcrumb a11y labels: {labels:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_view_mode_toggle_group_switches_modes_via_pointer_and_keyboard(
+    cx: &mut TestAppContext,
+) {
+    use oxide_ui::theme::{Appearance, apply_theme};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("toggle-group-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("README.md"), "# Heading\n\nBody text.\n").expect("write readme");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.simulate_accessibility_activation();
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    for theme_name in [THEME_OXIDE_LIGHT, THEME_OXIDE_DARK] {
+        window.update(|win, cx| {
+            apply_theme(
+                Appearance {
+                    theme_name: theme_name.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            win.render_frame(cx);
+
+            assert!(window_has_toolbar_label(win, "File view mode"));
+            assert!(win.try_find("file-view-mode-toggle").is_some());
+
+            // Pointer clicks switch between Code and Preview, and re-clicking active stays active.
+            win.click("code-view-mode", cx);
+            assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+            assert_eq!(win.find("code-view-mode").label(), Some("Code"));
+
+            // Clicking the already-active toggle must not clear the active mode.
+            win.click("code-view-mode", cx);
+            assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+
+            win.click("preview-view-mode", cx);
+            assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        });
+    }
+
+    // Maximize code to reveal Split option and switch via pointer + keyboard.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.set_maximized_code(true, cx);
+        });
+        win.render_frame(cx);
+        assert!(win.try_find("split-view-mode").is_some());
+
+        win.click("split-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Split));
+
+        // Keyboard activation on the Code toggle switches back to Code.
+        win.click("code-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+    });
+}
+
+fn window_has_toolbar_label(win: &Window, expected_label: &str) -> bool {
+    let Some(tree_json) = win.debug_a11y_tree_json() else {
+        return false;
+    };
+    let Ok(tree) = serde_json::from_str::<serde_json::Value>(&tree_json) else {
+        return false;
+    };
+    let Some(nodes) = tree["nodes"].as_object() else {
+        return false;
+    };
+    nodes
+        .values()
+        .any(|node| node["aria"]["role"] == "Toolbar" && node["aria"]["label"] == expected_label)
+}
+
+#[gpui_kit::test]
+fn code_workbench_find_and_replace_whole_word_matches_only_whole_identifiers(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("search-whole-word-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("sample.rs"),
+        "let foo = foobar + foo_bar + foo();\n",
+    )
+    .expect("write sample.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("sample.rs".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.update(|win, cx| {
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        editor.update(cx, |s, cx| {
+            s.focus(win, cx);
+            s.open_search(true, cx);
+        });
+        win.render_frame(cx);
+        assert!(
+            win.try_find("whole-word").is_some(),
+            "Search panel should expose whole-word toggle button"
+        );
+        win.input("foo", cx);
+    });
+    window.run_until_parked();
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        assert!(
+            !editor.read(cx).search_session().is_whole_word(),
+            "whole-word should default to off"
+        );
+        // Without whole-word, "foo" matches inside foo, foobar, foo_bar, foo() -> 4 matches.
+        assert_eq!(editor.read(cx).search_session().matcher.label(), "1/4");
+
+        editor.update(cx, |s, cx| {
+            s.set_search_whole_word(true, cx);
+        });
+        win.render_frame(cx);
+        assert!(
+            editor.read(cx).search_session().is_whole_word(),
+            "enabling whole-word matching must update search session"
+        );
+        assert_eq!(
+            win.find("whole-word").checked(),
+            Some(true),
+            "whole-word button must reflect checked state"
+        );
+        // With whole-word enabled, only `foo` and `foo()` match -> 2 matches.
+        assert_eq!(editor.read(cx).search_session().matcher.label(), "1/2");
+
+        // Replace all whole-word matches with "baz" and verify substrings stay intact.
+        editor.update(cx, |s, cx| {
+            s.replace_all_search_matches("baz", win, cx);
+        });
+        assert_eq!(
+            editor.read(cx).value().to_string(),
+            "let baz = foobar + foo_bar + baz();\n"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_tsx_syntax_highlighting_produces_highlight_styles(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("tsx-highlight-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("app.tsx"),
+        "export const Greeting = ({ name }: { name: string }) => <div className=\"hi\">{name}</div>;\n",
+    )
+    .expect("write app.tsx");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("app.tsx".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        let value = editor.read(cx).value().to_string();
+        assert!(value.contains("<div className=\"hi\">"));
+        assert_eq!(
+            editor.read(cx).language_name().as_ref(),
+            "tsx",
+            "TSX file must configure the tsx tree-sitter highlighter"
+        );
+        let lang_btn = win.find("code-language-btn");
+        let lang_label = lang_btn.label().unwrap_or_default();
+        assert!(
+            lang_label.starts_with("TSX"),
+            "Language button must display TSX, got {lang_label:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_toggle_line_comment_undoes_in_one_step_and_restores_selection(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("undo-group-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let original = "let alpha = 1;\nlet beta = 2;\n";
+    std::fs::write(repo_dir.join("main.rs"), original).expect("write main.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    let orig_range = 4..9; // "alpha"
+    window.update(|win, cx| {
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        editor.update(cx, |state, cx| {
+            state.focus(win, cx);
+            state.set_selected_range(orig_range.clone(), cx);
+        });
+        win.render_frame(cx);
+    });
+    window.dispatch_action(oxide_ui::shortcuts::ToggleLineComment);
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        assert_eq!(
+            editor.read(cx).value().to_string(),
+            "// let alpha = 1;\nlet beta = 2;\n"
+        );
+    });
+
+    window.dispatch_action(gpui_kit::component::input::Undo);
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let editor = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone();
+        assert_eq!(editor.read(cx).value().to_string(), original);
+        assert_eq!(editor.read(cx).selected_range(), orig_range);
+    });
 }

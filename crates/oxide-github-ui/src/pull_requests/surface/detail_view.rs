@@ -1,5 +1,7 @@
 //! Drawing of the pull request detail: header, tabs and rows.
 
+use gpui_kit::base::ElementExt as _;
+
 use super::*;
 
 impl PrDetailTab {
@@ -608,15 +610,19 @@ impl PullRequestsSurface {
                     )),
                 };
                 let block_id = SharedString::from(format!("pr-desc-md-{number}-{block_idx}"));
+                let sel_id = SharedString::from(format!("pr-desc-sel-{number}-{block_idx}"));
                 let body = div()
                     .w_full()
                     .px_3()
                     .pb(pb)
                     .child(render_markdown_block(block_id, block, &md_ctx, cx));
                 if block_idx == 0 {
-                    body.id("pr-desc-body").test_support().into_any_element()
+                    body.id("pr-desc-body")
+                        .test_support()
+                        .contain_text_selection(sel_id)
+                        .into_any_element()
                 } else {
-                    body.into_any_element()
+                    body.contain_text_selection(sel_id).into_any_element()
                 }
             }
 

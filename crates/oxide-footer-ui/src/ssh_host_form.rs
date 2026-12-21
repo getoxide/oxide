@@ -14,6 +14,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -434,20 +435,6 @@ impl HostForm {
     }
 }
 
-fn field_error(id: &'static str, error: Option<&String>, cx: &App) -> Option<impl IntoElement> {
-    error.map(|msg| {
-        let msg = SharedString::from(msg.clone());
-        div()
-            .id(id)
-            .test_support()
-            .role(Role::Alert)
-            .aria_label(msg.clone())
-            .text_xs()
-            .text_color(cx.theme().danger)
-            .child(msg)
-    })
-}
-
 impl Render for HostForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let buttons = h_flex().w_full().justify_end().gap_2();
@@ -477,42 +464,34 @@ impl Render for HostForm {
             .child(
                 field()
                     .label("Alias")
-                    .child(input("ssh-host-alias", &self.alias))
-                    .children(field_error(
-                        "ssh-host-alias-error",
-                        self.validation.alias.as_ref(),
-                        cx,
-                    )),
+                    .when_some(self.validation.alias.clone(), |field, error| {
+                        field.error(error)
+                    })
+                    .child(input("ssh-host-alias", &self.alias)),
             )
             .child(
                 field()
                     .label("Address")
-                    .child(input("ssh-host-address", &self.address))
-                    .children(field_error(
-                        "ssh-host-address-error",
-                        self.validation.address.as_ref(),
-                        cx,
-                    )),
+                    .when_some(self.validation.address.clone(), |field, error| {
+                        field.error(error)
+                    })
+                    .child(input("ssh-host-address", &self.address)),
             )
             .child(
                 field()
                     .label("User (optional)")
-                    .child(input("ssh-host-user", &self.user))
-                    .children(field_error(
-                        "ssh-host-user-error",
-                        self.validation.user.as_ref(),
-                        cx,
-                    )),
+                    .when_some(self.validation.user.clone(), |field, error| {
+                        field.error(error)
+                    })
+                    .child(input("ssh-host-user", &self.user)),
             )
             .child(
                 field()
                     .label("Port")
-                    .child(input("ssh-host-port", &self.port))
-                    .children(field_error(
-                        "ssh-host-port-error",
-                        self.validation.port.as_ref(),
-                        cx,
-                    )),
+                    .when_some(self.validation.port.clone(), |field, error| {
+                        field.error(error)
+                    })
+                    .child(input("ssh-host-port", &self.port)),
             )
             .child(
                 field().label("Authentication").child(
@@ -529,17 +508,15 @@ impl Render for HostForm {
                 form = form.child(
                     field()
                         .label("Key file")
+                        .when_some(self.validation.key_file.clone(), |field, error| {
+                            field.error(error)
+                        })
                         .child(
                             div()
                                 .id("ssh-host-key")
                                 .test_support()
                                 .child(Select::new(&self.key_file)),
-                        )
-                        .children(field_error(
-                            "ssh-host-key-error",
-                            self.validation.key_file.as_ref(),
-                            cx,
-                        )),
+                        ),
                 );
             }
             SshAuthMode::Password => {
@@ -581,6 +558,9 @@ impl Render for HostForm {
                 form = form.child(
                     field()
                         .label("Password")
+                        .when_some(self.validation.password.clone(), |field, error| {
+                            field.error(error)
+                        })
                         .child(
                             v_flex()
                                 .w_full()
@@ -588,12 +568,7 @@ impl Render for HostForm {
                                 .gap_2()
                                 .child(warning)
                                 .child(input("ssh-host-password", &self.password)),
-                        )
-                        .children(field_error(
-                            "ssh-host-password-error",
-                            self.validation.password.as_ref(),
-                            cx,
-                        )),
+                        ),
                 );
             }
         }
@@ -602,26 +577,25 @@ impl Render for HostForm {
             .child(
                 field()
                     .label("Jump host (optional)")
-                    .child(input("ssh-host-jump", &self.jump_host))
-                    .children(field_error(
-                        "ssh-host-jump-error",
-                        self.validation.jump_host.as_ref(),
-                        cx,
-                    )),
+                    .when_some(self.validation.jump_host.clone(), |field, error| {
+                        field.error(error)
+                    })
+                    .child(input("ssh-host-jump", &self.jump_host)),
             )
             .child(
                 field()
                     .label("Default remote folder (optional)")
-                    .child(input("ssh-host-folder", &self.default_remote_folder))
-                    .children(field_error(
-                        "ssh-host-folder-error",
-                        self.validation.default_remote_folder.as_ref(),
-                        cx,
-                    )),
+                    .when_some(
+                        self.validation.default_remote_folder.clone(),
+                        |field, error| field.error(error),
+                    )
+                    .child(input("ssh-host-folder", &self.default_remote_folder)),
             )
             .child(
                 field().label("Persistent remote sessions").child(
                     Switch::new("ssh-host-persistent")
+                        .accessibility_label("Persistent remote sessions")
+                        .accessibility_id("ssh-host-persistent")
                         .checked(self.persistent_session)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.persistent_session = *checked;
@@ -824,7 +798,10 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                window.try_find("ssh-host-password-error").is_some(),
+                gpui_kit::base::test_support::texts(window)
+                    .into_iter()
+                    .any(|snapshot| snapshot.visible()
+                        && snapshot.text() == "Password is required for password authentication."),
                 "missing password must show inline error"
             );
             form.update(cx, |form, cx| {

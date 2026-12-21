@@ -495,67 +495,77 @@ impl Render for CodeWorkbenchView {
                             .when(
                                 active_preview_capability.is_some_and(PreviewCapability::is_dual_mode),
                                 |el| {
+                                    let maximized_code = self.model.maximized_code();
                                     el.child(
-                                        h_flex()
-                                            .id("file-view-mode-toggle")
-                                            .test_support()
-                                            .items_center()
-                                            .p(px(2.0))
-                                            .gap(px(2.0))
-                                            .rounded(theme.radius)
-                                            .bg(palette.background)
-                                            .border_1()
-                                            .border_color(palette.border)
-                                            .child(
-                                                div().id("code-view-mode").test_support().child(
-                                                    Button::new("code-view-mode-inner")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .selected(active_view_mode == Some(FileViewMode::Code))
-                                                        .label("Code")
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.set_active_view_mode(
-                                                                FileViewMode::Code,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        })),
-                                                ),
-                                            )
-                                            .child(
-                                                div().id("preview-view-mode").test_support().child(
-                                                    Button::new("preview-view-mode-inner")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .selected(active_view_mode == Some(FileViewMode::Preview))
-                                                        .label("Preview")
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.set_active_view_mode(
-                                                                FileViewMode::Preview,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        })),
-                                                ),
-                                            )
-                                            .when(self.model.maximized_code(), |modes| {
-                                                modes.child(
-                                                    div().id("split-view-mode").test_support().child(
-                                                        Button::new("split-view-mode-inner")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .selected(active_view_mode == Some(FileViewMode::Split))
-                                                            .label("Split")
-                                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                                this.set_active_view_mode(
-                                                                    FileViewMode::Split,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            })),
-                                                    ),
+                                        div().id("file-view-mode-toggle").test_support().child(
+                                            ToggleGroup::new("file-view-mode-toggle-group")
+                                                .outline()
+                                                .segmented()
+                                                .single()
+                                                .xsmall()
+                                                .accessibility_label("File view mode")
+                                                .accessibility_id("file-view-mode-toggle-group")
+                                                .child(
+                                                    Toggle::new("code-view-mode")
+                                                        .px_1p5()
+                                                        .checked(
+                                                            active_view_mode
+                                                                == Some(FileViewMode::Code),
+                                                        )
+                                                        .label("Code"),
                                                 )
-                                            }),
+                                                .child(
+                                                    Toggle::new("preview-view-mode")
+                                                        .px_1p5()
+                                                        .checked(
+                                                            active_view_mode
+                                                                == Some(FileViewMode::Preview),
+                                                        )
+                                                        .label("Preview"),
+                                                )
+                                                .when(maximized_code, |modes| {
+                                                    modes.child(
+                                                        Toggle::new("split-view-mode")
+                                                            .px_1p5()
+                                                            .checked(
+                                                                active_view_mode
+                                                                    == Some(FileViewMode::Split),
+                                                            )
+                                                            .label("Split"),
+                                                    )
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, checks: &Vec<bool>, window, cx| {
+                                                        let next_mode = if checks
+                                                            .first()
+                                                            .copied()
+                                                            .unwrap_or(false)
+                                                        {
+                                                            Some(FileViewMode::Code)
+                                                        } else if checks
+                                                            .get(1)
+                                                            .copied()
+                                                            .unwrap_or(false)
+                                                        {
+                                                            Some(FileViewMode::Preview)
+                                                        } else if maximized_code
+                                                            && checks
+                                                                .get(2)
+                                                                .copied()
+                                                                .unwrap_or(false)
+                                                        {
+                                                            Some(FileViewMode::Split)
+                                                        } else {
+                                                            None
+                                                        };
+                                                        if let Some(mode) = next_mode {
+                                                            this.set_active_view_mode(
+                                                                mode, window, cx,
+                                                            );
+                                                        }
+                                                    },
+                                                )),
+                                        ),
                                     )
                                     .child(div().w(px(1.0)).h_3p5().bg(palette.border).mx_0p5())
                                 },
@@ -604,94 +614,62 @@ impl Render for CodeWorkbenchView {
                                 || !symbol_chain.is_empty())
                     }),
                 |this, (segments, symbol_chain)| {
-                let seg_count = segments.len();
-
-                this.child(
-                    h_flex()
-                        .id("code-breadcrumb-bar")
-                        .test_support()
-                        .w_full()
-                        .h(px(24.0))
-                        .px_3()
-                        .gap_1()
-                        .items_center()
-                        .overflow_hidden()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
-                        .when_some(self.ssh_host.clone(), |bar, ssh| {
-                            bar.child(
-                                h_flex()
-                                    .id("code-breadcrumb-ssh-badge")
-                                    .test_support()
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .h(px(24.0))
+                            .px_3()
+                            .gap_1()
+                            .items_center()
+                            .overflow_hidden()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .when_some(self.ssh_host.clone(), |bar, ssh| {
+                                bar.child(
+                                    h_flex()
+                                        .id("code-breadcrumb-ssh-badge")
+                                        .test_support()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .mr_1()
+                                        .rounded(theme.radius)
+                                        .bg(theme.secondary)
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Icon::new(LucideIcon::Server)
+                                                .size(px(11.0))
+                                                .text_color(theme.primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child(ssh.alias),
+                                        ),
+                                )
+                            })
+                            .child(
+                                Breadcrumb::new()
+                                    .id("code-breadcrumb-bar")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
                                     .gap_1()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .mr_1()
-                                    .rounded(theme.radius)
-                                    .bg(theme.secondary)
                                     .items_center()
-                                    .flex_shrink_0()
-                                    .child(
-                                        Icon::new(LucideIcon::Server)
-                                            .size(px(11.0))
-                                            .text_color(theme.primary),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(theme.foreground)
-                                            .child(ssh.alias),
-                                    ),
-                            )
-                        })
-                        .children(segments.into_iter().enumerate().flat_map(|(idx, seg)| {
-                            let is_last = idx + 1 == seg_count;
-                            let mut items = Vec::new();
-                            if idx > 0 {
-                                items.push(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("›")
-                                        .into_any_element(),
-                                );
-                            }
-                            items.push(
-                                div()
+                                    .overflow_hidden()
                                     .text_xs()
-                                    .text_color(if is_last && symbol_chain.is_empty() {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child(seg)
-                                    .into_any_element(),
-                            );
-                            items
-                        }))
-                        .children(symbol_chain.into_iter().flat_map(|(name, kind)| {
-                            vec![
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("›")
-                                    .into_any_element(),
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_accent)
-                                    .child(kind)
-                                    .into_any_element(),
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child(name)
-                                    .into_any_element(),
-                            ]
-                        })),
-                )
-            })
+                                    .children(segments.into_iter().map(BreadcrumbItem::new))
+                                    .children(symbol_chain.into_iter().map(|(name, kind)| {
+                                        BreadcrumbItem::new(format!("{kind} {name}"))
+                                    })),
+                            ),
+                    )
+                },
+            )
             // Language support install notice
             .when(show_install_notice, |this| {
                 let srv = active_server_lang.clone().unwrap_or_default();

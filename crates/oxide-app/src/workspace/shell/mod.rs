@@ -1283,6 +1283,10 @@ impl WorkspaceShell {
             dialog
                 .title("New Terminal")
                 .w(px(520.0))
+                // `NewTerminalPicker` handles Enter itself and closes via `close_dialog_slot`;
+                // suppress GPUI Kit 1.1's host fallback (`confirm_unclaimed_enter`) so pressing
+                // Enter in the filter input does not close the dialog mid-navigation.
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, window, cx| {
                     let restore = Rc::clone(&on_close_restore);
                     window.defer(cx, move |window, cx| restore(window, cx));

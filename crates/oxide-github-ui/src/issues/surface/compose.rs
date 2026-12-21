@@ -209,6 +209,9 @@ impl IssuesSurface {
     }
 
     pub(super) fn submit_create(&mut self, cx: &mut Context<Self>) {
+        if self.model.submitting {
+            return;
+        }
         let Some(target) = self.model.target.clone() else {
             return;
         };

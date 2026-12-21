@@ -1,14 +1,13 @@
 //! Presentational pieces of the Settings page: cards, rows, switches, buttons and status pills.
 
-use std::rc::Rc;
-
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Icon, ThemeStyled as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ElementId, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window, div, px, relative,
+    AnyElement, App, ClickEvent, ElementId, FocusHandle, FontWeight, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Window, div, px, relative,
 };
 
 use oxide_ui::theme::{OxidePalette, with_alpha};
@@ -25,19 +24,6 @@ pub fn keyed_focus_handle(
         .clone()
 }
 
-pub fn switch_focus_handle(
-    id: impl Into<ElementId>,
-    window: &mut Window,
-    cx: &mut App,
-) -> FocusHandle {
-    let id = id.into();
-    keyed_focus_handle(
-        SharedString::from(format!("settings-switch-focus-{id:?}")),
-        window,
-        cx,
-    )
-}
-
 pub fn button_focus_handle(
     id: impl Into<ElementId>,
     window: &mut Window,
@@ -50,11 +36,6 @@ pub fn button_focus_handle(
         cx,
     )
 }
-
-/// Switch pill dimensions: 32 x 18 px with a 14 px knob.
-const SWITCH_W: f32 = 32.0;
-const SWITCH_H: f32 = 18.0;
-const KNOB: f32 = 14.0;
 
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -157,61 +138,21 @@ pub fn group_title(p: OxidePalette, text: impl Into<SharedString>) -> AnyElement
         .into_any_element()
 }
 
-/// The pill switch: dark track with a white knob, accent track when on.
+/// Native toggle switch styled with the active palette's accent color.
 pub fn switch(
     p: OxidePalette,
     id: impl Into<ElementId>,
     on: bool,
     on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
-    window: &mut Window,
-    cx: &mut App,
 ) -> AnyElement {
     let id = id.into();
-    let focus = switch_focus_handle(id.clone(), window, cx);
-    let focused = focus.is_focused(window);
-    let on_toggle = Rc::new(on_toggle);
-    let on_toggle_key = Rc::clone(&on_toggle);
-    div()
-        .id(id)
-        .test_support()
-        .track_focus(&focus)
-        .relative()
-        .flex_none()
-        .w(px(SWITCH_W))
-        .h(px(SWITCH_H))
-        .rounded_full()
-        .cursor_pointer()
-        .bg(if on { p.accent } else { p.element })
-        .hover(move |s| s.bg(if on { p.accent_hover } else { p.element_hover }))
-        .active(move |s| {
-            s.bg(if on {
-                p.accent_pressed
-            } else {
-                p.element_active
-            })
-        })
-        .when(focused, |el| el.focus_ring_style(window, cx))
-        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-            let no_mods = !ev.keystroke.modifiers.control
-                && !ev.keystroke.modifiers.platform
-                && !ev.keystroke.modifiers.alt
-                && !ev.keystroke.modifiers.shift;
-            if no_mods && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                on_toggle_key(!on, window, cx);
-                cx.stop_propagation();
-            }
-        })
-        .child(
-            div()
-                .absolute()
-                .top(px((SWITCH_H - KNOB) / 2.0))
-                .left(px(if on { SWITCH_W - KNOB - 2.0 } else { 2.0 }))
-                .size(px(KNOB))
-                .rounded_full()
-                .bg(p.text_bright)
-                .shadow_sm(),
-        )
-        .on_click(move |_, window, cx| on_toggle(!on, window, cx))
+    let a11y_id = id.to_string();
+    Switch::new(id)
+        .accessibility_id(a11y_id)
+        .checked(on)
+        .small()
+        .color(p.accent)
+        .on_click(move |next, window, cx| on_toggle(*next, window, cx))
         .into_any_element()
 }
 
@@ -221,7 +162,7 @@ pub enum ButtonKind {
     Primary,
 }
 
-/// The `.btn.sm` button: 24 px tall, 12 px text, 6 px radius.
+/// Native small action button: 24 px tall, 12 px text, 6 px radius.
 #[allow(clippy::too_many_arguments)]
 pub fn button(
     p: OxidePalette,
@@ -233,75 +174,24 @@ pub fn button(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let primary = kind == ButtonKind::Primary;
-    let (bg, hover, pressed, border, fg) = if primary {
-        (
-            p.accent,
-            p.accent_hover,
-            p.accent_pressed,
-            p.accent,
-            p.accent_foreground,
-        )
-    } else {
-        (
-            p.elevated,
-            p.element_hover,
-            p.element_active,
-            p.element_border,
-            p.text,
-        )
-    };
     let id = id.into();
-    let mut el = h_flex()
-        .id(id.clone())
-        .test_support()
-        .flex_none()
-        .h(px(24.0))
-        .px(px(8.0))
-        .gap(px(4.0))
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_size(px(12.0))
-        .text_color(fg)
-        .font_weight(if primary {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
-        })
-        .child(text.into());
-    if disabled {
-        el = el.opacity(0.5);
+    let focus = button_focus_handle(id.clone(), window, cx);
+    let primary = kind == ButtonKind::Primary;
+    let pressed_bg = if primary {
+        p.accent_pressed
     } else {
-        let focus = button_focus_handle(id, window, cx);
-        let focused = focus.is_focused(window);
-        let on_click = Rc::new(on_click);
-        let on_click_key = Rc::clone(&on_click);
-        el = el
-            .track_focus(&focus)
-            .cursor_pointer()
-            .hover(move |s| {
-                s.bg(hover)
-                    .border_color(if primary { hover } else { border })
-            })
-            .active(move |s| s.bg(pressed))
-            .when(focused, |el| el.focus_ring_style(window, cx))
-            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                let no_mods = !ev.keystroke.modifiers.control
-                    && !ev.keystroke.modifiers.platform
-                    && !ev.keystroke.modifiers.alt
-                    && !ev.keystroke.modifiers.shift;
-                if no_mods && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                    on_click_key(&ClickEvent::default(), window, cx);
-                    cx.stop_propagation();
-                }
-            });
-        el = el.on_click(move |ev, window, cx| on_click(ev, window, cx));
-    }
-    el.into_any_element()
+        p.element_active
+    };
+    let btn = Button::new(id)
+        .small()
+        .rounded(ButtonRounded::Size(px(6.0)))
+        .label(text)
+        .track_focus(&focus)
+        .disabled(disabled)
+        .active(move |style| style.bg(pressed_bg))
+        .on_click(move |ev, window, cx| on_click(ev, window, cx));
+    let btn = if primary { btn.primary() } else { btn };
+    btn.into_any_element()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

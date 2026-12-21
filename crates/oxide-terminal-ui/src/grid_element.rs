@@ -3709,6 +3709,89 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    async fn terminal_grid_element_repaints_on_link_hover_and_stays_retained_when_idle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{ParentElement as _, Styled as _};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        struct RetainedGridHarness {
+            screen: Rc<RefCell<vt100::Screen>>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl gpui_kit::Render for RetainedGridHarness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                gpui_kit::div().size_full().child(
+                    TerminalGridElement::new("retained-test-grid", Rc::clone(&self.screen))
+                        .fill_height(true)
+                        .on_open_url(|_, _, _| {}),
+                )
+            }
+        }
+
+        let mut parser = vt100::Parser::new(nz(4), nz(40), 0);
+        parser.process(b"https://example.com\r\nplain text\r\n");
+        let screen = Rc::new(RefCell::new(parser.screen().clone()));
+        let renders = Rc::new(Cell::new(0));
+
+        let (_, window) = cx.add_window_view(|_, _| RetainedGridHarness {
+            screen: Rc::clone(&screen),
+            renders: Rc::clone(&renders),
+        });
+        window.run_until_parked();
+        assert_eq!(renders.get(), 1);
+        let retained = window.update(|window, _| window.view_retention());
+
+        // Move into the grid over empty cells, then verify subsequent idle moves stay retained.
+        window.simulate_mouse_move(point(px(400.), px(80.)), None, Modifiers::default());
+        window.run_until_parked();
+        let after_enter = renders.get();
+        window.simulate_mouse_move(point(px(410.), px(80.)), None, Modifiers::default());
+        window.run_until_parked();
+        if retained {
+            assert_eq!(
+                renders.get(),
+                after_enter,
+                "idle mouse moves over non-link cells must not trigger redundant repaints"
+            );
+        }
+
+        // Hovering the URL on row 0 triggers link-hover state change and window.refresh().
+        let before_hover = renders.get();
+        window.simulate_mouse_move(point(px(20.), px(8.)), None, Modifiers::default());
+        window.run_until_parked();
+        assert!(
+            renders.get() > before_hover,
+            "hovering a terminal URL must repaint"
+        );
+
+        // Moving off the URL clears hover, then subsequent idle moves stay retained.
+        window.simulate_mouse_move(point(px(400.), px(80.)), None, Modifiers::default());
+        window.run_until_parked();
+        let after_exit = renders.get();
+
+        window.simulate_mouse_move(point(px(420.), px(80.)), None, Modifiers::default());
+        window.run_until_parked();
+        if retained {
+            assert_eq!(
+                renders.get(),
+                after_exit,
+                "idle mouse moves over non-link cells must not trigger redundant repaints"
+            );
+        }
+    }
+
     #[test]
     fn word_and_logical_line_selection_handle_identifiers_shas_paths_ips_and_wrapping() {
         let mut parser = vt100::Parser::new(nz(6), nz(40), 50);

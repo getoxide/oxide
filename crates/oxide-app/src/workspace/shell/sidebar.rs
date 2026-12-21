@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tag::Tag;
@@ -16,7 +16,7 @@ use gpui_kit::{
     AppContext as _, Axis, Bounds, ClipboardItem, Context, Empty, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
     Point, Render, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
-    TestSupportExt as _, Window, canvas, div, img, px, relative, transparent_black,
+    TestSupportExt as _, Window, canvas, div, img, px, relative,
 };
 
 use super::navigation::FocusLandmark;
@@ -1420,14 +1420,12 @@ impl WorkspaceShell {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     Button::new(("sidebar-close-terminal", tab_id))
-                                        .custom(
-                                            ButtonCustomVariant::new(cx)
-                                                .color(transparent_black())
-                                                .foreground(palette.text_muted)
-                                                .hover(palette.element_active)
-                                                .hover_foreground(palette.text_bright)
-                                                .active(palette.element_active),
-                                        )
+                                        .ghost()
+                                        .text_color(palette.text_muted)
+                                        .active(move |s| {
+                                            s.bg(palette.element_active)
+                                                .text_color(palette.text_bright)
+                                        })
                                         .xsmall()
                                         .icon(IconName::Close)
                                         .tooltip("Close terminal")

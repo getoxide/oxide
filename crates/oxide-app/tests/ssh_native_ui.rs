@@ -127,9 +127,27 @@ fn trust_prompt_multiplexing_and_ssh_indicators(cx: &mut TestAppContext) {
     });
     h.update(cx, |_, _| {});
 
-    // Dialog should be open with "Trust & Connect". Press Enter to accept.
-    cx.simulate_keystrokes(h.handle, "enter");
-    h.update(cx, |_, _| {});
+    // Dialog focuses Cancel first; Tab to "Trust & Connect" then press Enter (KeyDown + KeyUp).
+    let os = cx.read(|cx| cx.platform_info().os);
+    for key in ["tab", "enter"] {
+        let keystroke = gpui_kit::Keystroke::parse_with_os(key, os).expect("parse keystroke");
+        cx.update_window(h.handle, |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }),
+                cx,
+            );
+        })
+        .expect("dispatch keystroke");
+        h.update(cx, |_, _| {});
+    }
 
     // Verify known_hosts was created in Oxide home.
     assert!(h.home.path().join("known_hosts").is_file());

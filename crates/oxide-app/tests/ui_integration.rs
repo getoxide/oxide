@@ -4334,7 +4334,7 @@ fn right_dock_tabs_are_keyboard_focusable_and_switchable(cx: &mut TestAppContext
     .expect("update window");
 
     // Enter activates PullRequests tool and focuses PullRequestsSurface.
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
@@ -4361,7 +4361,7 @@ fn right_dock_tabs_are_keyboard_focusable_and_switchable(cx: &mut TestAppContext
     })
     .expect("update window");
 
-    cx.simulate_keystrokes(handle, "space");
+    press_key(cx, handle, "space");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
@@ -5482,7 +5482,7 @@ fn dialog_traps_tab_activates_enter_and_restores_focus_on_escape(cx: &mut TestAp
     })
     .expect("escape restored");
 
-    // Re-open with Space, press Enter to activate primary Confirm action.
+    // Re-open with Space; AlertDialog::confirm() focuses Cancel first, so Tab to Confirm then Enter.
     press_key(cx, handle, "space");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -5490,6 +5490,7 @@ fn dialog_traps_tab_activates_enter_and_restores_focus_on_escape(cx: &mut TestAp
     })
     .expect("reopened");
 
+    press_key(cx, handle, "tab");
     press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(300));
@@ -6420,7 +6421,7 @@ fn terminal_branch_popover_filter_input_keyboard_flow(cx: &mut TestAppContext) {
     // Filter input is focused: typing filters choices, Enter checks out topic-07.
     cx.simulate_input(handle, "topic-07");
     cx.run_until_parked();
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
 
     wait_until(
         cx,
@@ -6745,7 +6746,7 @@ fn files_view_preview_open_type_ahead_and_escape(cx: &mut TestAppContext) {
     .expect("type-ahead readme.md");
 
     // Space previews `readme.md` (unpinned) while keeping keyboard focus in Files view.
-    cx.simulate_keystrokes(handle, "space");
+    press_key(cx, handle, "space");
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -6774,7 +6775,7 @@ fn files_view_preview_open_type_ahead_and_escape(cx: &mut TestAppContext) {
     })
     .expect("select zeta.rs");
 
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -6957,7 +6958,7 @@ fn files_view_keyboard_actions_and_context_menu(cx: &mut TestAppContext) {
     .expect("alt-n opens new file input");
 
     cx.simulate_input(handle, "created.txt");
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -6977,7 +6978,7 @@ fn files_view_keyboard_actions_and_context_menu(cx: &mut TestAppContext) {
     .expect("alt-shift-n opens new folder input");
 
     cx.simulate_input(handle, "newdir");
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -7817,7 +7818,7 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
                 .expect("highlighted issue")
         })
         .unwrap();
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(150));
     cx.run_until_parked();
@@ -7862,7 +7863,7 @@ fn issues_surface_filter_popover_and_new_issue_button_keyboard(cx: &mut TestAppC
     .unwrap();
 
     // Enter opens filter popover; Down navigates to Closed; Enter selects Closed.
-    cx.simulate_keystrokes(handle, "space");
+    press_key(cx, handle, "space");
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert!(
@@ -7885,7 +7886,7 @@ fn issues_surface_filter_popover_and_new_issue_button_keyboard(cx: &mut TestAppC
         );
     })
     .unwrap();
-    cx.simulate_keystrokes(handle, "space");
+    press_key(cx, handle, "space");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(250));
     cx.run_until_parked();
@@ -7928,7 +7929,7 @@ fn issues_surface_filter_popover_and_new_issue_button_keyboard(cx: &mut TestAppC
     })
     .unwrap();
 
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(150));
     cx.run_until_parked();
@@ -8108,7 +8109,7 @@ fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut T
         reached_close,
         "Tab from comment composer must reach Close split button"
     );
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(250));
     cx.run_until_parked();
@@ -8138,7 +8139,7 @@ fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut T
         }
     }
     assert!(reached_reopen, "Tab from composer must reach Reopen button");
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(250));
     cx.run_until_parked();
@@ -8572,7 +8573,7 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
     })
     .unwrap();
     cx.simulate_keystrokes(handle, "Alpha");
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -8646,7 +8647,7 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
     cx.simulate_keystrokes(handle, "down");
     cx.simulate_keystrokes(handle, "k");
     // Now at index 1 -> PR #102. Enter opens PR #102 detail.
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -8669,7 +8670,7 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
         );
     })
     .unwrap();
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -8757,7 +8758,7 @@ fn pr_surface_keyboard_detail_tabs_scrolling_and_actions(cx: &mut TestAppContext
     // Open PR surface and open PR #101 detail via Enter.
     cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
     cx.run_until_parked();
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.run_until_parked();
 
     cx.update_window(handle, |_, window, cx| {
@@ -8990,7 +8991,7 @@ fn pr_surface_keyboard_comment_composer_and_popovers(cx: &mut TestAppContext) {
     // Open PR surface and open PR #101 detail (starts on Overview).
     cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
     cx.run_until_parked();
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.run_until_parked();
 
     // 1. Pressing 'c' switches to Conversation tab and focuses comment composer.
@@ -9513,7 +9514,7 @@ fn settings_section_rail_keyboard_navigation(cx: &mut TestAppContext) {
     .expect("update window");
 
     // Enter enters section controls; Shift+Tab returns to rail.
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find("theme-system").focused(), Some(true));
@@ -9602,7 +9603,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    cx.simulate_keystrokes(handle, "space");
+    press_key(cx, handle, "space");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         // Escape from inside section controls? No, Left returns to rail; first verify Select dropdown.
@@ -9648,7 +9649,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
         "Tab must reach appearance-restore-defaults-btn"
     );
 
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(OxideTheme::read(cx).appearance, Appearance::default());
@@ -9684,7 +9685,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    cx.simulate_keystrokes(handle, "space");
+    press_key(cx, handle, "space");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
@@ -9694,7 +9695,7 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
@@ -9770,7 +9771,7 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     .expect("update window");
 
     // 1. Enter starts recording; Escape cancels recording without closing Settings and restores row focus.
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.simulate_keystrokes(handle, "escape");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -9793,7 +9794,7 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
 
     // 2. Space starts recording; pressing a conflicting global shortcut (Mod+,) keeps recording
     //    without triggering OpenSettings, then an unbound combo (Mod+Shift+Y) saves and restores focus.
-    cx.simulate_keystrokes(handle, "space");
+    press_key(cx, handle, "space");
     cx.simulate_keystrokes(handle, mod_comma);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -9837,7 +9838,7 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
@@ -9879,7 +9880,7 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    cx.simulate_keystrokes(handle, "enter");
+    press_key(cx, handle, "enter");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(cx.global::<ShortcutsGlobal>().overrides.is_empty());
@@ -10457,7 +10458,7 @@ fn titlebar_all_actions_and_ssh_upload_popover_keyboard_operable(cx: &mut TestAp
     })
     .expect("cancel button focused");
 
-    cx.simulate_keystrokes(handle, "space");
+    press_key(cx, handle, "space");
     cx.run_until_parked();
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(300));

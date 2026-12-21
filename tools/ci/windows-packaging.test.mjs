@@ -7,7 +7,7 @@ const repoFile = (path) => readFileSync(fileURLToPath(new URL(`../../${path}`, i
 const repoExists = (path) => existsSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)));
 
 describe("Windows exe identity", () => {
-  test("oxide-app embeds icon and version info (Oxide + release version) on Windows without colliding with gpui-pre manifest", () => {
+  test("oxide-app embeds icon and version info (Oxide + release version) on Windows without colliding with gpui-fast manifest", () => {
     const cargoToml = repoFile("crates/oxide-app/Cargo.toml");
     assert.match(cargoToml, /\[build-dependencies\][\s\S]*embed-resource\s*=/);
 
@@ -21,7 +21,7 @@ describe("Windows exe identity", () => {
     assert.ok(repoExists("crates/oxide-app/windows/oxide.rc"), "crates/oxide-app/windows/oxide.rc must exist");
     const rc = repoFile("crates/oxide-app/windows/oxide.rc");
     assert.match(rc, /1\s+ICON\s+"[^"]*icon\.ico"/);
-    assert.doesNotMatch(rc, /1\s+24\s+/, "gpui-pre already embeds RT_MANIFEST (1 24); a second one causes CVT1100");
+    assert.doesNotMatch(rc, /1\s+24\s+/, "gpui-fast already embeds RT_MANIFEST (1 24); a second one causes CVT1100");
     assert.match(rc, /VERSIONINFO/);
     assert.match(rc, /"ProductName",\s*"Oxide"/);
     assert.match(rc, /"FileDescription",\s*"Oxide"/);

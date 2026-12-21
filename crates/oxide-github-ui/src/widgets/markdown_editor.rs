@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+use gpui_kit::component::button::{
+    Button, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _,
 };
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, KeyDownEvent,
@@ -94,8 +94,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
     let textarea = props.textarea.clone();
     let value = textarea.read(cx).value().to_string();
 
-    let on_write = Arc::clone(&props.on_toggle_preview);
-    let on_preview = Arc::clone(&props.on_toggle_preview);
+    let on_toggle_preview = Arc::clone(&props.on_toggle_preview);
     let on_submit = props.on_submit;
 
     v_flex()
@@ -119,25 +118,34 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                 .border_b_1()
                 .border_color(palette.border)
                 .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
+                    ToggleGroup::new(SharedString::from(format!("{id_prefix}-mode-toggle")))
+                        .ghost()
+                        .xsmall()
+                        .single()
+                        .accessibility_label("Markdown editor mode")
+                        .accessibility_id(format!("{id_prefix}-mode-toggle"))
                         .child(
-                            Button::new(SharedString::from(format!("{id_prefix}-tab-write")))
-                                .ghost()
-                                .xsmall()
-                                .selected(!preview)
+                            Toggle::new(SharedString::from(format!("{id_prefix}-tab-write")))
                                 .label("Write")
-                                .on_click(move |_, window, cx| on_write(false, window, cx)),
+                                .checked(!preview),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("{id_prefix}-tab-preview")))
-                                .ghost()
-                                .xsmall()
-                                .selected(preview)
+                            Toggle::new(SharedString::from(format!("{id_prefix}-tab-preview")))
                                 .label("Preview")
-                                .on_click(move |_, window, cx| on_preview(true, window, cx)),
-                        ),
+                                .checked(preview),
+                        )
+                        .on_click(move |checks, window, cx| {
+                            let next_preview = if checks.first().copied().unwrap_or(false) {
+                                false
+                            } else if checks.get(1).copied().unwrap_or(false) {
+                                true
+                            } else {
+                                preview
+                            };
+                            if next_preview != preview {
+                                on_toggle_preview(next_preview, window, cx);
+                            }
+                        }),
                 )
                 .when(!preview, |row| {
                     row.child(
@@ -202,11 +210,16 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                         let m = &ev.keystroke.modifiers;
                         if ev.keystroke.key == "enter" && (m.platform || m.control) {
                             cx.stop_propagation();
-                            submit(window, cx);
+                            if !disabled {
+                                submit(window, cx);
+                            }
                         }
                     })
                 })
-                .child(Textarea::new(&textarea).small().disabled(disabled))
+                // Do not toggle `Textarea::disabled(disabled)`: in GPUI Kit 1.0,
+                // disabling an input clears its undo/redo history, which would wipe
+                // recoverable edits if a submission fails.
+                .child(Textarea::new(&textarea).small())
                 .into_any_element()
         })
         .into_any_element()

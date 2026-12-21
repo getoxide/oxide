@@ -352,12 +352,15 @@ impl LocalServersItem {
         };
         let item = cx.entity();
         let trigger = footer_shown(cx).then(|| self.focus_handle.clone());
+        // Focus the trigger synchronously before the popover renders closed so
+        // `PopoverState::transition_to(false)` does not schedule a deferred focus
+        // restore that would steal focus back from the alert dialog.
+        if let Some(trigger) = &trigger {
+            trigger.focus(window, cx);
+        }
         // After the list has closed. The prompt gives the focus back to what has it now: the
         // item's trigger, or while the Footer is hidden what had it before the list's dialog.
         window.defer(cx, move |window, cx| {
-            if let Some(trigger) = &trigger {
-                trigger.focus(window, cx);
-            }
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let item = item.clone();
                 let trigger = trigger.clone();

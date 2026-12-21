@@ -442,11 +442,12 @@ impl CodeWorkbenchView {
             else {
                 return false;
             };
-            // Break undo coalescing at the current cursor before deleting so this
-            // soft-tab Backspace is a single atomic undo step.
+            // Wrap in an undo group so soft-tab Backspace is a single atomic undo step.
+            state.begin_undo_group();
             state.set_selected_range(cursor..cursor, cx);
             let utf16 = byte_range_to_utf16(&text, range);
             state.replace_text_in_range(Some(utf16), "", window, cx);
+            state.end_undo_group();
             true
         });
     }
@@ -471,10 +472,12 @@ impl CodeWorkbenchView {
             else {
                 return false;
             };
+            state.begin_undo_group();
             state.set_selected_range(cursor..cursor, cx);
             let utf16 = byte_range_to_utf16(&text, cursor..cursor);
             let indent = " ".repeat(spaces);
             state.replace_text_in_range(Some(utf16), &indent, window, cx);
+            state.end_undo_group();
             true
         });
     }
@@ -502,10 +505,12 @@ impl CodeWorkbenchView {
                 // Return true so we don't redundantly fall through to OutdentInline (also a no-op).
                 return true;
             };
+            state.begin_undo_group();
             state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
             let utf16 = byte_range_to_utf16(&text, edit.byte_range);
             state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
             state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+            state.end_undo_group();
             true
         });
     }
@@ -519,10 +524,12 @@ impl CodeWorkbenchView {
         cx: &mut Context<EditorState>,
     ) {
         let orig_sel = state.selected_range();
+        state.begin_undo_group();
         state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
         let utf16 = byte_range_to_utf16(text, edit.byte_range);
         state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
         state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+        state.end_undo_group();
     }
 
     pub(super) fn with_focused_editor(

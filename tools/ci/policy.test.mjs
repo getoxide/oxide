@@ -386,12 +386,17 @@ describe("dependabotDecision", () => {
     assert.equal(dependabotDecision([update("minor", "v0.11.0", "v0.12.0")]).decision, "manual");
   });
 
-  test("majors and the gpui-kit group need review", () => {
+  test("majors, the gpui-kit group, and any gpui/gpui_*/gpui-*/gpui-fast* crate need review", () => {
     assert.equal(dependabotDecision([update("major", "1.0.0", "2.0.0")]).decision, "manual");
     for (const dependencyGroup of ["gpui-kit"]) {
       const result = dependabotDecision([update("patch", "0.12.0", "0.12.1", { dependencyGroup })]);
       assert.equal(result.decision, "manual");
       assert.match(result.reason, new RegExp(dependencyGroup));
+    }
+    for (const dependencyName of ["gpui", "gpui_macros", "gpui_wgpu", "gpui-kit", "gpui-base", "gpui-component", "gpui-fast", "gpui-fast-linux"]) {
+      const result = dependabotDecision([update("patch", "1.0.0", "1.0.1", { dependencyName })]);
+      assert.equal(result.decision, "manual", dependencyName);
+      assert.match(result.reason, /GPUI/);
     }
   });
 
