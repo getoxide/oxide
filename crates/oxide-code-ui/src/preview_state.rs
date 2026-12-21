@@ -329,11 +329,21 @@ pub(crate) enum RasterLoad {
     },
 }
 
+/// Fast non-cryptographic `(len, hash)` fingerprint for detecting binary image changes on disk
+/// without retaining full image bytes in memory.
+pub(crate) fn bytes_fingerprint(bytes: &[u8]) -> (u64, u64) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    (bytes.len() as u64, hasher.finish())
+}
+
 pub(crate) enum LocalMarkdownImage {
     Loading(u64),
     Loaded {
         image: Arc<Image>,
         natural_size: Option<(u32, u32)>,
+        fingerprint: (u64, u64),
     },
     Failed(RasterPreviewError),
 }

@@ -84,6 +84,8 @@ struct TreeSnapshot {
 }
 
 /// Keeps one tree per Terminal, so selecting another Terminal and coming back shows it as left.
+type GitStatusesChangedCallback = Rc<dyn Fn(&HashMap<String, oxide_core::GitFileStatus>, &mut App)>;
+
 #[derive(Default)]
 struct TreeMemory {
     trees: HashMap<u32, TreeSnapshot>,
@@ -159,11 +161,14 @@ pub struct FilesView {
     busy: bool,
     expanded: BTreeSet<String>,
     entries: BTreeMap<String, Vec<FileEntry>>,
+    git_statuses: HashMap<String, oxide_core::GitFileStatus>,
+    on_git_statuses_changed: Option<GitStatusesChangedCallback>,
     /// The trees of the Terminals that are not selected.
     memory: TreeMemory,
     cached_rows: Vec<FlattenedRow>,
     loading_dirs: BTreeSet<String>,
     selected_path: Option<String>,
+    pending_scroll_to: Option<String>,
     type_ahead_query: String,
     _type_ahead_reset_task: Option<Task<()>>,
     copied_path: Option<String>,
@@ -198,10 +203,13 @@ impl FilesView {
             busy: false,
             expanded: BTreeSet::new(),
             entries: BTreeMap::new(),
+            git_statuses: HashMap::new(),
+            on_git_statuses_changed: None,
             memory: TreeMemory::default(),
             cached_rows: Vec::new(),
             loading_dirs: BTreeSet::new(),
             selected_path: None,
+            pending_scroll_to: None,
             type_ahead_query: String::new(),
             _type_ahead_reset_task: None,
             copied_path: None,
@@ -265,6 +273,52 @@ impl FilesView {
 
     pub fn selected_path(&self) -> Option<&str> {
         self.selected_path.as_deref()
+    }
+
+    pub fn is_expanded(&self, dir: &str) -> bool {
+        self.expanded.contains(dir)
+    }
+
+    /// Expands all ancestor folders of `rel_path`, selects the file row, and scrolls it into view.
+    pub fn reveal_file(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        let normalized = normalized.trim_matches('/').to_string();
+        if normalized.is_empty() {
+            return;
+        }
+        let mut newly_expanded = false;
+        let parts: Vec<&str> = normalized.split('/').collect();
+        if parts.len() > 1 {
+            let mut ancestor = String::new();
+            for part in &parts[..parts.len() - 1] {
+                if !ancestor.is_empty() {
+                    ancestor.push('/');
+                }
+                ancestor.push_str(part);
+                if self.expanded.insert(ancestor.clone()) {
+                    newly_expanded = true;
+                }
+                if !self.entries.contains_key(&ancestor) {
+                    self.load_dir(ancestor.clone(), cx);
+                }
+            }
+        }
+        if newly_expanded {
+            self.rewatch(cx);
+        }
+        self.selected_path = Some(normalized.clone());
+        self.pending_scroll_to = Some(normalized.clone());
+        self.rebuild_flattened_rows();
+        if let Some(idx) = self
+            .cached_rows
+            .iter()
+            .position(|row| !row.pending && row.entry.path == normalized)
+        {
+            self.scroll_handle
+                .scroll_to_item(idx, ScrollStrategy::Center);
+            self.pending_scroll_to = None;
+        }
+        cx.notify();
     }
 
     pub fn has_inline_input(&self) -> bool {
@@ -342,6 +396,63 @@ impl FilesView {
         for dir in dirs_to_reload {
             self.load_dir(dir, cx);
         }
+        self.refresh_git_statuses(cx);
+    }
+
+    /// Registers a listener invoked whenever Git statuses refresh for the current folder.
+    pub fn set_on_git_statuses_changed(&mut self, callback: GitStatusesChangedCallback) {
+        self.on_git_statuses_changed = Some(callback);
+    }
+
+    /// Replaces the cached Git statuses (useful for tests and external pushes).
+    pub fn set_git_statuses(
+        &mut self,
+        statuses: HashMap<String, oxide_core::GitFileStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_statuses = statuses;
+        if let Some(cb) = &self.on_git_statuses_changed {
+            cb(&self.git_statuses, cx);
+        }
+        cx.notify();
+    }
+
+    /// Returns the effective Git status of a row (bubbling descendant changes up to folders
+    /// and propagating `Ignored` from ancestor directories).
+    pub fn git_status_for(&self, path: &str, is_dir: bool) -> Option<oxide_core::GitFileStatus> {
+        entry_git_status(&self.git_statuses, path, is_dir)
+    }
+
+    fn refresh_git_statuses(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder.clone() else {
+            self.git_statuses.clear();
+            return;
+        };
+        if self.ssh_host.is_some() {
+            return;
+        }
+        let folder_for_check = folder.clone();
+        run_core(
+            cx,
+            move |_core| {
+                oxide_core::Result::Ok(oxide_core::git_file_statuses_at(std::path::Path::new(
+                    &folder,
+                )))
+            },
+            move |this, result, cx| {
+                if this.folder.as_deref() != Some(folder_for_check.as_str()) {
+                    return;
+                }
+                if let Ok(statuses) = result {
+                    this.git_statuses = statuses;
+                    if let Some(cb) = &this.on_git_statuses_changed {
+                        cb(&this.git_statuses, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
     }
 
     /// Watches the folder and every open subfolder again, after the folder or the open
@@ -898,6 +1009,16 @@ impl FilesView {
         let mut out = Vec::new();
         self.collect_rows("", 0, &mut out);
         self.cached_rows = out;
+        if let Some(target) = self.pending_scroll_to.clone()
+            && let Some(idx) = self
+                .cached_rows
+                .iter()
+                .position(|row| !row.pending && row.entry.path == target)
+        {
+            self.scroll_handle
+                .scroll_to_item(idx, ScrollStrategy::Center);
+            self.pending_scroll_to = None;
+        }
     }
 
     fn collect_rows(&self, dir: &str, depth: usize, out: &mut Vec<FlattenedRow>) {
@@ -1544,6 +1665,32 @@ impl Render for FilesView {
                                             );
                                         }
                                         let is_expanded = is_dir && this.expanded.contains(&path);
+                                        let row_git_status =
+                                            entry_git_status(&this.git_statuses, &path, is_dir);
+                                        let is_git_ignored = row_git_status
+                                            == Some(oxide_core::GitFileStatus::Ignored);
+                                        let row_text_color = if is_git_ignored {
+                                            theme.muted_foreground
+                                        } else if let Some(status) = row_git_status {
+                                            match status {
+                                                oxide_core::GitFileStatus::Modified => {
+                                                    palette.warning
+                                                }
+                                                oxide_core::GitFileStatus::Added
+                                                | oxide_core::GitFileStatus::Untracked => {
+                                                    palette.success
+                                                }
+                                                oxide_core::GitFileStatus::Deleted
+                                                | oxide_core::GitFileStatus::Conflicted => {
+                                                    palette.danger
+                                                }
+                                                oxide_core::GitFileStatus::Ignored => {
+                                                    theme.muted_foreground
+                                                }
+                                            }
+                                        } else {
+                                            theme.foreground
+                                        };
                                         let is_selected =
                                             this.selected_path.as_deref() == Some(path.as_str());
                                         let is_row_highlighted = is_focused && is_selected;
@@ -1621,6 +1768,7 @@ impl Render for FilesView {
                                                 )
                                             })
                                             .occlude(true)
+                                            .when(is_git_ignored, |el| el.opacity(0.55))
                                             .child(
                                                 h_flex()
                                                     .flex_1()
@@ -1658,9 +1806,38 @@ impl Render for FilesView {
                                                             .min_w_0()
                                                             .truncate()
                                                             .text_xs()
-                                                            .text_color(theme.foreground)
+                                                            .text_color(row_text_color)
                                                             .child(SharedString::from(name)),
                                                     ),
+                                            )
+                                            .when_some(
+                                                row_git_status.filter(|s| !s.short_label().is_empty()),
+                                                |el, status| {
+                                                    let badge_color = match status {
+                                                        oxide_core::GitFileStatus::Modified => {
+                                                            palette.warning
+                                                        }
+                                                        oxide_core::GitFileStatus::Added
+                                                        | oxide_core::GitFileStatus::Untracked => {
+                                                            palette.success
+                                                        }
+                                                        oxide_core::GitFileStatus::Deleted
+                                                        | oxide_core::GitFileStatus::Conflicted => {
+                                                            palette.danger
+                                                        }
+                                                        oxide_core::GitFileStatus::Ignored => {
+                                                            theme.muted_foreground
+                                                        }
+                                                    };
+                                                    el.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .px_1()
+                                                            .text_xs()
+                                                            .text_color(badge_color)
+                                                            .child(status.short_label()),
+                                                    )
+                                                },
                                             )
                                             .when(is_row_highlighted, |el| {
                                                 el.child(
@@ -2127,4 +2304,76 @@ mod tests {
     fn an_unknown_terminal_has_no_tree() {
         assert!(TreeMemory::default().take(7, "/p").is_none());
     }
+
+    #[test]
+    fn entry_git_status_bubbles_changes_and_inherits_ignored() {
+        let mut map = HashMap::new();
+        map.insert("src/a.rs".to_string(), oxide_core::GitFileStatus::Untracked);
+        map.insert(
+            "src/sub/b.rs".to_string(),
+            oxide_core::GitFileStatus::Modified,
+        );
+        map.insert("target".to_string(), oxide_core::GitFileStatus::Ignored);
+
+        assert_eq!(
+            entry_git_status(&map, "src/a.rs", false),
+            Some(oxide_core::GitFileStatus::Untracked)
+        );
+        assert_eq!(
+            entry_git_status(&map, "src", true),
+            Some(oxide_core::GitFileStatus::Modified)
+        );
+        assert_eq!(
+            entry_git_status(&map, "target", true),
+            Some(oxide_core::GitFileStatus::Ignored)
+        );
+        assert_eq!(
+            entry_git_status(&map, "target/debug/app", false),
+            Some(oxide_core::GitFileStatus::Ignored)
+        );
+        assert_eq!(entry_git_status(&map, "README.md", false), None);
+    }
+}
+
+/// Computes the effective Git status of a file or folder row.
+///
+/// - Direct matches win.
+/// - Folders bubble up the highest-priority non-`Ignored` status among descendants.
+/// - Entries under an `Ignored` ancestor directory inherit `Ignored`.
+#[allow(
+    clippy::items_after_test_module,
+    reason = "public helper kept beside the git status tests at the end of the file"
+)]
+pub fn entry_git_status(
+    statuses: &HashMap<String, oxide_core::GitFileStatus>,
+    path: &str,
+    is_dir: bool,
+) -> Option<oxide_core::GitFileStatus> {
+    if let Some(&status) = statuses.get(path) {
+        return Some(status);
+    }
+    if is_dir {
+        let prefix = format!("{path}/");
+        let mut best: Option<oxide_core::GitFileStatus> = None;
+        for (key, &status) in statuses {
+            if key.starts_with(&prefix)
+                && status != oxide_core::GitFileStatus::Ignored
+                && best.is_none_or(|b| status.folder_priority() > b.folder_priority())
+            {
+                best = Some(status);
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    // Check whether any ancestor directory is marked `Ignored`.
+    let mut cursor = path;
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
+        if statuses.get(parent) == Some(&oxide_core::GitFileStatus::Ignored) {
+            return Some(oxide_core::GitFileStatus::Ignored);
+        }
+        cursor = parent;
+    }
+    None
 }

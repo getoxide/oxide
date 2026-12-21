@@ -222,7 +222,206 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cancel_rename_prompt(window, cx) || self.try_cancel_snippet(window, cx) {
+        let dismissed_diag = self.dismiss_diagnostic_hover(cx);
+        if self.cancel_rename_prompt(window, cx)
+            || self.try_cancel_snippet(window, cx)
+            || dismissed_diag
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_capture_copy(
+        &mut self,
+        _: &InputCopy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        let state = editor_state.read(cx);
+        let selections: Vec<Range<usize>> =
+            state.selections().into_iter().map(|(r, _)| r).collect();
+        if selections.iter().any(|r| !r.is_empty()) {
+            self.model.clear_line_copy();
+            return;
+        }
+        let text = state.value().to_string();
+        let Some(edit) = compute_line_copy(&text, &selections) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(edit.clipboard_text.clone()));
+        self.model.record_line_copy(edit.clipboard_text);
+        cx.stop_propagation();
+    }
+
+    pub(super) fn on_capture_cut(
+        &mut self,
+        _: &InputCut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        let (selections, is_editable) = {
+            let state = editor_state.read(cx);
+            let sels: Vec<Range<usize>> = state.selections().into_iter().map(|(r, _)| r).collect();
+            (sels, state.is_editable())
+        };
+        if selections.iter().any(|r| !r.is_empty()) {
+            if !truncated && is_editable {
+                self.model.clear_line_copy();
+            }
+            return;
+        }
+        // In read-only or truncated files, ignore empty-selection Cut without modifying
+        // the buffer or clipboard.
+        if truncated || !is_editable {
+            cx.stop_propagation();
+            return;
+        }
+        let mut in_ime = false;
+        let clipboard_text = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                in_ime = true;
+                return None;
+            }
+            let text = state.value().to_string();
+            let edit = compute_line_cut(&text, &selections)?;
+            cx.write_to_clipboard(ClipboardItem::new_string(edit.clipboard_text.clone()));
+            state.begin_undo_group();
+            for range in edit.delete_ranges.iter().rev() {
+                let utf16 = byte_range_to_utf16(&text, range.clone());
+                state.replace_text_in_range(Some(utf16), "", window, cx);
+            }
+            let new_selections: Vec<(Range<usize>, bool)> = edit
+                .new_selections
+                .into_iter()
+                .map(|r| (r, false))
+                .collect();
+            state.set_selections(new_selections, cx);
+            state.end_undo_group();
+            Some(edit.clipboard_text)
+        });
+        if in_ime {
+            return;
+        }
+        if let Some(text) = clipboard_text {
+            self.model.record_line_copy(text);
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn on_capture_paste(
+        &mut self,
+        _: &InputPaste,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if !self.model.is_line_copy(&pasted) {
+            return;
+        }
+        let handled = editor_state.update(cx, |state, cx| {
+            if !state.is_editable() || state.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            let selections: Vec<Range<usize>> =
+                state.selections().into_iter().map(|(r, _)| r).collect();
+            if selections.iter().any(|r| !r.is_empty()) {
+                return false;
+            }
+            let text = state.value().to_string();
+            let Some(edit) = compute_line_paste(&text, &selections, &pasted) else {
+                return false;
+            };
+            state.begin_undo_group();
+            for (offset, insert_text) in edit.insertions.iter().rev() {
+                let utf16 = byte_range_to_utf16(&text, *offset..*offset);
+                state.replace_text_in_range(Some(utf16), insert_text, window, cx);
+            }
+            let new_selections: Vec<(Range<usize>, bool)> = edit
+                .new_selections
+                .into_iter()
+                .map(|r| (r, false))
+                .collect();
+            state.set_selections(new_selections, cx);
+            state.end_undo_group();
+            true
+        });
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_capture_move_home(
+        &mut self,
+        _: &MoveHome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_smart_home(false, window, cx);
+    }
+
+    pub(super) fn on_capture_select_to_start_of_line(
+        &mut self,
+        _: &SelectToStartOfLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_smart_home(true, window, cx);
+    }
+
+    fn apply_smart_home(&mut self, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((editor_state, _truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        let word_wrap = self.settings.word_wrap != WordWrapOption::Off;
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            let selections = state.selections();
+            if selections.is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let visual_line_starts: Vec<Option<usize>> = if word_wrap {
+                let display_map = state.display_map();
+                selections
+                    .iter()
+                    .map(|(range, reversed)| {
+                        let cursor = if *reversed { range.start } else { range.end };
+                        let display_row = display_map.offset_to_display_row(cursor, false);
+                        if display_map.is_spacer_row(display_row) {
+                            return None;
+                        }
+                        let buf_line = display_map.display_row_to_buffer_line(display_row);
+                        if display_map.visible_wrap_row_count_for_buffer_line(buf_line) <= 1 {
+                            return None;
+                        }
+                        Some(display_map.display_row_column_to_offset(display_row, 0))
+                    })
+                    .collect()
+            } else {
+                vec![None; selections.len()]
+            };
+            let next_selections =
+                compute_smart_home_selections(&text, &selections, extend, &visual_line_starts);
+            state.set_selections(next_selections, cx);
+            true
+        });
+        if handled {
             cx.stop_propagation();
         }
     }
@@ -272,7 +471,11 @@ impl CodeWorkbenchView {
             cx.propagate();
             return;
         }
-        let settings = self.settings.clone();
+        let mut settings = self.settings.clone();
+        if let Some(tab) = self.active_tab() {
+            settings.insert_spaces = tab.insert_spaces;
+            settings.tab_size = tab.tab_size;
+        }
         let handled = editor_state.update(cx, |state, cx| {
             if state.marked_text_range(window, cx).is_some() {
                 return false;
@@ -702,38 +905,266 @@ impl CodeWorkbenchView {
         });
     }
 
+    pub(super) fn on_insert_line_above_action(
+        &mut self,
+        _: &InsertLineAbove,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let auto_indent = settings.auto_indent != AutoIndentOption::None;
+            let edit = compute_insert_line_above(
+                &text,
+                cursor,
+                &lang,
+                usize::from(settings.tab_size),
+                settings.insert_spaces,
+                auto_indent,
+            );
+            Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            true
+        });
+    }
+
+    pub(super) fn on_select_line_action(
+        &mut self,
+        _: &SelectLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        if let Some(tab) = self.active_tab_mut() {
+            tab.buffer.cursor_history.push(prev.clone());
+        }
+        editor_state.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let next: Vec<(Range<usize>, bool)> = prev
+                .into_iter()
+                .map(|(r, _)| (compute_select_line(&text, r), false))
+                .collect();
+            if !next.is_empty() {
+                state.set_selections(next, cx);
+            }
+        });
+    }
+
+    pub(super) fn on_join_lines_action(
+        &mut self,
+        _: &JoinLines,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if let Some(edit) = compute_join_lines(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            }
+            true
+        });
+    }
+
+    pub(super) fn on_expand_selection_action(
+        &mut self,
+        _: &ExpandSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        let next = {
+            let state = editor_state.read(cx);
+            let text = state.value().to_string();
+            prev.iter()
+                .map(|(r, _)| (compute_expand_selection(&text, r.clone(), &lang), false))
+                .collect::<Vec<_>>()
+        };
+        if next != prev {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.buffer.expand_history.push(prev.clone());
+                tab.buffer.cursor_history.push(prev);
+            }
+            editor_state.update(cx, |state, cx| {
+                state.set_selections(next, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_shrink_selection_action(
+        &mut self,
+        _: &ShrinkSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let restored = self
+            .active_tab_mut()
+            .and_then(|tab| tab.buffer.expand_history.pop());
+        if let Some(prev) = restored {
+            editor_state.update(cx, |state, cx| {
+                state.set_selections(prev, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_add_cursor_above_action(
+        &mut self,
+        _: &AddCursorAbove,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_cursor_vertical(-1, window, cx);
+    }
+
+    pub(super) fn on_add_cursor_below_action(
+        &mut self,
+        _: &AddCursorBelow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_cursor_vertical(1, window, cx);
+    }
+
+    fn add_cursor_vertical(
+        &mut self,
+        direction: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        let next = {
+            let state = editor_state.read(cx);
+            let text = state.value().to_string();
+            compute_add_cursor_vertical(&text, &prev, direction)
+        };
+        if next != prev {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.buffer.cursor_history.push(prev);
+            }
+            editor_state.update(cx, |state, cx| {
+                state.set_selections(next, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_undo_cursor_action(
+        &mut self,
+        _: &UndoCursor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let restored = self
+            .active_tab_mut()
+            .and_then(|tab| tab.buffer.cursor_history.pop());
+        if let Some(prev) = restored {
+            editor_state.update(cx, |state, cx| {
+                state.set_selections(prev, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_sort_lines_ascending_action(
+        &mut self,
+        _: &SortLinesAscending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_lines(false, window, cx);
+    }
+
+    pub(super) fn on_sort_lines_descending_action(
+        &mut self,
+        _: &SortLinesDescending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_lines(true, window, cx);
+    }
+
+    fn sort_lines(&mut self, descending: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_sort_lines(&text, sel, descending) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
     pub(super) fn on_select_next_occurrence_action(
         &mut self,
         _: &SelectNextOccurrence,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.with_focused_editor(window, cx, |state, _, cx| {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        let changed = editor_state.update(cx, |state, cx| {
             let text = state.value().to_string();
             let sel = state.selected_range();
             if sel.is_empty() {
                 if let Some(range) = word_range_at(&text, state.cursor()) {
                     state.set_selected_range(range, cx);
+                    return true;
                 }
+                return false;
+            }
+            let existing = state.selections();
+            let needle = &text[sel.clone()];
+            let matches = all_occurrences(&text, needle);
+            let last_end = existing.iter().map(|(r, _)| r.end).max().unwrap_or(sel.end);
+            let next = matches
+                .iter()
+                .find(|m| m.start >= last_end && !existing.iter().any(|(r, _)| r == *m))
+                .or_else(|| {
+                    matches
+                        .iter()
+                        .find(|m| !existing.iter().any(|(r, _)| r == *m))
+                })
+                .cloned();
+            if let Some(next) = next {
+                state.add_selection(next, cx);
+                true
             } else {
-                let existing = state.selections();
-                let needle = &text[sel.clone()];
-                let matches = all_occurrences(&text, needle);
-                let last_end = existing.iter().map(|(r, _)| r.end).max().unwrap_or(sel.end);
-                let next = matches
-                    .iter()
-                    .find(|m| m.start >= last_end && !existing.iter().any(|(r, _)| r == *m))
-                    .or_else(|| {
-                        matches
-                            .iter()
-                            .find(|m| !existing.iter().any(|(r, _)| r == *m))
-                    })
-                    .cloned();
-                if let Some(next) = next {
-                    state.add_selection(next, cx);
-                }
+                false
             }
         });
+        if changed && let Some(tab) = self.active_tab_mut() {
+            tab.buffer.cursor_history.push(prev);
+        }
     }
 
     pub(super) fn on_select_all_occurrences_action(
@@ -742,7 +1173,12 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.with_focused_editor(window, cx, |state, _, cx| {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        let prev = editor_state.read(cx).selections();
+        let changed = editor_state.update(cx, |state, cx| {
             let text = state.value().to_string();
             let sel = state.selected_range();
             let target = if sel.is_empty() {
@@ -751,15 +1187,21 @@ impl CodeWorkbenchView {
                 Some(sel)
             };
             let Some(range) = target else {
-                return;
+                return false;
             };
             let matches = all_occurrences(&text, &text[range]);
             if !matches.is_empty() {
                 let selections: Vec<(Range<usize>, bool)> =
                     matches.into_iter().map(|r| (r, false)).collect();
                 state.set_selections(selections, cx);
+                true
+            } else {
+                false
             }
         });
+        if changed && let Some(tab) = self.active_tab_mut() {
+            tab.buffer.cursor_history.push(prev);
+        }
     }
 
     pub(super) fn on_fold_action(&mut self, _: &Fold, window: &mut Window, cx: &mut Context<Self>) {
@@ -817,6 +1259,522 @@ impl CodeWorkbenchView {
     ) {
         self.with_focused_editor(window, cx, |state, _, cx| {
             state.unfold_all(cx);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::component::input::Undo as InputUndo;
+    use gpui_kit::test::TestWindowExt as _;
+
+    use super::*;
+
+    fn open_workbench_with_file(
+        cx: &mut gpui_kit::TestAppContext,
+        rel_path: &str,
+        content: &str,
+    ) -> (
+        gpui_kit::VisualTestContext,
+        Entity<CodeWorkbenchView>,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let full_path = repo.join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full_path, content).expect("write file");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| {
+                        cx.new(|cx| CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx))
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        view.update_in(&mut window, |v, win, cx| {
+            v.open_file(rel_path.to_string(), true, win, cx);
+        });
+        window.run_until_parked();
+
+        // Focus the active editor so capture_action guards match real keyboard focus.
+        view.update_in(&mut window, |v, win, cx| {
+            if let Some(tab) = v.active_tab() {
+                let fh = tab.buffer.editor_state.read(cx).focus_handle(cx);
+                win.focus(&fh, cx);
+            }
+        });
+        window.update(|win, cx| win.render_frame(cx));
+
+        (window, view, temp)
+    }
+
+    #[gpui_kit::test]
+    async fn empty_selection_copy_cut_undo_and_line_wise_paste(cx: &mut gpui_kit::TestAppContext) {
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/main.rs", "alpha\nbeta\ngamma");
+
+        // Place empty cursor inside "beta" (col 2, byte 8).
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(8..8, cx));
+        });
+
+        // Empty-selection Copy copies full line including LF.
+        window.dispatch_action(InputCopy);
+        window.update(|_win, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("beta\n")
+            );
+        });
+
+        // Move cursor to "gamma" col 2 (byte 13) and line-wise Paste inserts above "gamma".
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(13..13, cx));
+        });
+        window.dispatch_action(InputPaste);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "alpha\nbeta\nbeta\ngamma");
+            // Cursor preserved at col 2 on "gamma" (13 + 5 = 18).
+            assert_eq!(es.selected_range(), 18..18);
+        });
+
+        // Paste over a non-empty selection replaces the selected text normally.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(0..5, cx));
+        });
+        window.dispatch_action(InputPaste);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "beta\n\nbeta\nbeta\ngamma");
+        });
+
+        // Reset to clean content and test atomic empty-selection Cut + Undo.
+        view.update_in(&mut window, |v, win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| {
+                s.set_value("alpha\nbeta\ngamma", win, cx);
+                s.set_selected_range(8..8, cx);
+            });
+        });
+        window.dispatch_action(InputCut);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "alpha\ngamma");
+            assert_eq!(es.selected_range(), 6..6);
+        });
+        window.update(|_win, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("beta\n")
+            );
+        });
+
+        // Single Undo restores both the line and the cursor.
+        window.dispatch_action(InputUndo);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "alpha\nbeta\ngamma");
+            assert_eq!(es.selected_range(), 8..8);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn normal_clipboard_paste_is_unaffected(cx: &mut gpui_kit::TestAppContext) {
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/notes.txt", "alpha\nbeta\n");
+
+        window.update(|_win, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("INLINE\n".to_string()));
+        });
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(8..8, cx));
+        });
+        window.dispatch_action(InputPaste);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "alpha\nbeINLINE\nta\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn multi_cursor_empty_selection_copy_and_cut_deduplicate(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/multi.txt", "one\ntwo\nthree\nfour");
+
+        // Two cursors on line 1 ("two"), one on line 3 ("four").
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| {
+                s.set_selections(vec![(16..16, false), (5..5, false), (6..6, false)], cx);
+            });
+        });
+
+        window.dispatch_action(InputCopy);
+        window.update(|_win, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("two\nfour\n")
+            );
+        });
+
+        window.dispatch_action(InputCut);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "one\nthree");
+        });
+
+        // Single Undo restores all cut lines.
+        window.dispatch_action(InputUndo);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "one\ntwo\nthree\nfour");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn truncated_readonly_file_allows_line_copy_and_ignores_cut(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/big.txt", "first\nsecond\n");
+
+        // Mark tab truncated (renders Editor with .readonly(true)) and seed clipboard.
+        view.update_in(&mut window, |v, _win, cx| {
+            if let Some(tab) = v.active_tab_mut() {
+                tab.truncated = true;
+            }
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(2..2, cx));
+            cx.write_to_clipboard(ClipboardItem::new_string("SENTINEL".to_string()));
+        });
+        window.update(|win, cx| win.render_frame(cx));
+
+        // Cut is ignored: buffer and clipboard remain untouched.
+        window.dispatch_action(InputCut);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "first\nsecond\n");
+        });
+        window.update(|_win, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("SENTINEL")
+            );
+        });
+
+        // Copy still copies the full line including its line ending.
+        window.dispatch_action(InputCopy);
+        window.update(|_win, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("first\n")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn empty_selection_copy_and_paste_preserve_crlf(cx: &mut gpui_kit::TestAppContext) {
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/win.txt", "alpha\r\nbeta\r\ngamma");
+
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(9..9, cx));
+        });
+        window.dispatch_action(InputCopy);
+        window.update(|_win, cx| {
+            let copied = cx.read_from_clipboard().and_then(|c| c.text());
+            assert_eq!(copied.as_deref(), Some("beta\r\n"));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn smart_home_and_end_toggle_indentation_and_stay_on_line(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::input::{MoveEnd, MoveToEnd, MoveToStart};
+
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/main.rs", "fn a() {\n    let x = 1;\n}\n");
+        let line_start = 9;
+        let first_non_ws = 13;
+        let line_end = 23;
+
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(18..18, cx));
+        });
+
+        // First Home goes to first non-whitespace char (never doc offset 0).
+        window.dispatch_action(MoveHome);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), first_non_ws..first_non_ws);
+        });
+
+        // Second Home toggles to column 0 of the current line.
+        window.dispatch_action(MoveHome);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), line_start..line_start);
+        });
+
+        // Third Home toggles back to first non-whitespace char.
+        window.dispatch_action(MoveHome);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), first_non_ws..first_non_ws);
+        });
+
+        // End stays on the current line (never jumps to doc end).
+        window.dispatch_action(MoveEnd);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), line_end..line_end);
+        });
+
+        // Document start / end actions still reach offset 0 and text.len().
+        let doc_len = view.read_with(&window, |v, cx| {
+            v.active_tab()
+                .unwrap()
+                .buffer
+                .editor_state
+                .read(cx)
+                .value()
+                .len()
+        });
+        window.dispatch_action(MoveToStart);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 0..0);
+        });
+        window.dispatch_action(MoveToEnd);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), doc_len..doc_len);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn shift_home_and_end_extend_and_shrink_single_and_multiple_cursors(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::input::SelectToEndOfLine;
+
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/multi.rs", "  alpha\n    beta\n");
+
+        // Single cursor Shift+Home toggles between first non-ws (2) and col 0 (0).
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(7..7, cx));
+        });
+        window.dispatch_action(SelectToStartOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(2..7, true)]);
+        });
+        window.dispatch_action(SelectToStartOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(0..7, true)]);
+        });
+        window.dispatch_action(SelectToStartOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(2..7, true)]);
+        });
+
+        // Multiple cursors: Shift+Home extends both selections with Smart Home.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| {
+                s.set_selections(vec![(7..7, false), (16..16, false)], cx);
+            });
+        });
+        window.dispatch_action(SelectToStartOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(2..7, true), (12..16, true)]);
+        });
+
+        // Multiple cursors: Shift+End selects to end of each respective line.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| {
+                s.set_selections(vec![(4..4, false), (13..13, false)], cx);
+            });
+        });
+        window.dispatch_action(SelectToEndOfLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(4..7, false), (13..16, false)]);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn vscode_editing_commands_support_atomic_undo_and_cursor_history(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (mut window, view, _temp) =
+            open_workbench_with_file(cx, "src/edit.rs", "cherry\napple\nbanana\n");
+
+        // Sort Lines Ascending + single Undo.
+        window.dispatch_action(SortLinesAscending);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "apple\nbanana\ncherry\n");
+        });
+        window.dispatch_action(InputUndo);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "cherry\napple\nbanana\n");
+        });
+
+        // Sort Lines Descending.
+        window.dispatch_action(SortLinesDescending);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "cherry\nbanana\napple\n");
+        });
+
+        // Select Line + repeat extends selection.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(2..2, cx));
+        });
+        window.dispatch_action(SelectLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 0..7);
+        });
+        window.dispatch_action(SelectLine);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 0..14);
+        });
+
+        // UndoCursor steps back to first line selection.
+        window.dispatch_action(UndoCursor);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 0..7);
+        });
+
+        // Insert Line Above + single Undo.
+        view.update_in(&mut window, |v, win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| {
+                s.set_value("fn f() {\n    let a = 1;\n}\n", win, cx);
+                s.set_selected_range(15..15, cx);
+            });
+        });
+        window.dispatch_action(InsertLineAbove);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "fn f() {\n    \n    let a = 1;\n}\n");
+        });
+        window.dispatch_action(InputUndo);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "fn f() {\n    let a = 1;\n}\n");
+        });
+
+        // Join Lines + single Undo.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(0..0, cx));
+        });
+        window.dispatch_action(JoinLines);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "fn f() { let a = 1;\n}\n");
+        });
+        window.dispatch_action(InputUndo);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.value(), "fn f() {\n    let a = 1;\n}\n");
+        });
+
+        // AddCursorBelow + UndoCursor.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(2..2, cx));
+        });
+        window.dispatch_action(AddCursorBelow);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections().len(), 2);
+        });
+        window.dispatch_action(UndoCursor);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selections(), vec![(2..2, false)]);
+        });
+
+        // ExpandSelection + ShrinkSelection.
+        view.update_in(&mut window, |v, _win, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.clone();
+            es.update(cx, |s, cx| s.set_selected_range(18..18, cx));
+        });
+        window.dispatch_action(ExpandSelection);
+        let after_expand = view.read_with(&window, |v, cx| {
+            v.active_tab()
+                .unwrap()
+                .buffer
+                .editor_state
+                .read(cx)
+                .selected_range()
+        });
+        assert!(after_expand.end > after_expand.start);
+        window.dispatch_action(ShrinkSelection);
+        view.read_with(&window, |v, cx| {
+            let es = v.active_tab().unwrap().buffer.editor_state.read(cx);
+            assert_eq!(es.selected_range(), 18..18);
         });
     }
 }

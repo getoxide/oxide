@@ -2,19 +2,227 @@
 //! rename and signature-help state and preview state. It opens no window: the view owns it and
 //! keeps focus, scroll, drag, popovers, input handling and drawing.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use gpui_kit::component::input::Rope;
 use lsp_types::{Diagnostic, Position, SignatureHelp};
-use oxide_code::indentation::LineEnding;
+use oxide_code::indentation::{LineEnding, detect_indentation};
 use oxide_code::languages::editor_language;
 use oxide_code::navigation::DocumentSymbolItem;
 use oxide_core::FileContent;
+use serde::{Deserialize, Serialize};
 
 use crate::preview::{FileViewMode, PreviewCapability, preview_capability};
 use crate::preview_state::PreviewState;
 
 const NAV_HISTORY_CAP: usize = 64;
+const CLOSED_TABS_CAP: usize = 32;
+/// Minimum readable width (px) for each side-by-side editor group inside the Code half.
+pub(super) const MIN_EDITOR_GROUP_WIDTH: f32 = 240.0;
+
+fn default_editor_split_ratio() -> f32 {
+    0.5
+}
+
+/// Cursor and scroll position persisted per open tab and kept on the Reopen Closed Tab stack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedTabState {
+    #[serde(default)]
+    pub line: u32,
+    #[serde(default)]
+    pub col: u32,
+    #[serde(default)]
+    pub scroll_x: f32,
+    #[serde(default)]
+    pub scroll_y: f32,
+}
+
+/// One persisted editor group inside a Code workspace.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedEditorGroup {
+    #[serde(default)]
+    pub tabs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_path: Option<String>,
+}
+
+/// Persisted Code workspace session stored under `oxide:code-tabs:<context>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedCodeSession {
+    #[serde(default)]
+    pub tabs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_path: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<PersistedEditorGroup>,
+    #[serde(default)]
+    pub active_group: usize,
+    #[serde(default = "default_editor_split_ratio")]
+    pub editor_split_ratio: f32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tab_states: BTreeMap<String, PersistedTabState>,
+}
+
+impl Default for PersistedCodeSession {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active_path: None,
+            groups: Vec::new(),
+            active_group: 0,
+            editor_split_ratio: 0.5,
+            tab_states: BTreeMap::new(),
+        }
+    }
+}
+
+impl PersistedCodeSession {
+    /// Reads either the structured [`PersistedCodeSession`] or a legacy `Vec<String>` list.
+    pub fn from_storage_value(value: serde_json::Value) -> Option<Self> {
+        if value.is_array() {
+            let tabs: Vec<String> = serde_json::from_value(value).ok()?;
+            let active_path = tabs.first().cloned();
+            let groups = if tabs.is_empty() {
+                Vec::new()
+            } else {
+                vec![PersistedEditorGroup {
+                    tabs: tabs.clone(),
+                    active_path: active_path.clone(),
+                }]
+            };
+            return Some(Self {
+                tabs,
+                active_path,
+                groups,
+                active_group: 0,
+                editor_split_ratio: 0.5,
+                tab_states: BTreeMap::new(),
+            });
+        }
+        serde_json::from_value::<Self>(value).ok()
+    }
+
+    /// Returns all unique file paths referenced by this session in group order.
+    pub fn all_paths(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        if !self.groups.is_empty() {
+            for group in &self.groups {
+                for path in &group.tabs {
+                    if !path.is_empty() && seen.insert(path.clone()) {
+                        out.push(path.clone());
+                    }
+                }
+            }
+        }
+        for path in &self.tabs {
+            if !path.is_empty() && seen.insert(path.clone()) {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Entry on the bounded LIFO stack for Reopen Closed Tab (`Mod+Shift+T`).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ClosedTabEntry {
+    pub(super) path: String,
+    pub(super) group: usize,
+    pub(super) index: usize,
+    pub(super) unpinned: bool,
+    pub(super) state: Option<PersistedTabState>,
+}
+
+/// For every path whose basename collides with another path in `paths`, returns the shortest
+/// distinguishing parent path suffix (for example, `auth/mod.rs` and `users/mod.rs` map to
+/// `"auth"` and `"users"`). Unique basenames are omitted so tabs display their plain filename.
+pub(super) fn disambiguate_tab_parents(paths: &[String]) -> BTreeMap<String, String> {
+    let mut by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut unique_paths: BTreeSet<&str> = BTreeSet::new();
+    for path in paths {
+        if unique_paths.insert(path.as_str()) {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path.as_str());
+            by_name.entry(name).or_default().push(path.as_str());
+        }
+    }
+
+    let mut result = BTreeMap::new();
+    for group in by_name.into_values() {
+        if group.len() < 2 {
+            continue;
+        }
+        let parent_parts: Vec<Vec<&str>> = group
+            .iter()
+            .map(|path| {
+                let mut parts: Vec<&str> =
+                    path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+                // Drop the filename itself.
+                if !parts.is_empty() {
+                    parts.pop();
+                }
+                parts
+            })
+            .collect();
+
+        let max_depth = parent_parts.iter().map(Vec::len).max().unwrap_or(0);
+        if max_depth == 0 {
+            continue;
+        }
+
+        let mut depths = vec![1usize; group.len()];
+        loop {
+            let suffixes: Vec<String> = parent_parts
+                .iter()
+                .zip(depths.iter())
+                .map(|(parts, &depth)| {
+                    if parts.is_empty() {
+                        String::new()
+                    } else {
+                        let start = parts.len().saturating_sub(depth);
+                        parts[start..].join("/")
+                    }
+                })
+                .collect();
+
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for suffix in &suffixes {
+                *counts.entry(suffix.as_str()).or_insert(0) += 1;
+            }
+
+            let mut grew = false;
+            for (idx, suffix) in suffixes.iter().enumerate() {
+                if counts.get(suffix.as_str()).copied().unwrap_or(0) > 1
+                    && depths[idx] < parent_parts[idx].len()
+                {
+                    depths[idx] += 1;
+                    grew = true;
+                }
+            }
+            if !grew {
+                for (path, suffix) in group.iter().zip(suffixes) {
+                    if !suffix.is_empty() {
+                        result.insert((*path).to_string(), suffix);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    result
+}
+
+/// One editor group inside the Code half, holding its own ordered tab paths and active tab.
+/// The underlying [`EditorTab`] buffers live in [`WorkbenchModel`] so a file open in both
+/// groups shares one buffer and LSP document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct EditorGroup {
+    pub(super) tabs: Vec<String>,
+    pub(super) active_path: Option<String>,
+}
 
 /// A place in a file, zero-based.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +269,22 @@ pub(super) struct RenameState<I> {
     pub(super) input: I,
 }
 
+/// What a background disk check discovered for a text tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiskCheckOutcome {
+    Unchanged,
+    Modified,
+    Deleted,
+}
+
+/// What the view should do after [`WorkbenchModel::apply_disk_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiskReloadAction {
+    None,
+    NotifyOnly,
+    SilentReload,
+}
+
 /// One open file. `B` is what the view keeps for the tab's buffer: the editor, its decorations,
 /// subscriptions and background tasks.
 pub(super) struct EditorTab<B = ()> {
@@ -70,10 +294,15 @@ pub(super) struct EditorTab<B = ()> {
     pub(super) saved_content: String,
     pub(super) dirty: bool,
     pub(super) externally_modified: bool,
+    pub(super) deleted_on_disk: bool,
     pub(super) binary: bool,
     pub(super) truncated: bool,
     pub(super) size: u64,
+    pub(super) content_fingerprint: Option<(u64, u64)>,
     pub(super) line_ending: LineEnding,
+    pub(super) insert_spaces: bool,
+    pub(super) tab_size: u16,
+    pub(super) indentation_detected: bool,
     pub(super) language_override: Option<String>,
     pub(super) preview_capability: PreviewCapability,
     pub(super) view_mode: FileViewMode,
@@ -84,6 +313,9 @@ pub(super) struct EditorTab<B = ()> {
     pub(super) last_text: String,
     pub(super) symbols: Vec<DocumentSymbolItem>,
     pub(super) symbols_dirty: bool,
+    pub(super) git_head_content: Option<String>,
+    pub(super) git_hunks: Vec<oxide_code::git_diff::DiffHunk>,
+    pub(super) git_status: Option<oxide_core::GitFileStatus>,
     pub(super) buffer: B,
 }
 
@@ -112,10 +344,15 @@ impl<B> EditorTab<B> {
             saved_content: String::new(),
             dirty: false,
             externally_modified: false,
+            deleted_on_disk: false,
             binary: false,
             truncated: false,
             size: 0,
+            content_fingerprint: None,
             line_ending: LineEnding::Lf,
+            insert_spaces: true,
+            tab_size: 4,
+            indentation_detected: false,
             language_override: None,
             preview_capability,
             view_mode,
@@ -125,6 +362,9 @@ impl<B> EditorTab<B> {
             last_text: String::new(),
             symbols: Vec::new(),
             symbols_dirty: true,
+            git_head_content: None,
+            git_hunks: Vec::new(),
+            git_status: None,
             buffer,
         }
     }
@@ -160,6 +400,24 @@ impl<B> EditorTab<B> {
         self.last_text.clone_from(&file.content);
         self.dirty = false;
         self.externally_modified = false;
+        self.deleted_on_disk = false;
+    }
+
+    /// Infers indentation from `saved_content` and applies it to this tab only.
+    pub(super) fn detect_and_apply_indentation(
+        &mut self,
+        default_insert_spaces: bool,
+        default_tab_size: u16,
+    ) {
+        if let Some(detected) = detect_indentation(&self.saved_content, default_tab_size) {
+            self.insert_spaces = detected.insert_spaces;
+            self.tab_size = detected.tab_size;
+            self.indentation_detected = true;
+        } else {
+            self.insert_spaces = default_insert_spaces;
+            self.tab_size = default_tab_size;
+            self.indentation_detected = false;
+        }
     }
 
     /// Records that `written` reached the disk while the buffer now holds `current`.
@@ -167,6 +425,7 @@ impl<B> EditorTab<B> {
         self.saved_content = written.to_string();
         self.dirty = current != written;
         self.externally_modified = false;
+        self.deleted_on_disk = false;
     }
 
     /// Chooses the language by hand, which also decides what can be previewed.
@@ -216,31 +475,56 @@ impl<B> EditorTab<B> {
 
 /// The Code workspace of one Project or folder.
 pub(super) struct WorkbenchModel<B = (), I = ()> {
+    /// Shared buffer store keyed by `tab.path`.
     tabs: Vec<EditorTab<B>>,
-    active_path: Option<String>,
+    /// 1 or 2 side-by-side editor groups inside the Code half.
+    groups: Vec<EditorGroup>,
+    /// Index of the focused editor group (`< groups.len()`).
+    active_group: usize,
+    /// Horizontal split ratio between group 0 (left) and group 1 (right), clamped to `[0.1, 0.9]`.
+    editor_split_ratio: f32,
+    /// True when the Code half is too narrow for two minimum-width columns, visually showing
+    /// only `active_group` without discarding the other group's tabs.
+    editor_split_collapsed: bool,
     maximized_code: bool,
     /// Where to put the cursor once the file it is in has loaded.
     pending_jump: Option<NavLocation>,
+    /// Cursor/scroll positions waiting to be applied once restored or reopened files load.
+    pending_restore_states: BTreeMap<String, PersistedTabState>,
+    /// Paths opened by Session restore so missing files on disk are skipped without error.
+    restoring_paths: BTreeSet<String>,
+    /// Bounded LIFO stack of recently closed tabs for Reopen Closed Tab (`Mod+Shift+T`).
+    closed_tabs: VecDeque<ClosedTabEntry>,
     nav_back: VecDeque<NavLocation>,
     nav_forward: Vec<NavLocation>,
     rename: Option<RenameState<I>>,
     signature_help: Option<SignatureHelpState>,
     /// Numbers the signature requests, so a late answer is dropped.
     signature_help_seq: u64,
+    /// Clipboard text produced by the most recent empty-selection line Copy/Cut,
+    /// used to trigger VS Code-style line-wise Paste above the current line.
+    last_line_copy: Option<String>,
 }
 
 impl<B, I> Default for WorkbenchModel<B, I> {
     fn default() -> Self {
         Self {
             tabs: Vec::new(),
-            active_path: None,
+            groups: vec![EditorGroup::default()],
+            active_group: 0,
+            editor_split_ratio: 0.5,
+            editor_split_collapsed: false,
             maximized_code: false,
             pending_jump: None,
+            pending_restore_states: BTreeMap::new(),
+            restoring_paths: BTreeSet::new(),
+            closed_tabs: VecDeque::new(),
             nav_back: VecDeque::new(),
             nav_forward: Vec::new(),
             rename: None,
             signature_help: None,
             signature_help_seq: 0,
+            last_line_copy: None,
         }
     }
 }
@@ -262,8 +546,114 @@ impl<B, I> WorkbenchModel<B, I> {
         self.tabs.iter_mut().find(|tab| tab.path == path)
     }
 
+    pub(super) fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub(super) fn has_split_groups(&self) -> bool {
+        self.groups.len() == 2
+    }
+
+    pub(super) fn is_split_visually_active(&self) -> bool {
+        self.groups.len() == 2 && !self.editor_split_collapsed
+    }
+
+    pub(super) fn active_group_index(&self) -> usize {
+        self.active_group
+    }
+
+    pub(super) fn group_tabs(&self, group: usize) -> &[String] {
+        self.groups
+            .get(group)
+            .map(|g| g.tabs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn group_active_path(&self, group: usize) -> Option<&str> {
+        self.groups
+            .get(group)
+            .and_then(|g| g.active_path.as_deref())
+    }
+
+    pub(super) fn group_active_tab(&self, group: usize) -> Option<&EditorTab<B>> {
+        let path = self.group_active_path(group)?;
+        self.tab(path)
+    }
+
+    pub(super) fn set_active_group(&mut self, group: usize) -> bool {
+        if group >= self.groups.len() || self.active_group == group {
+            return false;
+        }
+        self.active_group = group;
+        true
+    }
+
+    pub(super) fn focus_next_group(&mut self) -> bool {
+        if self.groups.len() < 2 {
+            return false;
+        }
+        self.active_group = (self.active_group + 1) % self.groups.len();
+        true
+    }
+
+    pub(super) fn focus_previous_group(&mut self) -> bool {
+        if self.groups.len() < 2 {
+            return false;
+        }
+        self.active_group = (self.active_group + self.groups.len() - 1) % self.groups.len();
+        true
+    }
+
+    pub(super) fn activate_in_group(&mut self, group: usize, path: &str) -> bool {
+        let Some(g) = self.groups.get_mut(group) else {
+            return false;
+        };
+        if !g.tabs.iter().any(|p| p == path) {
+            return false;
+        }
+        g.active_path = Some(path.to_string());
+        self.active_group = group;
+        true
+    }
+
+    pub(super) fn is_path_open_in_other_group(&self, group: usize, path: &str) -> bool {
+        self.groups
+            .iter()
+            .enumerate()
+            .any(|(idx, g)| idx != group && g.tabs.iter().any(|p| p == path))
+    }
+
+    pub(super) fn editor_split_ratio(&self) -> f32 {
+        self.editor_split_ratio
+    }
+
+    pub(super) fn set_editor_split_ratio(&mut self, ratio: f32) {
+        self.editor_split_ratio = ratio.clamp(0.1, 0.9);
+    }
+
+    pub(super) fn reset_editor_split_ratio(&mut self) {
+        self.editor_split_ratio = 0.5;
+    }
+
+    pub(super) fn is_editor_split_collapsed(&self) -> bool {
+        self.editor_split_collapsed
+    }
+
+    /// Updates narrow-width collapse state based on the Code half's pixel width.
+    /// When narrower than two minimum-width columns, only the active group is shown
+    /// visually while the hidden group's tabs remain open.
+    pub(super) fn update_editor_area_width(&mut self, width: f32) -> bool {
+        let collapsed =
+            self.groups.len() == 2 && width > 1.0 && width < MIN_EDITOR_GROUP_WIDTH * 2.0;
+        if self.editor_split_collapsed == collapsed {
+            return false;
+        }
+        self.editor_split_collapsed = collapsed;
+        true
+    }
+
     pub(super) fn active_path(&self) -> Option<&str> {
-        self.active_path.as_deref()
+        self.groups[self.active_group].active_path.as_deref()
     }
 
     pub(super) fn active_tab(&self) -> Option<&EditorTab<B>> {
@@ -271,15 +661,47 @@ impl<B, I> WorkbenchModel<B, I> {
     }
 
     pub(super) fn active_tab_mut(&mut self) -> Option<&mut EditorTab<B>> {
-        let active = self.active_path.as_deref()?;
+        let active = self.active_path()?.to_string();
         self.tabs.iter_mut().find(|tab| tab.path == active)
     }
 
+    #[cfg(test)]
     pub(super) fn activate(&mut self, path: &str) {
-        self.active_path = Some(path.to_string());
+        if self.groups[self.active_group]
+            .tabs
+            .iter()
+            .any(|p| p == path)
+        {
+            self.groups[self.active_group].active_path = Some(path.to_string());
+            return;
+        }
+        if let Some(idx) = self
+            .groups
+            .iter()
+            .position(|g| g.tabs.iter().any(|p| p == path))
+        {
+            self.active_group = idx;
+            self.groups[idx].active_path = Some(path.to_string());
+            return;
+        }
+        self.groups[self.active_group].active_path = Some(path.to_string());
     }
 
-    /// Activates the tab already open on `path`, pinning it when asked. False when there is none.
+    pub(super) fn record_line_copy(&mut self, text: String) {
+        self.last_line_copy = Some(text);
+    }
+
+    pub(super) fn clear_line_copy(&mut self) {
+        self.last_line_copy = None;
+    }
+
+    pub(super) fn is_line_copy(&self, clipboard_text: &str) -> bool {
+        self.last_line_copy.as_deref() == Some(clipboard_text)
+    }
+
+    /// Activates the tab already open on `path` in the focused group (adding it to the focused
+    /// group if it is only open in the other group, sharing the underlying buffer), pinning it
+    /// when asked. Returns `false` when no buffer exists for `path`.
     pub(super) fn activate_existing(&mut self, path: &str, pin: bool) -> bool {
         let Some(tab) = self.tab_mut(path) else {
             return false;
@@ -287,44 +709,435 @@ impl<B, I> WorkbenchModel<B, I> {
         if pin {
             tab.unpinned = false;
         }
-        self.activate(path);
+        let group = &mut self.groups[self.active_group];
+        if !group.tabs.iter().any(|p| p == path) {
+            group.tabs.push(path.to_string());
+        }
+        group.active_path = Some(path.to_string());
         true
     }
 
-    /// Adds and activates a tab. An unpinned one takes the place of the clean preview tab, which is
-    /// returned so the view can close what it held.
+    /// Adds and activates a tab in the focused group. An unpinned one takes the place of the
+    /// clean preview tab in the focused group; the replaced buffer is returned only if no other
+    /// group still references it.
     pub(super) fn insert(&mut self, tab: EditorTab<B>, pin: bool) -> Option<EditorTab<B>> {
-        self.activate(&tab.path);
-        if !pin && let Some(index) = self.tabs.iter().position(|t| t.unpinned && !t.dirty) {
-            return Some(std::mem::replace(&mut self.tabs[index], tab));
+        let path = tab.path.clone();
+        if !pin {
+            let replace_pos = self.groups[self.active_group].tabs.iter().position(|p| {
+                self.tabs
+                    .iter()
+                    .any(|t| t.path == *p && t.unpinned && !t.dirty)
+            });
+            if let Some(pos) = replace_pos {
+                let old_path =
+                    std::mem::replace(&mut self.groups[self.active_group].tabs[pos], path.clone());
+                self.groups[self.active_group].active_path = Some(path.clone());
+                let still_open_elsewhere = self
+                    .groups
+                    .iter()
+                    .any(|g| g.tabs.iter().any(|p| p == &old_path));
+                if still_open_elsewhere {
+                    self.tabs.push(tab);
+                    return None;
+                }
+                if let Some(buf_idx) = self.tabs.iter().position(|t| t.path == old_path) {
+                    return Some(std::mem::replace(&mut self.tabs[buf_idx], tab));
+                }
+            }
         }
+        self.groups[self.active_group].tabs.push(path.clone());
+        self.groups[self.active_group].active_path = Some(path);
         self.tabs.push(tab);
         None
     }
 
-    /// Closes the tab on `path`. When it was active, the tab now in its place (or the last) is.
-    pub(super) fn remove(&mut self, path: &str) -> Option<EditorTab<B>> {
-        let index = self.tabs.iter().position(|tab| tab.path == path)?;
-        let removed = self.tabs.remove(index);
-        if self.active_path() == Some(path) {
-            self.active_path = self
-                .tabs
-                .get(index)
-                .or_else(|| self.tabs.last())
-                .map(|tab| tab.path.clone());
+    /// Opens `path` in a side-by-side editor group (creating the second group if only one exists).
+    /// When the same file is split into both groups, both reference the shared [`EditorTab`].
+    pub(super) fn split_tab_to_side(&mut self, path: &str, to_right: bool) -> bool {
+        if self.tab(path).is_none() {
+            return false;
         }
-        Some(removed)
+        let target_group = if self.groups.len() == 1 {
+            if to_right {
+                self.groups.push(EditorGroup::default());
+                1
+            } else {
+                self.groups.insert(0, EditorGroup::default());
+                0
+            }
+        } else if to_right {
+            1
+        } else {
+            0
+        };
+        let target = &mut self.groups[target_group];
+        if !target.tabs.iter().any(|p| p == path) {
+            target.tabs.push(path.to_string());
+        }
+        target.active_path = Some(path.to_string());
+        self.active_group = target_group;
+        self.editor_split_collapsed = false;
+        true
     }
 
-    /// Where Next (`forward`) or Previous tab goes, wrapping around. None with fewer than two tabs.
+    /// Moves `path` from `from_group` to `to_group`, collapsing `from_group` if it becomes empty.
+    /// If `to_group == 1` and only one group exists, splits `path` into a new right group when
+    /// `from_group` has at least two tabs.
+    pub(super) fn move_tab_to_group(
+        &mut self,
+        from_group: usize,
+        path: &str,
+        mut to_group: usize,
+    ) -> bool {
+        if from_group >= self.groups.len() {
+            return false;
+        }
+        if !self.groups[from_group].tabs.iter().any(|p| p == path) {
+            return false;
+        }
+        if self.groups.len() == 1 {
+            if self.groups[0].tabs.len() < 2 {
+                return false;
+            }
+            if to_group == 0 {
+                self.groups.insert(0, EditorGroup::default());
+                let from_shifted = 1;
+                Self::remove_path_from_group_slice(&mut self.groups[from_shifted], path);
+                self.groups[0].tabs.push(path.to_string());
+                self.groups[0].active_path = Some(path.to_string());
+                self.active_group = 0;
+                self.editor_split_collapsed = false;
+                return true;
+            }
+            self.groups.push(EditorGroup::default());
+            to_group = 1;
+        }
+        if to_group >= self.groups.len() || from_group == to_group {
+            return false;
+        }
+        if !self.groups[to_group].tabs.iter().any(|p| p == path) {
+            self.groups[to_group].tabs.push(path.to_string());
+        }
+        self.groups[to_group].active_path = Some(path.to_string());
+        self.active_group = to_group;
+        Self::remove_path_from_group_slice(&mut self.groups[from_group], path);
+        if self.groups[from_group].tabs.is_empty() && self.groups.len() > 1 {
+            self.groups.remove(from_group);
+            self.active_group = 0;
+            self.editor_split_collapsed = false;
+        }
+        true
+    }
+
+    /// Moves the active tab in the focused group to the other group (splitting right if only one
+    /// group exists with at least two tabs).
+    pub(super) fn move_active_tab_to_other_group(&mut self) -> bool {
+        let Some(path) = self.active_path().map(str::to_string) else {
+            return false;
+        };
+        let from = self.active_group;
+        let to = if self.groups.len() == 2 { 1 - from } else { 1 };
+        self.move_tab_to_group(from, &path, to)
+    }
+
+    /// Reorders `path` within `from_group` or moves it into `to_group` at `target_index`.
+    /// Collapses `from_group` if moving across groups leaves it empty.
+    pub(super) fn move_tab_to_index(
+        &mut self,
+        from_group: usize,
+        path: &str,
+        to_group: usize,
+        target_index: usize,
+    ) -> bool {
+        if from_group >= self.groups.len() || to_group >= self.groups.len() {
+            return false;
+        }
+        let Some(src_index) = self.groups[from_group].tabs.iter().position(|p| p == path) else {
+            return false;
+        };
+        if from_group == to_group {
+            let group = &mut self.groups[from_group];
+            let len = group.tabs.len();
+            let bounded = target_index.min(len);
+            let final_index = if src_index < bounded {
+                bounded.saturating_sub(1)
+            } else {
+                bounded
+            };
+            if final_index == src_index {
+                return false;
+            }
+            let moved = group.tabs.remove(src_index);
+            group.tabs.insert(final_index, moved);
+            return true;
+        }
+
+        // Cross-group move at a specific index.
+        let path_owned = path.to_string();
+        let target = &mut self.groups[to_group];
+        let mut insert_at = target_index.min(target.tabs.len());
+        if let Some(existing_idx) = target.tabs.iter().position(|p| p == path) {
+            target.tabs.remove(existing_idx);
+            if existing_idx < insert_at {
+                insert_at = insert_at.saturating_sub(1);
+            }
+            insert_at = insert_at.min(target.tabs.len());
+        }
+        target.tabs.insert(insert_at, path_owned.clone());
+        target.active_path = Some(path_owned);
+        self.active_group = to_group;
+
+        Self::remove_path_from_group_slice(&mut self.groups[from_group], path);
+        if self.groups[from_group].tabs.is_empty() && self.groups.len() > 1 {
+            self.groups.remove(from_group);
+            if self.active_group >= self.groups.len() {
+                self.active_group = self.groups.len() - 1;
+            } else if from_group < self.active_group {
+                self.active_group -= 1;
+            }
+            self.editor_split_collapsed = false;
+        }
+        true
+    }
+
+    pub(super) fn group_tab_index(&self, group: usize, path: &str) -> Option<usize> {
+        self.groups
+            .get(group)
+            .and_then(|g| g.tabs.iter().position(|p| p == path))
+    }
+
+    pub(super) fn tabs_to_right(&self, group: usize, path: &str) -> Vec<String> {
+        let Some(g) = self.groups.get(group) else {
+            return Vec::new();
+        };
+        let Some(idx) = g.tabs.iter().position(|p| p == path) else {
+            return Vec::new();
+        };
+        g.tabs[idx + 1..].to_vec()
+    }
+
+    pub(super) fn other_tabs_in_group(&self, group: usize, keep_path: &str) -> Vec<String> {
+        let Some(g) = self.groups.get(group) else {
+            return Vec::new();
+        };
+        g.tabs
+            .iter()
+            .filter(|p| p.as_str() != keep_path)
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn push_closed_tab(&mut self, entry: ClosedTabEntry) {
+        self.closed_tabs.retain(|e| e.path != entry.path);
+        if self.closed_tabs.len() >= CLOSED_TABS_CAP {
+            self.closed_tabs.pop_front();
+        }
+        self.closed_tabs.push_back(entry);
+    }
+
+    pub(super) fn pop_closed_tab(&mut self) -> Option<ClosedTabEntry> {
+        self.closed_tabs.pop_back()
+    }
+
+    #[cfg(test)]
+    pub(super) fn closed_tabs_len(&self) -> usize {
+        self.closed_tabs.len()
+    }
+
+    pub(super) fn insert_at(&mut self, tab: EditorTab<B>, pin: bool, group: usize, index: usize) {
+        let path = tab.path.clone();
+        let target_group = group.min(self.groups.len().saturating_sub(1));
+        let target = &mut self.groups[target_group];
+        let insert_idx = index.min(target.tabs.len());
+        target.tabs.insert(insert_idx, path.clone());
+        target.active_path = Some(path);
+        self.active_group = target_group;
+        let mut tab = tab;
+        if pin {
+            tab.unpinned = false;
+        }
+        self.tabs.push(tab);
+    }
+
+    pub(super) fn queue_restore_state(&mut self, path: String, state: PersistedTabState) {
+        self.pending_restore_states.insert(path, state);
+    }
+
+    pub(super) fn take_restore_state(&mut self, path: &str) -> Option<PersistedTabState> {
+        self.pending_restore_states.remove(path)
+    }
+
+    pub(super) fn mark_restoring(&mut self, path: &str) {
+        self.restoring_paths.insert(path.to_string());
+    }
+
+    pub(super) fn take_restoring(&mut self, path: &str) -> bool {
+        self.restoring_paths.remove(path)
+    }
+
+    pub(super) fn snapshot_session(
+        &self,
+        tab_states: BTreeMap<String, PersistedTabState>,
+    ) -> PersistedCodeSession {
+        let tabs: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let groups: Vec<PersistedEditorGroup> = self
+            .groups
+            .iter()
+            .filter(|g| !g.tabs.is_empty())
+            .map(|g| PersistedEditorGroup {
+                tabs: g.tabs.clone(),
+                active_path: g.active_path.clone(),
+            })
+            .collect();
+        let active_group = if groups.is_empty() {
+            0
+        } else {
+            self.active_group.min(groups.len() - 1)
+        };
+        let active_path = self.active_path().map(str::to_string);
+        PersistedCodeSession {
+            tabs,
+            active_path,
+            groups,
+            active_group,
+            editor_split_ratio: self.editor_split_ratio,
+            tab_states,
+        }
+    }
+
+    /// Applies persisted editor groups, active tab, and split divider ratio after all target
+    /// tabs have been opened (silently ignoring any path that failed to load).
+    pub(super) fn apply_restored_layout(&mut self, session: &PersistedCodeSession) {
+        self.set_editor_split_ratio(session.editor_split_ratio);
+        let open_paths: BTreeSet<&str> = self.tabs.iter().map(|t| t.path.as_str()).collect();
+        if open_paths.is_empty() {
+            self.groups = vec![EditorGroup::default()];
+            self.active_group = 0;
+            self.editor_split_collapsed = false;
+            return;
+        }
+        let mut restored_groups: Vec<EditorGroup> = Vec::new();
+        for g in session.groups.iter().take(2) {
+            let tabs: Vec<String> = g
+                .tabs
+                .iter()
+                .filter(|p| open_paths.contains(p.as_str()))
+                .cloned()
+                .collect();
+            if tabs.is_empty() {
+                continue;
+            }
+            let active_path = g
+                .active_path
+                .as_deref()
+                .filter(|p| tabs.iter().any(|t| t == p))
+                .or_else(|| tabs.first().map(String::as_str))
+                .map(str::to_string);
+            restored_groups.push(EditorGroup { tabs, active_path });
+        }
+        if restored_groups.is_empty() {
+            let tabs: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+            let active_path = session
+                .active_path
+                .as_deref()
+                .filter(|p| tabs.iter().any(|t| t == p))
+                .or_else(|| tabs.first().map(String::as_str))
+                .map(str::to_string);
+            restored_groups.push(EditorGroup { tabs, active_path });
+        }
+        // Preserve any open tab not listed in the persisted groups.
+        let listed: BTreeSet<String> = restored_groups
+            .iter()
+            .flat_map(|g| g.tabs.iter().cloned())
+            .collect();
+        for tab in &self.tabs {
+            if !listed.contains(&tab.path) {
+                restored_groups[0].tabs.push(tab.path.clone());
+            }
+        }
+        self.groups = restored_groups;
+        self.active_group = session
+            .active_group
+            .min(self.groups.len().saturating_sub(1));
+        self.editor_split_collapsed = false;
+    }
+
+    fn remove_path_from_group_slice(group: &mut EditorGroup, path: &str) -> bool {
+        let Some(index) = group.tabs.iter().position(|p| p == path) else {
+            return false;
+        };
+        group.tabs.remove(index);
+        if group.active_path.as_deref() == Some(path) {
+            group.active_path = group.tabs.get(index).or_else(|| group.tabs.last()).cloned();
+        }
+        true
+    }
+
+    /// Closes `path` from a single editor group. Collapses the group if it becomes empty and
+    /// another group remains. Returns the underlying [`EditorTab`] only when no group still
+    /// holds `path`.
+    pub(super) fn remove_from_group(&mut self, group: usize, path: &str) -> Option<EditorTab<B>> {
+        if group >= self.groups.len() {
+            return None;
+        }
+        if !Self::remove_path_from_group_slice(&mut self.groups[group], path) {
+            return None;
+        }
+        if self.groups[group].tabs.is_empty() && self.groups.len() > 1 {
+            self.groups.remove(group);
+            if self.active_group >= self.groups.len() {
+                self.active_group = self.groups.len() - 1;
+            } else if group < self.active_group {
+                self.active_group -= 1;
+            }
+            self.editor_split_collapsed = false;
+        }
+        let still_open = self.groups.iter().any(|g| g.tabs.iter().any(|p| p == path));
+        if still_open {
+            None
+        } else {
+            let index = self.tabs.iter().position(|tab| tab.path == path)?;
+            Some(self.tabs.remove(index))
+        }
+    }
+
+    /// Closes the tab on `path` across all groups, collapsing any group that becomes empty.
+    pub(super) fn remove(&mut self, path: &str) -> Option<EditorTab<B>> {
+        for group in &mut self.groups {
+            Self::remove_path_from_group_slice(group, path);
+        }
+        let mut idx = 0;
+        while idx < self.groups.len() && self.groups.len() > 1 {
+            if self.groups[idx].tabs.is_empty() {
+                self.groups.remove(idx);
+                if self.active_group >= self.groups.len() {
+                    self.active_group = self.groups.len() - 1;
+                } else if idx < self.active_group {
+                    self.active_group -= 1;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        if self.groups.len() == 1 {
+            self.editor_split_collapsed = false;
+        }
+        let index = self.tabs.iter().position(|tab| tab.path == path)?;
+        Some(self.tabs.remove(index))
+    }
+
+    /// Where Next (`forward`) or Previous tab goes within the focused group, wrapping around.
+    /// None with fewer than two tabs in the focused group.
     pub(super) fn adjacent_index(&self, forward: bool) -> Option<usize> {
-        let len = self.tabs.len();
+        let group = &self.groups[self.active_group];
+        let len = group.tabs.len();
         if len < 2 {
             return None;
         }
-        let current = self
-            .active_path()
-            .and_then(|path| self.tabs.iter().position(|tab| tab.path == path))
+        let current = group
+            .active_path
+            .as_deref()
+            .and_then(|path| group.tabs.iter().position(|p| p == path))
             .unwrap_or(0);
         let step = if forward { 1 } else { len - 1 };
         Some((current + step) % len)
@@ -358,12 +1171,31 @@ impl<B, I> WorkbenchModel<B, I> {
     pub(super) fn paths_to_save(&self) -> Vec<String> {
         self.tabs
             .iter()
-            .filter(|tab| tab.dirty && !tab.binary && !tab.truncated)
+            .filter(|tab| (tab.dirty || tab.deleted_on_disk) && !tab.binary && !tab.truncated)
+            .map(|tab| tab.path.clone())
+            .collect()
+    }
+
+    /// Dirty text buffers safe to Auto Save (skips binary, truncated, loading, and externally
+    /// modified or deleted files so Auto Save never silently clobbers concurrent edits).
+    pub(super) fn autosave_paths(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|tab| {
+                tab.dirty
+                    && !tab.loading
+                    && !tab.binary
+                    && !tab.truncated
+                    && !tab.externally_modified
+                    && !tab.deleted_on_disk
+                    && tab.has_text_buffer()
+            })
             .map(|tab| tab.path.clone())
             .collect()
     }
 
     /// The tabs without unsaved changes, other than `keep`: what Close others and Close all close.
+    #[cfg(test)]
     pub(super) fn clean_paths_except(&self, keep: Option<&str>) -> Vec<String> {
         self.tabs
             .iter()
@@ -376,12 +1208,79 @@ impl<B, I> WorkbenchModel<B, I> {
     pub(super) fn tabs_to_check(&self) -> Vec<(String, String)> {
         self.tabs
             .iter()
-            .filter(|tab| !tab.loading && !tab.binary)
+            .filter(|tab| !tab.loading && !tab.binary && !tab.preview_capability.is_preview_only())
             .map(|tab| (tab.path.clone(), tab.saved_content.clone()))
             .collect()
     }
 
+    /// The loaded preview-only raster image tabs to compare with the disk.
+    pub(super) fn raster_tabs_to_check(&self) -> Vec<(String, Option<(u64, u64)>)> {
+        self.tabs
+            .iter()
+            .filter(|tab| !tab.loading && tab.preview_capability.is_preview_only())
+            .map(|tab| (tab.path.clone(), tab.content_fingerprint))
+            .collect()
+    }
+
+    /// Applies the outcome of a disk check made against `checked`.
+    ///
+    /// Clean buffers that changed on disk return [`DiskReloadAction::SilentReload`] without
+    /// setting `externally_modified`; dirty buffers keep user edits and set `externally_modified`.
+    pub(super) fn apply_disk_check(
+        &mut self,
+        path: &str,
+        checked: &str,
+        outcome: DiskCheckOutcome,
+    ) -> DiskReloadAction {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.path == path && !tab.loading && tab.saved_content == checked)
+        else {
+            return DiskReloadAction::None;
+        };
+        match outcome {
+            DiskCheckOutcome::Deleted => {
+                let changed = !tab.deleted_on_disk || tab.externally_modified;
+                tab.deleted_on_disk = true;
+                tab.externally_modified = false;
+                if changed {
+                    DiskReloadAction::NotifyOnly
+                } else {
+                    DiskReloadAction::None
+                }
+            }
+            DiskCheckOutcome::Modified => {
+                if !tab.dirty {
+                    tab.deleted_on_disk = false;
+                    tab.externally_modified = false;
+                    DiskReloadAction::SilentReload
+                } else {
+                    let changed = !tab.externally_modified || tab.deleted_on_disk;
+                    tab.externally_modified = true;
+                    tab.deleted_on_disk = false;
+                    if changed {
+                        DiskReloadAction::NotifyOnly
+                    } else {
+                        DiskReloadAction::None
+                    }
+                }
+            }
+            DiskCheckOutcome::Unchanged => {
+                let changed = tab.externally_modified || tab.deleted_on_disk;
+                tab.externally_modified = false;
+                tab.deleted_on_disk = false;
+                if changed {
+                    DiskReloadAction::NotifyOnly
+                } else {
+                    DiskReloadAction::None
+                }
+            }
+        }
+    }
+
     /// Takes the answer of a disk check made against `checked`. True when the tab changed.
+    #[cfg(test)]
     pub(super) fn set_externally_modified(
         &mut self,
         path: &str,
@@ -401,18 +1300,40 @@ impl<B, I> WorkbenchModel<B, I> {
         }
     }
 
-    /// The folders holding open files, relative to the root.
+    /// Whether the SSH fallback poller should run on `tick` (every 2 seconds when `oxide-remote`
+    /// folder watch is unavailable and at least one tab is open).
+    pub(super) fn should_poll_ssh_fallback(
+        &self,
+        is_ssh: bool,
+        has_watcher: bool,
+        tick: u32,
+    ) -> bool {
+        const SSH_FALLBACK_POLL_TICKS: u32 = 8;
+        is_ssh
+            && !has_watcher
+            && !self.tabs.is_empty()
+            && tick > 0
+            && tick.is_multiple_of(SSH_FALLBACK_POLL_TICKS)
+    }
+
+    /// The folders holding open files and embedded local Markdown images, relative to the root.
     pub(super) fn watched_folders(&self) -> Vec<String> {
-        let mut folders: Vec<String> = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                tab.path
+        let mut folders = Vec::new();
+        for tab in &self.tabs {
+            let folder = tab
+                .path
+                .rsplit_once('/')
+                .map(|(folder, _)| folder.to_string())
+                .unwrap_or_default();
+            folders.push(folder);
+            for img_path in tab.preview_state.markdown_images.keys() {
+                let img_folder = img_path
                     .rsplit_once('/')
                     .map(|(folder, _)| folder.to_string())
-                    .unwrap_or_default()
-            })
-            .collect();
+                    .unwrap_or_default();
+                folders.push(img_folder);
+            }
+        }
         folders.sort_unstable();
         folders.dedup();
         folders
@@ -557,7 +1478,7 @@ impl<B, I> WorkbenchModel<B, I> {
     ) -> bool {
         let left = self.signature_help.as_ref().is_some_and(|sig| {
             sig.path == path
-                && self.active_path.as_deref() == Some(path)
+                && self.active_path() == Some(path)
                 && cursor != sig.cursor_offset
                 && !is_inside_call(text, cursor)
         });

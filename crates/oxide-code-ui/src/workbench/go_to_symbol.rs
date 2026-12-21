@@ -236,14 +236,8 @@ impl CodeWorkbenchView {
         let path = tab.path.clone();
         let effective_lang = tab.effective_language();
         let current_text = tab.editor_text(cx);
-        let fetch = match self.server_language_for(&effective_lang) {
-            Some(srv) => self
-                .lsp
-                .request_document_symbols(&srv, &path, Some(&current_text), cx),
-            None => Task::ready(Err(
-                "No language server available for this file type.".to_string()
-            )),
-        };
+        let fetch =
+            self.fetch_document_symbols_with_fallback(&path, &effective_lang, &current_text, cx);
         let weak = cx.entity().downgrade();
         let weak_close = cx.entity().downgrade();
         let path_for_pick = path;

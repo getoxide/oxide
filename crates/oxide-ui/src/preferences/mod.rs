@@ -21,8 +21,10 @@ mod layout;
 mod tests;
 
 pub use code_editor::{
-    AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
-    RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
+    AUTO_SAVE_DELAY_OPTIONS, AutoIndentOption, AutoSaveOption, CURSOR_SURROUNDING_LINES_OPTIONS,
+    CodeEditorSettings, DEFAULT_AUTO_SAVE_DELAY_MS, DEFAULT_CURSOR_SURROUNDING_LINES,
+    LINE_HEIGHT_OPTIONS, LineNumbersOption, RenderWhitespaceOption, TAB_SIZE_OPTIONS,
+    WordWrapOption,
 };
 pub use layout::{Half, ProjectLayout, ProjectLayouts};
 
@@ -121,6 +123,7 @@ pub fn set_restore_session(storage: &UiStorage, enabled: bool) {
         storage.remove(keys::SESSION);
         storage.remove_with_prefix("oxide:terminal-session:");
         storage.remove_with_prefix_except("oxide:terminal-history:", keys::TERMINAL_HISTORY);
+        storage.remove_with_prefix("oxide:code-tabs:");
     }
 }
 

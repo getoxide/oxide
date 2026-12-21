@@ -269,6 +269,26 @@ impl WorkspaceShell {
             .with_window_handle(window_handle)
         });
 
+        let shell_weak_git = cx.entity().downgrade();
+        files_view.update(cx, |fv, _| {
+            fv.set_on_git_statuses_changed(Rc::new(move |statuses, cx| {
+                let statuses = statuses.clone();
+                let _updated = shell_weak_git.update(cx, |shell, cx| {
+                    let Some(target) = shell.model.read(cx).active_code_target() else {
+                        return;
+                    };
+                    if matches!(target, CodeTarget::SshHost(_)) {
+                        return;
+                    }
+                    if let Some(code_view) = shell.code_views.get(&target).cloned() {
+                        code_view.update(cx, |cv, cx| {
+                            cv.set_git_statuses(statuses, cx);
+                        });
+                    }
+                });
+            }));
+        });
+
         let shell_weak_code = cx.entity().downgrade();
         let issues_view = cx.new(|cx| IssuesSurface::new(window, cx));
         let prs_view = cx.new(|cx| PullRequestsSurface::new(window, cx));
@@ -618,6 +638,27 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    #[allow(
+        clippy::type_complexity,
+        reason = "closure matches CodeWorkbenchView::with_reveal_in_files_handler"
+    )]
+    fn make_reveal_in_files_handler(&self) -> Rc<dyn Fn(String, &mut Window, &mut App)> {
+        let model = self.model.clone();
+        let files_view = self.files_view.clone();
+        Rc::new(move |path, window, cx| {
+            model.update(cx, |m, cx| {
+                if m.show_settings {
+                    m.toggle_settings(cx);
+                }
+                m.show_sidebar(cx);
+            });
+            files_view.update(cx, |fv, cx| {
+                fv.reveal_file(&path, cx);
+                fv.focus(window, cx);
+            });
+        })
+    }
+
     fn ensure_code_view(
         &mut self,
         project_id: u32,
@@ -630,6 +671,7 @@ impl WorkspaceShell {
         }
         let model = self.model.clone();
         let reveal_model = self.model.clone();
+        let reveal_in_files = self.make_reveal_in_files_handler();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new(
@@ -647,10 +689,17 @@ impl WorkspaceShell {
             .with_reveal_code_half_handler(Rc::new(move |cx| {
                 reveal_model.update(cx, |m, cx| m.reveal_code_half(cx));
             }))
+            .with_reveal_in_files_handler(reveal_in_files)
         });
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
         self.code_views.insert(key, entity.clone());
+        let entity_for_restore = entity.clone();
+        let _updated = window_handle.update(cx, |_, window, cx| {
+            entity_for_restore.update(cx, |view, cx| {
+                view.restore_session(window, cx);
+            });
+        });
         entity
     }
 
@@ -664,6 +713,8 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
+        let reveal_model = self.model.clone();
+        let reveal_in_files = self.make_reveal_in_files_handler();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new_folder(
@@ -677,6 +728,10 @@ impl WorkspaceShell {
             .with_external_link_handler(Rc::new(|url, window, cx| {
                 open_external_link(&url, window, cx);
             }))
+            .with_reveal_code_half_handler(Rc::new(move |cx| {
+                reveal_model.update(cx, |m, cx| m.reveal_code_half(cx));
+            }))
+            .with_reveal_in_files_handler(reveal_in_files)
         });
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
@@ -697,6 +752,7 @@ impl WorkspaceShell {
         }
         let model = self.model.clone();
         let reveal_model = self.model.clone();
+        let reveal_in_files = self.make_reveal_in_files_handler();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new_ssh(
@@ -714,10 +770,17 @@ impl WorkspaceShell {
             .with_reveal_code_half_handler(Rc::new(move |cx| {
                 reveal_model.update(cx, |m, cx| m.reveal_code_half(cx));
             }))
+            .with_reveal_in_files_handler(reveal_in_files)
         });
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
         self.code_views.insert(key, entity.clone());
+        let entity_for_restore = entity.clone();
+        let _updated = window_handle.update(cx, |_, window, cx| {
+            entity_for_restore.update(cx, |view, cx| {
+                view.restore_session(window, cx);
+            });
+        });
         entity
     }
 
@@ -1421,10 +1484,37 @@ impl WorkspaceShell {
     }
 
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(project) = self.model.read(cx).selected_project() {
-            let pid = project.id;
-            let path = project.path.clone();
-            let cv = self.ensure_code_view(pid, path, cx);
+        let target = self.model.read(cx).active_code_target();
+        let code_view = match target {
+            Some(CodeTarget::Project(pid)) => {
+                let path = self
+                    .model
+                    .read(cx)
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.path.clone());
+                path.map(|p| self.ensure_code_view(pid, p, cx))
+            }
+            Some(CodeTarget::Folder(root)) => Some(self.ensure_folder_code_view(root, cx)),
+            Some(CodeTarget::SshHost(key)) => {
+                if let Some(existing) = self.code_views.get(&CodeTarget::SshHost(key.clone())) {
+                    Some(existing.clone())
+                } else {
+                    let info = self.model.read(cx).selected_tab().and_then(|tab| {
+                        let ssh = tab.ssh.clone()?;
+                        if ssh.connection_key != key {
+                            return None;
+                        }
+                        let root = tab.folder.clone().unwrap_or_else(|| ".".to_string());
+                        Some((ssh, root))
+                    });
+                    info.map(|(ssh, root)| self.ensure_ssh_code_view(ssh, root, cx))
+                }
+            }
+            None => None,
+        };
+        if let Some(cv) = code_view {
             cv.update(cx, |view, cx| view.toggle_quick_open(window, cx));
         }
     }
@@ -1606,6 +1696,9 @@ impl WorkspaceShell {
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        for cv in self.code_views.values() {
+            cv.read(cx).persist_session(cx);
+        }
         super::window_state::save(window, cx);
         self.model.update(cx, |m, cx| m.request_quit(window, cx));
     }

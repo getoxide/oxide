@@ -100,9 +100,20 @@ fn every_preference_is_written_under_the_same_key_and_format() {
 
     // *Show footer* is written through the app, not the storage.
     for (key, value) in expected.as_object().expect("an object") {
-        if key != keys::SHOW_FOOTER {
-            assert_eq!(written.read_value(key).as_ref(), Some(value), "{key}");
+        if key == keys::SHOW_FOOTER {
+            continue;
         }
+        if key == keys::CODE_EDITOR {
+            let actual = written
+                .read_value(key)
+                .expect("oxide:code-editor:v1 written");
+            let actual_obj = actual.as_object().expect("an object");
+            for (field, expected_val) in value.as_object().expect("an object") {
+                assert_eq!(actual_obj.get(field), Some(expected_val), "{key}.{field}");
+            }
+            continue;
+        }
+        assert_eq!(written.read_value(key).as_ref(), Some(value), "{key}");
     }
 }
 
@@ -144,12 +155,16 @@ fn turning_session_restore_off_forgets_the_saved_session() {
     storage.write(&keys::terminal_session("1"), &"blocks");
     storage.write(&keys::terminal_history("1"), &"one");
     storage.write(keys::TERMINAL_HISTORY, &"all");
+    storage.write(&keys::code_tabs("1"), &vec!["src/main.rs"]);
+    storage.write(&keys::code_tabs("ssh:prod"), &vec!["app.py"]);
 
     set_restore_session(&storage, false);
 
     assert_eq!(storage.read_value(keys::SESSION), None);
     assert_eq!(storage.read_value(&keys::terminal_session("1")), None);
     assert_eq!(storage.read_value(&keys::terminal_history("1")), None);
+    assert_eq!(storage.read_value(&keys::code_tabs("1")), None);
+    assert_eq!(storage.read_value(&keys::code_tabs("ssh:prod")), None);
     assert_eq!(
         storage.read_value(keys::TERMINAL_HISTORY),
         Some(json!("all"))

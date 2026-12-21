@@ -26,7 +26,7 @@ use super::picker_search::{
 };
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core, run_core_in};
-use oxide_ui::shortcuts::{PickerGithubEnd, PickerGithubHome};
+use oxide_ui::shortcuts::{PICKER_CLONE_GITHUB_CONTEXT, PickerGithubEnd, PickerGithubHome};
 use oxide_ui::widgets::loading::{ButtonLoadingExt as _, MaterialSpinner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1366,7 +1366,7 @@ impl Render for NewTerminalPicker {
                     )
                     .into_any_element(),
                 PickerStep::CloneGithub => v_flex()
-                    .key_context("OxidePickerCloneGithub")
+                    .key_context(PICKER_CLONE_GITHUB_CONTEXT)
                     .gap_2()
                     .child(
                         h_flex()

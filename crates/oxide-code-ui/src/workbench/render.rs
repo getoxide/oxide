@@ -52,6 +52,546 @@ fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, Stri
     Some((status_id, status))
 }
 
+fn build_tab_context_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    group_idx: usize,
+    id_offset: usize,
+    rel_path: String,
+    full_path: String,
+    can_move_other: bool,
+    entity: Entity<CodeWorkbenchView>,
+) -> gpui_kit::component::menu::PopupMenu {
+    let other_group = 1 - group_idx;
+    let pc_split = rel_path.clone();
+    let pc_move = rel_path.clone();
+    let pc_close = rel_path.clone();
+    let pc_others = rel_path.clone();
+    let pc_right = rel_path.clone();
+    let pc_reveal = rel_path.clone();
+    let e_split = entity.clone();
+    let e_move = entity.clone();
+    let e_close = entity.clone();
+    let e_others = entity.clone();
+    let e_right = entity.clone();
+    let e_saved = entity.clone();
+    let e_all = entity.clone();
+    let e_reveal = entity;
+    menu.item(context_menu_item(
+        ("ctx-tab-close", id_offset),
+        "Close",
+        None,
+        true,
+        move |_, window, cx| {
+            e_close.update(cx, |this, cx| {
+                this.request_close_tab_in_group(group_idx, &pc_close, window, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-close-others", id_offset),
+        "Close Others",
+        None,
+        true,
+        move |_, window, cx| {
+            e_others.update(cx, |this, cx| {
+                this.request_close_other_tabs(group_idx, &pc_others, window, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-close-right", id_offset),
+        "Close to the Right",
+        None,
+        true,
+        move |_, window, cx| {
+            e_right.update(cx, |this, cx| {
+                this.request_close_tabs_to_right(group_idx, &pc_right, window, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-close-saved", id_offset),
+        "Close Saved",
+        None,
+        true,
+        move |_, _, cx| {
+            e_saved.update(cx, |this, cx| {
+                this.close_saved_tabs(group_idx, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-close-all", id_offset),
+        "Close All",
+        None,
+        true,
+        move |_, window, cx| {
+            e_all.update(cx, |this, cx| {
+                this.request_close_all_tabs(group_idx, window, cx);
+            });
+        },
+    ))
+    .separator()
+    .item(context_menu_item(
+        ("ctx-tab-split-right", id_offset),
+        "Split Right",
+        None,
+        true,
+        move |_, window, cx| {
+            e_split.update(cx, |this, cx| {
+                this.split_tab_to_side(&pc_split, true, window, cx);
+            });
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-move-other-group", id_offset),
+        "Move to Other Group",
+        None,
+        can_move_other,
+        move |_, window, cx| {
+            e_move.update(cx, |this, cx| {
+                this.move_tab_to_group(group_idx, &pc_move, other_group, window, cx);
+            });
+        },
+    ))
+    .separator()
+    .item(context_menu_item(
+        ("ctx-tab-copy", id_offset),
+        "Copy Path",
+        Some(IconName::Copy),
+        true,
+        move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(full_path.clone()));
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-copy-relative", id_offset),
+        "Copy Relative Path",
+        None,
+        true,
+        move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(rel_path.clone()));
+        },
+    ))
+    .item(context_menu_item(
+        ("ctx-tab-reveal", id_offset),
+        "Reveal in Files view",
+        None,
+        true,
+        move |_, window, cx| {
+            e_reveal.update(cx, |this, cx| {
+                this.reveal_file_in_files(&pc_reveal, window, cx);
+            });
+        },
+    ))
+}
+
+impl CodeWorkbenchView {
+    fn render_edge_drop_zones(&self, view: &WeakEntity<Self>, cx: &App) -> [AnyElement; 2] {
+        let palette = OxideTheme::read(cx).palette;
+        let left_view = view.clone();
+        let right_view = view.clone();
+        let left = div()
+            .id("code-drop-zone-left")
+            .test_support()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(32.0))
+            .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                el.bg(palette.tint(palette.text_accent, 0.18))
+                    .border_r_2()
+                    .border_color(palette.text_accent)
+            })
+            .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                let _updated = left_view.update(cx, |this, cx| {
+                    this.move_tab_to_group(drag.from_group, &drag.path, 0, window, cx);
+                });
+            })
+            .into_any_element();
+        let right = div()
+            .id("code-drop-zone-right")
+            .test_support()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(32.0))
+            .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                el.bg(palette.tint(palette.text_accent, 0.18))
+                    .border_l_2()
+                    .border_color(palette.text_accent)
+            })
+            .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                let _updated = right_view.update(cx, |this, cx| {
+                    this.move_tab_to_group(drag.from_group, &drag.path, 1, window, cx);
+                });
+            })
+            .into_any_element();
+        [left, right]
+    }
+
+    fn render_secondary_tab_bar(
+        &self,
+        group_idx: usize,
+        is_group_focused: bool,
+        entity: &Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let palette = OxideTheme::read(cx).palette;
+        let group_tabs = self.model.group_tabs(group_idx).to_vec();
+        let group_tab_count = group_tabs.len();
+        let all_open_paths: Vec<String> =
+            self.model.tabs().iter().map(|t| t.path.clone()).collect();
+        let disambiguated = model::disambiguate_tab_parents(&all_open_paths);
+        let group_active = self.model.group_active_path(group_idx).map(str::to_string);
+        let active_for_split = group_active.clone();
+        let strip_drop_view = entity.downgrade();
+
+        h_flex()
+            .id(("code-group-tab-bar", group_idx))
+            .test_support()
+            .w_full()
+            .h(px(36.0))
+            .items_stretch()
+            .justify_between()
+            .border_b_1()
+            .border_color(theme.border)
+            .when(is_group_focused, |el| {
+                el.border_t_2().border_color(palette.text_accent)
+            })
+            .when(!is_group_focused, |el| {
+                el.border_t_2().border_color(gpui_kit::transparent_black())
+            })
+            .bg(theme.tab_bar)
+            .child(
+                h_flex()
+                    .id(("code-tab-strip", group_idx))
+                    .flex_1()
+                    .min_w_0()
+                    .items_stretch()
+                    .overflow_x_scrollbar()
+                    .children(
+                        group_tabs
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(idx, path)| {
+                                let tab = self.model.tab(&path)?;
+                                let name =
+                                    path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+                                let parent_hint = disambiguated.get(&path).cloned();
+                                let full_path = self.full_path_for(&path);
+                                let is_active = group_active.as_deref() == Some(path.as_str());
+                                let is_dirty = tab.dirty;
+                                let is_unpinned = tab.unpinned;
+                                let git_status = tab.git_status;
+                                let p_select = path.clone();
+                                let p_middle_close = path.clone();
+                                let p_close = path.clone();
+                                let p_ctx = path.clone();
+                                let p_drag = path;
+                                let id_offset = group_idx * 1000 + idx;
+                                let tab_group: SharedString =
+                                    format!("code-tab-grp-{group_idx}-{idx}").into();
+                                let ent_ctx = entity.clone();
+                                let ent_drop = entity.downgrade();
+                                let can_move_other =
+                                    self.model.has_split_groups() || group_tab_count >= 2;
+
+                                Some(
+                                    h_flex()
+                                        .id(("code-tab", id_offset))
+                                        .test_support()
+                                        .group(tab_group.clone())
+                                        .relative()
+                                        .px_3()
+                                        .gap_2()
+                                        .items_center()
+                                        .border_r_1()
+                                        .border_color(theme.border)
+                                        .cursor_pointer()
+                                        .when(is_active, |el| el.bg(theme.tab_active))
+                                        .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
+                                        .active(|h| h.bg(palette.element_active))
+                                        .on_drag(
+                                            DragEditorTab {
+                                                from_group: group_idx,
+                                                path: p_drag,
+                                            },
+                                            |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                        )
+                                        .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                                            el.border_l_2()
+                                                .border_color(palette.text_accent)
+                                                .bg(palette.tint(palette.text_accent, 0.12))
+                                        })
+                                        .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                                            let _updated = ent_drop.update(cx, |this, cx| {
+                                                this.move_tab_to_index(
+                                                    drag.from_group,
+                                                    &drag.path,
+                                                    group_idx,
+                                                    idx,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                                this.model.activate_in_group(group_idx, &p_select);
+                                                if ev.click_count() >= 2
+                                                    && let Some(t) = this.model.tab_mut(&p_select)
+                                                {
+                                                    t.unpinned = false;
+                                                }
+                                                this.persist_open_tabs(cx);
+                                                this.focus(window, cx);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_up(
+                                            MouseButton::Middle,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.request_close_tab_in_group(
+                                                    group_idx,
+                                                    &p_middle_close,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .context_menu(move |menu, _, _| {
+                                            build_tab_context_menu(
+                                                menu,
+                                                group_idx,
+                                                id_offset,
+                                                p_ctx.clone(),
+                                                full_path.clone(),
+                                                can_move_other,
+                                                ent_ctx.clone(),
+                                            )
+                                        })
+                                        .occlude(true)
+                                        .when(is_dirty, |row| {
+                                            row.child(
+                                                div()
+                                                    .w_1p5()
+                                                    .h_1p5()
+                                                    .rounded_full()
+                                                    .bg(palette.text_accent),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .max_w(px(180.))
+                                                .truncate()
+                                                .when(is_unpinned, |el| el.italic())
+                                                .text_color(
+                                                    if let Some(status) = git_status.filter(|s| {
+                                                        *s != oxide_core::GitFileStatus::Ignored
+                                                    }) {
+                                                        git::git_status_color(status, palette)
+                                                    } else if is_active {
+                                                        theme.tab_active_foreground
+                                                    } else {
+                                                        theme.tab_foreground
+                                                    },
+                                                )
+                                                .child(name),
+                                        )
+                                        .when_some(parent_hint, |row, hint| {
+                                            row.child(
+                                                div()
+                                                    .id(("code-tab-parent-hint", id_offset))
+                                                    .test_support()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .max_w(px(120.))
+                                                    .truncate()
+                                                    .child(hint),
+                                            )
+                                        })
+                                        .when_some(
+                                            git_status.filter(|s| !s.short_label().is_empty()),
+                                            |row, status| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(git::git_status_color(
+                                                            status, palette,
+                                                        ))
+                                                        .child(status.short_label()),
+                                                )
+                                            },
+                                        )
+                                        .child(
+                                            div()
+                                                .when(!is_active, |d| {
+                                                    d.opacity(0.0)
+                                                        .group_hover(tab_group, |s| s.opacity(1.0))
+                                                })
+                                                .child(
+                                                    Button::new(("code-tab-close", id_offset))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Close)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.request_close_tab_in_group(
+                                                                    group_idx, &p_close, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("code-tab-strip-end-drop", group_idx))
+                            .test_support()
+                            .flex_1()
+                            .min_w(px(16.0))
+                            .h_full()
+                            .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                                el.border_l_2()
+                                    .border_color(palette.text_accent)
+                                    .bg(palette.tint(palette.text_accent, 0.10))
+                            })
+                            .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                                let _updated = strip_drop_view.update(cx, |this, cx| {
+                                    this.move_tab_to_index(
+                                        drag.from_group,
+                                        &drag.path,
+                                        group_idx,
+                                        group_tab_count,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    ),
+            )
+            .child(h_flex().px_1p5().gap_1().items_center().when_some(
+                active_for_split,
+                |el, split_path| {
+                    el.child(
+                        Button::new(("code-split-right-btn", group_idx))
+                            .ghost()
+                            .xsmall()
+                            .icon(LucideIcon::Columns2)
+                            .tooltip("Split editor right")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.split_tab_to_side(&split_path, true, window, cx);
+                            })),
+                    )
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn render_group_pane_body(
+        &self,
+        group_idx: usize,
+        tab: Option<&EditorTab>,
+        dual_mode_preview: Option<AnyElement>,
+        dual_mode_split: Option<AnyElement>,
+        view: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        if let Some(tab) = tab {
+            if tab.preview_capability.is_preview_only() {
+                crate::preview_render::render_raster_preview(&tab.preview_state, tab.loading, cx)
+            } else if tab.binary {
+                v_flex()
+                    .id(("binary-file-card", group_idx))
+                    .test_support()
+                    .aria_label(format!("Binary file ({} bytes)", tab.size))
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Binary file ({} bytes)", tab.size)),
+                    )
+                    .into_any_element()
+            } else if tab.loading {
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Loading file…"),
+                    )
+                    .into_any_element()
+            } else if tab.view_mode == FileViewMode::Preview {
+                dual_mode_preview.unwrap_or_else(|| self.render_editor(tab, view, cx))
+            } else if tab.view_mode == FileViewMode::Split {
+                dual_mode_split.unwrap_or_else(|| self.render_editor(tab, view, cx))
+            } else {
+                let palette = OxideTheme::read(cx).palette;
+                let peek_bar = self.render_diff_peek_bar(palette, cx);
+                v_flex()
+                    .size_full()
+                    .when(tab.truncated, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_1()
+                                .text_xs()
+                                .bg(theme.warning)
+                                .text_color(theme.warning_foreground)
+                                .child("File truncated at 1 MiB (read-only)."),
+                        )
+                    })
+                    .when_some(peek_bar, |el, bar| el.child(bar))
+                    .child(self.render_editor(tab, view, cx))
+                    .into_any_element()
+            }
+        } else {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Open a file from the Files sidebar or quick-open."),
+                )
+                .child(
+                    Button::new(("code-empty-find-file", group_idx))
+                        .outline()
+                        .small()
+                        .label("Find file")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_quick_open(window, cx);
+                        })),
+                )
+                .into_any_element()
+        }
+    }
+}
+
 impl Render for CodeWorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_handle.set(Some(window.window_handle()));
@@ -72,6 +612,12 @@ impl Render for CodeWorkbenchView {
             })
             .read(cx)
             .clone();
+        let line_ending_popover_focus = window
+            .use_keyed_state("code-line-ending-popover-focus", cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
         let lang_popover_focus = window
             .use_keyed_state("code-language-popover-focus", cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -80,11 +626,18 @@ impl Render for CodeWorkbenchView {
             self.focus_indentation_popover_on_next_render = false;
             indent_popover_focus.focus(window, cx);
         }
+        if self.focus_line_ending_popover_on_next_render {
+            self.focus_line_ending_popover_on_next_render = false;
+            line_ending_popover_focus.focus(window, cx);
+        }
         if self.focus_language_popover_on_next_render {
             self.focus_language_popover_on_next_render = false;
             lang_popover_focus.focus(window, cx);
         }
-        let tab_focuses: Vec<FocusHandle> = (0..self.model.tabs().len())
+        let is_split_visible = self.model.is_split_visually_active();
+        let active_group_idx = self.model.active_group_index();
+        let visible_tab_paths: Vec<String> = self.model.group_tabs(active_group_idx).to_vec();
+        let tab_focuses: Vec<FocusHandle> = (0..visible_tab_paths.len())
             .map(|idx| {
                 window
                     .use_keyed_state(("code-tab-focus", idx), cx, |_, cx| {
@@ -94,12 +647,15 @@ impl Render for CodeWorkbenchView {
                     .clone()
             })
             .collect();
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
         let active_externally_modified = active_tab
-            .filter(|tab| tab.externally_modified && !tab.loading)
+            .filter(|tab| tab.externally_modified && !tab.deleted_on_disk && !tab.loading)
             .map(|tab| (tab.path.clone(), tab.dirty));
+        let active_deleted_on_disk = active_tab
+            .filter(|tab| tab.deleted_on_disk && !tab.loading)
+            .map(|tab| (tab.path.clone(), tab.has_text_buffer() && !tab.truncated));
         let active_is_raster =
             active_tab.is_some_and(|tab| tab.preview_capability.is_preview_only());
         let active_shows_editor = active_tab.is_some_and(|tab| {
@@ -176,6 +732,7 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_save_file_action))
             .on_action(cx.listener(Self::on_save_all_action))
             .on_action(cx.listener(Self::on_close_file_tab_action))
+            .on_action(cx.listener(Self::on_reopen_closed_tab_action))
             .on_action(cx.listener(Self::on_next_file_tab_action))
             .on_action(cx.listener(Self::on_previous_file_tab_action))
             .on_action(cx.listener(Self::on_pin_file_tab_action))
@@ -191,11 +748,17 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_toggle_preview_action))
             .on_action(cx.listener(Self::on_toggle_split_preview_action))
             .on_action(cx.listener(Self::on_toggle_split_focus_action))
+            .on_action(cx.listener(Self::on_split_editor_right_action))
+            .on_action(cx.listener(Self::on_focus_next_editor_group_action))
+            .on_action(cx.listener(Self::on_focus_previous_editor_group_action))
+            .on_action(cx.listener(Self::on_move_tab_to_other_group_action))
             .on_action(cx.listener(Self::on_open_language_popover_action))
             .on_action(cx.listener(Self::on_open_indentation_popover_action))
             .on_action(cx.listener(Self::on_quick_open_action))
             .on_action(cx.listener(Self::on_find_in_file_action))
             .on_action(cx.listener(Self::on_find_and_replace_action))
+            .on_action(cx.listener(Self::on_search_in_files_action))
+            .on_action(cx.listener(Self::on_replace_in_files_action))
             .on_action(cx.listener(Self::on_toggle_line_comment_action))
             .on_action(cx.listener(Self::on_toggle_block_comment_action))
             .on_action(cx.listener(Self::on_move_line_up_action))
@@ -204,8 +767,18 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_duplicate_line_down_action))
             .on_action(cx.listener(Self::on_delete_line_action))
             .on_action(cx.listener(Self::on_insert_line_below_action))
+            .on_action(cx.listener(Self::on_insert_line_above_action))
+            .on_action(cx.listener(Self::on_select_line_action))
+            .on_action(cx.listener(Self::on_join_lines_action))
+            .on_action(cx.listener(Self::on_expand_selection_action))
+            .on_action(cx.listener(Self::on_shrink_selection_action))
+            .on_action(cx.listener(Self::on_add_cursor_above_action))
+            .on_action(cx.listener(Self::on_add_cursor_below_action))
             .on_action(cx.listener(Self::on_select_next_occurrence_action))
             .on_action(cx.listener(Self::on_select_all_occurrences_action))
+            .on_action(cx.listener(Self::on_undo_cursor_action))
+            .on_action(cx.listener(Self::on_sort_lines_ascending_action))
+            .on_action(cx.listener(Self::on_sort_lines_descending_action))
             .on_action(cx.listener(Self::on_fold_action))
             .on_action(cx.listener(Self::on_unfold_action))
             .on_action(cx.listener(Self::on_fold_all_action))
@@ -213,17 +786,29 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_trigger_completions_action))
             .on_action(cx.listener(Self::on_next_problem_action))
             .on_action(cx.listener(Self::on_previous_problem_action))
+            .on_action(cx.listener(Self::on_next_change_action))
+            .on_action(cx.listener(Self::on_previous_change_action))
+            .on_action(cx.listener(Self::on_peek_diff_hunk_action))
+            .on_action(cx.listener(Self::on_revert_hunk_action))
             .on_action(cx.listener(Self::on_quick_fix_action))
             .on_action(cx.listener(Self::on_jump_to_matching_bracket_action))
             .on_action(cx.listener(Self::on_go_to_definition_action))
+            .on_action(cx.listener(Self::on_find_references_action))
+            .on_action(cx.listener(Self::on_go_to_implementation_action))
+            .on_action(cx.listener(Self::on_go_to_type_definition_action))
+            .on_action(cx.listener(Self::on_workspace_symbols_action))
             .on_action(cx.listener(Self::on_show_hover_action))
             .on_action(cx.listener(Self::on_navigate_back_action))
             .on_action(cx.listener(Self::on_navigate_forward_action))
             .on_action(cx.listener(Self::on_go_to_line_action))
             .on_action(cx.listener(Self::on_go_to_symbol_action))
+            .on_action(cx.listener(Self::on_reveal_in_files_view_action))
             .on_action(cx.listener(Self::on_rename_symbol_action))
             .on_action(cx.listener(Self::on_format_document_action))
+            .on_action(cx.listener(Self::on_format_selection_action))
             .on_action(cx.listener(Self::on_trigger_signature_help_action))
+            .on_action(cx.listener(Self::on_copy_active_file_path_action))
+            .on_action(cx.listener(Self::on_copy_active_file_relative_path_action))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.handle_preview_scroll_key(ev, window, cx) {
                     cx.stop_propagation();
@@ -254,6 +839,11 @@ impl Render for CodeWorkbenchView {
             .capture_action(cx.listener(Self::on_capture_indent_inline))
             .capture_action(cx.listener(Self::on_capture_outdent_inline))
             .capture_action(cx.listener(Self::on_capture_escape))
+            .capture_action(cx.listener(Self::on_capture_copy))
+            .capture_action(cx.listener(Self::on_capture_cut))
+            .capture_action(cx.listener(Self::on_capture_paste))
+            .capture_action(cx.listener(Self::on_capture_move_home))
+            .capture_action(cx.listener(Self::on_capture_select_to_start_of_line))
             .on_action(cx.listener(Self::on_code_backspace_action))
             .on_action(cx.listener(Self::on_code_indent_action))
             .on_action(cx.listener(Self::on_code_outdent_action))
@@ -278,22 +868,42 @@ impl Render for CodeWorkbenchView {
                             .min_w_0()
                             .items_stretch()
                             .overflow_x_scrollbar()
-                            .children(self.model.tabs().iter().enumerate().map(|(idx, tab)| {
+                            .children(visible_tab_paths.iter().enumerate().filter_map(|(idx, path_ref)| {
+                                let tab = self.model.tab(path_ref)?;
                                 let path = tab.path.clone();
-                                let name =
-                                    tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
+                                let name = tab
+                                    .path
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .unwrap_or(&tab.path)
+                                    .to_string();
+                                let all_open_paths: Vec<String> = self
+                                    .model
+                                    .tabs()
+                                    .iter()
+                                    .map(|t| t.path.clone())
+                                    .collect();
+                                let parent_hint =
+                                    model::disambiguate_tab_parents(&all_open_paths)
+                                        .remove(&path);
+                                let full_path = self.full_path_for(&path);
                                 let is_active = self.model.active_path() == Some(path.as_str());
                                 let is_dirty = tab.dirty;
                                 let is_unpinned = tab.unpinned;
+                                let git_status = tab.git_status;
                                 let p_select = path.clone();
                                 let p_key_enter = path.clone();
                                 let p_key_space = path.clone();
                                 let p_key_del = path.clone();
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
-                                let p_ctx = path;
+                                let p_ctx = path.clone();
+                                let p_drag = path;
                                 let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
                                 let ent_ctx = entity.clone();
+                                let ent_drop = entity.downgrade();
+                                let can_move_other = self.model.has_split_groups()
+                                    || visible_tab_paths.len() >= 2;
                                 let tab_focus = tab_focuses[idx].clone();
                                 let prev_tab_focus = if idx > 0 {
                                     Some(tab_focuses[idx - 1].clone())
@@ -308,7 +918,7 @@ impl Render for CodeWorkbenchView {
                                 let tab_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                     && tab_focus.is_focused(window);
 
-                                h_flex()
+                                Some(h_flex()
                                     .id(("code-tab", idx))
                                     .test_support()
                                     .track_focus(&tab_focus)
@@ -326,6 +936,30 @@ impl Render for CodeWorkbenchView {
                                     .when(is_active, |el| el.bg(theme.tab_active))
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
                                     .active(|h| h.bg(palette.element_active))
+                                    .on_drag(
+                                        DragEditorTab {
+                                            from_group: active_group_idx,
+                                            path: p_drag,
+                                        },
+                                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                    )
+                                    .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                                        el.border_l_2()
+                                            .border_color(palette.text_accent)
+                                            .bg(palette.tint(palette.text_accent, 0.12))
+                                    })
+                                    .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                                        let _updated = ent_drop.update(cx, |this, cx| {
+                                            this.move_tab_to_index(
+                                                drag.from_group,
+                                                &drag.path,
+                                                active_group_idx,
+                                                idx,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
                                     .on_key_down(cx.listener(
                                         move |this, ev: &KeyDownEvent, window, cx| {
                                             match ev.keystroke.key.as_str() {
@@ -361,7 +995,12 @@ impl Render for CodeWorkbenchView {
                                                     cx.stop_propagation();
                                                 }
                                                 "delete" | "backspace" => {
-                                                    this.request_close_tab(&p_key_del, window, cx);
+                                                    this.request_close_tab_in_group(
+                                                        active_group_idx,
+                                                        &p_key_del,
+                                                        window,
+                                                        cx,
+                                                    );
                                                     cx.stop_propagation();
                                                 }
                                                 _ => {}
@@ -385,61 +1024,24 @@ impl Render for CodeWorkbenchView {
                                         MouseButton::Middle,
                                         cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.request_close_tab(&p_middle_close, window, cx);
+                                            this.request_close_tab_in_group(
+                                                active_group_idx,
+                                                &p_middle_close,
+                                                window,
+                                                cx,
+                                            );
                                         }),
                                     )
                                     .context_menu(move |menu, _, _| {
-                                        let pc1 = p_ctx.clone();
-                                        let pc2 = p_ctx.clone();
-                                        let pc3 = p_ctx.clone();
-                                        let e1 = ent_ctx.clone();
-                                        let e2 = ent_ctx.clone();
-                                        let e3 = ent_ctx.clone();
-                                        menu.item(context_menu_item(
-                                            ("ctx-tab-close", idx),
-                                            "Close",
-                                            None,
-                                            true,
-                                            move |_, window, cx| {
-                                                e1.update(cx, |this, cx| {
-                                                    this.request_close_tab(&pc1, window, cx);
-                                                });
-                                            },
-                                        ))
-                                        .item(context_menu_item(
-                                            ("ctx-tab-close-others", idx),
-                                            "Close others",
-                                            None,
-                                            true,
-                                            move |_, _, cx| {
-                                                e2.update(cx, |this, cx| {
-                                                    this.close_other_tabs(&pc2, cx);
-                                                });
-                                            },
-                                        ))
-                                        .item(context_menu_item(
-                                            ("ctx-tab-close-all", idx),
-                                            "Close all",
-                                            None,
-                                            true,
-                                            move |_, _, cx| {
-                                                e3.update(cx, |this, cx| {
-                                                    this.close_all_clean_tabs(cx);
-                                                });
-                                            },
-                                        ))
-                                        .separator()
-                                        .item(context_menu_item(
-                                            ("ctx-tab-copy", idx),
-                                            "Copy path",
-                                            Some(IconName::Copy),
-                                            true,
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    pc3.clone(),
-                                                ));
-                                            },
-                                        ))
+                                        build_tab_context_menu(
+                                            menu,
+                                            active_group_idx,
+                                            idx,
+                                            p_ctx.clone(),
+                                            full_path.clone(),
+                                            can_move_other,
+                                            ent_ctx.clone(),
+                                        )
                                     })
                                     .occlude(true)
                                     .when(is_dirty, |row| {
@@ -457,12 +1059,43 @@ impl Render for CodeWorkbenchView {
                                             .max_w(px(180.))
                                             .truncate()
                                             .when(is_unpinned, |el| el.italic())
-                                            .text_color(if is_active {
-                                                theme.tab_active_foreground
-                                            } else {
-                                                theme.tab_foreground
-                                            })
+                                            .text_color(
+                                                if let Some(status) = git_status.filter(|s| {
+                                                    *s != oxide_core::GitFileStatus::Ignored
+                                                }) {
+                                                    git::git_status_color(status, palette)
+                                                } else if is_active {
+                                                    theme.tab_active_foreground
+                                                } else {
+                                                    theme.tab_foreground
+                                                },
+                                            )
                                             .child(name),
+                                    )
+                                    .when_some(parent_hint, |row, hint| {
+                                        row.child(
+                                            div()
+                                                .id(("code-tab-parent-hint", idx))
+                                                .test_support()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .max_w(px(120.))
+                                                .truncate()
+                                                .child(hint),
+                                        )
+                                    })
+                                    .when_some(
+                                        git_status.filter(|s| !s.short_label().is_empty()),
+                                        |row, status| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(git::git_status_color(
+                                                        status, palette,
+                                                    ))
+                                                    .child(status.short_label()),
+                                            )
+                                        },
                                     )
                                     .child(
                                         div()
@@ -478,14 +1111,44 @@ impl Render for CodeWorkbenchView {
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             cx.stop_propagation();
-                                                            this.request_close_tab(
-                                                                &p_close, window, cx,
+                                                            this.request_close_tab_in_group(
+                                                                active_group_idx,
+                                                                &p_close,
+                                                                window,
+                                                                cx,
                                                             );
                                                         },
                                                     )),
                                             ),
-                                    )
-                            })),
+                                    ))
+                            }))
+                            .child({
+                                let primary_end_drop = entity.downgrade();
+                                let primary_end_idx = visible_tab_paths.len();
+                                div()
+                                    .id("code-tab-strip-end-drop")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w(px(16.0))
+                                    .h_full()
+                                    .drag_over::<DragEditorTab>(move |el, _, _, _| {
+                                        el.border_l_2()
+                                            .border_color(palette.text_accent)
+                                            .bg(palette.tint(palette.text_accent, 0.10))
+                                    })
+                                    .on_drop::<DragEditorTab>(move |drag, window, cx| {
+                                        let _updated = primary_end_drop.update(cx, |this, cx| {
+                                            this.move_tab_to_index(
+                                                drag.from_group,
+                                                &drag.path,
+                                                active_group_idx,
+                                                primary_end_idx,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                            }),
                     )
                     .child(
                         h_flex()
@@ -583,6 +1246,18 @@ impl Render for CodeWorkbenchView {
                                     ),
                                 )
                             })
+                            .when(self.active_tab().is_some(), |el| {
+                                el.child(
+                                    Button::new("code-split-right-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(LucideIcon::Columns2)
+                                        .tooltip("Split editor right")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.split_active_tab_right(window, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("code-maximize-toggle")
                                     .ghost()
@@ -662,10 +1337,28 @@ impl Render for CodeWorkbenchView {
                                     .items_center()
                                     .overflow_hidden()
                                     .text_xs()
-                                    .children(segments.into_iter().map(BreadcrumbItem::new))
-                                    .children(symbol_chain.into_iter().map(|(name, kind)| {
-                                        BreadcrumbItem::new(format!("{kind} {name}"))
-                                    })),
+                                    .children(segments.into_iter().enumerate().map(
+                                        |(seg_idx, seg)| {
+                                            BreadcrumbItem::new(seg).on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.open_breadcrumb_dir_popover(
+                                                        seg_idx, window, cx,
+                                                    );
+                                                },
+                                            ))
+                                        },
+                                    ))
+                                    .children(symbol_chain.into_iter().enumerate().map(
+                                        |(sym_idx, (name, kind))| {
+                                            BreadcrumbItem::new(format!("{kind} {name}")).on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_breadcrumb_symbols_popover(
+                                                        sym_idx, window, cx,
+                                                    );
+                                                }),
+                                            )
+                                        },
+                                    )),
                             ),
                     )
                 },
@@ -736,6 +1429,82 @@ impl Render for CodeWorkbenchView {
                                             );
                                             this.focus(window, cx);
                                             cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Deleted-on-disk banner
+            .when_some(active_deleted_on_disk, |this, (del_path, can_save)| {
+                let save_path = del_path.clone();
+                let dismiss_path = del_path;
+                let notice = if can_save {
+                    "Deleted on disk. Save to recreate this file or close the tab."
+                } else {
+                    "Deleted on disk."
+                };
+                this.child(
+                    h_flex()
+                        .id("code-deleted-on-disk-banner")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.tint(palette.warning, 0.30))
+                        .bg(palette.tint(palette.warning, 0.12))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .xsmall()
+                                        .text_color(palette.warning),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(notice),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .when(can_save, |row| {
+                                    row.child(
+                                        Button::new("code-save-deleted-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .label("Save")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.save_file(&save_path, false, window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("code-dismiss-deleted-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(tab) = this.model.tab_mut(&dismiss_path) {
+                                                tab.deleted_on_disk = false;
+                                                cx.notify();
+                                            }
                                         })),
                                 ),
                         ),
@@ -883,99 +1652,226 @@ impl Render for CodeWorkbenchView {
                                 .child(Input::new(&prompt.input.field).small()),
                         )
                     })
-                    .child(if let Some(tab) = self.active_tab() {
-                        if tab.preview_capability.is_preview_only() {
-                            crate::preview_render::render_raster_preview(
-                                &tab.preview_state,
-                                tab.loading,
+                    .child({
+                        let bounds_cell = Rc::clone(&self.editor_groups_bounds);
+                        let view_for_width = view.clone();
+                        let width_canvas = canvas(
+                            move |bounds, _, cx| {
+                                bounds_cell.set(bounds);
+                                let w = f32::from(bounds.size.width);
+                                if w > 1.0 {
+                                    let _updated = view_for_width.update(cx, |this, cx| {
+                                        if this.model.update_editor_area_width(w) {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0();
+                        let [drop_left, drop_right] = self.render_edge_drop_zones(&view, cx);
+
+                        if is_split_visible {
+                            let stored_bounds = self.editor_groups_bounds.get();
+                            let total_w = f32::from(stored_bounds.size.width);
+                            let min_w = model::MIN_EDITOR_GROUP_WIDTH.min((total_w * 0.45).max(1.0));
+                            let ratio = self.model.editor_split_ratio();
+                            let left_w = (total_w > 1.0)
+                                .then(|| px((total_w * ratio).clamp(min_w, (total_w - min_w).max(min_w))));
+                            let bounds_for_drag = Rc::clone(&self.editor_groups_bounds);
+                            let view_for_drag = view.clone();
+                            let bounds_for_start = Rc::clone(&self.editor_groups_bounds);
+                            let view_for_start = view.clone();
+                            let view_for_reset = view.clone();
+                            let apply_group_split = move |position: Point<Pixels>,
+                                                          bounds_cell: &Rc<Cell<Bounds<Pixels>>>,
+                                                          view_ref: &WeakEntity<Self>,
+                                                          cx: &mut App| {
+                                let bounds = bounds_cell.get();
+                                let width = f32::from(bounds.size.width);
+                                if width <= 1.0 {
+                                    return;
+                                }
+                                let min_pane = model::MIN_EDITOR_GROUP_WIDTH.min(width * 0.45);
+                                let local_x = f32::from(position.x - bounds.origin.x);
+                                let clamped_x =
+                                    local_x.clamp(min_pane, (width - min_pane).max(min_pane));
+                                let _updated = view_ref.update(cx, |this, cx| {
+                                    this.model.set_editor_split_ratio(clamped_x / width);
+                                    this.persist_open_tabs(cx);
+                                    cx.notify();
+                                });
+                            };
+                            let left_group_focused = active_group_idx == 0;
+                            let right_group_focused = active_group_idx == 1;
+                            let left_tab = self.model.group_active_tab(0);
+                            let right_tab = self.model.group_active_tab(1);
+                            let (left_preview, left_split, right_preview, right_split) =
+                                if left_group_focused {
+                                    (dual_mode_preview, dual_mode_split, None, None)
+                                } else {
+                                    (None, None, dual_mode_preview, dual_mode_split)
+                                };
+                            let left_body = self.render_group_pane_body(
+                                0,
+                                left_tab,
+                                left_preview,
+                                left_split,
+                                &view,
                                 cx,
+                            );
+                            let right_body = self.render_group_pane_body(
+                                1,
+                                right_tab,
+                                right_preview,
+                                right_split,
+                                &view,
+                                cx,
+                            );
+                            let left_tab_bar = self.render_secondary_tab_bar(
+                                0,
+                                left_group_focused,
+                                &entity,
+                                cx,
+                            );
+                            let right_tab_bar = self.render_secondary_tab_bar(
+                                1,
+                                right_group_focused,
+                                &entity,
+                                cx,
+                            );
+                            let handle = resize_handle(
+                                "code-editor-group-split-handle",
+                                Axis::Horizontal,
                             )
-                        } else if tab.binary {
-                            v_flex()
-                                .id("binary-file-card")
+                            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                                if ev.click_count >= 2 {
+                                    let _updated = view_for_reset.update(cx, |this, cx| {
+                                        this.model.reset_editor_split_ratio();
+                                        this.persist_open_tabs(cx);
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                } else {
+                                    apply_group_split(
+                                        ev.position,
+                                        &bounds_for_start,
+                                        &view_for_start,
+                                        cx,
+                                    );
+                                }
+                            })
+                            .on_drag(DragEditorGroupSplit, |_, _, _, cx| {
+                                cx.new(|_| DragEditorGroupSplit)
+                            });
+
+                            h_flex()
+                                .id("code-editor-groups")
                                 .test_support()
-                                .aria_label(format!("Binary file ({} bytes)", tab.size))
+                                .relative()
                                 .size_full()
-                                .items_center()
-                                .justify_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("Binary file ({} bytes)", tab.size)),
+                                .min_w_0()
+                                .min_h_0()
+                                .on_drag_move::<DragEditorGroupSplit>(
+                                    move |ev: &DragMoveEvent<DragEditorGroupSplit>, _, cx| {
+                                        apply_group_split(
+                                            ev.event.position,
+                                            &bounds_for_drag,
+                                            &view_for_drag,
+                                            cx,
+                                        );
+                                    },
                                 )
-                                .into_any_element()
-                        } else if tab.loading {
-                            v_flex()
-                                .size_full()
-                                .items_center()
-                                .justify_center()
+                                .child(width_canvas)
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Loading file…"),
+                                    v_flex()
+                                        .id("code-editor-group-0")
+                                        .test_support()
+                                        .h_full()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .when_some(left_w, |el, w| el.w(w).flex_shrink_0())
+                                        .when(left_w.is_none(), |el| el.flex_1())
+                                        .border_r_1()
+                                        .border_color(theme.border)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus_editor_group(0, window, cx);
+                                            }),
+                                        )
+                                        .child(left_tab_bar)
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .child(left_body),
+                                        ),
                                 )
+                                .child(handle)
+                                .child(
+                                    v_flex()
+                                        .id("code-editor-group-1")
+                                        .test_support()
+                                        .flex_1()
+                                        .h_full()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus_editor_group(1, window, cx);
+                                            }),
+                                        )
+                                        .child(right_tab_bar)
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .child(right_body),
+                                        ),
+                                )
+                                .child(drop_left)
+                                .child(drop_right)
                                 .into_any_element()
-                        } else if tab.view_mode == FileViewMode::Preview {
-                            dual_mode_preview.unwrap_or_else(|| {
-                                v_flex()
-                                    .size_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .child("Preview unavailable")
-                                    .into_any_element()
-                            })
-                        } else if tab.view_mode == FileViewMode::Split {
-                            dual_mode_split.unwrap_or_else(|| {
-                                div()
-                                    .size_full()
-                                    .child("Split preview unavailable")
-                                    .into_any_element()
-                            })
                         } else {
-                            v_flex()
+                            let body = self.render_group_pane_body(
+                                active_group_idx,
+                                self.active_tab(),
+                                dual_mode_preview,
+                                dual_mode_split,
+                                &view,
+                                cx,
+                            );
+                            div()
+                                .id("code-editor-groups")
+                                .test_support()
+                                .relative()
                                 .size_full()
-                                .when(tab.truncated, |el| {
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .px_3()
-                                            .py_1()
-                                            .text_xs()
-                                            .bg(theme.warning)
-                                            .text_color(theme.warning_foreground)
-                                            .child("File truncated at 1 MiB (read-only)."),
-                                    )
-                                })
-                                .child(self.render_editor(tab, &view, cx))
+                                .min_w_0()
+                                .min_h_0()
+                                .child(width_canvas)
+                                .child(body)
+                                .child(drop_left)
+                                .child(drop_right)
                                 .into_any_element()
                         }
-                    } else {
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Open a file from the Files sidebar or quick-open."),
-                            )
-                            .child(
-                                Button::new("code-empty-find-file")
-                                    .outline()
-                                    .small()
-                                    .label("Find file")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_quick_open(window, cx);
-                                    })),
-                            )
-                            .into_any_element()
                     }),
             )
+            // Locations drawer (References, Implementation, Type Definition)
+            .when(self.locations_state.open, |this| {
+                this.child(self.render_locations_drawer(cx))
+            })
+            // Search in Files drawer
+            .when(self.search_state.open, |this| {
+                this.child(self.render_search_drawer(cx))
+            })
             // Problems drawer
             .when(self.problems_open, |this| {
                 this.child(
@@ -1249,14 +2145,14 @@ impl Render for CodeWorkbenchView {
                         .flatten()
                         .map(|s| (s.clone(), self.lsp.state_for(s)));
                 let view_for_lang = entity.clone();
-                let view_for_indent = entity;
-                let indent_label = if self.settings.insert_spaces {
-                    format!("Spaces: {}", self.settings.tab_size)
+                let view_for_indent = entity.clone();
+                let view_for_eol = entity;
+                let (insert_spaces, current_tab_size) = self.active_indentation();
+                let indent_label = if insert_spaces {
+                    format!("Spaces: {current_tab_size}")
                 } else {
-                    format!("Tabs: {}", self.settings.tab_size)
+                    format!("Tabs: {current_tab_size}")
                 };
-                let insert_spaces = self.settings.insert_spaces;
-                let current_tab_size = self.settings.tab_size;
 
                 StatusBar::new()
                     .left(
@@ -1409,9 +2305,12 @@ impl Render for CodeWorkbenchView {
                                         .content(move |_, _, cx| {
                                             let v_spaces = view_for_indent.clone();
                                             let v_tabs = view_for_indent.clone();
+                                            let v_conv_spaces = view_for_indent.clone();
+                                            let v_conv_tabs = view_for_indent.clone();
+                                            let v_detect = view_for_indent.clone();
                                             let v_esc = v_indent_esc.clone();
                                             v_flex()
-                                                .w(px(210.))
+                                                .w(px(220.))
                                                 .gap_2()
                                                 .track_focus(&indent_popover_focus_content)
                                                 .on_key_down(move |ev, window, cx| {
@@ -1455,7 +2354,7 @@ impl Render for CodeWorkbenchView {
                                                                 .label("Spaces")
                                                                 .on_click(move |_, _, cx| {
                                                                     v_spaces.update(cx, |this, cx| {
-                                                                        this.apply_indentation_settings(
+                                                                        this.set_active_indentation(
                                                                             true,
                                                                             current_tab_size,
                                                                             cx,
@@ -1472,7 +2371,7 @@ impl Render for CodeWorkbenchView {
                                                                 .label("Tabs")
                                                                 .on_click(move |_, _, cx| {
                                                                     v_tabs.update(cx, |this, cx| {
-                                                                        this.apply_indentation_settings(
+                                                                        this.set_active_indentation(
                                                                             false,
                                                                             current_tab_size,
                                                                             cx,
@@ -1507,7 +2406,7 @@ impl Render for CodeWorkbenchView {
                                                                         this.indentation_popover_open =
                                                                             false;
                                                                         this.restore_editor_focus_on_popover_close = false;
-                                                                        this.apply_indentation_settings(
+                                                                        this.set_active_indentation(
                                                                             insert_spaces,
                                                                             size,
                                                                             cx,
@@ -1518,11 +2417,83 @@ impl Render for CodeWorkbenchView {
                                                         }),
                                                     ),
                                                 )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Convert buffer"),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("indent-convert-spaces")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .w_full()
+                                                                .justify_start()
+                                                                .label("Convert Indentation to Spaces")
+                                                                .on_click(move |_, window, cx| {
+                                                                    v_conv_spaces.update(cx, |this, cx| {
+                                                                        this.indentation_popover_open = false;
+                                                                        this.restore_editor_focus_on_popover_close = false;
+                                                                        this.convert_active_indentation(
+                                                                            true,
+                                                                            current_tab_size,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                        this.focus(window, cx);
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("indent-convert-tabs")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .w_full()
+                                                                .justify_start()
+                                                                .label("Convert Indentation to Tabs")
+                                                                .on_click(move |_, window, cx| {
+                                                                    v_conv_tabs.update(cx, |this, cx| {
+                                                                        this.indentation_popover_open = false;
+                                                                        this.restore_editor_focus_on_popover_close = false;
+                                                                        this.convert_active_indentation(
+                                                                            false,
+                                                                            current_tab_size,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                        this.focus(window, cx);
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("indent-detect-content")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .w_full()
+                                                                .justify_start()
+                                                                .label("Detect Indentation from Content")
+                                                                .on_click(move |_, window, cx| {
+                                                                    v_detect.update(cx, |this, cx| {
+                                                                        this.indentation_popover_open = false;
+                                                                        this.restore_editor_focus_on_popover_close = false;
+                                                                        this.redetect_active_indentation(cx);
+                                                                        this.focus(window, cx);
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
                                         })
                                 }),
                                 )
                             })
                             .when_some(active_line_ending, |el, ending| {
+                                let eol_focus_content = line_ending_popover_focus.clone();
+                                let v_eol_esc = view_for_eol.clone();
+                                let v_lf = view_for_eol.clone();
+                                let v_crlf = view_for_eol;
                                 el.child(
                                     div()
                                         .id("code-encoding-label")
@@ -1536,10 +2507,107 @@ impl Render for CodeWorkbenchView {
                                     div()
                                         .id("code-line-ending-label")
                                         .test_support()
-                                        .whitespace_nowrap()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(ending.label()),
+                                        .flex_none()
+                                        .child(
+                                        Popover::new("code-line-ending-popover")
+                                            .track_focus(&line_ending_popover_focus)
+                                            .open(self.line_ending_popover_open)
+                                            .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                                                this.line_ending_popover_open = *open;
+                                                if *open {
+                                                    this.focus_line_ending_popover_on_next_render = true;
+                                                    this.restore_editor_focus_on_popover_close = true;
+                                                } else if std::mem::take(
+                                                    &mut this.restore_editor_focus_on_popover_close,
+                                                ) {
+                                                    this.focus(window, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .trigger(
+                                                Button::new("code-line-ending-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(ending.label()),
+                                            )
+                                            .content(move |_, _, _| {
+                                                let v_esc = v_eol_esc.clone();
+                                                let v_lf = v_lf.clone();
+                                                let v_crlf = v_crlf.clone();
+                                                v_flex()
+                                                    .w(px(160.))
+                                                    .gap_1()
+                                                    .track_focus(&eol_focus_content)
+                                                    .on_key_down(move |ev, window, cx| {
+                                                        match ev.keystroke.key.as_str() {
+                                                            "down" | "right" => {
+                                                                window.focus_next(cx);
+                                                                cx.stop_propagation();
+                                                            }
+                                                            "up" | "left" => {
+                                                                window.focus_prev(cx);
+                                                                cx.stop_propagation();
+                                                            }
+                                                            "escape" => {
+                                                                v_esc.update(cx, |this, cx| {
+                                                                    this.line_ending_popover_open = false;
+                                                                    this.restore_editor_focus_on_popover_close = false;
+                                                                    this.focus(window, cx);
+                                                                    cx.notify();
+                                                                });
+                                                                cx.stop_propagation();
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .child("End of Line"),
+                                                    )
+                                                    .child(
+                                                        Button::new("eol-select-lf")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .w_full()
+                                                            .selected(ending == LineEnding::Lf)
+                                                            .label("LF")
+                                                            .on_click(move |_, window, cx| {
+                                                                v_lf.update(cx, |this, cx| {
+                                                                    this.line_ending_popover_open = false;
+                                                                    this.restore_editor_focus_on_popover_close = false;
+                                                                    this.convert_active_line_ending(
+                                                                        LineEnding::Lf,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    this.focus(window, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("eol-select-crlf")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .w_full()
+                                                            .selected(ending == LineEnding::Crlf)
+                                                            .label("CRLF")
+                                                            .on_click(move |_, window, cx| {
+                                                                v_crlf.update(cx, |this, cx| {
+                                                                    this.line_ending_popover_open = false;
+                                                                    this.restore_editor_focus_on_popover_close = false;
+                                                                    this.convert_active_line_ending(
+                                                                        LineEnding::Crlf,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                    this.focus(window, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                            }),
+                                    ),
                                 )
                             }),
                     )

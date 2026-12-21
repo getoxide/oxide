@@ -15,12 +15,13 @@ use gpui_kit::component::button::{
 };
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{
-    DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
-    Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
-    GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
-    OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
-    RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, TabSize, TextDecoration,
-    TextDecorationCollection, ToggleCodeActions,
+    Copy as InputCopy, Cut as InputCut, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
+    Editor, EditorState, Enter, Escape as InputEscape, GoToDefinition as EditorGoToDefinition,
+    GutterDecorationCollection, GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent,
+    InputState, LineDecorationCollection, MoveHome, OutdentInline,
+    OverviewRulerDecorationCollection, Paste as InputPaste, Position as EditorPosition,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _,
+    SelectToStartOfLine, TabSize, TextDecoration, TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -47,23 +48,27 @@ use oxide_code::brackets::{
     BracketPairInfo, find_matching_bracket, find_matching_bracket_in_pairs, scan_brackets,
 };
 use oxide_code::editing::{
-    TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
-    compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
-    compute_toggle_block_comment, compute_toggle_line_comment, word_range_at,
+    SelectionHistory, TextEdit, all_occurrences, compute_add_cursor_vertical, compute_delete_lines,
+    compute_duplicate_lines, compute_expand_selection, compute_insert_line_above,
+    compute_insert_line_below, compute_join_lines, compute_line_copy, compute_line_cut,
+    compute_line_paste, compute_move_lines_down, compute_move_lines_up, compute_select_line,
+    compute_smart_home_selections, compute_sort_lines, compute_toggle_block_comment,
+    compute_toggle_line_comment, word_range_at,
 };
 use oxide_code::indentation::{
-    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,
-    compute_html_auto_close_tag, compute_html_enter_between_tags, compute_outdent,
-    compute_surround_edit, is_rust_lifetime_context, reindent_pasted_text,
-    soft_tab_backspace_range, surround_pair_for,
+    LineEnding, aligned_tab_spaces, apply_save_hygiene, byte_range_to_utf16,
+    compute_electric_outdent, compute_html_auto_close_tag, compute_html_enter_between_tags,
+    compute_outdent, compute_surround_edit, convert_indentation, convert_line_endings,
+    is_rust_lifetime_context, reindent_pasted_text, soft_tab_backspace_range, surround_pair_for,
 };
 use oxide_code::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, effective_server_language, has_builtin_installer,
     language_display_label,
 };
 use oxide_code::navigation::{
-    DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
-    parse_line_col_input, path_segments, symbol_kind_label,
+    DocumentSymbolItem, QuickOpenMatch, QuickOpenMode, WorkspaceSymbolItem, clamp_line_col,
+    enclosing_symbol_chain, filter_document_symbols, parse_line_col_input, parse_quick_open_query,
+    path_segments, rank_quick_open_files, sibling_symbols, symbol_kind_label,
 };
 use oxide_code::occurrences::find_word_occurrences;
 use oxide_code::snippets::{SnippetSession, detect_inserted_snippet};
@@ -74,9 +79,11 @@ use super::completions::{
     OxideCompositeCompletionProvider, SnippetRegistry, highlight_completion_match,
 };
 use super::diagnostics::{
-    ProblemsScopeFilter, ProblemsSeverityFilter, build_line_decorations, filter_file_diagnostics,
-    format_diagnostic_metadata, format_hover_diagnostic_message, next_problem_target,
-    sort_file_diagnostics, syntax_diagnostics_for_text,
+    DIAGNOSTIC_HOVER_DEBOUNCE_MS, ProblemsScopeFilter, ProblemsSeverityFilter,
+    SYNTAX_DIAG_DEBOUNCE_MS, build_line_decorations, diagnostic_byte_range,
+    filter_file_diagnostics, format_diagnostic_metadata, format_overlapping_hover_message,
+    next_problem_target, normalize_diagnostics_for_editor, overlapping_diagnostics_at_offset,
+    should_suppress_syntax_fallback, sort_file_diagnostics, syntax_diagnostics_for_text,
 };
 use super::lsp::{
     FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, LspManager,
@@ -97,25 +104,30 @@ use super::preview_state::{
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::visuals::bracket_pair_colors;
+use context_menu::build_editor_context_menu;
 pub use model::SignatureHelpState;
 use model::{NavLocation, WorkbenchModel, is_inside_call};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core, run_core_in};
 use oxide_ui::preferences::{
-    self, AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
-    TAB_SIZE_OPTIONS, WordWrapOption,
+    self, AutoIndentOption, AutoSaveOption, CodeEditorSettings, LineNumbersOption,
+    RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
 use oxide_ui::shortcuts::{
-    CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine,
-    DuplicateLineDown, DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument,
-    GoToDefinition, GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown,
-    MoveLineUp, NavigateBack, NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover,
-    OpenLanguagePopover, PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen,
-    RenameSymbol, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectFileTab1, SelectFileTab2,
-    SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8,
-    SelectFileTab9, SelectNextOccurrence, ShowHover, ToggleBlockComment, ToggleLineComment,
-    TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp,
-    Unfold, UnfoldAll,
+    AddCursorAbove, AddCursorBelow, CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent,
+    CodeOutdent, DeleteLine, DuplicateLineDown, DuplicateLineUp, ExpandSelection, FindAndReplace,
+    FindInFile, FindReferences, FocusNextEditorGroup, FocusPreviousEditorGroup, Fold, FoldAll,
+    FormatDocument, FormatSelection, GoToDefinition, GoToImplementation, GoToLine, GoToSymbol,
+    GoToTypeDefinition, InsertLineAbove, InsertLineBelow, JoinLines, JumpToMatchingBracket,
+    MoveLineDown, MoveLineUp, MoveTabToOtherGroup, NavigateBack, NavigateForward, NextFileTab,
+    NextProblem, OpenIndentationPopover, OpenLanguagePopover, PinFileTab, PreviousFileTab,
+    PreviousProblem, QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab, ReplaceInFiles,
+    RevealInFilesView, SaveAllFiles, SaveFile, SearchInFiles, SelectAllOccurrences, SelectFileTab1,
+    SelectFileTab2, SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7,
+    SelectFileTab8, SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover, ShrinkSelection,
+    SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
+    ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
+    TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
 };
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
@@ -135,11 +147,15 @@ use oxide_ui::widgets::markdown::{
 use oxide_ui::widgets::menu::context_menu_item;
 use oxide_ui::widgets::resize_handle::resize_handle;
 
+mod breadcrumbs;
 mod code_actions;
+mod context_menu;
 mod editing;
+mod git;
 mod go_to_line;
 mod go_to_symbol;
 mod language;
+mod locations;
 mod markdown_preview;
 mod middle_scroll;
 mod model;
@@ -147,6 +163,7 @@ mod navigation;
 mod previews;
 mod quick_open;
 mod render;
+mod search;
 mod tabs;
 
 /// What the view keeps for a tab's buffer.
@@ -156,9 +173,16 @@ struct TabBuffer {
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
+    git_gutter_decorations: GutterDecorationCollection,
+    git_overview_decorations: OverviewRulerDecorationCollection,
+    diag_gutter_icons: LineDecorationCollection,
+    diag_gutter_ranges: RefCell<Vec<Range<usize>>>,
     _syntax_diag_task: Option<Task<()>>,
+    last_edited_line: Option<u32>,
     snippets: SnippetRegistry,
     snippet_session: Option<SnippetSession>,
+    cursor_history: SelectionHistory,
+    expand_history: SelectionHistory,
     bracket_match_decorations: RangeDecorationCollection,
     bracket_color_decorations: TextDecorationCollection,
     word_occurrence_decorations: RangeDecorationCollection,
@@ -166,6 +190,8 @@ struct TabBuffer {
     cached_bracket_pairs: Vec<BracketPairInfo>,
     last_bracket_match_ranges: Vec<Range<usize>>,
     last_word_occurrence_ranges: Vec<Range<usize>>,
+    last_document_highlights: Vec<(Range<usize>, Option<lsp_types::DocumentHighlightKind>)>,
+    document_highlight_task: Option<Task<()>>,
     symbols_task: Option<Task<()>>,
     _sub: Subscription,
     _observe_sub: Subscription,
@@ -195,11 +221,14 @@ enum EditorModalKind {
     QuickOpen,
     GoToLine,
     GoToSymbol,
+    BreadcrumbFiles,
+    BreadcrumbSymbols,
 }
 
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 type ExternalLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type RevealInFilesCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
 
@@ -219,6 +248,44 @@ impl Render for DragPreviewSplit {
     }
 }
 
+#[derive(Clone)]
+struct DragEditorGroupSplit;
+
+impl Render for DragEditorGroupSplit {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone)]
+struct DragEditorTab {
+    from_group: usize,
+    path: String,
+}
+
+impl Render for DragEditorTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let name = self
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.path)
+            .to_string();
+        div()
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .text_xs()
+            .text_color(theme.popover_foreground)
+            .child(name)
+    }
+}
+
 pub struct CodeWorkbenchView {
     project_id: Option<u32>,
     ssh_host: Option<oxide_core::TerminalSshHost>,
@@ -230,8 +297,11 @@ pub struct CodeWorkbenchView {
     problems_open: bool,
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
+    search_state: search::ProjectSearchState,
+    locations_state: locations::LocationsDrawerState,
     language_popover_open: bool,
     indentation_popover_open: bool,
+    line_ending_popover_open: bool,
     dismissed_notices: BTreeSet<String>,
     installing_language: Option<String>,
     install_progress: Option<String>,
@@ -243,10 +313,12 @@ pub struct CodeWorkbenchView {
     split_preview_focus: FocusHandle,
     focus_language_popover_on_next_render: bool,
     focus_indentation_popover_on_next_render: bool,
+    focus_line_ending_popover_on_next_render: bool,
     restore_editor_focus_on_popover_close: bool,
     on_toggle_maximize: MaximizeCallback,
     on_open_external_link: ExternalLinkCallback,
     on_reveal_code_half: Rc<dyn Fn(&mut App)>,
+    on_reveal_in_files: RevealInFilesCallback,
     _theme_sub: Subscription,
     _signature_help_task: Task<()>,
     active_modal_dialog: Option<(EditorModalKind, DialogId)>,
@@ -254,10 +326,19 @@ pub struct CodeWorkbenchView {
     watch_generation: u64,
     _watch_poll: Task<()>,
     disk_check_generation: u64,
+    disk_check_in_flight: bool,
+    ssh_poll_tick: u32,
     trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
     preview_split_ratio: Option<f32>,
     preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
+    editor_groups_bounds: Rc<Cell<Bounds<Pixels>>>,
     code_editor_bounds: Rc<Cell<Bounds<Pixels>>>,
+    diagnostic_hover_task: Option<Task<()>>,
+    diagnostic_hover_range: Option<Range<usize>>,
+    diagnostic_hover_path: Option<String>,
+    autosave_tasks: HashMap<String, Task<()>>,
+    git_statuses: HashMap<String, oxide_core::GitFileStatus>,
+    diff_peek: Option<git::DiffPeekState>,
     window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
 }
 
@@ -302,6 +383,21 @@ impl WorkbenchSource {
         }
     }
 
+    pub(crate) fn create_file(
+        &self,
+        core: &oxide_core::Core,
+        path: &str,
+    ) -> oxide_core::Result<()> {
+        match self {
+            Self::Project(pid) => core.create_file(*pid, path),
+            Self::Folder(root) => core.create_folder_file(root, path),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => core.create_ssh_file(connection_key, root_path, path),
+        }
+    }
+
     pub(crate) fn write_file(
         &self,
         core: &oxide_core::Core,
@@ -316,6 +412,53 @@ impl WorkbenchSource {
                 connection_key,
                 root_path,
             } => core.write_ssh_file(connection_key, root_path, path, expected, content),
+        }
+    }
+
+    pub(crate) fn list_dir(
+        &self,
+        core: &oxide_core::Core,
+        dir: &str,
+    ) -> oxide_core::Result<Vec<oxide_core::FileEntry>> {
+        match self {
+            Self::Project(pid) => core.list_dir(*pid, dir),
+            Self::Folder(root) => oxide_core::list_dir(std::path::Path::new(root), dir),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => {
+                let files = core.list_ssh_files(connection_key, root_path, 5000)?.0;
+                let prefix = if dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", dir.trim_matches('/'))
+                };
+                let mut seen_dirs = BTreeSet::new();
+                let mut out = Vec::new();
+                for path in files {
+                    let Some(rest) = path.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    if let Some((subdir, _)) = rest.split_once('/') {
+                        if seen_dirs.insert(subdir.to_string()) {
+                            let child_path = format!("{prefix}{subdir}");
+                            out.push(oxide_core::FileEntry {
+                                name: subdir.to_string(),
+                                path: child_path,
+                                is_dir: true,
+                            });
+                        }
+                    } else if !rest.is_empty() {
+                        out.push(oxide_core::FileEntry {
+                            name: rest.to_string(),
+                            path,
+                            is_dir: false,
+                        });
+                    }
+                }
+                out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+                Ok(out)
+            }
         }
     }
 
@@ -411,7 +554,7 @@ impl CodeWorkbenchView {
     ) {
         if let Some(tab) = self.active_tab_mut() {
             tab.buffer.editor_state.update(cx, |ed, cx| {
-                ed.set_value(text, window, cx);
+                ed.replace_all(text, window, cx);
             });
         }
     }
@@ -424,9 +567,60 @@ impl CodeWorkbenchView {
         storage: &oxide_ui::storage::UiStorage,
         connection_key: &str,
     ) -> Vec<String> {
-        storage
-            .read(&keys::code_tabs(&format!("ssh:{connection_key}")))
+        Self::saved_code_session(storage, &format!("ssh:{connection_key}"))
+            .map(|session| session.all_paths())
             .unwrap_or_default()
+    }
+
+    pub fn saved_code_session(
+        storage: &oxide_ui::storage::UiStorage,
+        context: &str,
+    ) -> Option<model::PersistedCodeSession> {
+        let raw = storage.read_value(&keys::code_tabs(context))?;
+        model::PersistedCodeSession::from_storage_value(raw)
+    }
+
+    pub fn full_path_for(&self, rel_path: &str) -> String {
+        if self.ssh_host.is_some() {
+            let root = self.root_path.trim_end_matches('/');
+            let rel = rel_path.trim_start_matches('/');
+            if root.is_empty() {
+                format!("/{rel}")
+            } else {
+                format!("{root}/{rel}")
+            }
+        } else {
+            let normalized = if cfg!(windows) {
+                rel_path.replace('/', "\\")
+            } else {
+                rel_path.to_string()
+            };
+            std::path::Path::new(&self.root_path)
+                .join(normalized)
+                .to_string_lossy()
+                .to_string()
+        }
+    }
+
+    pub fn reveal_file_in_files(&self, rel_path: &str, window: &mut Window, cx: &mut App) {
+        (self.on_reveal_in_files)(rel_path.to_string(), window, cx);
+    }
+
+    pub fn move_tab_to_index_for_test(
+        &mut self,
+        from_group: usize,
+        rel_path: &str,
+        to_group: usize,
+        target_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_tab_to_index(from_group, rel_path, to_group, target_index, window, cx);
+    }
+
+    pub fn tab_disambiguation_hint(&self, rel_path: &str) -> Option<String> {
+        let all_paths: Vec<String> = self.model.tabs().iter().map(|t| t.path.clone()).collect();
+        model::disambiguate_tab_parents(&all_paths).remove(rel_path)
     }
 
     pub(crate) fn source(&self) -> WorkbenchSource {
@@ -504,8 +698,11 @@ impl CodeWorkbenchView {
             problems_open: false,
             problems_severity_filter: ProblemsSeverityFilter::default(),
             problems_scope_filter: ProblemsScopeFilter::default(),
+            search_state: search::ProjectSearchState::default(),
+            locations_state: locations::LocationsDrawerState::new(cx),
             language_popover_open: false,
             indentation_popover_open: false,
+            line_ending_popover_open: false,
             dismissed_notices: BTreeSet::new(),
             installing_language: None,
             install_progress: None,
@@ -517,10 +714,12 @@ impl CodeWorkbenchView {
             split_preview_focus: cx.focus_handle(),
             focus_language_popover_on_next_render: false,
             focus_indentation_popover_on_next_render: false,
+            focus_line_ending_popover_on_next_render: false,
             restore_editor_focus_on_popover_close: false,
             on_toggle_maximize,
             on_open_external_link: Rc::new(|_, _, _| {}),
             on_reveal_code_half: Rc::new(|_| {}),
+            on_reveal_in_files: Rc::new(|_, _, _| {}),
             _theme_sub: theme_sub,
             _signature_help_task: Task::ready(()),
             active_modal_dialog: None,
@@ -531,20 +730,36 @@ impl CodeWorkbenchView {
                 window_handle.clone(),
                 cx,
                 |this, cx| {
-                    if this
+                    this.ssh_poll_tick = this.ssh_poll_tick.wrapping_add(1);
+                    let watch_fired = this
                         .watcher
                         .as_ref()
-                        .is_some_and(FolderWatcher::take_changed)
-                    {
+                        .is_some_and(FolderWatcher::take_changed);
+                    let ssh_poll = !this.disk_check_in_flight
+                        && this.model.should_poll_ssh_fallback(
+                            this.ssh_host.is_some(),
+                            this.watcher.is_some(),
+                            this.ssh_poll_tick,
+                        );
+                    if watch_fired || ssh_poll {
                         this.check_open_tabs_on_disk(cx);
                     }
                 },
             ),
             disk_check_generation: 0,
+            disk_check_in_flight: false,
+            ssh_poll_tick: 0,
             trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
             preview_split_ratio: None,
             preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
+            editor_groups_bounds: Rc::new(Cell::new(Bounds::default())),
             code_editor_bounds: Rc::new(Cell::new(Bounds::default())),
+            diagnostic_hover_task: None,
+            diagnostic_hover_range: None,
+            diagnostic_hover_path: None,
+            autosave_tasks: HashMap::new(),
+            git_statuses: HashMap::new(),
+            diff_peek: None,
             window_handle,
         }
     }
@@ -562,6 +777,29 @@ impl CodeWorkbenchView {
     pub fn with_reveal_code_half_handler(mut self, handler: Rc<dyn Fn(&mut App)>) -> Self {
         self.on_reveal_code_half = handler;
         self
+    }
+
+    /// Supplies the callback that reveals the active file in the sidebar Files view.
+    pub fn with_reveal_in_files_handler(mut self, handler: RevealInFilesCallback) -> Self {
+        self.on_reveal_in_files = handler;
+        self
+    }
+
+    /// Reveals the active file in the sidebar Files view (expanding ancestor folders and
+    /// selecting/scrolling the file row into view).
+    pub fn reveal_active_file_in_files(&self, window: &mut Window, cx: &mut App) {
+        if let Some(path) = self.model.active_path() {
+            (self.on_reveal_in_files)(path.to_string(), window, cx);
+        }
+    }
+
+    pub(super) fn on_reveal_in_files_view_action(
+        &mut self,
+        _: &RevealInFilesView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_active_file_in_files(window, cx);
     }
 
     pub fn signature_help(&self) -> Option<&SignatureHelpState> {
@@ -600,6 +838,64 @@ impl CodeWorkbenchView {
 
     pub fn open_tab_count(&self) -> usize {
         self.model.tabs().len()
+    }
+
+    pub fn editor_group_count(&self) -> usize {
+        self.model.group_count()
+    }
+
+    pub fn active_editor_group(&self) -> usize {
+        self.model.active_group_index()
+    }
+
+    pub fn editor_group_tabs(&self, group: usize) -> &[String] {
+        self.model.group_tabs(group)
+    }
+
+    pub fn editor_group_active_path(&self, group: usize) -> Option<&str> {
+        self.model.group_active_path(group)
+    }
+
+    pub fn is_editor_split_collapsed(&self) -> bool {
+        self.model.is_editor_split_collapsed()
+    }
+
+    pub fn editor_split_ratio(&self) -> f32 {
+        self.model.editor_split_ratio()
+    }
+
+    pub fn update_editor_area_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.model.update_editor_area_width(width) {
+            cx.notify();
+        }
+    }
+
+    pub fn split_active_tab_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.model.active_path().map(str::to_string) {
+            self.split_tab_to_side(&path, true, window, cx);
+        }
+    }
+
+    pub fn focus_editor_group(
+        &mut self,
+        group: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.set_active_group(group) {
+            self.save_error = None;
+            self.dismiss_diagnostic_hover(cx);
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn move_active_tab_to_other_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.move_active_tab_to_other_group() {
+            self.save_error = None;
+            self.focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn split_preview_has_focus(&self, window: &Window) -> bool {
@@ -654,7 +950,14 @@ impl CodeWorkbenchView {
     /// Returns the gutter decoration byte ranges for the active tab.
     pub fn active_gutter_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.active_tab()
-            .map(|t| t.buffer.gutter_decorations.get_ranges(cx))
+            .map(|t| {
+                let diag_ranges = t.buffer.diag_gutter_ranges.borrow();
+                if !diag_ranges.is_empty() {
+                    diag_ranges.clone()
+                } else {
+                    t.buffer.gutter_decorations.get_ranges(cx)
+                }
+            })
             .unwrap_or_default()
     }
 
@@ -701,6 +1004,16 @@ impl CodeWorkbenchView {
         self.active_tab().map(|t| t.line_ending)
     }
 
+    pub fn active_indentation(&self) -> (bool, u16) {
+        self.active_tab()
+            .map(|t| (t.insert_spaces, t.tab_size))
+            .unwrap_or((self.settings.insert_spaces, self.settings.tab_size))
+    }
+
+    pub fn active_indentation_detected(&self) -> bool {
+        self.active_tab().is_some_and(|t| t.indentation_detected)
+    }
+
     pub fn apply_indentation_settings(
         &mut self,
         insert_spaces: bool,
@@ -715,10 +1028,156 @@ impl CodeWorkbenchView {
             tab_size: usize::from(self.settings.tab_size),
             hard_tabs: !self.settings.insert_spaces,
         };
-        for open_tab in self.model.tabs() {
+        for open_tab in self.model.tabs_mut() {
+            open_tab.insert_spaces = self.settings.insert_spaces;
+            open_tab.tab_size = self.settings.tab_size;
+            open_tab.indentation_detected = false;
             open_tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_tab_size(tab, cx);
             });
+        }
+        cx.notify();
+    }
+
+    /// Sets indentation mode/size for the active tab only without modifying global defaults.
+    pub fn set_active_indentation(
+        &mut self,
+        insert_spaces: bool,
+        tab_size: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        tab.insert_spaces = insert_spaces;
+        tab.tab_size = tab_size;
+        tab.indentation_detected = false;
+        let editor_tab = TabSize {
+            tab_size: usize::from(tab_size),
+            hard_tabs: !insert_spaces,
+        };
+        tab.buffer.editor_state.update(cx, |s, cx| {
+            s.set_tab_size(editor_tab, cx);
+        });
+        cx.notify();
+    }
+
+    /// Re-runs indentation auto-detection on the active buffer's current text.
+    pub fn redetect_active_indentation(&mut self, cx: &mut Context<Self>) {
+        let default_insert_spaces = self.settings.insert_spaces;
+        let default_tab_size = self.settings.tab_size;
+        let Some(active_path) = self.model.active_path().map(str::to_string) else {
+            return;
+        };
+        let Some(tab) = self.model.tab(&active_path) else {
+            return;
+        };
+        let current = tab.editor_text(cx);
+        let detected = oxide_code::indentation::detect_indentation(&current, default_tab_size);
+        let (insert_spaces, tab_size, is_detected) = match detected {
+            Some(d) => (d.insert_spaces, d.tab_size, true),
+            None => (default_insert_spaces, default_tab_size, false),
+        };
+        let Some(tab) = self.model.tab_mut(&active_path) else {
+            return;
+        };
+        tab.insert_spaces = insert_spaces;
+        tab.tab_size = tab_size;
+        tab.indentation_detected = is_detected;
+        let editor_tab = TabSize {
+            tab_size: usize::from(tab_size),
+            hard_tabs: !insert_spaces,
+        };
+        tab.buffer.editor_state.update(cx, |s, cx| {
+            s.set_tab_size(editor_tab, cx);
+        });
+        cx.notify();
+    }
+
+    /// Converts the active buffer's leading indentation to spaces or tabs in a single undoable edit.
+    pub fn convert_active_indentation(
+        &mut self,
+        to_insert_spaces: bool,
+        to_tab_size: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_path) = self.model.active_path().map(str::to_string) else {
+            return;
+        };
+        let Some(tab) = self.model.tab(&active_path) else {
+            return;
+        };
+        if !tab.has_text_buffer() || tab.loading {
+            return;
+        }
+        let from_tab_size = usize::from(tab.tab_size);
+        let current = tab.editor_text(cx);
+        let converted = convert_indentation(
+            &current,
+            from_tab_size,
+            to_insert_spaces,
+            usize::from(to_tab_size),
+        );
+        let editor_state = tab.buffer.editor_state.clone();
+        if let Some(new_text) = converted {
+            let utf16_len = current.encode_utf16().count();
+            editor_state.update(cx, |s, cx| {
+                let prev_pos = s.cursor_position();
+                s.begin_undo_group();
+                s.replace_text_in_range(Some(0..utf16_len), &new_text, window, cx);
+                let line_count = s.text().lines_len();
+                let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
+                let line_len = s.text().line_len(line as usize) as u32;
+                s.set_cursor_position(
+                    EditorPosition::new(line, prev_pos.character.min(line_len)),
+                    window,
+                    cx,
+                );
+                s.end_undo_group();
+            });
+        }
+        self.set_active_indentation(to_insert_spaces, to_tab_size, cx);
+    }
+
+    /// Converts the active buffer's line endings (`LF` or `CRLF`) in a single undoable edit.
+    pub fn convert_active_line_ending(
+        &mut self,
+        target: LineEnding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_path) = self.model.active_path().map(str::to_string) else {
+            return;
+        };
+        let Some(tab) = self.model.tab(&active_path) else {
+            return;
+        };
+        if !tab.has_text_buffer() || tab.loading {
+            return;
+        }
+        let current = tab.editor_text(cx);
+        let converted = convert_line_endings(&current, target);
+        let editor_state = tab.buffer.editor_state.clone();
+        if let Some(new_text) = converted {
+            let utf16_len = current.encode_utf16().count();
+            editor_state.update(cx, |s, cx| {
+                let prev_pos = s.cursor_position();
+                s.begin_undo_group();
+                s.replace_text_in_range(Some(0..utf16_len), &new_text, window, cx);
+                let line_count = s.text().lines_len();
+                let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
+                let line_len = s.text().line_len(line as usize) as u32;
+                s.set_cursor_position(
+                    EditorPosition::new(line, prev_pos.character.min(line_len)),
+                    window,
+                    cx,
+                );
+                s.end_undo_group();
+            });
+        }
+        if let Some(tab) = self.model.tab_mut(&active_path) {
+            tab.line_ending = target;
         }
         cx.notify();
     }
@@ -765,19 +1224,32 @@ impl CodeWorkbenchView {
         } else {
             Some(0)
         };
+        let surrounding_lines = Some(usize::from(self.settings.cursor_surrounding_lines));
         for tab in self.model.tabs() {
+            let tab_indent = TabSize {
+                tab_size: usize::from(tab.tab_size),
+                hard_tabs: !tab.insert_spaces,
+            };
+            let effective_tab = if self.settings.detect_indentation && tab.indentation_detected {
+                tab_indent
+            } else {
+                tab_size
+            };
             tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_soft_wrap(soft_wrap, window, cx);
                 s.set_line_number(line_numbers, window, cx);
-                s.set_tab_size(tab_size, cx);
+                s.set_tab_size(effective_tab, cx);
                 s.set_auto_close(auto_close, window, cx);
                 s.set_smart_indent(smart_indent, window, cx);
                 s.set_indent_guides(indent_guides, window, cx);
                 s.set_show_whitespaces(show_whitespaces, window, cx);
                 s.set_scroll_beyond_last_line(scroll_beyond, window, cx);
+                s.set_cursor_surrounding_lines(surrounding_lines, window, cx);
             });
         }
         self.sync_all_tabs_visuals(true, cx);
+        self.sync_all_tabs_git_gutter(cx);
+        self.sync_lsp_to_tabs(cx);
         cx.notify();
     }
 
@@ -821,6 +1293,7 @@ impl CodeWorkbenchView {
         } else {
             Some(0)
         };
+        let surrounding_lines = Some(usize::from(self.settings.cursor_surrounding_lines));
         cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(lang.to_string())
@@ -832,7 +1305,8 @@ impl CodeWorkbenchView {
                 .indent_guides(indent_guides)
                 .show_whitespaces(show_whitespaces)
                 .scroll_beyond_last_line(scroll_beyond)
-                .gutter_decorations_width(px(2.))
+                .cursor_surrounding_lines(surrounding_lines)
+                .gutter_decorations_width(px(3.))
                 .folding(true);
             state.lsp_mut().completion_menu.max_width = px(480.);
             state
@@ -931,12 +1405,15 @@ impl CodeWorkbenchView {
         let format_on_paste = settings.format_on_paste;
         let tab_truncated = tab.truncated;
         let line_height = settings.line_height;
+        let editor_ctx_state = self.editor_context_menu_state(tab, cx);
         let bounds_cell = Rc::clone(&self.code_editor_bounds);
         let viewport_bounds = bounds_cell.get();
         let middle_scroll = tab.buffer.code_middle_scroll;
         let view_down = view.clone();
         let view_move = view.clone();
         let view_up = view.clone();
+        let view_exit = view.clone();
+        let view_scroll = view.clone();
 
         div()
             .id("code-editor-view")
@@ -986,8 +1463,33 @@ impl CodeWorkbenchView {
                                     window,
                                     cx,
                                 );
+                                this.on_editor_mouse_move(ev.position, bounds, cx);
                             });
                         });
+
+                        let view_exit = view_exit.clone();
+                        window.on_mouse_event(
+                            move |_ev: &gpui_kit::MouseExitEvent, phase, _window, cx| {
+                                if phase != gpui_kit::DispatchPhase::Capture {
+                                    return;
+                                }
+                                let _res = view_exit.update(cx, |this, cx| {
+                                    this.dismiss_diagnostic_hover(cx);
+                                });
+                            },
+                        );
+
+                        let view_scroll = view_scroll.clone();
+                        window.on_mouse_event(
+                            move |_ev: &gpui_kit::ScrollEvent, phase, _window, cx| {
+                                if phase != gpui_kit::DispatchPhase::Capture {
+                                    return;
+                                }
+                                let _res = view_scroll.update(cx, |this, cx| {
+                                    this.dismiss_diagnostic_hover(cx);
+                                });
+                            },
+                        );
 
                         window.on_mouse_event(
                             move |ev: &gpui_kit::MouseUpEvent, phase, _window, cx| {
@@ -1020,6 +1522,9 @@ impl CodeWorkbenchView {
                     )
                     .when(line_height > 0.0, |this| {
                         this.line_height(relative(line_height))
+                    })
+                    .context_menu(move |menu, _, _| {
+                        build_editor_context_menu(menu, &editor_ctx_state)
                     })
                     .on_paste(move |clipboard, window, cx| {
                         if !format_on_paste || tab_truncated {

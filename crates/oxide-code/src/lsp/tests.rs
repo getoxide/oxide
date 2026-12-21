@@ -371,3 +371,323 @@ fn resetting_forgets_every_server_and_returns_them_to_be_stopped() {
     assert!(client.capabilities_for("rust").is_none());
     assert!(!client.is_current("rust", generation));
 }
+
+#[test]
+fn publish_diagnostics_sorts_out_of_order_and_overlapping_spans() {
+    let (mut client, server, generation) = ready(&json!({}));
+    let uri = client.file_uri("src/main.rs");
+
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [
+                    {
+                        "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 5}},
+                        "severity": 1,
+                        "message": "later"
+                    },
+                    {
+                        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 10}},
+                        "severity": 2,
+                        "message": "overlap-wide-warn"
+                    },
+                    {
+                        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 6}},
+                        "severity": 2,
+                        "message": "overlap-narrow-warn"
+                    },
+                    {
+                        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 6}},
+                        "severity": 1,
+                        "message": "overlap-narrow-error"
+                    },
+                    {
+                        "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 8}},
+                        "severity": 3,
+                        "message": "earliest"
+                    }
+                ]
+            }
+        }),
+    );
+
+    let msgs: Vec<String> = client
+        .diagnostics_for_uri(&uri)
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "earliest",
+            "overlap-narrow-error",
+            "overlap-narrow-warn",
+            "overlap-wide-warn",
+            "later",
+        ]
+    );
+}
+
+#[test]
+fn clear_diagnostics_for_uri_removes_only_target_uri() {
+    let (mut client, server, generation) = ready(&json!({}));
+    let uri_a = client.file_uri("src/a.rs");
+    let uri_b = client.file_uri("src/b.rs");
+
+    for (uri, msg) in [(&uri_a, "err-a"), (&uri_b, "err-b")] {
+        server.send(
+            &mut client,
+            generation,
+            &json!({
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": uri,
+                    "diagnostics": [
+                        {
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                            "severity": 1,
+                            "message": msg
+                        }
+                    ]
+                }
+            }),
+        );
+    }
+
+    client.clear_diagnostics_for_uri(&uri_a);
+    assert!(client.diagnostics_for_uri(&uri_a).is_empty());
+    assert_eq!(client.diagnostics_for_uri(&uri_b).len(), 1);
+}
+
+#[test]
+fn references_implementation_type_definition_and_workspace_symbols_respect_capabilities() {
+    let (client, server, _) = ready(&json!({}));
+    let session = client.session("rust", "a.rs").unwrap();
+    assert!(session.references("", Position::new(0, 0), true).is_none());
+    assert!(session.implementation("", Position::new(0, 0)).is_none());
+    assert!(session.type_definition("", Position::new(0, 0)).is_none());
+    assert!(client.workspace_symbols("rust", "foo").is_err());
+    assert!(server.take().is_empty());
+
+    let (mut client, server, generation) = ready(&json!({
+        "referencesProvider": true,
+        "implementationProvider": true,
+        "typeDefinitionProvider": true,
+        "workspaceSymbolProvider": true
+    }));
+    let session = client.session("rust", "a.rs").unwrap();
+    let range = json!({"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}});
+    let mut respond = |id: i64, result: Value| {
+        server.send(
+            &mut client,
+            generation,
+            &json!({"id": id, "result": result}),
+        );
+    };
+
+    let mut refs = session.references("", Position::new(0, 0), true).unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/references");
+    assert_eq!(sent[0]["params"]["context"]["includeDeclaration"], true);
+    respond(
+        2,
+        json!([
+            {"uri": "file:///a.rs", "range": range},
+            {"uri": "file:///b.rs", "range": range}
+        ]),
+    );
+    let ref_locs = poll(&mut refs).unwrap().unwrap();
+    assert_eq!(ref_locs.len(), 2);
+    assert_eq!(ref_locs[0].target_uri.as_str(), "file:///a.rs");
+    assert_eq!(ref_locs[1].target_uri.as_str(), "file:///b.rs");
+
+    let mut impls = session.implementation("", Position::new(0, 0)).unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/implementation");
+    respond(3, json!({"uri": "file:///impl.rs", "range": range}));
+    let impl_locs = poll(&mut impls).unwrap().unwrap();
+    assert_eq!(impl_locs.len(), 1);
+    assert_eq!(impl_locs[0].target_uri.as_str(), "file:///impl.rs");
+
+    let mut typedefs = session.type_definition("", Position::new(0, 0)).unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/typeDefinition");
+    respond(
+        4,
+        json!([{
+            "targetUri": "file:///type.rs",
+            "targetRange": range,
+            "targetSelectionRange": range
+        }]),
+    );
+    let typedef_locs = poll(&mut typedefs).unwrap().unwrap();
+    assert_eq!(typedef_locs.len(), 1);
+    assert_eq!(typedef_locs[0].target_uri.as_str(), "file:///type.rs");
+
+    let mut ws = client.workspace_symbols("rust", "alpha").unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "workspace/symbol");
+    assert_eq!(sent[0]["params"]["query"], "alpha");
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 5,
+            "result": [{
+                "name": "alpha",
+                "kind": 12,
+                "location": {"uri": "file:///a.rs", "range": range},
+                "containerName": "crate"
+            }]
+        }),
+    );
+    let ws_resp = poll(&mut ws).unwrap().unwrap().expect("some response");
+    match ws_resp {
+        lsp_types::WorkspaceSymbolResponse::Flat(items) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].name, "alpha");
+        }
+        lsp_types::WorkspaceSymbolResponse::Nested(_) => panic!("expected flat response"),
+    }
+}
+
+#[test]
+fn inline_intelligence_requests_inlay_hints_highlights_and_range_formatting() {
+    let (mut client, server, generation) = ready(&json!({
+        "inlayHintProvider": true,
+        "documentHighlightProvider": true,
+        "documentRangeFormattingProvider": true
+    }));
+    assert!(client.supports_inlay_hints("rust"));
+    assert!(client.supports_document_highlights("rust"));
+    assert!(client.supports_range_formatting("rust"));
+
+    client.did_open("src/main.rs", "rust", "rust", "let x = 1;\n".into());
+    server.take();
+
+    let session = client.session("rust", "src/main.rs").unwrap();
+    let range = Range::new(Position::new(0, 0), Position::new(1, 0));
+
+    let mut hints = session.inlay_hints("let x = 1;\n", range).unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/inlayHint");
+    assert_eq!(sent[0]["params"]["range"]["start"]["line"], 0);
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 2,
+            "result": [{
+                "position": {"line": 0, "character": 5},
+                "label": ": i32",
+                "kind": 1
+            }]
+        }),
+    );
+    let hint_items = poll(&mut hints).unwrap().unwrap();
+    assert_eq!(hint_items.len(), 1);
+    assert_eq!(hint_items[0].kind, Some(lsp_types::InlayHintKind::TYPE));
+    match &hint_items[0].label {
+        lsp_types::InlayHintLabel::String(s) => assert_eq!(s, ": i32"),
+        other => panic!("unexpected label: {other:?}"),
+    }
+
+    let mut highlights = session
+        .document_highlights("let x = 1;\n", Position::new(0, 4))
+        .unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/documentHighlight");
+    assert_eq!(sent[0]["params"]["position"]["character"], 4);
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 3,
+            "result": [
+                {
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                    "kind": 3
+                },
+                {
+                    "range": {"start": {"line": 0, "character": 8}, "end": {"line": 0, "character": 9}},
+                    "kind": 2
+                }
+            ]
+        }),
+    );
+    let hl_items = poll(&mut highlights).unwrap().unwrap();
+    assert_eq!(hl_items.len(), 2);
+    assert_eq!(
+        hl_items[0].kind,
+        Some(lsp_types::DocumentHighlightKind::WRITE)
+    );
+    assert_eq!(
+        hl_items[1].kind,
+        Some(lsp_types::DocumentHighlightKind::READ)
+    );
+
+    let mut fmt = client
+        .format_range(
+            "rust",
+            "src/main.rs",
+            "let x = 1;\n",
+            range,
+            FormatOptions {
+                tab_size: 4,
+                insert_spaces: true,
+            },
+        )
+        .unwrap();
+    let sent = server.take();
+    assert_eq!(sent[0]["method"], "textDocument/rangeFormatting");
+    assert_eq!(sent[0]["params"]["options"]["tabSize"], 4);
+    assert_eq!(sent[0]["params"]["options"]["insertSpaces"], true);
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 4,
+            "result": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}},
+                "newText": "let x = 1;"
+            }]
+        }),
+    );
+    let edits = poll(&mut fmt).unwrap().unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].new_text, "let x = 1;");
+}
+
+#[test]
+fn inline_intelligence_returns_none_when_capabilities_are_absent() {
+    let (client, _server, _gen) = ready(&json!({}));
+    assert!(!client.supports_inlay_hints("rust"));
+    assert!(!client.supports_document_highlights("rust"));
+    assert!(!client.supports_range_formatting("rust"));
+    let session = client.session("rust", "src/main.rs").unwrap();
+    let range = Range::new(Position::new(0, 0), Position::new(0, 1));
+    assert!(session.inlay_hints("x", range).is_none());
+    assert!(
+        session
+            .document_highlights("x", Position::new(0, 0))
+            .is_none()
+    );
+    assert!(
+        client
+            .format_range(
+                "rust",
+                "src/main.rs",
+                "x",
+                range,
+                FormatOptions {
+                    tab_size: 4,
+                    insert_spaces: true,
+                },
+            )
+            .is_none()
+    );
+}

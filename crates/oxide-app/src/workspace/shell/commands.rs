@@ -14,18 +14,24 @@ use oxide_settings_ui::view::SettingsSectionId;
 use oxide_terminal_ui::sidebar_entries::{sidebar_entries, sidebar_order};
 use oxide_ui::preferences::OxygenMode;
 use oxide_ui::shortcuts::{
-    CheckForUpdates, CloseFileTab, CloseTerminal, CommandPalette as CommandPaletteAction,
-    DetachTerminal, FindAndReplace, FindInFile, FocusCodeHalf, FocusNextRegion,
-    FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll, FormatDocument,
-    GoToDefinition, GoToLine, GoToSymbol, JumpToMatchingBracket, NavigateBack, NavigateForward,
-    NewTerminal, NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextFileTab,
+    AddCursorAbove, AddCursorBelow, CheckForUpdates, CloseFileTab, CloseTerminal,
+    CommandPalette as CommandPaletteAction, DeleteLine, DetachTerminal, DuplicateLineDown,
+    DuplicateLineUp, ExpandSelection, FindAndReplace, FindInFile, FindReferences, FocusCodeHalf,
+    FocusNextRegion, FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView, Fold, FoldAll,
+    FormatDocument, FormatSelection, GoToDefinition, GoToImplementation, GoToLine, GoToSymbol,
+    GoToTypeDefinition, InsertLineAbove, InsertLineBelow, JoinLines, JumpToMatchingBracket,
+    MoveLineDown, MoveLineUp, NavigateBack, NavigateForward, NewTerminal,
+    NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextChange, NextFileTab,
     NextProblem, NextTerminal, OpenFiles, OpenIndentationPopover, OpenIssues, OpenLanguagePopover,
-    OpenPullRequests, OpenSettings, PinFileTab, PreviousFileTab, PreviousProblem, PreviousTerminal,
-    QuickFix, QuickOpen, RenameSymbol, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal,
-    ShowHover, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
-    ToggleBlockComment, ToggleCentreHalf, ToggleLineComment, ToggleMaximizeHalf, TogglePreview,
-    ToggleSidebar, ToggleSplitFocus, ToggleSplitPreview, ToggleTools, TriggerCompletions,
-    TriggerSignatureHelp, Unfold, UnfoldAll, format_shortcut,
+    OpenPullRequests, OpenSettings, PeekDiffHunk, PinFileTab, PreviousChange, PreviousFileTab,
+    PreviousProblem, PreviousTerminal, QuickFix, QuickOpen, RenameSymbol, ReopenClosedTab,
+    ReplaceInFiles, RevealInFilesView, RevertHunk, SaveAllFiles, SaveFile, SearchInFiles,
+    SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal,
+    ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch,
+    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf,
+    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus,
+    ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold,
+    UnfoldAll, WorkspaceSymbols, format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -342,7 +348,7 @@ impl WorkspaceShell {
             "quick-open",
             "Files",
             "Quick Open File…",
-            Some(format_shortcut("Mod+P", is_mac)),
+            hint(ShortcutActionId::QuickOpen),
             Rc::new(|s, w, cx| s.on_quick_open(&QuickOpen, w, cx)),
         ));
         entries.push(shell_cmd(
@@ -449,6 +455,12 @@ impl WorkspaceShell {
             Rc::new(CloseFileTab),
         ));
         entries.push(code_cmd(
+            "code-reopen-closed-tab",
+            "Reopen Closed Tab",
+            ShortcutActionId::ReopenClosedTab,
+            Rc::new(ReopenClosedTab),
+        ));
+        entries.push(code_cmd(
             "code-next-tab",
             "Next File Tab",
             ShortcutActionId::NextFileTab,
@@ -497,6 +509,12 @@ impl WorkspaceShell {
             Rc::new(OpenIndentationPopover),
         ));
         entries.push(code_cmd(
+            "reveal-in-files-view",
+            "Reveal Active File in Files View",
+            ShortcutActionId::RevealInFilesView,
+            Rc::new(RevealInFilesView),
+        ));
+        entries.push(code_cmd(
             "code-find",
             "Find in File",
             ShortcutActionId::FindInFile,
@@ -507,6 +525,18 @@ impl WorkspaceShell {
             "Find and Replace",
             ShortcutActionId::FindAndReplace,
             Rc::new(FindAndReplace),
+        ));
+        entries.push(code_cmd(
+            "code-search-in-files",
+            "Search in Files",
+            ShortcutActionId::SearchInFiles,
+            Rc::new(SearchInFiles),
+        ));
+        entries.push(code_cmd(
+            "code-replace-in-files",
+            "Replace in Files",
+            ShortcutActionId::ReplaceInFiles,
+            Rc::new(ReplaceInFiles),
         ));
         entries.push(code_cmd(
             "code-goto-line",
@@ -525,6 +555,30 @@ impl WorkspaceShell {
             "Go to Definition",
             ShortcutActionId::GoToDefinition,
             Rc::new(GoToDefinition),
+        ));
+        entries.push(code_cmd(
+            "code-find-references",
+            "Find All References",
+            ShortcutActionId::FindReferences,
+            Rc::new(FindReferences),
+        ));
+        entries.push(code_cmd(
+            "code-goto-implementation",
+            "Go to Implementation",
+            ShortcutActionId::GoToImplementation,
+            Rc::new(GoToImplementation),
+        ));
+        entries.push(code_cmd(
+            "code-goto-type-definition",
+            "Go to Type Definition",
+            ShortcutActionId::GoToTypeDefinition,
+            Rc::new(GoToTypeDefinition),
+        ));
+        entries.push(code_cmd(
+            "code-workspace-symbols",
+            "Go to Symbol in Workspace…",
+            ShortcutActionId::WorkspaceSymbols,
+            Rc::new(WorkspaceSymbols),
         ));
         entries.push(code_cmd(
             "code-nav-back",
@@ -563,6 +617,12 @@ impl WorkspaceShell {
             Rc::new(FormatDocument),
         ));
         entries.push(code_cmd(
+            "code-format-selection",
+            "Format Selection",
+            ShortcutActionId::FormatSelection,
+            Rc::new(FormatSelection),
+        ));
+        entries.push(code_cmd(
             "code-rename",
             "Rename Symbol",
             ShortcutActionId::RenameSymbol,
@@ -587,6 +647,30 @@ impl WorkspaceShell {
             Rc::new(PreviousProblem),
         ));
         entries.push(code_cmd(
+            "code-next-change",
+            "Next Change",
+            ShortcutActionId::NextChange,
+            Rc::new(NextChange),
+        ));
+        entries.push(code_cmd(
+            "code-prev-change",
+            "Previous Change",
+            ShortcutActionId::PreviousChange,
+            Rc::new(PreviousChange),
+        ));
+        entries.push(code_cmd(
+            "code-peek-diff-hunk",
+            "Peek Diff Hunk",
+            ShortcutActionId::PeekDiffHunk,
+            Rc::new(PeekDiffHunk),
+        ));
+        entries.push(code_cmd(
+            "code-revert-hunk",
+            "Revert Hunk",
+            ShortcutActionId::RevertHunk,
+            Rc::new(RevertHunk),
+        ));
+        entries.push(code_cmd(
             "code-line-comment",
             "Toggle Line Comment",
             ShortcutActionId::ToggleLineComment,
@@ -597,6 +681,114 @@ impl WorkspaceShell {
             "Toggle Block Comment",
             ShortcutActionId::ToggleBlockComment,
             Rc::new(ToggleBlockComment),
+        ));
+        entries.push(code_cmd(
+            "code-move-line-up",
+            "Move Line Up",
+            ShortcutActionId::MoveLineUp,
+            Rc::new(MoveLineUp),
+        ));
+        entries.push(code_cmd(
+            "code-move-line-down",
+            "Move Line Down",
+            ShortcutActionId::MoveLineDown,
+            Rc::new(MoveLineDown),
+        ));
+        entries.push(code_cmd(
+            "code-duplicate-line-up",
+            "Duplicate Line Up",
+            ShortcutActionId::DuplicateLineUp,
+            Rc::new(DuplicateLineUp),
+        ));
+        entries.push(code_cmd(
+            "code-duplicate-line-down",
+            "Duplicate Line Down",
+            ShortcutActionId::DuplicateLineDown,
+            Rc::new(DuplicateLineDown),
+        ));
+        entries.push(code_cmd(
+            "code-delete-line",
+            "Delete Line",
+            ShortcutActionId::DeleteLine,
+            Rc::new(DeleteLine),
+        ));
+        entries.push(code_cmd(
+            "code-insert-line-below",
+            "Insert Line Below",
+            ShortcutActionId::InsertLineBelow,
+            Rc::new(InsertLineBelow),
+        ));
+        entries.push(code_cmd(
+            "code-insert-line-above",
+            "Insert Line Above",
+            ShortcutActionId::InsertLineAbove,
+            Rc::new(InsertLineAbove),
+        ));
+        entries.push(code_cmd(
+            "code-join-lines",
+            "Join Lines",
+            ShortcutActionId::JoinLines,
+            Rc::new(JoinLines),
+        ));
+        entries.push(code_cmd(
+            "code-sort-lines-asc",
+            "Sort Lines Ascending",
+            ShortcutActionId::SortLinesAscending,
+            Rc::new(SortLinesAscending),
+        ));
+        entries.push(code_cmd(
+            "code-sort-lines-desc",
+            "Sort Lines Descending",
+            ShortcutActionId::SortLinesDescending,
+            Rc::new(SortLinesDescending),
+        ));
+        entries.push(code_cmd(
+            "code-select-line",
+            "Select Line",
+            ShortcutActionId::SelectLine,
+            Rc::new(SelectLine),
+        ));
+        entries.push(code_cmd(
+            "code-expand-selection",
+            "Expand Selection",
+            ShortcutActionId::ExpandSelection,
+            Rc::new(ExpandSelection),
+        ));
+        entries.push(code_cmd(
+            "code-shrink-selection",
+            "Shrink Selection",
+            ShortcutActionId::ShrinkSelection,
+            Rc::new(ShrinkSelection),
+        ));
+        entries.push(code_cmd(
+            "code-add-cursor-above",
+            "Add Cursor Above",
+            ShortcutActionId::AddCursorAbove,
+            Rc::new(AddCursorAbove),
+        ));
+        entries.push(code_cmd(
+            "code-add-cursor-below",
+            "Add Cursor Below",
+            ShortcutActionId::AddCursorBelow,
+            Rc::new(AddCursorBelow),
+        ));
+        entries.push(code_cmd(
+            "code-select-next-occurrence",
+            "Select Next Occurrence",
+            ShortcutActionId::SelectNextOccurrence,
+            Rc::new(SelectNextOccurrence),
+        ));
+        entries.push(code_cmd(
+            "code-select-all-occurrences",
+            "Select All Occurrences",
+            ShortcutActionId::SelectAllOccurrences,
+            Rc::new(SelectAllOccurrences),
+        ));
+        entries.push(code_cmd(
+            "code-undo-cursor",
+            "Undo Cursor",
+            ShortcutActionId::UndoCursor,
+            Rc::new(UndoCursor),
         ));
         entries.push(code_cmd(
             "code-bracket",

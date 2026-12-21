@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use lsp_types::{
     CodeAction, ColorInformation, Command, CompletionContext, CompletionItem, CompletionResponse,
-    Diagnostic, Hover, LocationLink, Position, Range, SemanticTokens, SemanticTokensLegend,
-    SignatureHelp, SignatureHelpTriggerKind,
+    Diagnostic, DocumentHighlight, Hover, InlayHint, LocationLink, Position, Range, SemanticTokens,
+    SemanticTokensLegend, SignatureHelp, SignatureHelpTriggerKind,
 };
 use oxide_core::LockExt as _;
 use serde_json::{Value, json};
@@ -149,6 +149,65 @@ impl DocumentSession {
         )
     }
 
+    pub fn references(
+        &self,
+        current_text: &str,
+        position: Position,
+        include_declaration: bool,
+    ) -> Option<Reply<Vec<LocationLink>>> {
+        if !self.capabilities.references_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/references",
+            &json!({
+                "textDocument": self.document(),
+                "position": position,
+                "context": { "includeDeclaration": include_declaration },
+            }),
+            |val| Ok(messages::definitions(val)),
+        ))
+    }
+
+    pub fn implementation(
+        &self,
+        current_text: &str,
+        position: Position,
+    ) -> Option<Reply<Vec<LocationLink>>> {
+        if !self.capabilities.implementation_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/implementation",
+            &json!({
+                "textDocument": self.document(),
+                "position": position,
+            }),
+            |val| Ok(messages::definitions(val)),
+        ))
+    }
+
+    pub fn type_definition(
+        &self,
+        current_text: &str,
+        position: Position,
+    ) -> Option<Reply<Vec<LocationLink>>> {
+        if !self.capabilities.type_definition_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/typeDefinition",
+            &json!({
+                "textDocument": self.document(),
+                "position": position,
+            }),
+            |val| Ok(messages::definitions(val)),
+        ))
+    }
+
     pub fn code_actions(&self, current_text: &str, range: Range) -> Option<Reply<Vec<CodeAction>>> {
         if !self.capabilities.code_action_provider {
             return None;
@@ -267,6 +326,48 @@ impl DocumentSession {
             "textDocument/documentColor",
             &json!({ "textDocument": self.document() }),
             |val| Ok(serde_json::from_value(val).unwrap_or_default()),
+        ))
+    }
+
+    pub fn inlay_hints(&self, current_text: &str, range: Range) -> Option<Reply<Vec<InlayHint>>> {
+        if !self.capabilities.inlay_hint_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/inlayHint",
+            &json!({
+                "textDocument": self.document(),
+                "range": range,
+            }),
+            |val| {
+                messages::optional(val)
+                    .map(Option::unwrap_or_default)
+                    .map_err(|e| format!("Invalid inlayHint response: {e}"))
+            },
+        ))
+    }
+
+    pub fn document_highlights(
+        &self,
+        current_text: &str,
+        position: Position,
+    ) -> Option<Reply<Vec<DocumentHighlight>>> {
+        if !self.capabilities.document_highlight_provider {
+            return None;
+        }
+        Some(self.request(
+            current_text,
+            "textDocument/documentHighlight",
+            &json!({
+                "textDocument": self.document(),
+                "position": position,
+            }),
+            |val| {
+                messages::optional(val)
+                    .map(Option::unwrap_or_default)
+                    .map_err(|e| format!("Invalid documentHighlight response: {e}"))
+            },
         ))
     }
 }

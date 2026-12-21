@@ -465,4 +465,479 @@ impl Core {
     pub(crate) fn main_checkout(&self, project_id: u32) -> Result<PathBuf> {
         Ok(PathBuf::from(self.checkout_path(project_id)?))
     }
+
+    /// Read-only per-file Git working-tree statuses for a Project's main checkout.
+    ///
+    /// Returns an empty map when the folder is not a Git repository.
+    pub fn git_file_statuses(&self, project_id: u32) -> Result<HashMap<String, GitFileStatus>> {
+        let checkout = self.main_checkout(project_id)?;
+        Ok(git_file_statuses_at(&checkout))
+    }
+
+    /// Read-only `HEAD` baseline content for `rel_path` in a Project's main checkout.
+    ///
+    /// Returns `Ok(None)` when the repository has no `HEAD`, the file is untracked,
+    /// binary, oversized, or outside a Git repository.
+    pub fn git_head_content(&self, project_id: u32, rel_path: &str) -> Result<Option<String>> {
+        let checkout = self.main_checkout(project_id)?;
+        git_head_content_at(&checkout, rel_path)
+    }
+
+    /// Read-only per-file diff hunks against `HEAD` for `rel_path` in a Project's main checkout.
+    pub fn git_diff_hunks(&self, project_id: u32, rel_path: &str) -> Result<Vec<GitDiffHunk>> {
+        let checkout = self.main_checkout(project_id)?;
+        git_diff_hunks_at(&checkout, rel_path)
+    }
+}
+
+/// Per-file Git working-tree status used by the Files view and file tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitFileStatus {
+    Conflicted,
+    Modified,
+    Added,
+    Deleted,
+    Untracked,
+    Ignored,
+}
+
+impl GitFileStatus {
+    /// Short single-character status badge shown in the Files view and open tabs.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Conflicted => "!",
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Untracked => "U",
+            Self::Ignored => "",
+        }
+    }
+
+    /// Bubble-up priority for parent folders (higher wins; `Ignored` does not bubble).
+    pub fn folder_priority(self) -> u8 {
+        match self {
+            Self::Conflicted => 5,
+            Self::Modified => 4,
+            Self::Added => 3,
+            Self::Deleted => 2,
+            Self::Untracked => 1,
+            Self::Ignored => 0,
+        }
+    }
+}
+
+/// Classification of a diff hunk returned by [`git_diff_hunks_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitDiffHunkKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// A single diff hunk against `HEAD` returned by [`git_diff_hunks_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDiffHunk {
+    pub kind: GitDiffHunkKind,
+    /// 0-based start line in `HEAD`.
+    pub old_start: usize,
+    /// Original lines from `HEAD` (without trailing `\r` or `\n`).
+    pub old_lines: Vec<String>,
+    /// 0-based start line in the working tree (anchor line for deletions).
+    pub new_start: usize,
+    /// Current working-tree lines (empty for deletions).
+    pub new_lines: Vec<String>,
+}
+
+/// Normalizes a relative path for Git pathspecs and cross-platform map keys.
+///
+/// Rejects absolute paths, Windows drive prefixes, empty paths, and `..` traversal
+/// segments per ADR-0016.
+fn normalize_git_rel_path(rel_path: &str) -> Result<String> {
+    let trimmed = rel_path.replace('\\', "/");
+    let trimmed = trimmed.trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\0')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(Error::Git(format!("invalid relative path: {rel_path}")));
+    }
+    let parts: Vec<&str> = trimmed
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if parts.is_empty() || parts.contains(&"..") {
+        return Err(Error::Git(format!("invalid relative path: {rel_path}")));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Parses `git status --porcelain=v1 -z --ignored=matching --untracked-files=all`.
+///
+/// Handles spaces, unicode, renames/copies (`R  new\0old\0`), conflicts, untracked,
+/// ignored paths (stripping trailing `/` on ignored directories), and normalizes `\` to `/`.
+pub fn parse_porcelain_z_status(output: &str) -> HashMap<String, GitFileStatus> {
+    let mut map = HashMap::new();
+    let mut entries = output.split('\0').filter(|s| !s.is_empty());
+    while let Some(entry) = entries.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            continue;
+        }
+        let x = bytes[0];
+        let y = bytes[1];
+        let raw_path = &entry[3..];
+
+        // Renames and copies consume an extra NUL-terminated origin path entry.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _orig = entries.next();
+        }
+
+        let status = classify_porcelain_xy(x, y);
+        let Some(status) = status else {
+            continue;
+        };
+
+        let normalized = raw_path
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        if normalized.is_empty() {
+            continue;
+        }
+        map.entry(normalized)
+            .and_modify(|existing: &mut GitFileStatus| {
+                if status.folder_priority() > existing.folder_priority() {
+                    *existing = status;
+                }
+            })
+            .or_insert(status);
+    }
+    map
+}
+
+fn classify_porcelain_xy(x: u8, y: u8) -> Option<GitFileStatus> {
+    match (x, y) {
+        (b'?', b'?') => Some(GitFileStatus::Untracked),
+        (b'!', b'!') => Some(GitFileStatus::Ignored),
+        (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => Some(GitFileStatus::Conflicted),
+        (b'M', _)
+        | (_, b'M')
+        | (b'R', _)
+        | (_, b'R')
+        | (b'C', _)
+        | (_, b'C')
+        | (b'T', _)
+        | (_, b'T') => Some(GitFileStatus::Modified),
+        (b'A', _) => Some(GitFileStatus::Added),
+        (b'D', _) | (_, b'D') => Some(GitFileStatus::Deleted),
+        _ => None,
+    }
+}
+
+/// Parses `git diff -U0 --no-color --no-renames` output into structured hunks.
+///
+/// Strips trailing `\r` from `CRLF` lines so callers get clean logical lines on every OS.
+pub fn parse_unified_diff_hunks(diff: &str) -> Vec<GitDiffHunk> {
+    let mut hunks = Vec::new();
+    let mut current: Option<GitDiffHunk> = None;
+
+    for raw_line in diff.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            if let Some(hunk) = current.take() {
+                hunks.push(finalize_diff_hunk(hunk));
+            }
+            if let Some((old_start, new_start)) = parse_hunk_header(rest) {
+                current = Some(GitDiffHunk {
+                    kind: GitDiffHunkKind::Modified,
+                    old_start,
+                    old_lines: Vec::new(),
+                    new_start,
+                    new_lines: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if let Some(hunk) = current.as_mut() {
+            if let Some(removed) = line.strip_prefix('-') {
+                hunk.old_lines.push(removed.to_owned());
+            } else if let Some(added) = line.strip_prefix('+') {
+                hunk.new_lines.push(added.to_owned());
+            } else if line.starts_with("diff --git ")
+                && let Some(done) = current.take()
+            {
+                hunks.push(finalize_diff_hunk(done));
+            }
+        }
+    }
+    if let Some(hunk) = current.take() {
+        hunks.push(finalize_diff_hunk(hunk));
+    }
+    hunks
+}
+
+fn finalize_diff_hunk(mut hunk: GitDiffHunk) -> GitDiffHunk {
+    hunk.kind = match (hunk.old_lines.is_empty(), hunk.new_lines.is_empty()) {
+        (true, false) => GitDiffHunkKind::Added,
+        (false, true) => GitDiffHunkKind::Deleted,
+        _ => GitDiffHunkKind::Modified,
+    };
+    hunk
+}
+
+/// Parses `-old_start[,old_count] +new_start[,new_count] @@` into 0-based start lines.
+fn parse_hunk_header(rest: &str) -> Option<(usize, usize)> {
+    let header = rest.split(" @@").next()?;
+    let mut parts = header.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+
+    let (old_start_1, old_count) = parse_hunk_range(old_part)?;
+    let (new_start_1, new_count) = parse_hunk_range(new_part)?;
+
+    let old_start = if old_count == 0 {
+        old_start_1
+    } else {
+        old_start_1.saturating_sub(1)
+    };
+    let new_start = if new_count == 0 {
+        new_start_1
+    } else {
+        new_start_1.saturating_sub(1)
+    };
+    Some((old_start, new_start))
+}
+
+fn parse_hunk_range(part: &str) -> Option<(usize, usize)> {
+    if let Some((start, count)) = part.split_once(',') {
+        Some((start.parse().ok()?, count.parse().ok()?))
+    } else {
+        Some((part.parse().ok()?, 1))
+    }
+}
+
+/// Returns read-only per-file Git working-tree statuses for the repository at `cwd`.
+///
+/// Returns an empty map if `cwd` is not a Git repository or Git fails.
+pub fn git_file_statuses_at(cwd: &Path) -> HashMap<String, GitFileStatus> {
+    if !succeeds(cwd, &["rev-parse", "--git-dir"]) {
+        return HashMap::new();
+    }
+    let Ok(output) = run(
+        cwd,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=all",
+        ],
+    ) else {
+        return HashMap::new();
+    };
+    parse_porcelain_z_status(&output)
+}
+
+/// Returns the `HEAD` baseline text of `rel_path` in the repository at `cwd`.
+///
+/// Returns `Ok(None)` when `cwd` is not a Git repository, has no `HEAD` commit yet,
+/// or `rel_path` is untracked, binary, or larger than [`MAX_COUNTED_BYTES`].
+pub fn git_head_content_at(cwd: &Path, rel_path: &str) -> Result<Option<String>> {
+    let normalized = normalize_git_rel_path(rel_path)?;
+    if !succeeds(cwd, &["rev-parse", "--git-dir"]) {
+        return Ok(None);
+    }
+    if !ref_exists(cwd, "HEAD") {
+        return Ok(None);
+    }
+    let spec = format!("HEAD:{normalized}");
+    let Ok(output) = run(cwd, &["show", &spec]) else {
+        return Ok(None);
+    };
+    let bytes = output.as_bytes();
+    if bytes.len() as u64 > MAX_COUNTED_BYTES || bytes[..bytes.len().min(8000)].contains(&0) {
+        return Ok(None);
+    }
+    Ok(Some(output))
+}
+
+/// Computes read-only diff hunks for `rel_path` against `HEAD` (or empty tree before
+/// the first commit) at `cwd`.
+///
+/// Untracked files return a single [`GitDiffHunkKind::Added`] hunk containing their lines.
+/// Non-Git directories, binary files, and oversized files return an empty vector.
+pub fn git_diff_hunks_at(cwd: &Path, rel_path: &str) -> Result<Vec<GitDiffHunk>> {
+    let normalized = normalize_git_rel_path(rel_path)?;
+    if !succeeds(cwd, &["rev-parse", "--git-dir"]) {
+        return Ok(Vec::new());
+    }
+    let has_head = ref_exists(cwd, "HEAD");
+    let base = if has_head {
+        "HEAD".to_string()
+    } else {
+        run(cwd, &["hash-object", "-t", "tree", "--stdin"])
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    if !base.is_empty() {
+        let diff = run(
+            cwd,
+            &[
+                "--no-optional-locks",
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-renames",
+                &base,
+                "--",
+                &normalized,
+            ],
+        )
+        .unwrap_or_default();
+        if !diff.trim().is_empty() {
+            return Ok(parse_unified_diff_hunks(&diff));
+        }
+    }
+
+    // If `git diff` produced nothing, check whether the file is untracked.
+    let untracked_check = run(
+        cwd,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            &normalized,
+        ],
+    )
+    .unwrap_or_default();
+    let is_untracked = parse_porcelain_z_status(&untracked_check)
+        .get(&normalized)
+        .is_some_and(|s| *s == GitFileStatus::Untracked);
+    if !is_untracked {
+        return Ok(Vec::new());
+    }
+
+    let Ok(full_path) = crate::files::resolve(cwd, &normalized) else {
+        return Ok(Vec::new());
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+        return Ok(Vec::new());
+    };
+    if !meta.is_file() || meta.len() > MAX_COUNTED_BYTES {
+        return Ok(Vec::new());
+    }
+    let Ok(file) = File::open(&full_path) else {
+        return Ok(Vec::new());
+    };
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_COUNTED_BYTES) as usize);
+    if file
+        .take(MAX_COUNTED_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Ok(Vec::new());
+    }
+    if bytes[..bytes.len().min(8000)].contains(&0) {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+        .collect();
+    if text.ends_with('\n') && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    Ok(vec![GitDiffHunk {
+        kind: GitDiffHunkKind::Added,
+        old_start: 0,
+        old_lines: Vec::new(),
+        new_start: 0,
+        new_lines: lines,
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_porcelain_z_with_spaces_renames_conflicts_and_ignored() {
+        let sample = concat!(
+            " M src/main.rs\0",
+            "A  docs/new file.md\0",
+            "R  src/renamed.rs\0src/old name.rs\0",
+            "UU src/conflict.rs\0",
+            "?? untracked dir/file.txt\0",
+            "!! target/\0",
+            " D src/deleted.rs\0",
+        );
+        let map = parse_porcelain_z_status(sample);
+        assert_eq!(map.get("src/main.rs"), Some(&GitFileStatus::Modified));
+        assert_eq!(map.get("docs/new file.md"), Some(&GitFileStatus::Added));
+        assert_eq!(map.get("src/renamed.rs"), Some(&GitFileStatus::Modified));
+        assert!(!map.contains_key("src/old name.rs"));
+        assert_eq!(map.get("src/conflict.rs"), Some(&GitFileStatus::Conflicted));
+        assert_eq!(
+            map.get("untracked dir/file.txt"),
+            Some(&GitFileStatus::Untracked)
+        );
+        assert_eq!(map.get("target"), Some(&GitFileStatus::Ignored));
+        assert_eq!(map.get("src/deleted.rs"), Some(&GitFileStatus::Deleted));
+    }
+
+    #[test]
+    fn normalizes_windows_backslashes_and_rejects_traversal() {
+        assert_eq!(
+            normalize_git_rel_path(r"src\nested\file.rs").unwrap(),
+            "src/nested/file.rs"
+        );
+        assert!(normalize_git_rel_path("../secret").is_err());
+        assert!(normalize_git_rel_path("/etc/passwd").is_err());
+        assert!(normalize_git_rel_path(r"C:\Windows\system32").is_err());
+        assert!(normalize_git_rel_path("").is_err());
+    }
+
+    #[test]
+    fn parses_unified_diff_hunks_with_crlf() {
+        let diff = concat!(
+            "diff --git a/foo.txt b/foo.txt\r\n",
+            "index 111..222 100644\r\n",
+            "--- a/foo.txt\r\n",
+            "+++ b/foo.txt\r\n",
+            "@@ -2 +2 @@\r\n",
+            "-old two\r\n",
+            "+new two\r\n",
+            "@@ -4 +4,2 @@\r\n",
+            "+added a\r\n",
+            "+added b\r\n",
+            "@@ -6,2 +7,0 @@\r\n",
+            "-gone 1\r\n",
+            "-gone 2\r\n",
+        );
+        let hunks = parse_unified_diff_hunks(diff);
+        assert_eq!(hunks.len(), 3);
+        assert_eq!(hunks[0].kind, GitDiffHunkKind::Modified);
+        assert_eq!(hunks[0].new_start, 1);
+        assert_eq!(hunks[0].old_lines, vec!["old two"]);
+        assert_eq!(hunks[0].new_lines, vec!["new two"]);
+
+        assert_eq!(hunks[1].kind, GitDiffHunkKind::Added);
+        assert_eq!(hunks[1].new_start, 3);
+        assert_eq!(hunks[1].new_lines, vec!["added a", "added b"]);
+
+        assert_eq!(hunks[2].kind, GitDiffHunkKind::Deleted);
+        assert_eq!(hunks[2].new_start, 7);
+        assert_eq!(hunks[2].old_lines, vec!["gone 1", "gone 2"]);
+    }
 }

@@ -1193,7 +1193,10 @@ fn code_workbench_previews_every_raster_format_including_animated_sources(cx: &m
                     .try_find("raster-image-error")
                     .and_then(|target| target.label().map(str::to_string))
             );
-            assert!(window.try_find("binary-file-card").is_none(), "{path}");
+            assert!(
+                window.try_find(("binary-file-card", 0usize)).is_none(),
+                "{path}"
+            );
             assert!(window.try_find("raster-image-error").is_none(), "{path}");
             let status_target = window.find("raster-image-status");
             let status = status_target.label().unwrap_or("");
@@ -1376,7 +1379,7 @@ fn code_workbench_raster_errors_and_non_previewable_binary_cards(cx: &mut TestAp
                 }
                 _ => {
                     assert_eq!(
-                        window.find("binary-file-card").label(),
+                        window.find(("binary-file-card", 0usize)).label(),
                         Some("Binary file (4 bytes)")
                     );
                     assert!(window.try_find("raster-image-preview").is_none());
@@ -3763,6 +3766,13 @@ fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContex
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
     let storage = UiStorage::in_memory();
+    oxide_ui::preferences::set_code_editor(
+        &storage,
+        &oxide_ui::preferences::CodeEditorSettings {
+            detect_indentation: false,
+            ..oxide_ui::preferences::CodeEditorSettings::default()
+        },
+    );
     cx.update(|cx| init_app(&core, storage, cx));
     let (wb_pid, wb_path) = (project.id, project.path);
     let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
@@ -3892,12 +3902,8 @@ fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &m
     window.run_until_parked();
 
     window.read_entity(&wb, |view, _| {
-        assert!(!view.settings().insert_spaces);
-        assert_eq!(view.settings().tab_size, 2);
+        assert_eq!(view.active_indentation(), (false, 2));
     });
-    let persisted = oxide_ui::preferences::code_editor(&storage);
-    assert!(!persisted.insert_spaces);
-    assert_eq!(persisted.tab_size, 2);
 
     // Verify open tab's EditorState was updated immediately (Tab inserts a hard tab).
     let editor_state = window.read_entity(&wb, |view, _| {
@@ -6559,6 +6565,17 @@ fn treesitter_syntax_diagnostics_fallback_appears_clears_on_fix_and_suppresses_o
     })
     .unwrap();
 
+    wait_until(cx, "bad.json loaded", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).active_path() == Some("bad.json") && wb.read(cx).is_active_tab_loaded()
+        })
+        .unwrap()
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
+        ));
     wait_until(cx, "tree-sitter diagnostic appears on bad.json", |cx| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -6580,7 +6597,11 @@ fn treesitter_syntax_diagnostics_fallback_appears_clears_on_fix_and_suppresses_o
         });
     })
     .unwrap();
-
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
+        ));
     wait_until(
         cx,
         "tree-sitter diagnostic clears when JSON is valid",
@@ -6601,6 +6622,17 @@ fn treesitter_syntax_diagnostics_fallback_appears_clears_on_fix_and_suppresses_o
     })
     .unwrap();
 
+    wait_until(cx, "main.py loaded", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).active_path() == Some("main.py") && wb.read(cx).is_active_tab_loaded()
+        })
+        .unwrap()
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            oxide_code_ui::diagnostics::SYNTAX_DIAG_DEBOUNCE_MS + 50,
+        ));
     wait_until(
         cx,
         "tree-sitter diagnostic appears on main.py in Restricted Mode",
@@ -9125,4 +9157,145 @@ fn code_workbench_toggle_line_comment_undoes_in_one_step_and_restores_selection(
         assert_eq!(editor.read(cx).value().to_string(), original);
         assert_eq!(editor.read(cx).selected_range(), orig_range);
     });
+}
+
+#[gpui_kit::test]
+fn indentation_autodetect_and_conversion_are_per_tab_and_undoable(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("indent-detect-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("two.js"), "function a() {\n  return 1;\n}\n")
+        .expect("write two.js");
+    std::fs::write(repo_dir.join("tabs.c"), "int a() {\n\treturn 1;\n}\n").expect("write tabs.c");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("two.js".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let view = wb.read(cx);
+        assert_eq!(view.active_indentation(), (true, 2));
+        assert!(view.active_indentation_detected());
+        // Global default remains 4 spaces.
+        assert_eq!(view.settings().tab_size, 4);
+        assert!(view.settings().insert_spaces);
+    });
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("tabs.c".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let view = wb.read(cx);
+        assert_eq!(view.active_indentation(), (false, 4));
+        assert!(view.active_indentation_detected());
+        assert_eq!(view.settings().tab_size, 4);
+        assert!(view.settings().insert_spaces);
+    });
+
+    // Convert tabs.c to 4 spaces (undoable edit) and mark dirty.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.convert_active_indentation(true, 4, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let view = wb.read(cx);
+        assert_eq!(view.active_indentation(), (true, 4));
+        assert!(view.is_active_dirty());
+        let text = view
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(text, "int a() {\n    return 1;\n}\n");
+    });
+
+    window.dispatch_action(gpui_kit::component::input::Undo);
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let text = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(text, "int a() {\n\treturn 1;\n}\n");
+    });
+}
+
+#[gpui_kit::test]
+fn line_ending_conversion_and_save_hygiene_work_end_to_end(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("hygiene-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("note.txt"), "hello   \nworld\t").expect("write note.txt");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    oxide_ui::preferences::set_code_editor(
+        &storage,
+        &oxide_ui::preferences::CodeEditorSettings {
+            trim_trailing_whitespace: true,
+            insert_final_newline: true,
+            ..Default::default()
+        },
+    );
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("note.txt".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    // Convert LF -> CRLF.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.convert_active_line_ending(oxide_code::indentation::LineEnding::Crlf, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let view = wb.read(cx);
+        assert_eq!(
+            view.active_line_ending(),
+            Some(oxide_code::indentation::LineEnding::Crlf)
+        );
+        assert!(view.is_active_dirty());
+    });
+
+    // Save applies trim_trailing_whitespace + insert_final_newline using CRLF.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.save_active(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let disk = std::fs::read_to_string(repo_dir.join("note.txt")).expect("read saved note.txt");
+    assert_eq!(disk, "hello\r\nworld\r\n");
 }

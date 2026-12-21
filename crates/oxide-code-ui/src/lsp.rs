@@ -8,19 +8,20 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{
     CodeActionProvider, CompletionProvider, DefinitionProvider, DocumentColorProvider,
-    DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, Rope, RopeExt as _,
+    DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, InlayHintProvider, Rope,
+    RopeExt as _,
 };
 use gpui_kit::{App, AsyncApp, BackgroundExecutor, Context, Entity, SharedString, Task, Window};
 use lsp_types::{
     CodeAction, ColorInformation, CompletionContext, CompletionItem, CompletionResponse,
-    Diagnostic, Hover, InlineCompletionContext, InlineCompletionResponse, LocationLink, Position,
-    PrepareRenameResponse, Range as LspRange, SemanticTokens, SemanticTokensLegend, SignatureHelp,
-    TextEdit, WorkspaceEdit,
+    Diagnostic, DocumentHighlight, Hover, InlayHint, InlineCompletionContext,
+    InlineCompletionResponse, LocationLink, Position, PrepareRenameResponse, Range as LspRange,
+    SemanticTokens, SemanticTokensLegend, SignatureHelp, TextEdit, WorkspaceEdit,
 };
 use oxide_code::lsp::{
     Client, Connection, DocumentSession, PendingResponses, Reply, ServerCapabilitiesInfo, Startup,
 };
-use oxide_code::navigation::DocumentSymbolItem;
+use oxide_code::navigation::{DocumentSymbolItem, WorkspaceSymbolItem, resolve_workspace_symbols};
 use oxide_code::workspace_edit;
 use oxide_core::Core;
 use serde_json::{Value, json};
@@ -120,6 +121,11 @@ impl LspManager {
         self.client.diagnostics_for_uri(uri)
     }
 
+    pub fn clear_diagnostics_for_path(&mut self, rel_path: &str) {
+        let uri = self.client.file_uri(rel_path);
+        self.client.clear_diagnostics_for_uri(&uri);
+    }
+
     pub fn all_diagnostics(&self) -> Vec<FileDiagnostic> {
         self.client.all_diagnostics()
     }
@@ -132,8 +138,40 @@ impl LspManager {
         self.client.supports_document_symbols(server_lang)
     }
 
+    pub fn supports_references(&self, server_lang: &str) -> bool {
+        self.client.supports_references(server_lang)
+    }
+
+    pub fn supports_implementation(&self, server_lang: &str) -> bool {
+        self.client.supports_implementation(server_lang)
+    }
+
+    pub fn supports_type_definition(&self, server_lang: &str) -> bool {
+        self.client.supports_type_definition(server_lang)
+    }
+
+    pub fn supports_workspace_symbols(&self, server_lang: &str) -> bool {
+        self.client.supports_workspace_symbols(server_lang)
+    }
+
+    pub fn root_path(&self) -> &str {
+        self.client.root_path()
+    }
+
     pub fn supports_formatting(&self, server_lang: &str) -> bool {
         self.client.supports_formatting(server_lang)
+    }
+
+    pub fn supports_range_formatting(&self, server_lang: &str) -> bool {
+        self.client.supports_range_formatting(server_lang)
+    }
+
+    pub fn supports_inlay_hints(&self, server_lang: &str) -> bool {
+        self.client.supports_inlay_hints(server_lang)
+    }
+
+    pub fn supports_document_highlights(&self, server_lang: &str) -> bool {
+        self.client.supports_document_highlights(server_lang)
     }
 
     pub fn rename_support(&self, server_lang: &str) -> Option<(bool, bool)> {
@@ -370,6 +408,132 @@ impl LspManager {
         }
     }
 
+    pub fn request_references(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        include_declaration: bool,
+        cx: &App,
+    ) -> Task<Result<Vec<LocationLink>, String>> {
+        if !self.trusted(cx) {
+            return Task::ready(Err(
+                "Trust this Project to find references with the language server.".to_string(),
+            ));
+        }
+        let Some(session) = self.client.session(server_lang, rel_path) else {
+            return Task::ready(Err("No active language server for this file.".to_string()));
+        };
+        let Some(reply) = session.references(current_text, position, include_declaration) else {
+            return Task::ready(Err(
+                "Active language server does not support Find All References.".to_string(),
+            ));
+        };
+        answer(reply, REQUEST_TIMEOUT, cx)
+    }
+
+    pub fn request_implementation(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        cx: &App,
+    ) -> Task<Result<Vec<LocationLink>, String>> {
+        if !self.trusted(cx) {
+            return Task::ready(Err(
+                "Trust this Project to go to implementation with the language server.".to_string(),
+            ));
+        }
+        let Some(session) = self.client.session(server_lang, rel_path) else {
+            return Task::ready(Err("No active language server for this file.".to_string()));
+        };
+        let Some(reply) = session.implementation(current_text, position) else {
+            return Task::ready(Err(
+                "Active language server does not support Go to Implementation.".to_string(),
+            ));
+        };
+        answer(reply, REQUEST_TIMEOUT, cx)
+    }
+
+    pub fn request_type_definition(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        cx: &App,
+    ) -> Task<Result<Vec<LocationLink>, String>> {
+        if !self.trusted(cx) {
+            return Task::ready(Err(
+                "Trust this Project to go to type definition with the language server.".to_string(),
+            ));
+        }
+        let Some(session) = self.client.session(server_lang, rel_path) else {
+            return Task::ready(Err("No active language server for this file.".to_string()));
+        };
+        let Some(reply) = session.type_definition(current_text, position) else {
+            return Task::ready(Err(
+                "Active language server does not support Go to Type Definition.".to_string(),
+            ));
+        };
+        answer(reply, REQUEST_TIMEOUT, cx)
+    }
+
+    pub fn request_workspace_symbols(
+        &self,
+        preferred_lang: Option<&str>,
+        query: &str,
+        cx: &App,
+    ) -> Task<Result<Vec<WorkspaceSymbolItem>, String>> {
+        if !self.trusted(cx) {
+            return Task::ready(Err(
+                "Trust this Project to search workspace symbols.".to_string()
+            ));
+        }
+        let mut langs = self.client.ready_workspace_symbol_languages();
+        if let Some(pref) = preferred_lang
+            && self.client.supports_workspace_symbols(pref)
+        {
+            langs.retain(|l| l != pref);
+            langs.insert(0, pref.to_string());
+        }
+        if langs.is_empty() {
+            return Task::ready(Err(
+                "No active language server supports workspace symbols.".to_string()
+            ));
+        }
+        let replies: Vec<_> = langs
+            .into_iter()
+            .filter_map(|lang| self.client.workspace_symbols(&lang, query).ok())
+            .collect();
+        let root_path = self.client.root_path().to_string();
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            let mut combined = Vec::new();
+            let mut last_err = None;
+            for reply in replies {
+                match within(reply, REQUEST_TIMEOUT, executor.clone()).await {
+                    Ok(Some(resp)) => {
+                        let (items, _rejected) = resolve_workspace_symbols(&root_path, resp);
+                        combined.extend(items);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            if combined.is_empty()
+                && let Some(err) = last_err
+            {
+                return Err(err);
+            }
+            Ok(combined)
+        })
+    }
+
     pub fn format_document(
         &self,
         server_lang: &str,
@@ -383,6 +547,45 @@ impl LspManager {
             .client
             .format_document(server_lang, rel_path, current_text, options)?;
         Some(answer(reply, timeout, cx))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "range formatting forwards document identity, range, options, timeout and app context"
+    )]
+    pub fn format_range(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        range: LspRange,
+        options: FormatOptions,
+        timeout: Duration,
+        cx: &App,
+    ) -> Option<Task<Result<Vec<TextEdit>, String>>> {
+        if !self.trusted(cx) {
+            return None;
+        }
+        let reply =
+            self.client
+                .format_range(server_lang, rel_path, current_text, range, options)?;
+        Some(answer(reply, timeout, cx))
+    }
+
+    pub fn request_document_highlights(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        cx: &App,
+    ) -> Option<Task<Result<Vec<DocumentHighlight>, String>>> {
+        if !self.trusted(cx) {
+            return None;
+        }
+        let session = self.client.session(server_lang, rel_path)?;
+        let reply = session.document_highlights(current_text, position)?;
+        Some(answer(reply, REQUEST_TIMEOUT, cx))
     }
 
     pub fn prepare_rename(
@@ -680,6 +883,25 @@ impl DocumentColorProvider for OxideLspProvider {
         cx: &mut App,
     ) -> Task<gpui_kit::Result<Vec<ColorInformation>>> {
         match self.session.document_colors(&text.to_string()) {
+            Some(reply) => provided(reply, cx),
+            None => Task::ready(Ok(vec![])),
+        }
+    }
+}
+
+impl InlayHintProvider for OxideLspProvider {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        range: std::ops::Range<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<gpui_kit::Result<Vec<InlayHint>>> {
+        let lsp_range = LspRange::new(
+            offset_to_lsp_position(text, range.start),
+            offset_to_lsp_position(text, range.end),
+        );
+        match self.session.inlay_hints(&text.to_string(), lsp_range) {
             Some(reply) => provided(reply, cx),
             None => Task::ready(Ok(vec![])),
         }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use lsp_types::{
     Diagnostic, DocumentSymbolResponse, Position, PrepareRenameResponse, TextEdit, WorkspaceEdit,
+    WorkspaceSymbolResponse,
 };
 use oxide_core::LockExt as _;
 use serde_json::{Value, json};
@@ -79,6 +80,46 @@ pub struct Client {
     documents: Arc<Documents>,
 }
 
+fn diagnostic_severity_rank(severity: Option<lsp_types::DiagnosticSeverity>) -> u8 {
+    match severity {
+        Some(lsp_types::DiagnosticSeverity::ERROR) => 0,
+        Some(lsp_types::DiagnosticSeverity::WARNING) => 1,
+        Some(lsp_types::DiagnosticSeverity::INFORMATION) => 2,
+        Some(lsp_types::DiagnosticSeverity::HINT) => 3,
+        _ => 4,
+    }
+}
+
+/// Sorts diagnostics deterministically by span start, span end, severity (most severe first),
+/// then message, normalizing any reversed range where `end < start`.
+pub fn sort_diagnostics_by_span(diags: &mut [Diagnostic]) {
+    for diag in diags.iter_mut() {
+        let start = (diag.range.start.line, diag.range.start.character);
+        let end = (diag.range.end.line, diag.range.end.character);
+        if end < start {
+            std::mem::swap(&mut diag.range.start, &mut diag.range.end);
+        }
+    }
+    diags.sort_by(|a, b| {
+        (
+            a.range.start.line,
+            a.range.start.character,
+            a.range.end.line,
+            a.range.end.character,
+            diagnostic_severity_rank(a.severity),
+            a.message.as_str(),
+        )
+            .cmp(&(
+                b.range.start.line,
+                b.range.start.character,
+                b.range.end.line,
+                b.range.end.character,
+                diagnostic_severity_rank(b.severity),
+                b.message.as_str(),
+            ))
+    });
+}
+
 impl Client {
     pub fn new(root_path: String) -> Self {
         Self {
@@ -114,6 +155,12 @@ impl Client {
                 status: LanguageServerStatus::Stopped,
                 message: None,
             })
+    }
+
+    pub fn clear_diagnostics_for_uri(&mut self, uri: &str) {
+        let key = canonical_uri_key(uri);
+        self.diagnostics.lock_recover().remove(&key);
+        self.diagnostic_paths.remove(&key);
     }
 
     pub fn diagnostics_for_uri(&self, uri: &str) -> Vec<Diagnostic> {
@@ -410,8 +457,9 @@ impl Client {
             && let Some(params) = value.get("params")
             && let Some(uri) = params.get("uri").and_then(Value::as_str)
             && let Some(diags_val) = params.get("diagnostics")
-            && let Ok(diags) = serde_json::from_value::<Vec<Diagnostic>>(diags_val.clone())
+            && let Ok(mut diags) = serde_json::from_value::<Vec<Diagnostic>>(diags_val.clone())
         {
+            sort_diagnostics_by_span(&mut diags);
             let key = canonical_uri_key(uri);
             self.diagnostic_paths
                 .entry(key.clone())
@@ -446,8 +494,65 @@ impl Client {
         self.offers(server_lang, |c| c.document_symbol_provider)
     }
 
+    pub fn supports_references(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.references_provider)
+    }
+
+    pub fn supports_implementation(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.implementation_provider)
+    }
+
+    pub fn supports_type_definition(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.type_definition_provider)
+    }
+
+    pub fn supports_workspace_symbols(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.workspace_symbol_provider)
+    }
+
+    pub fn workspace_symbols(
+        &self,
+        server_lang: &str,
+        query: &str,
+    ) -> Result<Reply<Option<WorkspaceSymbolResponse>>, String> {
+        let Some(conn) = self.connections.get(server_lang) else {
+            return Err("No active language server for this file.".to_string());
+        };
+        if !self.supports_workspace_symbols(server_lang) {
+            return Err("Active language server does not support workspace symbols.".to_string());
+        }
+        Ok(
+            conn.request("workspace/symbol", &json!({ "query": query }), |val| {
+                messages::optional(val)
+                    .map_err(|e| format!("Invalid workspace/symbol response: {e}"))
+            }),
+        )
+    }
+
+    /// Queries `workspace/symbol` across all currently ready language servers that advertise
+    /// `workspaceSymbolProvider`.
+    pub fn ready_workspace_symbol_languages(&self) -> Vec<String> {
+        self.connections
+            .keys()
+            .filter(|lang| self.supports_workspace_symbols(lang))
+            .cloned()
+            .collect()
+    }
+
     pub fn supports_formatting(&self, server_lang: &str) -> bool {
         self.offers(server_lang, |c| c.document_formatting_provider)
+    }
+
+    pub fn supports_range_formatting(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.document_range_formatting_provider)
+    }
+
+    pub fn supports_inlay_hints(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.inlay_hint_provider)
+    }
+
+    pub fn supports_document_highlights(&self, server_lang: &str) -> bool {
+        self.offers(server_lang, |c| c.document_highlight_provider)
     }
 
     pub fn rename_support(&self, server_lang: &str) -> Option<(bool, bool)> {
@@ -527,6 +632,39 @@ impl Client {
                 messages::optional(val)
                     .map(Option::unwrap_or_default)
                     .map_err(|e| format!("Invalid formatting response: {e}"))
+            },
+        )
+    }
+
+    pub fn format_range(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        range: lsp_types::Range,
+        options: FormatOptions,
+    ) -> Option<Reply<Vec<TextEdit>>> {
+        if !self.supports_range_formatting(server_lang) {
+            return None;
+        }
+        let uri = self.file_uri(rel_path);
+        self.flush_and_request(
+            server_lang,
+            &uri,
+            Some(current_text),
+            "textDocument/rangeFormatting",
+            &json!({
+                "textDocument": { "uri": uri },
+                "range": range,
+                "options": {
+                    "tabSize": options.tab_size,
+                    "insertSpaces": options.insert_spaces,
+                },
+            }),
+            |val| {
+                messages::optional(val)
+                    .map(Option::unwrap_or_default)
+                    .map_err(|e| format!("Invalid rangeFormatting response: {e}"))
             },
         )
     }

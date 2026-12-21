@@ -40,6 +40,7 @@ mod project_setup;
 mod projects;
 mod redact;
 mod remote_daemon;
+mod search;
 mod sftp_files;
 mod ssh_config;
 mod ssh_hosts;
@@ -66,9 +67,12 @@ pub use db::MIGRATIONS;
 pub use error::{Error, Result};
 pub use files::{
     BinaryFileContent, BinaryFileRead, FileContent, FileEntry, FolderListing, FolderWatcher,
-    MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget,
+    MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget, list_dir,
 };
-pub use git::FETCH_INTERVAL;
+pub use git::{
+    FETCH_INTERVAL, GitDiffHunk, GitDiffHunkKind, GitFileStatus, git_diff_hunks_at,
+    git_file_statuses_at, git_head_content_at, parse_porcelain_z_status, parse_unified_diff_hunks,
+};
 pub use github::{
     CheckState, CheckboxOption, ContactLink, FormAnswer, FormAnswers, FormElement,
     GithubAccountStatus, GithubAvailability, GithubRepository, GithubTarget, IssueCloseReason,
@@ -93,6 +97,12 @@ pub use place::TerminalPlace;
 pub use projects::{ProjectSummary, ProjectTrustState};
 pub use remote_daemon::{
     RemoteTarget, SshTransportMode, verify_remote_binary, verify_remote_binary_with_key,
+};
+pub use search::{
+    DEFAULT_MAX_MATCHES_PER_FILE, DEFAULT_MAX_SEARCH_FILE_BYTES, DEFAULT_MAX_SEARCH_RESULTS,
+    FileReplaceOutcome, FileSearchResults, MAX_SEARCH_LINE_CHARS, ReplaceResult, SearchCancel,
+    SearchMatch, SearchOptions, SearchResults, parse_glob_list, replace_in_files, replace_in_text,
+    search_in_dir,
 };
 pub use ssh_config::SshConfigHost;
 pub use ssh_hosts::{

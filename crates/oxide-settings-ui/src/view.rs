@@ -33,7 +33,8 @@ use super::components::{
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{
-    self, AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
+    self, AUTO_SAVE_DELAY_OPTIONS, AutoIndentOption, AutoSaveOption,
+    CURSOR_SURROUNDING_LINES_OPTIONS, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
     MERGED_PR_LINGER_OPTIONS, RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
     footer_shown, set_footer_shown,
 };
@@ -264,6 +265,9 @@ struct CodeSelects {
     line_numbers: SelectEntity,
     render_whitespace: SelectEntity,
     auto_indent: SelectEntity,
+    auto_save: SelectEntity,
+    auto_save_delay_ms: SelectEntity,
+    cursor_surrounding_lines: SelectEntity,
     line_height: SelectEntity,
 }
 
@@ -425,6 +429,26 @@ const AUTO_INDENT: &[(AutoIndentOption, &str)] = &[
     (AutoIndentOption::Advanced, "Advanced"),
     (AutoIndentOption::Full, "Full"),
 ];
+
+const AUTO_SAVE: &[(AutoSaveOption, &str)] = &[
+    (AutoSaveOption::Off, "Off"),
+    (AutoSaveOption::AfterDelay, "After delay"),
+    (AutoSaveOption::OnFocusChange, "On focus change"),
+];
+
+fn auto_save_delay_options() -> Vec<SelectOption> {
+    AUTO_SAVE_DELAY_OPTIONS
+        .iter()
+        .map(|&ms| SelectOption::new(format!("{ms} ms"), ms.to_string()))
+        .collect()
+}
+
+fn cursor_surrounding_lines_options() -> Vec<SelectOption> {
+    CURSOR_SURROUNDING_LINES_OPTIONS
+        .iter()
+        .map(|&n| SelectOption::new(format!("{n} lines"), n.to_string()))
+        .collect()
+}
 
 fn tab_size_options() -> Vec<SelectOption> {
     TAB_SIZE_OPTIONS
@@ -601,6 +625,27 @@ impl SettingsView {
                 window,
                 cx,
             ),
+            auto_save: new_select(
+                enum_options(AUTO_SAVE),
+                &enum_value(&s.auto_save),
+                false,
+                window,
+                cx,
+            ),
+            auto_save_delay_ms: new_select(
+                auto_save_delay_options(),
+                &s.auto_save_delay_ms.to_string(),
+                false,
+                window,
+                cx,
+            ),
+            cursor_surrounding_lines: new_select(
+                cursor_surrounding_lines_options(),
+                &s.cursor_surrounding_lines.to_string(),
+                false,
+                window,
+                cx,
+            ),
             line_height: new_select(
                 line_height_options(),
                 &line_height_value(s.line_height),
@@ -770,6 +815,35 @@ impl SettingsView {
             cx,
             |c, v| c.auto_indent = v,
         );
+        Self::bind_code_select::<AutoSaveOption>(
+            &mut subscriptions,
+            &code_selects.auto_save,
+            window,
+            cx,
+            |c, v| c.auto_save = v,
+        );
+        subscriptions.push(cx.subscribe_in(
+            &code_selects.auto_save_delay_ms,
+            window,
+            |this, _, ev: &SelectEv, window, cx| {
+                if let SelectEvent::Confirm(Some(val)) = ev
+                    && let Ok(ms) = val.parse::<u32>()
+                {
+                    this.update_code_settings(|c| c.auto_save_delay_ms = ms, window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &code_selects.cursor_surrounding_lines,
+            window,
+            |this, _, ev: &SelectEv, window, cx| {
+                if let SelectEvent::Confirm(Some(val)) = ev
+                    && let Ok(lines) = val.parse::<u16>()
+                {
+                    this.update_code_settings(|c| c.cursor_surrounding_lines = lines, window, cx);
+                }
+            },
+        ));
 
         Self {
             active_section: SettingsSectionId::Appearance,
@@ -1282,6 +1356,19 @@ impl SettingsView {
             cx,
         );
         set(&sel.auto_indent, enum_value(&s.auto_indent), window, cx);
+        set(&sel.auto_save, enum_value(&s.auto_save), window, cx);
+        set(
+            &sel.auto_save_delay_ms,
+            s.auto_save_delay_ms.to_string().into(),
+            window,
+            cx,
+        );
+        set(
+            &sel.cursor_surrounding_lines,
+            s.cursor_surrounding_lines.to_string().into(),
+            window,
+            cx,
+        );
         set(
             &sel.line_height,
             line_height_value(s.line_height),
@@ -2062,6 +2149,15 @@ impl SettingsView {
                     |c, v| c.insert_spaces = v,
                     cx,
                 ),
+                Self::code_toggle(
+                    p,
+                    "code-detect-indentation",
+                    "Detect indentation",
+                    Some("Infer tabs vs spaces and indent width when opening a file."),
+                    s.detect_indentation,
+                    |c, v| c.detect_indentation = v,
+                    cx,
+                ),
             ],
         );
         let display = card(
@@ -2094,7 +2190,34 @@ impl SettingsView {
                     |c, v| c.indent_guides = v,
                     cx,
                 ),
+                Self::code_toggle(
+                    p,
+                    "code-git-gutter",
+                    "Git gutter",
+                    Some(
+                        "Show added, modified, and deleted Git change markers in the editor gutter.",
+                    ),
+                    s.git_gutter,
+                    |c, v| c.git_gutter = v,
+                    cx,
+                ),
+                Self::code_toggle(
+                    p,
+                    "code-inlay-hints",
+                    "Inlay hints",
+                    Some("Show inline type and parameter hints from the language server."),
+                    s.inlay_hints,
+                    |c, v| c.inlay_hints = v,
+                    cx,
+                ),
                 Self::select_row(p, "Line height", None, &sel.line_height, 120.0),
+                Self::select_row(
+                    p,
+                    "Cursor surrounding lines",
+                    Some("Minimum lines kept visible above and below the cursor."),
+                    &sel.cursor_surrounding_lines,
+                    120.0,
+                ),
             ],
         );
         let editing = card(
@@ -2135,6 +2258,40 @@ impl SettingsView {
                     None,
                     s.format_on_save,
                     |c, v| c.format_on_save = v,
+                    cx,
+                ),
+                Self::select_row(
+                    p,
+                    "Auto Save",
+                    Some("Automatically save dirty files after a delay or when focus leaves."),
+                    &sel.auto_save,
+                    148.0,
+                ),
+                Self::select_row(
+                    p,
+                    "Auto Save delay",
+                    Some(
+                        "Delay in milliseconds before saving when Auto Save is set to After delay.",
+                    ),
+                    &sel.auto_save_delay_ms,
+                    120.0,
+                ),
+                Self::code_toggle(
+                    p,
+                    "code-trim-trailing-whitespace",
+                    "Trim trailing whitespace on save",
+                    Some("Strip trailing spaces and tabs from every line when saving."),
+                    s.trim_trailing_whitespace,
+                    |c, v| c.trim_trailing_whitespace = v,
+                    cx,
+                ),
+                Self::code_toggle(
+                    p,
+                    "code-insert-final-newline",
+                    "Insert final newline on save",
+                    Some("Ensure non-empty files end with a single trailing newline on save."),
+                    s.insert_final_newline,
+                    |c, v| c.insert_final_newline = v,
                     cx,
                 ),
                 Self::code_toggle(

@@ -7,6 +7,7 @@ Status: Accepted. Date: 2026-12-16.
 >
 > Amended by [ADR-0035](0035-new-pull-requests-open-themselves.md) (each Terminal has its own right dock).
 > Amended by [ADR-0038](0038-native-ssh-transport-and-oxide-remote.md) (connected SSH hosts group as Projects in the Terminals view, with SFTP-backed Files view and per-host Code workspace).
+> Amended by [ADR-0039](0039-side-by-side-editor-groups.md) (up to two side-by-side editor groups inside the Code half).
 
 Oxide's window is organized around three regions: a **split left sidebar** (**Terminals view** above, **Files view** below), a **split centre** (**Terminal half** left, **Code half** right while a file is open), and one **right dock** holding the two GitHub **Surfaces** (Issues and Pull request). A Terminal lives in a folder, joins the innermost known Project containing that folder (or none), moves as the shell `cd`s, and regroups at once when a Project is added.
 

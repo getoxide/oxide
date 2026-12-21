@@ -121,7 +121,7 @@ fn not_a_regular_file() -> Error {
 
 /// Opens for reading without waiting for a writer, so a FIFO swapped in after the path was
 /// resolved cannot block the thread. The caller checks the handle is a regular file.
-fn open_without_blocking(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_without_blocking(path: &Path) -> std::io::Result<File> {
     oxide_platform::fs::open_nonblocking(path)
 }
 
@@ -832,6 +832,19 @@ impl Core {
         create_file(Path::new(&self.checkout_path(project_id)?), path)
     }
 
+    pub fn create_folder_file(&self, folder: &str, path: &str) -> Result<()> {
+        let root = resolve_folder_root(folder)?;
+        create_file(&root, path)
+    }
+
+    pub fn create_ssh_file(&self, connection_key: &str, folder: &str, path: &str) -> Result<()> {
+        let folder = folder.to_owned();
+        let path = path.to_owned();
+        self.with_ssh_sftp(connection_key, |sftp| async move {
+            crate::sftp_files::create_sftp_file(&sftp, &folder, &path).await
+        })
+    }
+
     pub fn find_files(&self, project_id: u32, query: &str) -> Result<Vec<String>> {
         Ok(find_files(
             Path::new(&self.checkout_path(project_id)?),
@@ -953,7 +966,7 @@ pub(crate) fn relative_forward_slash_path(root: &Path, full: &Path) -> Option<St
     Some(parts.join("/"))
 }
 
-fn resolve_folder_root(folder: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_folder_root(folder: &str) -> Result<PathBuf> {
     let path = Path::new(folder);
     if folder.is_empty() || !path.is_absolute() || !path.is_dir() {
         return Err(Error::InvalidPath(folder.to_string()));
