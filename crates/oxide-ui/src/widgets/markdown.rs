@@ -1014,6 +1014,9 @@ fn html_tag_attrs<'a>(html: &'a str, tag: &'a str) -> impl Iterator<Item = &'a s
 /// Only `prefers-color-scheme` is understood. A source with another condition, or with none, is
 /// skipped, so that it never hides the `<img>`. Of a `srcset`, the first URL is used.
 fn parse_html_picture(inner: &str) -> Option<(MarkdownSegment, MarkdownImageHints)> {
+    if !holds_only_html_tags(inner) {
+        return None;
+    }
     let (segment, mut hints) = html_tag_attrs(inner, "<img").find_map(parse_html_image)?;
     for attrs in html_tag_attrs(inner, "<source") {
         let media: String = extract_attr(attrs, "media")
@@ -1050,12 +1053,47 @@ fn unclosed_picture_start(line: &str) -> Option<usize> {
     None
 }
 
+/// Whether `line` has `offset` inside a code span: between two runs of the same number of backticks.
 fn is_inside_code_span(line: &str, offset: usize) -> bool {
-    line[..offset].matches('`').count() % 2 == 1
+    let run_len = |at: usize| line[at..].bytes().take_while(|byte| *byte == b'`').count();
+    let mut pos = 0;
+    while let Some(open) = line[pos..].find('`').map(|found| pos + found) {
+        if open >= offset {
+            return false;
+        }
+        let len = run_len(open);
+        pos = open + len;
+        let mut search = pos;
+        while let Some(close) = line[search..].find('`').map(|found| search + found) {
+            let close_len = run_len(close);
+            search = close + close_len;
+            if close_len == len {
+                if offset < close {
+                    return true;
+                }
+                pos = search;
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `html` has nothing but tags and whitespace, so that no text is lost with it.
+fn holds_only_html_tags(html: &str) -> bool {
+    let mut rest = html.trim_start();
+    while !rest.is_empty() {
+        let Some(end) = rest.starts_with('<').then(|| rest.find('>')).flatten() else {
+            return false;
+        };
+        rest = rest[end + 1..].trim_start();
+    }
+    true
 }
 
 /// Puts each `<picture>` element on one line, since items are split line by line. An element that is
-/// never closed, or is interrupted by a code fence or another `<picture>`, stays as it is.
+/// never closed, holds text, or is interrupted by a code fence or another `<picture>`, stays as it
+/// is.
 fn join_picture_lines(src: &str) -> String {
     let lines: Vec<&str> = src.split('\n').collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
@@ -1065,7 +1103,7 @@ fn join_picture_lines(src: &str) -> String {
         ix += 1;
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
-        } else if !in_fence && unclosed_picture_start(line).is_some() {
+        } else if !in_fence && let Some(start) = unclosed_picture_start(line) {
             let rest = &lines[ix..];
             let close = rest
                 .iter()
@@ -1080,9 +1118,14 @@ fn join_picture_lines(src: &str) -> String {
                     joined.push(' ');
                     joined.push_str(next.trim());
                 }
-                out.push(joined);
-                ix += close + 1;
-                continue;
+                let element = &joined[start..];
+                if find_html_tag(element, "</picture")
+                    .is_some_and(|end| holds_only_html_tags(&element[..end]))
+                {
+                    out.push(joined);
+                    ix += close + 1;
+                    continue;
+                }
             }
         }
         out.push(line.to_string());
@@ -3546,6 +3589,31 @@ After
         assert_eq!(
             image_urls_by_theme(&mentioned),
             (vec!["dark.png".to_string()], vec!["img.png".to_string()])
+        );
+
+        for src in [
+            "<picture>\n\n# Title\n\nMiddle\n\n<img src=\"img.png\">\n\nClose it with `</picture>` please.",
+            "<picture>\n\nMiddle\n\n<img src=\"img.png\">\n</picture>",
+            "Write ``<picture>`` Middle <img src=\"img.png\"> then ``</picture>``.",
+        ] {
+            assert_eq!(
+                image_urls_by_theme(src),
+                (vec!["img.png".to_string()], vec!["img.png".to_string()]),
+                "{src}"
+            );
+            assert!(
+                split_local_markdown_items(src).iter().any(|item| {
+                    matches!(&item.segment, MarkdownSegment::Text(text) if text.contains("Middle"))
+                }),
+                "{src}"
+            );
+        }
+
+        let shown_as_code = format!("Write ``{picture}`` here.");
+        assert_eq!(
+            image_urls_by_theme(&shown_as_code),
+            (vec!["img.png".to_string()], vec!["img.png".to_string()]),
+            "an `<img>` in a code span is still read, its `<picture>` is not"
         );
 
         let unclosed = format!("<picture>\n\nMiddle\n\n{picture}");
