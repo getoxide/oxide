@@ -263,3 +263,63 @@ pub fn register_bundled_fonts(cx: &mut App) {
     ];
     diag::best_effort("register bundled fonts", cx.text_system().add_fonts(fonts));
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        Font, FontFeatures, FontStyle, FontWeight, HeadlessAppContext, RenderGlyphParams, point, px,
+    };
+
+    use super::*;
+
+    /// The bundled fonts are variable: a text system that loads only their default instance draws
+    /// Markdown `**bold**` and every semibold label as Regular. The test platform fakes its
+    /// glyphs, so this draws them with the operating system's text system and compares their ink.
+    /// On Linux an installed Inter or JetBrains Mono may be picked over the bundled one.
+    #[test]
+    fn bundled_fonts_draw_bold_heavier_than_regular() {
+        let text_system = gpui_kit::platform::current_text_system();
+        let mut cx = HeadlessAppContext::new(text_system.clone());
+        cx.update(register_bundled_fonts);
+        let ink = |family: &'static str, style, weight| -> u64 {
+            let font = Font {
+                family: family.into(),
+                features: FontFeatures::default(),
+                fallbacks: None,
+                weight,
+                style,
+            };
+            let font_id = text_system.font_id(&font).expect("font");
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: text_system.glyph_for_char(font_id, 'l').expect("glyph"),
+                font_size: px(100.),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = text_system.glyph_raster_bounds(&params).expect("bounds");
+            let (_, coverage) = text_system
+                .rasterize_glyph(&params, bounds)
+                .expect("rasterized glyph");
+            coverage.into_iter().map(u64::from).sum()
+        };
+
+        for family in ["Inter", "JetBrains Mono"] {
+            for style in [FontStyle::Normal, FontStyle::Italic] {
+                let regular = ink(family, style, FontWeight::NORMAL);
+                assert!(regular > 0, "{family} {style:?} draws nothing");
+                for weight in [FontWeight::SEMIBOLD, FontWeight::BOLD] {
+                    let heavy = ink(family, style, weight);
+                    // A tenth more ink, so a rounding difference cannot pass for a heavier weight.
+                    assert!(
+                        heavy * 10 > regular * 11,
+                        "{family} {style:?} at {weight:?} has {heavy} of ink, Regular has {regular}"
+                    );
+                }
+            }
+        }
+    }
+}
