@@ -566,7 +566,6 @@ impl CodeWorkbenchView {
 
     fn apply_hygiene_before_write(
         &mut self,
-        rel_path: &str,
         current: String,
         line_ending: LineEnding,
         editor_state: &Entity<EditorState>,
@@ -598,7 +597,6 @@ impl CodeWorkbenchView {
                 s.end_undo_group();
             }
         });
-        let _ = rel_path;
         cleaned
     }
 
@@ -661,7 +659,6 @@ impl CodeWorkbenchView {
                     }
                     let latest = editor_state.read(cx).value().to_string();
                     let latest = this.apply_hygiene_before_write(
-                        &path_owned,
                         latest,
                         line_ending,
                         &editor_state,
@@ -682,14 +679,8 @@ impl CodeWorkbenchView {
             return;
         }
 
-        let current = self.apply_hygiene_before_write(
-            rel_path,
-            current,
-            line_ending,
-            &editor_state,
-            window,
-            cx,
-        );
+        let current =
+            self.apply_hygiene_before_write(current, line_ending, &editor_state, window, cx);
         self.write_file_to_disk(rel_path, expected, current, recreate, close_after_save, cx);
     }
 

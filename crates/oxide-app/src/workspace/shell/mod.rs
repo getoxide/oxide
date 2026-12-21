@@ -269,6 +269,26 @@ impl WorkspaceShell {
             .with_window_handle(window_handle)
         });
 
+        let shell_weak_git = cx.entity().downgrade();
+        files_view.update(cx, |fv, _| {
+            fv.set_on_git_statuses_changed(Rc::new(move |statuses, cx| {
+                let statuses = statuses.clone();
+                let _updated = shell_weak_git.update(cx, |shell, cx| {
+                    let Some(target) = shell.model.read(cx).active_code_target() else {
+                        return;
+                    };
+                    if matches!(target, CodeTarget::SshHost(_)) {
+                        return;
+                    }
+                    if let Some(code_view) = shell.code_views.get(&target).cloned() {
+                        code_view.update(cx, |cv, cx| {
+                            cv.set_git_statuses(statuses, cx);
+                        });
+                    }
+                });
+            }));
+        });
+
         let shell_weak_code = cx.entity().downgrade();
         let issues_view = cx.new(|cx| IssuesSurface::new(window, cx));
         let prs_view = cx.new(|cx| PullRequestsSurface::new(window, cx));

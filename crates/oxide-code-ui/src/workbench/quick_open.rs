@@ -863,6 +863,7 @@ impl CodeWorkbenchView {
                     let _updated = weak_ws_sym.update(cx, |this, cx| {
                         let start = sym.range.start;
                         this.jump_to(&sym.path, start.line, start.character, window, cx);
+                        (this.on_reveal_code_half)(cx);
                     });
                 })),
                 fetch_workspace_symbols,

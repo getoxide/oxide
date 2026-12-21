@@ -137,3 +137,61 @@ fn files_view_bubbles_git_statuses_and_dims_ignored(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+fn files_view_git_statuses_propagate_to_code_workbench_tabs(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::open(tmp.path().join("oxide.db")).unwrap());
+    let storage = UiStorage::in_memory();
+    let project_dir = tempfile::tempdir().unwrap();
+    std::fs::write(project_dir.path().join("new.rs"), "fn main() {}\n").unwrap();
+    let project = core
+        .add_project(project_dir.path().to_str().unwrap())
+        .unwrap();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    let code_window = cx.add_window(|_, cx| {
+        CodeWorkbenchView::new(
+            project.id,
+            project_dir.path().to_str().unwrap().to_string(),
+            Rc::new(|_, _| {}),
+            cx,
+        )
+    });
+    let code_view = code_window
+        .update(cx, |v, window, cx| {
+            v.open_file("new.rs".to_string(), true, window, cx);
+            v.set_active_editor_text("fn main() {}\n", window, cx);
+            cx.entity()
+        })
+        .unwrap();
+
+    let files_window = cx.add_window(|_, cx| {
+        let mut fv = FilesView::new(Rc::new(|_, _, _, _| {}), cx);
+        let code_weak = code_view.downgrade();
+        fv.set_on_git_statuses_changed(Rc::new(move |statuses, cx| {
+            let statuses = statuses.clone();
+            let _ = code_weak.update(cx, |cv, cx| {
+                cv.set_git_statuses(statuses, cx);
+            });
+        }));
+        fv
+    });
+
+    let mut statuses = HashMap::new();
+    statuses.insert("new.rs".to_string(), GitFileStatus::Untracked);
+    files_window
+        .update(cx, |fv, _window, cx| {
+            fv.set_git_statuses(statuses, cx);
+        })
+        .unwrap();
+
+    code_window
+        .update(cx, |cv, _window, cx| {
+            assert_eq!(cv.git_status_for("new.rs"), Some(GitFileStatus::Untracked));
+            assert_eq!(cv.active_git_hunks().len(), 1);
+            assert_eq!(cv.active_git_gutter_ranges(cx).len(), 1);
+        })
+        .unwrap();
+}

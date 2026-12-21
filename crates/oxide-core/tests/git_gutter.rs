@@ -1,3 +1,5 @@
+mod support;
+
 use oxide_core::{
     GitDiffHunkKind, GitFileStatus, git_diff_hunks_at, git_file_statuses_at, git_head_content_at,
 };
@@ -113,4 +115,21 @@ fn rejects_path_traversal_in_head_and_diff_queries() {
     let dir = tempfile::tempdir().expect("tempdir");
     assert!(git_head_content_at(dir.path(), "../outside.txt").is_err());
     assert!(git_diff_hunks_at(dir.path(), "../outside.txt").is_err());
+}
+
+#[test]
+fn ignores_untracked_symlink_escaping_repo_root() {
+    if !support::unix_only("symlinks") {
+        return;
+    }
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let secret = outside.path().join("secret.txt");
+    fs::write(&secret, "top secret\n").unwrap();
+
+    let repo = tempfile::tempdir().expect("repo tempdir");
+    git(repo.path(), &["init"]);
+    support::symlink(&secret, &repo.path().join("escape.txt"));
+
+    let hunks = git_diff_hunks_at(repo.path(), "escape.txt").unwrap();
+    assert!(hunks.is_empty());
 }
