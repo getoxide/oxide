@@ -25,7 +25,7 @@ pub use capabilities::{
     filter_semantic_tokens_to_range, normalize_completion_context, should_trigger_completion,
     should_trigger_signature_help,
 };
-pub use client::{Client, FileDiagnostic, FormatOptions, Startup};
+pub use client::{Client, FileDiagnostic, FormatOptions, Startup, sort_diagnostics_by_span};
 pub use connection::{Connection, PendingResponses, Reply};
 pub use session::{DocumentSession, SignatureHelpRequest};
 pub use state::{

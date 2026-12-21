@@ -222,7 +222,11 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cancel_rename_prompt(window, cx) || self.try_cancel_snippet(window, cx) {
+        let dismissed_diag = self.dismiss_diagnostic_hover(cx);
+        if self.cancel_rename_prompt(window, cx)
+            || self.try_cancel_snippet(window, cx)
+            || dismissed_diag
+        {
             cx.stop_propagation();
         }
     }

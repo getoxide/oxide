@@ -76,9 +76,11 @@ use super::completions::{
     OxideCompositeCompletionProvider, SnippetRegistry, highlight_completion_match,
 };
 use super::diagnostics::{
-    ProblemsScopeFilter, ProblemsSeverityFilter, build_line_decorations, filter_file_diagnostics,
-    format_diagnostic_metadata, format_hover_diagnostic_message, next_problem_target,
-    sort_file_diagnostics, syntax_diagnostics_for_text,
+    DIAGNOSTIC_HOVER_DEBOUNCE_MS, ProblemsScopeFilter, ProblemsSeverityFilter,
+    SYNTAX_DIAG_DEBOUNCE_MS, build_line_decorations, diagnostic_byte_range,
+    filter_file_diagnostics, format_diagnostic_metadata, format_overlapping_hover_message,
+    next_problem_target, normalize_diagnostics_for_editor, overlapping_diagnostics_at_offset,
+    should_suppress_syntax_fallback, sort_file_diagnostics, syntax_diagnostics_for_text,
 };
 use super::lsp::{
     FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, LspManager,
@@ -159,6 +161,7 @@ struct TabBuffer {
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
     _syntax_diag_task: Option<Task<()>>,
+    last_edited_line: Option<u32>,
     snippets: SnippetRegistry,
     snippet_session: Option<SnippetSession>,
     bracket_match_decorations: RangeDecorationCollection,
@@ -260,6 +263,9 @@ pub struct CodeWorkbenchView {
     preview_split_ratio: Option<f32>,
     preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
     code_editor_bounds: Rc<Cell<Bounds<Pixels>>>,
+    diagnostic_hover_task: Option<Task<()>>,
+    diagnostic_hover_range: Option<Range<usize>>,
+    diagnostic_hover_path: Option<String>,
     window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
 }
 
@@ -547,6 +553,9 @@ impl CodeWorkbenchView {
             preview_split_ratio: None,
             preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
             code_editor_bounds: Rc::new(Cell::new(Bounds::default())),
+            diagnostic_hover_task: None,
+            diagnostic_hover_range: None,
+            diagnostic_hover_path: None,
             window_handle,
         }
     }
@@ -939,6 +948,8 @@ impl CodeWorkbenchView {
         let view_down = view.clone();
         let view_move = view.clone();
         let view_up = view.clone();
+        let view_exit = view.clone();
+        let view_scroll = view.clone();
 
         div()
             .id("code-editor-view")
@@ -988,8 +999,33 @@ impl CodeWorkbenchView {
                                     window,
                                     cx,
                                 );
+                                this.on_editor_mouse_move(ev.position, bounds, cx);
                             });
                         });
+
+                        let view_exit = view_exit.clone();
+                        window.on_mouse_event(
+                            move |_ev: &gpui_kit::MouseExitEvent, phase, _window, cx| {
+                                if phase != gpui_kit::DispatchPhase::Capture {
+                                    return;
+                                }
+                                let _res = view_exit.update(cx, |this, cx| {
+                                    this.dismiss_diagnostic_hover(cx);
+                                });
+                            },
+                        );
+
+                        let view_scroll = view_scroll.clone();
+                        window.on_mouse_event(
+                            move |_ev: &gpui_kit::ScrollEvent, phase, _window, cx| {
+                                if phase != gpui_kit::DispatchPhase::Capture {
+                                    return;
+                                }
+                                let _res = view_scroll.update(cx, |this, cx| {
+                                    this.dismiss_diagnostic_hover(cx);
+                                });
+                            },
+                        );
 
                         window.on_mouse_event(
                             move |ev: &gpui_kit::MouseUpEvent, phase, _window, cx| {

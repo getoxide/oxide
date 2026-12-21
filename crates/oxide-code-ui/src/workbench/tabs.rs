@@ -106,6 +106,7 @@ impl CodeWorkbenchView {
             gutter_decorations,
             overview_decorations,
             _syntax_diag_task: None,
+            last_edited_line: None,
             snippets: SnippetRegistry::default(),
             snippet_session: None,
             bracket_match_decorations,
@@ -489,6 +490,9 @@ impl CodeWorkbenchView {
     }
 
     fn force_close_tab(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if self.diagnostic_hover_path.as_deref() == Some(rel_path) {
+            self.dismiss_diagnostic_hover(cx);
+        }
         let Some(removed) = self.model.remove(rel_path) else {
             return;
         };
@@ -573,7 +577,15 @@ impl CodeWorkbenchView {
         }
         tab.loading = true;
         tab.externally_modified = false;
+        tab.syntax_diagnostics.clear();
+        tab.buffer._syntax_diag_task = None;
+        tab.buffer.last_edited_line = None;
         self.save_error = None;
+        self.lsp.clear_diagnostics_for_path(rel_path);
+        self.dismiss_diagnostic_hover(cx);
+        if let Some(tab) = self.model.tab(rel_path) {
+            Self::sync_tab_diagnostics(tab, &[], cx);
+        }
         cx.notify();
 
         let rel_path = rel_path.to_string();
@@ -669,6 +681,7 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         if let Some(path) = self.model.tabs().get(index).map(|t| t.path.clone()) {
+            self.dismiss_diagnostic_hover(cx);
             self.model.activate(&path);
             self.save_error = None;
             self.focus(window, cx);
