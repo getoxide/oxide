@@ -378,11 +378,15 @@ impl CodeWorkbenchView {
         let document = extract_frontmatter(&tab.preview_state.content);
         let items = cached_local_markdown_items(&document.markdown);
         let mut referenced = BTreeSet::new();
-        for item in items.iter() {
-            let MarkdownSegment::Image { url, .. } = &item.segment else {
+        // Both themes' images are loaded, so that a theme change shows the other one at once.
+        for segment in items
+            .iter()
+            .flat_map(|item| [true, false].map(|is_dark| item.segment_for_theme(is_dark)))
+        {
+            let MarkdownSegment::Image { url, .. } = segment else {
                 continue;
             };
-            let Some(path) = normalize_markdown_image(rel_path, url) else {
+            let Some(path) = normalize_markdown_image(rel_path, &url) else {
                 continue;
             };
             if markdown_image_format(&path).is_some() {

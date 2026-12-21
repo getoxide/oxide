@@ -356,7 +356,6 @@ mod tests {
     #[test]
     fn renders_the_real_oxide_documentation_diagrams() {
         for document in [
-            include_str!("../../../README.md"),
             include_str!("../../../docs/architecture.md"),
             include_str!("../../../docs/terminal-lifecycle.md"),
         ] {

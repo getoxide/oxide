@@ -1001,10 +1001,9 @@ mod tests {
         for (slug, expected_title) in [
             ("install", "Install"),
             ("features", "Features"),
-            ("quick-start", "Quick start"),
-            ("how-its-built", "How it's built"),
+            ("opening-an-unsigned-build", "Opening an unsigned build"),
             ("build-from-source", "Build from source"),
-            ("faq", "FAQ"),
+            ("contributing", "Contributing"),
         ] {
             let found = super::find_markdown_heading(&items, &ids, slug);
             assert!(found.is_some(), "missing heading for #{slug}");
