@@ -1850,6 +1850,8 @@ mod tests {
         let project = core
             .add_project(repo.to_str().unwrap())
             .expect("add project");
+        core.set_project_trusted(project.id, true)
+            .expect("trust project");
         let storage = oxide_ui::storage::UiStorage::in_memory();
         cx.update(|cx| {
             crate::test_support::init_app(&core, storage, cx);
@@ -2012,6 +2014,8 @@ mod tests {
         let project = core
             .add_project(repo.to_str().unwrap())
             .expect("add project");
+        core.set_project_trusted(project.id, true)
+            .expect("trust project");
         let storage = oxide_ui::storage::UiStorage::in_memory();
         cx.update(|cx| {
             crate::test_support::init_app(&core, storage, cx);
@@ -2100,9 +2104,15 @@ mod tests {
         });
 
         // Narrow width collapses visually without discarding group 1's tabs.
-        view.update(window, |v, cx| {
-            v.update_editor_area_width(model::MIN_EDITOR_GROUP_WIDTH * 2.0 - 20.0, cx);
-        });
+        cx.update_window(handle, |_, win, cx| {
+            win.resize(gpui_kit::size(
+                px(model::MIN_EDITOR_GROUP_WIDTH * 2.0 - 20.0),
+                px(700.0),
+            ));
+            win.render_frame(cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
         cx.update_window(handle, |_, win, cx| {
             win.render_frame(cx);
             assert!(win.try_find("code-editor-group-1").is_none());
@@ -2115,9 +2125,12 @@ mod tests {
         });
 
         // Widening restores side-by-side layout.
-        view.update(window, |v, cx| {
-            v.update_editor_area_width(900.0, cx);
-        });
+        cx.update_window(handle, |_, win, cx| {
+            win.resize(gpui_kit::size(px(900.0), px(700.0)));
+            win.render_frame(cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
         cx.update_window(handle, |_, win, cx| {
             win.render_frame(cx);
             assert!(win.try_find("code-editor-group-1").is_some());

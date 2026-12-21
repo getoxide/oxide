@@ -1846,7 +1846,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         bindings.push(binding);
     }
 
-    let picker_github_input_ctx = format!("{PICKER_CLONE_GITHUB_CONTEXT} && Input");
+    let picker_github_input_ctx = format!("{PICKER_CLONE_GITHUB_CONTEXT} > Input");
     for (keystroke, action) in [
         ("home", Box::new(PickerGithubHome) as Box<dyn Action>),
         ("end", Box::new(PickerGithubEnd)),
@@ -1877,7 +1877,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
-    let palette_input_ctx = format!("{COMMAND_PALETTE_CONTEXT} && Input");
+    let palette_input_ctx = format!("{COMMAND_PALETTE_CONTEXT} > Input");
     for (keystroke, action) in [
         ("up", Box::new(CommandPaletteUp) as Box<dyn Action>),
         ("down", Box::new(CommandPaletteDown)),
