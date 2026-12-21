@@ -29,6 +29,7 @@ pub mod files_view;
 pub mod language_rules;
 pub mod lsp;
 mod mermaid;
+pub mod outline;
 pub mod preview;
 mod preview_render;
 mod preview_state;

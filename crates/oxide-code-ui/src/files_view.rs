@@ -164,6 +164,7 @@ pub struct FilesView {
     cached_rows: Vec<FlattenedRow>,
     loading_dirs: BTreeSet<String>,
     selected_path: Option<String>,
+    pending_scroll_to: Option<String>,
     type_ahead_query: String,
     _type_ahead_reset_task: Option<Task<()>>,
     copied_path: Option<String>,
@@ -202,6 +203,7 @@ impl FilesView {
             cached_rows: Vec::new(),
             loading_dirs: BTreeSet::new(),
             selected_path: None,
+            pending_scroll_to: None,
             type_ahead_query: String::new(),
             _type_ahead_reset_task: None,
             copied_path: None,
@@ -265,6 +267,52 @@ impl FilesView {
 
     pub fn selected_path(&self) -> Option<&str> {
         self.selected_path.as_deref()
+    }
+
+    pub fn is_expanded(&self, dir: &str) -> bool {
+        self.expanded.contains(dir)
+    }
+
+    /// Expands all ancestor folders of `rel_path`, selects the file row, and scrolls it into view.
+    pub fn reveal_file(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        let normalized = normalized.trim_matches('/').to_string();
+        if normalized.is_empty() {
+            return;
+        }
+        let mut newly_expanded = false;
+        let parts: Vec<&str> = normalized.split('/').collect();
+        if parts.len() > 1 {
+            let mut ancestor = String::new();
+            for part in &parts[..parts.len() - 1] {
+                if !ancestor.is_empty() {
+                    ancestor.push('/');
+                }
+                ancestor.push_str(part);
+                if self.expanded.insert(ancestor.clone()) {
+                    newly_expanded = true;
+                }
+                if !self.entries.contains_key(&ancestor) {
+                    self.load_dir(ancestor.clone(), cx);
+                }
+            }
+        }
+        if newly_expanded {
+            self.rewatch(cx);
+        }
+        self.selected_path = Some(normalized.clone());
+        self.pending_scroll_to = Some(normalized.clone());
+        self.rebuild_flattened_rows();
+        if let Some(idx) = self
+            .cached_rows
+            .iter()
+            .position(|row| !row.pending && row.entry.path == normalized)
+        {
+            self.scroll_handle
+                .scroll_to_item(idx, ScrollStrategy::Center);
+            self.pending_scroll_to = None;
+        }
+        cx.notify();
     }
 
     pub fn has_inline_input(&self) -> bool {
@@ -898,6 +946,16 @@ impl FilesView {
         let mut out = Vec::new();
         self.collect_rows("", 0, &mut out);
         self.cached_rows = out;
+        if let Some(target) = self.pending_scroll_to.clone()
+            && let Some(idx) = self
+                .cached_rows
+                .iter()
+                .position(|row| !row.pending && row.entry.path == target)
+        {
+            self.scroll_handle
+                .scroll_to_item(idx, ScrollStrategy::Center);
+            self.pending_scroll_to = None;
+        }
     }
 
     fn collect_rows(&self, dir: &str, depth: usize, out: &mut Vec<FlattenedRow>) {

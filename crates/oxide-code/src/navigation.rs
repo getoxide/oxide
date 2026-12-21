@@ -196,6 +196,319 @@ pub fn path_segments(rel_path: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Returns symbols sharing the same nesting `depth` and `container_name` as `target`.
+pub fn sibling_symbols<'a>(
+    symbols: &'a [DocumentSymbolItem],
+    target: &DocumentSymbolItem,
+) -> Vec<&'a DocumentSymbolItem> {
+    symbols
+        .iter()
+        .filter(|sym| sym.depth == target.depth && sym.container_name == target.container_name)
+        .collect()
+}
+
+/// Parsed Quick Open input mode based on its leading prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickOpenMode {
+    Files(String),
+    GoToLine(String),
+    Symbols(String),
+    /// Hook point for Workspace Symbols (`#query`), wired by #947.
+    WorkspaceSymbols(String),
+}
+
+/// Parses a Quick Open input string into its active mode.
+pub fn parse_quick_open_query(input: &str) -> QuickOpenMode {
+    let trimmed = input.trim();
+    if trimmed.starts_with(':') {
+        QuickOpenMode::GoToLine(trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix('@') {
+        QuickOpenMode::Symbols(rest.trim().to_string())
+    } else if let Some(rest) = trimmed.strip_prefix('#') {
+        QuickOpenMode::WorkspaceSymbols(rest.trim().to_string())
+    } else {
+        QuickOpenMode::Files(trimmed.to_string())
+    }
+}
+
+/// A ranked Quick Open file match with matched UTF-8 character indices in `path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickOpenMatch {
+    pub path: String,
+    pub score: i64,
+    pub matched_indices: Vec<usize>,
+}
+
+const SCORE_FILENAME_BONUS: i64 = 18;
+const SCORE_WORD_BOUNDARY: i64 = 16;
+const SCORE_CAMEL_CASE: i64 = 14;
+const SCORE_CONSECUTIVE: i64 = 12;
+const SCORE_EXACT_CASE: i64 = 2;
+const SCORE_GAP_PENALTY: i64 = 1;
+const SCORE_BASENAME_EXACT_PREFIX: i64 = 25;
+
+fn is_separator(ch: char) -> bool {
+    matches!(ch, '/' | '\\')
+}
+
+fn is_word_delimiter(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | '_' | '-' | '.' | ' ')
+}
+
+fn fuzzy_char_bonus(chars: &[char], idx: usize, basename_start: usize, exact_case: bool) -> i64 {
+    let ch = chars[idx];
+    let mut bonus = if idx >= basename_start {
+        SCORE_FILENAME_BONUS
+    } else {
+        0
+    };
+    if idx == 0 || idx == basename_start {
+        bonus += SCORE_WORD_BOUNDARY;
+    } else {
+        let prev = chars[idx - 1];
+        if is_word_delimiter(prev) {
+            bonus += SCORE_WORD_BOUNDARY;
+        } else if prev.is_lowercase() && ch.is_uppercase() {
+            bonus += SCORE_CAMEL_CASE;
+        }
+    }
+    if exact_case {
+        bonus += SCORE_EXACT_CASE;
+    }
+    bonus
+}
+
+/// Fast ASCII-aware check that `query_lower` is a subsequence of `path`.
+fn is_subsequence_fast(path: &str, query_lower: &str) -> bool {
+    if query_lower.is_ascii() && path.is_ascii() {
+        let mut qi = query_lower.as_bytes().iter().copied();
+        let Some(mut target) = qi.next() else {
+            return true;
+        };
+        for b in path.as_bytes() {
+            if b.to_ascii_lowercase() == target {
+                if let Some(next) = qi.next() {
+                    target = next;
+                } else {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    let mut qi = query_lower.chars();
+    let Some(mut target) = qi.next() else {
+        return true;
+    };
+    for ch in path.chars() {
+        if ch.to_lowercase().next() == Some(target) {
+            if let Some(next) = qi.next() {
+                target = next;
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scores `path` against `query` using VS Code-style fuzzy matching.
+///
+/// Returns `(score, matched_char_indices)` if `query` is a case-insensitive subsequence of `path`.
+pub fn fuzzy_score_path(path: &str, query: &str) -> Option<(i64, Vec<usize>)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let query_lower = trimmed.to_lowercase();
+    if !is_subsequence_fast(path, &query_lower) {
+        return None;
+    }
+
+    let q_chars: Vec<char> = trimmed.chars().collect();
+    let q_lower: Vec<char> = query_lower.chars().collect();
+    let p_chars: Vec<char> = path.chars().collect();
+    let m = q_chars.len();
+    let n = p_chars.len();
+    if m == 0 || m > n {
+        return None;
+    }
+
+    let basename_start = p_chars
+        .iter()
+        .rposition(|&c| is_separator(c))
+        .map_or(0, |i| i + 1);
+
+    // For very long paths, fall back to a greedy boundary-preferring pass to stay O(n).
+    if m * n > 4096 {
+        let mut matched = Vec::with_capacity(m);
+        let mut score = 0i64;
+        let mut qi = 0usize;
+        let mut prev_match: Option<usize> = None;
+        for (pi, &ch) in p_chars.iter().enumerate() {
+            if qi < m && ch.to_lowercase().next() == Some(q_lower[qi]) {
+                let exact = ch == q_chars[qi];
+                let mut b = fuzzy_char_bonus(&p_chars, pi, basename_start, exact);
+                if let Some(prev) = prev_match {
+                    if pi == prev + 1 {
+                        b += SCORE_CONSECUTIVE;
+                    } else {
+                        b -= ((pi - prev - 1) as i64).min(8) * SCORE_GAP_PENALTY;
+                    }
+                }
+                score += b;
+                matched.push(pi);
+                prev_match = Some(pi);
+                qi += 1;
+            }
+        }
+        return if qi == m {
+            Some((score - (n as i64) / 4, matched))
+        } else {
+            None
+        };
+    }
+
+    // Dynamic programming: dp_match[i][j] = best score matching q[0..=i] ending at p[j].
+    // dp_best[i][j] = max_{k <= j} dp_match[i][k], with backpointer in best_idx.
+    const NEG_INF: i64 = i64::MIN / 4;
+    let mut prev_row = vec![NEG_INF; n];
+    let mut curr_row = vec![NEG_INF; n];
+    let mut backptr = vec![usize::MAX; m * n];
+
+    for j in 0..n {
+        if p_chars[j].to_lowercase().next() == Some(q_lower[0]) {
+            let exact = p_chars[j] == q_chars[0];
+            let mut s = fuzzy_char_bonus(&p_chars, j, basename_start, exact);
+            if j == basename_start {
+                s += SCORE_BASENAME_EXACT_PREFIX;
+            }
+            prev_row[j] = s;
+        }
+    }
+
+    for i in 1..m {
+        curr_row.fill(NEG_INF);
+        let mut best_prev_score = NEG_INF;
+        let mut best_prev_idx = usize::MAX;
+        for j in 0..n {
+            if j > 0 && prev_row[j - 1] > NEG_INF {
+                let candidate = prev_row[j - 1];
+                if candidate > best_prev_score {
+                    best_prev_score = candidate;
+                    best_prev_idx = j - 1;
+                }
+            }
+            if best_prev_idx != usize::MAX && p_chars[j].to_lowercase().next() == Some(q_lower[i]) {
+                let exact = p_chars[j] == q_chars[i];
+                let base_bonus = fuzzy_char_bonus(&p_chars, j, basename_start, exact);
+                // Prefer consecutive match directly from prev_row[j - 1] when higher.
+                let from_consec = if j > 0 && prev_row[j - 1] > NEG_INF {
+                    prev_row[j - 1] + base_bonus + SCORE_CONSECUTIVE
+                } else {
+                    NEG_INF
+                };
+                let gap = j.saturating_sub(best_prev_idx + 1) as i64;
+                let from_best = best_prev_score + base_bonus - gap.min(8) * SCORE_GAP_PENALTY;
+                if from_consec >= from_best {
+                    curr_row[j] = from_consec;
+                    backptr[i * n + j] = j - 1;
+                } else {
+                    curr_row[j] = from_best;
+                    backptr[i * n + j] = best_prev_idx;
+                }
+            }
+        }
+        std::mem::swap(&mut prev_row, &mut curr_row);
+    }
+
+    let (mut best_end, mut best_score) = (0usize, NEG_INF);
+    for (j, &s) in prev_row.iter().enumerate() {
+        if s > best_score {
+            best_score = s;
+            best_end = j;
+        }
+    }
+    if best_score <= NEG_INF / 2 {
+        return None;
+    }
+
+    let mut indices = vec![0usize; m];
+    let mut cur = best_end;
+    for i in (0..m).rev() {
+        indices[i] = cur;
+        if i > 0 {
+            cur = backptr[i * n + cur];
+        }
+    }
+
+    // Mild length tiebreaker so shorter paths beat longer paths with identical match bonuses.
+    let final_score = best_score - (n as i64) / 4;
+    Some((final_score, indices))
+}
+
+/// Ranks `files` for Quick Open using fuzzy scoring and MRU recency order.
+pub fn rank_quick_open_files(
+    files: &[String],
+    query: &str,
+    mru: &[String],
+    limit: usize,
+) -> Vec<QuickOpenMatch> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mru_rank: std::collections::HashMap<&str, usize> = mru
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.as_str(), idx))
+        .collect();
+
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let mut ranked: Vec<(usize, usize, &str)> = files
+            .iter()
+            .enumerate()
+            .map(|(orig_idx, p)| {
+                let recency = mru_rank.get(p.as_str()).copied().unwrap_or(usize::MAX);
+                (recency, orig_idx, p.as_str())
+            })
+            .collect();
+        ranked.sort_by_key(|&(recency, orig_idx, _)| (recency, orig_idx));
+        return ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, p)| QuickOpenMatch {
+                path: p.to_string(),
+                score: 0,
+                matched_indices: Vec::new(),
+            })
+            .collect();
+    }
+
+    let mut matches: Vec<(i64, usize, QuickOpenMatch)> = Vec::new();
+    for path in files {
+        if let Some((score, matched_indices)) = fuzzy_score_path(path, trimmed) {
+            let recency = mru_rank.get(path.as_str()).copied().unwrap_or(usize::MAX);
+            matches.push((
+                score,
+                recency,
+                QuickOpenMatch {
+                    path: path.clone(),
+                    score,
+                    matched_indices,
+                },
+            ));
+        }
+    }
+    matches.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.path.len().cmp(&b.2.path.len()))
+            .then_with(|| a.2.path.cmp(&b.2.path))
+    });
+    matches.into_iter().take(limit).map(|(_, _, m)| m).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use lsp_types::{DocumentSymbol, Location, SymbolInformation, Uri};
@@ -312,5 +625,130 @@ mod tests {
         assert_eq!(filter_document_symbols(&items, "HELP").len(), 1);
         assert_eq!(filter_document_symbols(&items, "alpha").len(), 2);
         assert_eq!(filter_document_symbols(&items, "zzz").len(), 0);
+    }
+
+    #[test]
+    fn parses_quick_open_prefixes_including_workspace_symbol_hook() {
+        assert_eq!(
+            parse_quick_open_query(""),
+            QuickOpenMode::Files(String::new())
+        );
+        assert_eq!(
+            parse_quick_open_query("src/main.rs"),
+            QuickOpenMode::Files("src/main.rs".to_string())
+        );
+        assert_eq!(
+            parse_quick_open_query(":42:10"),
+            QuickOpenMode::GoToLine(":42:10".to_string())
+        );
+        assert_eq!(
+            parse_quick_open_query("  :12 "),
+            QuickOpenMode::GoToLine(":12".to_string())
+        );
+        assert_eq!(
+            parse_quick_open_query("@render"),
+            QuickOpenMode::Symbols("render".to_string())
+        );
+        assert_eq!(
+            parse_quick_open_query("@"),
+            QuickOpenMode::Symbols(String::new())
+        );
+        assert_eq!(
+            parse_quick_open_query("#Workbench"),
+            QuickOpenMode::WorkspaceSymbols("Workbench".to_string())
+        );
+    }
+
+    #[test]
+    fn fuzzy_quick_open_ranks_filename_boundaries_consecutive_and_mru() {
+        let files = vec![
+            "crates/alpha/src/other_quick_helper.rs".to_string(),
+            "crates/beta/src/quick_open.rs".to_string(),
+            "docs/notes_on_qo.md".to_string(),
+            "crates/gamma/src/QuickOpenModal.rs".to_string(),
+        ];
+
+        // Empty query puts MRU files first in recency order.
+        let mru = vec![
+            "crates/gamma/src/QuickOpenModal.rs".to_string(),
+            "docs/notes_on_qo.md".to_string(),
+            "nonexistent.rs".to_string(),
+        ];
+        let empty_ranked = rank_quick_open_files(&files, "", &mru, 10);
+        assert_eq!(
+            empty_ranked
+                .iter()
+                .map(|m| m.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "crates/gamma/src/QuickOpenModal.rs",
+                "docs/notes_on_qo.md",
+                "crates/alpha/src/other_quick_helper.rs",
+                "crates/beta/src/quick_open.rs",
+            ]
+        );
+        assert!(empty_ranked.iter().all(|m| m.matched_indices.is_empty()));
+
+        // "qo" prefers basename word-boundary matches (quick_open.rs, QuickOpenModal.rs)
+        // over a mid-filename match in docs/notes_on_qo.md or scattered chars.
+        let qo = rank_quick_open_files(&files, "qo", &[], 10);
+        let qo_paths: Vec<&str> = qo.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(qo_paths[0], "crates/beta/src/quick_open.rs");
+        assert!(qo_paths.contains(&"crates/gamma/src/QuickOpenModal.rs"));
+        assert!(!qo[0].matched_indices.is_empty());
+        // Verify matched_indices point to 'q' and 'o' in quick_open.rs.
+        let first_chars: Vec<char> = qo[0].path.chars().collect();
+        let matched_str: String = qo[0]
+            .matched_indices
+            .iter()
+            .map(|&i| first_chars[i].to_ascii_lowercase())
+            .collect();
+        assert_eq!(matched_str, "qo");
+
+        // camelCase "QOM" matches QuickOpenModal.rs cleanly.
+        let qom = rank_quick_open_files(&files, "QOM", &[], 10);
+        assert_eq!(qom[0].path, "crates/gamma/src/QuickOpenModal.rs");
+
+        // Tied scores break by MRU recency.
+        let tied = vec!["a/item.rs".to_string(), "b/item.rs".to_string()];
+        let tied_ranked = rank_quick_open_files(&tied, "item", &["b/item.rs".to_string()], 10);
+        assert_eq!(tied_ranked[0].path, "b/item.rs");
+
+        // Subsequence must match in order; miss returns empty.
+        assert!(fuzzy_score_path("src/alpha.rs", "zxy").is_none());
+    }
+
+    #[test]
+    fn finds_sibling_symbols_with_matching_depth_and_container() {
+        let sym =
+            |name: &str, depth: usize, container: Option<&str>, line: u32| DocumentSymbolItem {
+                name: name.to_string(),
+                detail: None,
+                kind: SymbolKind::METHOD,
+                range: Range::new(Position::new(line, 0), Position::new(line + 2, 0)),
+                selection_range: Range::new(
+                    Position::new(line, 0),
+                    Position::new(line, name.len() as u32),
+                ),
+                depth,
+                container_name: container.map(str::to_string),
+            };
+        let items = vec![
+            sym("Alpha", 0, None, 0),
+            sym("one", 1, Some("Alpha"), 1),
+            sym("two", 1, Some("Alpha"), 4),
+            sym("Beta", 0, None, 10),
+            sym("other", 1, Some("Beta"), 11),
+        ];
+        let sibs = sibling_symbols(&items, &items[1]);
+        assert_eq!(
+            sibs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+        let top = sibling_symbols(&items, &items[0]);
+        assert_eq!(
+            top.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
     }
 }

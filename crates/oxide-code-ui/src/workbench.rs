@@ -66,8 +66,9 @@ use oxide_code::languages::{
     language_display_label,
 };
 use oxide_code::navigation::{
-    DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
-    parse_line_col_input, path_segments, symbol_kind_label,
+    DocumentSymbolItem, QuickOpenMatch, QuickOpenMode, clamp_line_col, enclosing_symbol_chain,
+    filter_document_symbols, parse_line_col_input, parse_quick_open_query, path_segments,
+    rank_quick_open_files, sibling_symbols, symbol_kind_label,
 };
 use oxide_code::occurrences::find_word_occurrences;
 use oxide_code::snippets::{SnippetSession, detect_inserted_snippet};
@@ -118,12 +119,13 @@ use oxide_ui::shortcuts::{
     GoToDefinition, GoToLine, GoToSymbol, InsertLineAbove, InsertLineBelow, JoinLines,
     JumpToMatchingBracket, MoveLineDown, MoveLineUp, MoveTabToOtherGroup, NavigateBack,
     NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover, OpenLanguagePopover,
-    PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen, RenameSymbol, SaveAllFiles,
-    SaveFile, SelectAllOccurrences, SelectFileTab1, SelectFileTab2, SelectFileTab3, SelectFileTab4,
-    SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8, SelectFileTab9, SelectLine,
-    SelectNextOccurrence, ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending,
-    SplitEditorRight, ToggleBlockComment, ToggleLineComment, TogglePreview, ToggleSplitFocus,
-    ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
+    PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
+    RevealInFilesView, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectFileTab1,
+    SelectFileTab2, SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7,
+    SelectFileTab8, SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover, ShrinkSelection,
+    SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
+    ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
+    TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll,
 };
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
@@ -143,6 +145,7 @@ use oxide_ui::widgets::markdown::{
 use oxide_ui::widgets::menu::context_menu_item;
 use oxide_ui::widgets::resize_handle::resize_handle;
 
+mod breadcrumbs;
 mod code_actions;
 mod editing;
 mod go_to_line;
@@ -206,6 +209,8 @@ enum EditorModalKind {
     QuickOpen,
     GoToLine,
     GoToSymbol,
+    BreadcrumbFiles,
+    BreadcrumbSymbols,
 }
 
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -298,6 +303,7 @@ pub struct CodeWorkbenchView {
     on_toggle_maximize: MaximizeCallback,
     on_open_external_link: ExternalLinkCallback,
     on_reveal_code_half: Rc<dyn Fn(&mut App)>,
+    on_reveal_in_files: Rc<dyn Fn(String, &mut Window, &mut App)>,
     _theme_sub: Subscription,
     _signature_help_task: Task<()>,
     active_modal_dialog: Option<(EditorModalKind, DialogId)>,
@@ -389,6 +395,53 @@ impl WorkbenchSource {
                 connection_key,
                 root_path,
             } => core.write_ssh_file(connection_key, root_path, path, expected, content),
+        }
+    }
+
+    pub(crate) fn list_dir(
+        &self,
+        core: &oxide_core::Core,
+        dir: &str,
+    ) -> oxide_core::Result<Vec<oxide_core::FileEntry>> {
+        match self {
+            Self::Project(pid) => core.list_dir(*pid, dir),
+            Self::Folder(root) => oxide_core::list_dir(std::path::Path::new(root), dir),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => {
+                let files = core.list_ssh_files(connection_key, root_path, 5000)?.0;
+                let prefix = if dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", dir.trim_matches('/'))
+                };
+                let mut seen_dirs = BTreeSet::new();
+                let mut out = Vec::new();
+                for path in files {
+                    let Some(rest) = path.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    if let Some((subdir, _)) = rest.split_once('/') {
+                        if seen_dirs.insert(subdir.to_string()) {
+                            let child_path = format!("{prefix}{subdir}");
+                            out.push(oxide_core::FileEntry {
+                                name: subdir.to_string(),
+                                path: child_path,
+                                is_dir: true,
+                            });
+                        }
+                    } else if !rest.is_empty() {
+                        out.push(oxide_core::FileEntry {
+                            name: rest.to_string(),
+                            path,
+                            is_dir: false,
+                        });
+                    }
+                }
+                out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+                Ok(out)
+            }
         }
     }
 
@@ -596,6 +649,7 @@ impl CodeWorkbenchView {
             on_toggle_maximize,
             on_open_external_link: Rc::new(|_, _, _| {}),
             on_reveal_code_half: Rc::new(|_| {}),
+            on_reveal_in_files: Rc::new(|_, _, _| {}),
             _theme_sub: theme_sub,
             _signature_help_task: Task::ready(()),
             active_modal_dialog: None,
@@ -651,6 +705,32 @@ impl CodeWorkbenchView {
     pub fn with_reveal_code_half_handler(mut self, handler: Rc<dyn Fn(&mut App)>) -> Self {
         self.on_reveal_code_half = handler;
         self
+    }
+
+    /// Supplies the callback that reveals the active file in the sidebar Files view.
+    pub fn with_reveal_in_files_handler(
+        mut self,
+        handler: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    ) -> Self {
+        self.on_reveal_in_files = handler;
+        self
+    }
+
+    /// Reveals the active file in the sidebar Files view (expanding ancestor folders and
+    /// selecting/scrolling the file row into view).
+    pub fn reveal_active_file_in_files(&self, window: &mut Window, cx: &mut App) {
+        if let Some(path) = self.model.active_path() {
+            (self.on_reveal_in_files)(path.to_string(), window, cx);
+        }
+    }
+
+    pub(super) fn on_reveal_in_files_view_action(
+        &mut self,
+        _: &RevealInFilesView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_active_file_in_files(window, cx);
     }
 
     pub fn signature_help(&self) -> Option<&SignatureHelpState> {

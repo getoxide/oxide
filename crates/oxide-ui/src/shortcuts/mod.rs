@@ -84,6 +84,7 @@ actions!(
         OpenLanguagePopover,
         OpenIndentationPopover,
         QuickOpen,
+        RevealInFilesView,
         FindInFile,
         FindAndReplace,
         ToggleLineComment,
@@ -205,6 +206,8 @@ pub enum ShortcutActionId {
     MoveTabToOtherGroup,
     OpenLanguagePopover,
     OpenIndentationPopover,
+    QuickOpen,
+    RevealInFilesView,
     FindInFile,
     FindAndReplace,
     ToggleLineComment,
@@ -705,6 +708,20 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Open indentation popover",
         default_binding: "Mod+Alt+E",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::QuickOpen,
+        category: ShortcutCategory::Code,
+        label: "Quick Open",
+        default_binding: "Mod+P",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::RevealInFilesView,
+        category: ShortcutCategory::Code,
+        label: "Reveal active file in Files view",
+        default_binding: "Mod+Alt+R",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
@@ -1416,6 +1433,8 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::MoveTabToOtherGroup => Box::new(MoveTabToOtherGroup),
         ShortcutActionId::OpenLanguagePopover => Box::new(OpenLanguagePopover),
         ShortcutActionId::OpenIndentationPopover => Box::new(OpenIndentationPopover),
+        ShortcutActionId::QuickOpen => Box::new(QuickOpen),
+        ShortcutActionId::RevealInFilesView => Box::new(RevealInFilesView),
         ShortcutActionId::FindInFile => Box::new(FindInFile),
         ShortcutActionId::FindAndReplace => Box::new(FindAndReplace),
         ShortcutActionId::ToggleLineComment => Box::new(ToggleLineComment),
@@ -1581,6 +1600,21 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         let keystroke = parsed.to_gpui_keystroke();
         let is_mac = cfg!(target_os = "macos");
         let context_expr: String = match spec.scope {
+            ShortcutScope::Global if spec.id == ShortcutActionId::QuickOpen => {
+                if is_mac {
+                    format!(
+                        "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{SHORTCUT_RECORDER_CONTEXT}"
+                    )
+                } else if shortcuts.is_explicit_override(spec.id) {
+                    format!(
+                        "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{SHORTCUT_RECORDER_CONTEXT}"
+                    )
+                } else {
+                    format!(
+                        "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+                    )
+                }
+            }
             ShortcutScope::Global => {
                 if parsed.is_terminal_conflict(is_mac)
                     && !shortcuts.is_explicit_override(spec.id)
@@ -1643,25 +1677,6 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
                 }
             }
         }
-    }
-
-    let quick_open_context = if cfg!(target_os = "macos") {
-        format!("{WORKSPACE_CONTEXT} || {CODE_CONTEXT}")
-    } else {
-        format!("({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT}")
-    };
-    let quick_open_predicate = KeyBindingContextPredicate::parse(&quick_open_context)
-        .ok()
-        .map(Rc::new);
-    if let Ok(binding) = KeyBinding::load(
-        "secondary-p",
-        Box::new(QuickOpen),
-        quick_open_predicate,
-        false,
-        None,
-        cx,
-    ) {
-        bindings.push(binding);
     }
 
     // Code-context editing interceptions: bind on `Input` (after preserved `gpui-kit`
@@ -2562,11 +2577,19 @@ mod tests {
                 .expect("QuickOpen keybinding registered");
             let qo_predicate = quick_open.predicate().expect("QuickOpen predicate");
             let expected_qo = if cfg!(target_os = "macos") {
-                format!("{WORKSPACE_CONTEXT} || {CODE_CONTEXT}")
+                format!("({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{SHORTCUT_RECORDER_CONTEXT}")
             } else {
-                format!("({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT}")
+                format!(
+                    "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+                )
             };
             assert_eq!(qo_predicate.to_string(), expected_qo);
+            assert!(SHORTCUT_SPECS.iter().any(|s| s.id == ShortcutActionId::QuickOpen));
+            assert!(
+                SHORTCUT_SPECS
+                    .iter()
+                    .any(|s| s.id == ShortcutActionId::RevealInFilesView)
+            );
         });
     }
 
