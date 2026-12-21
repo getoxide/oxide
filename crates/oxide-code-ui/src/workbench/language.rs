@@ -752,7 +752,7 @@ impl CodeWorkbenchView {
         self.model.tabs_mut()[tab_idx].buffer.symbols_task = Some(task);
     }
 
-    fn refresh_tab_symbols_debounced(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+    pub(super) fn refresh_tab_symbols_debounced(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         let Some(tab_idx) = self.model.tabs().iter().position(|t| t.path == rel_path) else {
             return;
         };

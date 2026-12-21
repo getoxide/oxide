@@ -833,6 +833,7 @@ impl CodeWorkbenchView {
             Some(LocalMarkdownImage::Loaded {
                 image,
                 natural_size,
+                ..
             }) => {
                 let image = std::sync::Arc::clone(image);
                 let natural_size = *natural_size;

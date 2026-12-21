@@ -407,8 +407,12 @@ impl CodeWorkbenchView {
                 loads.push((path, format, generation));
             }
         }
+        let added_loads = !loads.is_empty();
         for (path, format, generation) in loads {
             self.load_markdown_image(rel_path, path, format, generation, cx);
+        }
+        if added_loads {
+            self.rewatch_open_tabs(cx);
         }
     }
 
@@ -429,7 +433,10 @@ impl CodeWorkbenchView {
                 let read = source.read_binary_file(&core, &path_for_work);
                 match read {
                     Ok(BinaryFileRead::Loaded(content)) => {
-                        decode_local_markdown_image(format, content.into_bytes())
+                        let bytes = content.into_bytes();
+                        let fingerprint = crate::preview_state::bytes_fingerprint(&bytes);
+                        decode_local_markdown_image(format, bytes)
+                            .map(|(image, natural_size)| (image, natural_size, fingerprint))
                             .map_err(RasterPreviewError::Decode)
                     }
                     Ok(BinaryFileRead::TooLarge { size, limit }) => {
@@ -449,14 +456,100 @@ impl CodeWorkbenchView {
                     return;
                 }
                 let state = match result {
-                    Ok((image, natural_size)) => LocalMarkdownImage::Loaded {
+                    Ok((image, natural_size, fingerprint)) => LocalMarkdownImage::Loaded {
                         image,
                         natural_size,
+                        fingerprint,
                     },
                     Err(error) => LocalMarkdownImage::Failed(error),
                 };
                 tab.preview_state.markdown_images.insert(path, state);
                 cx.notify();
+            },
+        )
+        .detach();
+    }
+
+    /// Re-checks loaded local images embedded inside open Markdown tabs and swaps any that changed
+    /// on disk without flashing a loading state.
+    pub(super) fn refresh_changed_markdown_images(&mut self, cx: &mut Context<Self>) {
+        let mut checks = Vec::new();
+        for tab in self.model.tabs() {
+            if tab.loading || !tab.preview_capability.is_markdown() {
+                continue;
+            }
+            for (img_path, state) in &tab.preview_state.markdown_images {
+                if let LocalMarkdownImage::Loaded { fingerprint, .. } = state
+                    && let Some(format) = markdown_image_format(img_path)
+                {
+                    checks.push((tab.path.clone(), img_path.clone(), format, *fingerprint));
+                }
+            }
+        }
+        if checks.is_empty() {
+            return;
+        }
+        let source = self.source();
+        run_core(
+            cx,
+            move |core| {
+                let mut updates = Vec::new();
+                for (md_path, img_path, format, prev_fp) in checks {
+                    match source.read_binary_file(&core, &img_path) {
+                        Ok(BinaryFileRead::Loaded(content)) => {
+                            let bytes = content.into_bytes();
+                            let new_fp = crate::preview_state::bytes_fingerprint(&bytes);
+                            if new_fp != prev_fp {
+                                let state = decode_local_markdown_image(format, bytes)
+                                    .map(|(image, natural_size)| (image, natural_size, new_fp))
+                                    .map_err(RasterPreviewError::Decode);
+                                updates.push((md_path, img_path, state));
+                            }
+                        }
+                        Ok(BinaryFileRead::TooLarge { size, limit }) => {
+                            updates.push((
+                                md_path,
+                                img_path,
+                                Err(RasterPreviewError::TooLarge { size, limit }),
+                            ));
+                        }
+                        Err(error) => {
+                            updates.push((
+                                md_path,
+                                img_path,
+                                Err(RasterPreviewError::Read(error.to_string())),
+                            ));
+                        }
+                    }
+                }
+                Ok::<_, oxide_core::Error>(updates)
+            },
+            move |this, result, cx| {
+                let Ok(updates) = result else {
+                    return;
+                };
+                let mut changed = false;
+                for (md_path, img_path, state) in updates {
+                    let Some(tab) = this.model.tab_mut(&md_path) else {
+                        continue;
+                    };
+                    if !tab.preview_state.markdown_images.contains_key(&img_path) {
+                        continue;
+                    }
+                    let next = match state {
+                        Ok((image, natural_size, fingerprint)) => LocalMarkdownImage::Loaded {
+                            image,
+                            natural_size,
+                            fingerprint,
+                        },
+                        Err(error) => LocalMarkdownImage::Failed(error),
+                    };
+                    tab.preview_state.markdown_images.insert(img_path, next);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             },
         )
         .detach();

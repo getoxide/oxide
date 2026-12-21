@@ -61,6 +61,22 @@ pub(super) struct RenameState<I> {
     pub(super) input: I,
 }
 
+/// What a background disk check discovered for a text tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DiskCheckOutcome {
+    Unchanged,
+    Modified,
+    Deleted,
+}
+
+/// What the view should do after [`WorkbenchModel::apply_disk_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiskReloadAction {
+    None,
+    NotifyOnly,
+    SilentReload,
+}
+
 /// One open file. `B` is what the view keeps for the tab's buffer: the editor, its decorations,
 /// subscriptions and background tasks.
 pub(super) struct EditorTab<B = ()> {
@@ -70,9 +86,11 @@ pub(super) struct EditorTab<B = ()> {
     pub(super) saved_content: String,
     pub(super) dirty: bool,
     pub(super) externally_modified: bool,
+    pub(super) deleted_on_disk: bool,
     pub(super) binary: bool,
     pub(super) truncated: bool,
     pub(super) size: u64,
+    pub(super) content_fingerprint: Option<(u64, u64)>,
     pub(super) line_ending: LineEnding,
     pub(super) language_override: Option<String>,
     pub(super) preview_capability: PreviewCapability,
@@ -112,9 +130,11 @@ impl<B> EditorTab<B> {
             saved_content: String::new(),
             dirty: false,
             externally_modified: false,
+            deleted_on_disk: false,
             binary: false,
             truncated: false,
             size: 0,
+            content_fingerprint: None,
             line_ending: LineEnding::Lf,
             language_override: None,
             preview_capability,
@@ -160,6 +180,7 @@ impl<B> EditorTab<B> {
         self.last_text.clone_from(&file.content);
         self.dirty = false;
         self.externally_modified = false;
+        self.deleted_on_disk = false;
     }
 
     /// Records that `written` reached the disk while the buffer now holds `current`.
@@ -167,6 +188,7 @@ impl<B> EditorTab<B> {
         self.saved_content = written.to_string();
         self.dirty = current != written;
         self.externally_modified = false;
+        self.deleted_on_disk = false;
     }
 
     /// Chooses the language by hand, which also decides what can be previewed.
@@ -374,7 +396,7 @@ impl<B, I> WorkbenchModel<B, I> {
     pub(super) fn paths_to_save(&self) -> Vec<String> {
         self.tabs
             .iter()
-            .filter(|tab| tab.dirty && !tab.binary && !tab.truncated)
+            .filter(|tab| (tab.dirty || tab.deleted_on_disk) && !tab.binary && !tab.truncated)
             .map(|tab| tab.path.clone())
             .collect()
     }
@@ -392,12 +414,79 @@ impl<B, I> WorkbenchModel<B, I> {
     pub(super) fn tabs_to_check(&self) -> Vec<(String, String)> {
         self.tabs
             .iter()
-            .filter(|tab| !tab.loading && !tab.binary)
+            .filter(|tab| !tab.loading && !tab.binary && !tab.preview_capability.is_preview_only())
             .map(|tab| (tab.path.clone(), tab.saved_content.clone()))
             .collect()
     }
 
+    /// The loaded preview-only raster image tabs to compare with the disk.
+    pub(super) fn raster_tabs_to_check(&self) -> Vec<(String, Option<(u64, u64)>)> {
+        self.tabs
+            .iter()
+            .filter(|tab| !tab.loading && tab.preview_capability.is_preview_only())
+            .map(|tab| (tab.path.clone(), tab.content_fingerprint))
+            .collect()
+    }
+
+    /// Applies the outcome of a disk check made against `checked`.
+    ///
+    /// Clean buffers that changed on disk return [`DiskReloadAction::SilentReload`] without
+    /// setting `externally_modified`; dirty buffers keep user edits and set `externally_modified`.
+    pub(super) fn apply_disk_check(
+        &mut self,
+        path: &str,
+        checked: &str,
+        outcome: DiskCheckOutcome,
+    ) -> DiskReloadAction {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.path == path && !tab.loading && tab.saved_content == checked)
+        else {
+            return DiskReloadAction::None;
+        };
+        match outcome {
+            DiskCheckOutcome::Deleted => {
+                let changed = !tab.deleted_on_disk || tab.externally_modified;
+                tab.deleted_on_disk = true;
+                tab.externally_modified = false;
+                if changed {
+                    DiskReloadAction::NotifyOnly
+                } else {
+                    DiskReloadAction::None
+                }
+            }
+            DiskCheckOutcome::Modified => {
+                if !tab.dirty {
+                    tab.deleted_on_disk = false;
+                    tab.externally_modified = false;
+                    DiskReloadAction::SilentReload
+                } else {
+                    let changed = !tab.externally_modified || tab.deleted_on_disk;
+                    tab.externally_modified = true;
+                    tab.deleted_on_disk = false;
+                    if changed {
+                        DiskReloadAction::NotifyOnly
+                    } else {
+                        DiskReloadAction::None
+                    }
+                }
+            }
+            DiskCheckOutcome::Unchanged => {
+                let changed = tab.externally_modified || tab.deleted_on_disk;
+                tab.externally_modified = false;
+                tab.deleted_on_disk = false;
+                if changed {
+                    DiskReloadAction::NotifyOnly
+                } else {
+                    DiskReloadAction::None
+                }
+            }
+        }
+    }
+
     /// Takes the answer of a disk check made against `checked`. True when the tab changed.
+    #[cfg(test)]
     pub(super) fn set_externally_modified(
         &mut self,
         path: &str,
@@ -417,18 +506,40 @@ impl<B, I> WorkbenchModel<B, I> {
         }
     }
 
-    /// The folders holding open files, relative to the root.
+    /// Whether the SSH fallback poller should run on `tick` (every 2 seconds when `oxide-remote`
+    /// folder watch is unavailable and at least one tab is open).
+    pub(super) fn should_poll_ssh_fallback(
+        &self,
+        is_ssh: bool,
+        has_watcher: bool,
+        tick: u32,
+    ) -> bool {
+        const SSH_FALLBACK_POLL_TICKS: u32 = 8;
+        is_ssh
+            && !has_watcher
+            && !self.tabs.is_empty()
+            && tick > 0
+            && tick.is_multiple_of(SSH_FALLBACK_POLL_TICKS)
+    }
+
+    /// The folders holding open files and embedded local Markdown images, relative to the root.
     pub(super) fn watched_folders(&self) -> Vec<String> {
-        let mut folders: Vec<String> = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                tab.path
+        let mut folders = Vec::new();
+        for tab in &self.tabs {
+            let folder = tab
+                .path
+                .rsplit_once('/')
+                .map(|(folder, _)| folder.to_string())
+                .unwrap_or_default();
+            folders.push(folder);
+            for img_path in tab.preview_state.markdown_images.keys() {
+                let img_folder = img_path
                     .rsplit_once('/')
                     .map(|(folder, _)| folder.to_string())
-                    .unwrap_or_default()
-            })
-            .collect();
+                    .unwrap_or_default();
+                folders.push(img_folder);
+            }
+        }
         folders.sort_unstable();
         folders.dedup();
         folders

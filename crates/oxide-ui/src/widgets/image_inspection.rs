@@ -123,16 +123,40 @@ impl ImageInspectionState {
         self
     }
 
-    /// Replaces the rasterized image while retaining this inspection surface's identity.
+    /// Replaces the image while preserving zoom and pan when natural dimensions match.
+    pub fn set_image(
+        &mut self,
+        image: Arc<Image>,
+        natural_size: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_source(ImageSource::Image(image), natural_size, cx);
+    }
+
+    /// Replaces the rasterized image while preserving zoom and pan when natural dimensions match.
     pub fn set_rendered_image(
         &mut self,
         image: Arc<RenderImage>,
         natural_size: Option<(u32, u32)>,
         cx: &mut Context<Self>,
     ) {
-        self.source = ImageSource::Render(image);
+        self.replace_source(ImageSource::Render(image), natural_size, cx);
+    }
+
+    fn replace_source(
+        &mut self,
+        source: ImageSource,
+        natural_size: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let same_dimensions = self.natural_size == natural_size && natural_size.is_some();
+        self.source = source;
         self.natural_size = natural_size;
-        self.reset_to_fit(cx);
+        if !same_dimensions {
+            self.reset_to_fit(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn natural_size(&self) -> Option<(u32, u32)> {

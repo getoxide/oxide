@@ -259,6 +259,8 @@ pub struct CodeWorkbenchView {
     watch_generation: u64,
     _watch_poll: Task<()>,
     disk_check_generation: u64,
+    disk_check_in_flight: bool,
+    ssh_poll_tick: u32,
     trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
     preview_split_ratio: Option<f32>,
     preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -307,6 +309,21 @@ impl WorkbenchSource {
                 connection_key,
                 root_path,
             } => core.read_ssh_binary_file(connection_key, root_path, path),
+        }
+    }
+
+    pub(crate) fn create_file(
+        &self,
+        core: &oxide_core::Core,
+        path: &str,
+    ) -> oxide_core::Result<()> {
+        match self {
+            Self::Project(pid) => core.create_file(*pid, path),
+            Self::Folder(root) => core.create_folder_file(root, path),
+            Self::Ssh {
+                connection_key,
+                root_path,
+            } => core.create_ssh_file(connection_key, root_path, path),
         }
     }
 
@@ -539,16 +556,25 @@ impl CodeWorkbenchView {
                 window_handle.clone(),
                 cx,
                 |this, cx| {
-                    if this
+                    this.ssh_poll_tick = this.ssh_poll_tick.wrapping_add(1);
+                    let watch_fired = this
                         .watcher
                         .as_ref()
-                        .is_some_and(FolderWatcher::take_changed)
-                    {
+                        .is_some_and(FolderWatcher::take_changed);
+                    let ssh_poll = !this.disk_check_in_flight
+                        && this.model.should_poll_ssh_fallback(
+                            this.ssh_host.is_some(),
+                            this.watcher.is_some(),
+                            this.ssh_poll_tick,
+                        );
+                    if watch_fired || ssh_poll {
                         this.check_open_tabs_on_disk(cx);
                     }
                 },
             ),
             disk_check_generation: 0,
+            disk_check_in_flight: false,
+            ssh_poll_tick: 0,
             trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
             preview_split_ratio: None,
             preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
