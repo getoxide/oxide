@@ -618,6 +618,8 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_quick_open_action))
             .on_action(cx.listener(Self::on_find_in_file_action))
             .on_action(cx.listener(Self::on_find_and_replace_action))
+            .on_action(cx.listener(Self::on_search_in_files_action))
+            .on_action(cx.listener(Self::on_replace_in_files_action))
             .on_action(cx.listener(Self::on_toggle_line_comment_action))
             .on_action(cx.listener(Self::on_toggle_block_comment_action))
             .on_action(cx.listener(Self::on_move_line_up_action))
@@ -1702,6 +1704,10 @@ impl Render for CodeWorkbenchView {
                         }
                     }),
             )
+            // Search in Files drawer
+            .when(self.search_state.open, |this| {
+                this.child(self.render_search_drawer(cx))
+            })
             // Problems drawer
             .when(self.problems_open, |this| {
                 this.child(

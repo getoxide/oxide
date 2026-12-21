@@ -121,7 +121,7 @@ fn not_a_regular_file() -> Error {
 
 /// Opens for reading without waiting for a writer, so a FIFO swapped in after the path was
 /// resolved cannot block the thread. The caller checks the handle is a regular file.
-fn open_without_blocking(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_without_blocking(path: &Path) -> std::io::Result<File> {
     oxide_platform::fs::open_nonblocking(path)
 }
 
@@ -966,7 +966,7 @@ pub(crate) fn relative_forward_slash_path(root: &Path, full: &Path) -> Option<St
     Some(parts.join("/"))
 }
 
-fn resolve_folder_root(folder: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_folder_root(folder: &str) -> Result<PathBuf> {
     let path = Path::new(folder);
     if folder.is_empty() || !path.is_absolute() || !path.is_dir() {
         return Err(Error::InvalidPath(folder.to_string()));

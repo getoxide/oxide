@@ -87,6 +87,8 @@ actions!(
         RevealInFilesView,
         FindInFile,
         FindAndReplace,
+        SearchInFiles,
+        ReplaceInFiles,
         ToggleLineComment,
         ToggleBlockComment,
         MoveLineUp,
@@ -210,6 +212,8 @@ pub enum ShortcutActionId {
     RevealInFilesView,
     FindInFile,
     FindAndReplace,
+    SearchInFiles,
+    ReplaceInFiles,
     ToggleLineComment,
     ToggleBlockComment,
     MoveLineUp,
@@ -741,6 +745,20 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
             "Ctrl+H"
         },
         scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SearchInFiles,
+        category: ShortcutCategory::Code,
+        label: "Search in files",
+        default_binding: "Mod+Shift+F",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ReplaceInFiles,
+        category: ShortcutCategory::Code,
+        label: "Replace in files",
+        default_binding: "Mod+Shift+H",
+        scope: ShortcutScope::Global,
     },
     ShortcutSpec {
         id: ShortcutActionId::ToggleLineComment,
@@ -1437,6 +1455,8 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::RevealInFilesView => Box::new(RevealInFilesView),
         ShortcutActionId::FindInFile => Box::new(FindInFile),
         ShortcutActionId::FindAndReplace => Box::new(FindAndReplace),
+        ShortcutActionId::SearchInFiles => Box::new(SearchInFiles),
+        ShortcutActionId::ReplaceInFiles => Box::new(ReplaceInFiles),
         ShortcutActionId::ToggleLineComment => Box::new(ToggleLineComment),
         ShortcutActionId::ToggleBlockComment => Box::new(ToggleBlockComment),
         ShortcutActionId::MoveLineUp => Box::new(MoveLineUp),
@@ -1600,6 +1620,22 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         let keystroke = parsed.to_gpui_keystroke();
         let is_mac = cfg!(target_os = "macos");
         let context_expr: String = match spec.scope {
+            ShortcutScope::Global
+                if matches!(
+                    spec.id,
+                    ShortcutActionId::SearchInFiles | ShortcutActionId::ReplaceInFiles
+                ) =>
+            {
+                if shortcuts.is_explicit_override(spec.id) {
+                    format!(
+                        "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{SHORTCUT_RECORDER_CONTEXT}"
+                    )
+                } else {
+                    format!(
+                        "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+                    )
+                }
+            }
             ShortcutScope::Global if spec.id == ShortcutActionId::QuickOpen => {
                 if is_mac {
                     format!(
@@ -1839,6 +1875,8 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Find", FindInFile),
                 MenuItem::action("Find and Replace", FindAndReplace),
+                MenuItem::action("Search in Files…", SearchInFiles),
+                MenuItem::action("Replace in Files…", ReplaceInFiles),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Line Comment", ToggleLineComment),
                 MenuItem::action("Toggle Block Comment", ToggleBlockComment),
@@ -2590,6 +2628,24 @@ mod tests {
                     .iter()
                     .any(|s| s.id == ShortcutActionId::RevealInFilesView)
             );
+            for (action_id, action_name) in [
+                (ShortcutActionId::SearchInFiles, SearchInFiles.name()),
+                (ShortcutActionId::ReplaceInFiles, ReplaceInFiles.name()),
+            ] {
+                assert!(SHORTCUT_SPECS.iter().any(|s| s.id == action_id));
+                let binding = key_bindings
+                    .bindings()
+                    .find(|b| b.action().name() == action_name)
+                    .expect("project search/replace keybinding registered");
+                let predicate = binding.predicate().expect("search/replace predicate");
+                assert_eq!(
+                    predicate.to_string(),
+                    format!(
+                        "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+                    ),
+                    "SearchInFiles / ReplaceInFiles must respect strict Terminal priority"
+                );
+            }
         });
     }
 
