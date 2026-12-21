@@ -203,7 +203,7 @@ pub(super) fn disambiguate_tab_parents(paths: &[String]) -> BTreeMap<String, Str
                 }
             }
             if !grew {
-                for (path, suffix) in group.iter().zip(suffixes.into_iter()) {
+                for (path, suffix) in group.iter().zip(suffixes) {
                     if !suffix.is_empty() {
                         result.insert((*path).to_string(), suffix);
                     }
@@ -270,7 +270,7 @@ pub(super) struct RenameState<I> {
 }
 
 /// What a background disk check discovered for a text tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DiskCheckOutcome {
     Unchanged,
     Modified,

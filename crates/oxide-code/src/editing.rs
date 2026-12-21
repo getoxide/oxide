@@ -565,7 +565,7 @@ pub fn compute_select_line(text: &str, selection: Range<usize>) -> Range<usize> 
 /// all selected lines together, collapsing leading indentation into a single space.
 pub fn compute_join_lines(text: &str, selection: Range<usize>) -> Option<TextEdit> {
     let bounds = line_bounds(text);
-    let (first, sel_last) = selected_line_range(text, &bounds, selection.clone());
+    let (first, sel_last) = selected_line_range(text, &bounds, selection);
     let last = if sel_last == first {
         if first + 1 >= bounds.len() {
             return None;
@@ -755,7 +755,7 @@ fn enclosing_string_ranges(text: &str, selection: &Range<usize>) -> Vec<Range<us
                 }
                 if bytes[i] == q {
                     let close = i;
-                    if open + 1 <= selection.start && selection.end <= close {
+                    if open < selection.start && selection.end <= close {
                         out.push((open + 1)..close);
                     }
                     if open <= selection.start && selection.end <= close + 1 {
@@ -1266,6 +1266,10 @@ pub fn compute_smart_end_selections(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "single-element Range slices represent one byte selection in line-edit tests"
+)]
 mod tests {
     use super::*;
 

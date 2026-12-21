@@ -368,7 +368,7 @@ pub(crate) fn replace_in_text_with_matcher(
             } else {
                 let mut expanded = String::new();
                 let no_expand = NoExpand(replacement);
-                let _ = regex::Replacer::replace_append(&mut { no_expand }, &caps, &mut expanded);
+                regex::Replacer::replace_append(&mut { no_expand }, &caps, &mut expanded);
                 out.push_str(&expanded);
             }
             last = m.end();

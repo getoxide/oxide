@@ -665,10 +665,10 @@ pub fn parse_unified_diff_hunks(diff: &str) -> Vec<GitDiffHunk> {
                 hunk.old_lines.push(removed.to_owned());
             } else if let Some(added) = line.strip_prefix('+') {
                 hunk.new_lines.push(added.to_owned());
-            } else if line.starts_with("diff --git ") {
-                if let Some(done) = current.take() {
-                    hunks.push(finalize_diff_hunk(done));
-                }
+            } else if line.starts_with("diff --git ")
+                && let Some(done) = current.take()
+            {
+                hunks.push(finalize_diff_hunk(done));
             }
         }
     }

@@ -451,7 +451,7 @@ impl CodeWorkbenchView {
                 };
                 tab.buffer.document_highlight_task = None;
                 let rope = tab.buffer.editor_state.read(cx).text().clone();
-                if rope.to_string() != text {
+                if rope != text {
                     return;
                 }
                 match res {
@@ -497,7 +497,7 @@ impl CodeWorkbenchView {
             tab.truncated,
             tab.loading,
             self.trust_state == ProjectTrustState::Trusted,
-            srv_status,
+            srv_status.as_ref(),
             has_lsp_diags,
         )
     }
@@ -889,17 +889,17 @@ impl CodeWorkbenchView {
         &self,
         rel_path: &str,
         effective_lang: &str,
-        current_text: String,
+        current_text: &str,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<DocumentSymbolItem>, String>> {
         let lang_for_fallback = effective_lang.to_string();
-        let text_for_fallback = current_text.clone();
+        let text_for_fallback = current_text.to_string();
         if let Some(srv) = self.server_language_for(effective_lang)
             && self.lsp.supports_document_symbols(&srv)
         {
             let req = self
                 .lsp
-                .request_document_symbols(&srv, rel_path, Some(&current_text), cx);
+                .request_document_symbols(&srv, rel_path, Some(current_text), cx);
             return cx.spawn(async move |_, cx| {
                 let res = req.await;
                 if let Ok(ref symbols) = res
@@ -944,7 +944,7 @@ impl CodeWorkbenchView {
         let effective_lang = self.model.tabs()[tab_idx].effective_language();
         let current_text = self.model.tabs()[tab_idx].editor_text(cx);
         let req =
-            self.fetch_document_symbols_with_fallback(rel_path, &effective_lang, current_text, cx);
+            self.fetch_document_symbols_with_fallback(rel_path, &effective_lang, &current_text, cx);
         let path = rel_path.to_string();
         let task = cx.spawn(async move |this, cx| {
             let res = req.await;

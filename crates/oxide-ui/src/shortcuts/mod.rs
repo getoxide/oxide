@@ -1737,11 +1737,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
                 }
             }
             ShortcutScope::Global if spec.id == ShortcutActionId::QuickOpen => {
-                if is_mac {
-                    format!(
-                        "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{SHORTCUT_RECORDER_CONTEXT}"
-                    )
-                } else if shortcuts.is_explicit_override(spec.id) {
+                if is_mac || shortcuts.is_explicit_override(spec.id) {
                     format!(
                         "({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{SHORTCUT_RECORDER_CONTEXT}"
                     )
@@ -1841,7 +1837,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         && let Ok(binding) = KeyBinding::load(
             "ctrl-shift-z",
             Box::new(InputRedo),
-            input_predicate.clone(),
+            input_predicate,
             false,
             None,
             cx,

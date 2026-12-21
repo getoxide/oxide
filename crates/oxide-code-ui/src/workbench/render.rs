@@ -510,7 +510,7 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let body = if let Some(tab) = tab {
+        if let Some(tab) = tab {
             if tab.preview_capability.is_preview_only() {
                 crate::preview_render::render_raster_preview(&tab.preview_state, tab.loading, cx)
             } else if tab.binary {
@@ -588,8 +588,7 @@ impl CodeWorkbenchView {
                         })),
                 )
                 .into_any_element()
-        };
-        body
+        }
     }
 }
 

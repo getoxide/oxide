@@ -32,6 +32,7 @@ struct SearchInputs {
     _subs: Vec<Subscription>,
 }
 
+#[derive(Default)]
 pub(super) struct ProjectSearchState {
     pub(super) open: bool,
     pub(super) replace_open: bool,
@@ -55,35 +56,6 @@ pub(super) struct ProjectSearchState {
     search_gen: u64,
     inputs: Option<SearchInputs>,
     focus_handle: Option<FocusHandle>,
-}
-
-impl Default for ProjectSearchState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            replace_open: false,
-            show_filters: false,
-            query: String::new(),
-            replacement: String::new(),
-            include_glob: String::new(),
-            exclude_glob: String::new(),
-            case_sensitive: false,
-            whole_word: false,
-            is_regex: false,
-            include_ignored: false,
-            searching: false,
-            error: None,
-            status_message: None,
-            results: None,
-            collapsed_files: BTreeSet::new(),
-            selected_index: 0,
-            confirm_replace_all: None,
-            cancel: None,
-            search_gen: 0,
-            inputs: None,
-            focus_handle: None,
-        }
-    }
 }
 
 impl ProjectSearchState {
@@ -466,7 +438,7 @@ impl CodeWorkbenchView {
     pub(super) fn replace_single_search_match(
         &mut self,
         path: String,
-        m: SearchMatch,
+        m: &SearchMatch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1141,7 +1113,7 @@ impl CodeWorkbenchView {
                                             cx.stop_propagation();
                                             this.replace_single_search_match(
                                                 path_rep.clone(),
-                                                m_rep.clone(),
+                                                &m_rep,
                                                 window,
                                                 cx,
                                             );
@@ -1170,35 +1142,37 @@ mod tests {
 
     #[test]
     fn visible_rows_respect_collapse_and_keyboard_bounds() {
-        let mut state = ProjectSearchState::default();
-        state.results = Some(SearchResults {
-            files: vec![oxide_core::FileSearchResults {
-                path: "src/lib.rs".into(),
-                matches: vec![
-                    SearchMatch {
-                        line: 1,
-                        col: 0,
-                        match_len: 3,
-                        line_text: "foo bar".into(),
-                        snippet_match_range: (0, 3),
-                    },
-                    SearchMatch {
-                        line: 2,
-                        col: 4,
-                        match_len: 3,
-                        line_text: "baz foo".into(),
-                        snippet_match_range: (4, 7),
-                    },
-                ],
+        let mut state = ProjectSearchState {
+            results: Some(SearchResults {
+                files: vec![oxide_core::FileSearchResults {
+                    path: "src/lib.rs".into(),
+                    matches: vec![
+                        SearchMatch {
+                            line: 1,
+                            col: 0,
+                            match_len: 3,
+                            line_text: "foo bar".into(),
+                            snippet_match_range: (0, 3),
+                        },
+                        SearchMatch {
+                            line: 2,
+                            col: 4,
+                            match_len: 3,
+                            line_text: "baz foo".into(),
+                            snippet_match_range: (4, 7),
+                        },
+                    ],
+                    truncated: false,
+                }],
+                total_matches: 2,
+                searched_files: 1,
+                skipped_binary: 0,
+                skipped_large: 0,
                 truncated: false,
-            }],
-            total_matches: 2,
-            searched_files: 1,
-            skipped_binary: 0,
-            skipped_large: 0,
-            truncated: false,
-            cancelled: false,
-        });
+                cancelled: false,
+            }),
+            ..Default::default()
+        };
 
         assert_eq!(state.visible_rows().len(), 3);
         state.move_selection(10);
@@ -1214,16 +1188,18 @@ mod tests {
 
     #[test]
     fn replace_all_confirmation_triggers_on_large_counts() {
-        let mut state = ProjectSearchState::default();
-        state.results = Some(SearchResults {
-            files: vec![oxide_core::FileSearchResults {
-                path: "a.rs".into(),
-                matches: Vec::new(),
-                truncated: false,
-            }],
-            total_matches: 3,
-            ..SearchResults::default()
-        });
+        let mut state = ProjectSearchState {
+            results: Some(SearchResults {
+                files: vec![oxide_core::FileSearchResults {
+                    path: "a.rs".into(),
+                    matches: Vec::new(),
+                    truncated: false,
+                }],
+                total_matches: 3,
+                ..SearchResults::default()
+            }),
+            ..Default::default()
+        };
         assert_eq!(state.needs_replace_all_confirm(), None);
 
         if let Some(res) = state.results.as_mut() {

@@ -227,6 +227,7 @@ enum EditorModalKind {
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 type ExternalLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type RevealInFilesCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
 
@@ -316,7 +317,7 @@ pub struct CodeWorkbenchView {
     on_toggle_maximize: MaximizeCallback,
     on_open_external_link: ExternalLinkCallback,
     on_reveal_code_half: Rc<dyn Fn(&mut App)>,
-    on_reveal_in_files: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    on_reveal_in_files: RevealInFilesCallback,
     _theme_sub: Subscription,
     _signature_help_task: Task<()>,
     active_modal_dialog: Option<(EditorModalKind, DialogId)>,
@@ -778,10 +779,7 @@ impl CodeWorkbenchView {
     }
 
     /// Supplies the callback that reveals the active file in the sidebar Files view.
-    pub fn with_reveal_in_files_handler(
-        mut self,
-        handler: Rc<dyn Fn(String, &mut Window, &mut App)>,
-    ) -> Self {
+    pub fn with_reveal_in_files_handler(mut self, handler: RevealInFilesCallback) -> Self {
         self.on_reveal_in_files = handler;
         self
     }

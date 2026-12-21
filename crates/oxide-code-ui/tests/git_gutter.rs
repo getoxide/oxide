@@ -56,8 +56,10 @@ fn git_gutter_renders_hunks_and_respects_setting_toggle(cx: &mut TestAppContext)
         assert_eq!(v.active_git_gutter_ranges(cx).len(), 2);
 
         // Toggle Git Gutter off via settings.
-        let mut settings = CodeEditorSettings::default();
-        settings.git_gutter = false;
+        let mut settings = CodeEditorSettings {
+            git_gutter: false,
+            ..CodeEditorSettings::default()
+        };
         preferences::set_code_editor(&storage, &settings);
         v.reload_settings(window, cx);
         assert!(v.active_git_gutter_ranges(cx).is_empty());
@@ -172,7 +174,7 @@ fn files_view_git_statuses_propagate_to_code_workbench_tabs(cx: &mut TestAppCont
         let code_weak = code_view.downgrade();
         fv.set_on_git_statuses_changed(Rc::new(move |statuses, cx| {
             let statuses = statuses.clone();
-            let _ = code_weak.update(cx, |cv, cx| {
+            let _updated = code_weak.update(cx, |cv, cx| {
                 cv.set_git_statuses(statuses, cx);
             });
         }));

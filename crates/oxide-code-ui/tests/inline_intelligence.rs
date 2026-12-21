@@ -75,8 +75,10 @@ async fn lsp_inline_intelligence_inlay_hints_highlights_and_format_selection(
     });
 
     // Turning Inlay Hints off clears the provider immediately on reload_settings.
-    let mut settings = CodeEditorSettings::default();
-    settings.inlay_hints = false;
+    let settings = CodeEditorSettings {
+        inlay_hints: false,
+        ..CodeEditorSettings::default()
+    };
     storage_for_test.write(keys::CODE_EDITOR, &settings);
     workbench.update_in(window, |view, window, cx| {
         view.reload_settings(window, cx);

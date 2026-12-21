@@ -86,13 +86,13 @@ impl LocationsDrawerState {
     pub(super) fn show_results(
         &mut self,
         title: &str,
-        items: Vec<LocationItem>,
+        items: &[LocationItem],
         notice: Option<String>,
     ) {
         self.open = true;
         self.loading = false;
         self.title = title.to_string();
-        self.groups = group_locations_by_file(&items);
+        self.groups = group_locations_by_file(items);
         self.selected = 0;
         self.notice = notice;
     }
@@ -281,7 +281,7 @@ impl CodeWorkbenchView {
                                 format!("{rejected} location(s) outside Project root ignored.")
                             });
                             this.locations_state
-                                .show_results(kind.title(), items, notice);
+                                .show_results(kind.title(), &items, notice);
                             this.locations_state.focus_handle.focus(window, cx);
                         }
                     }
@@ -324,9 +324,9 @@ impl CodeWorkbenchView {
                 let jump_col = item.col;
                 let loc_label = format!(":{}:{}", item.line + 1, item.col + 1);
                 let preview = if item.preview.is_empty() {
-                    item.path.clone()
+                    item.path
                 } else {
-                    item.preview.clone()
+                    item.preview
                 };
                 rows.push(
                     h_flex()

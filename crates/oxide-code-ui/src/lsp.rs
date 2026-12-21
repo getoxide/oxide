@@ -549,6 +549,10 @@ impl LspManager {
         Some(answer(reply, timeout, cx))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "range formatting forwards document identity, range, options, timeout and app context"
+    )]
     pub fn format_range(
         &self,
         server_lang: &str,

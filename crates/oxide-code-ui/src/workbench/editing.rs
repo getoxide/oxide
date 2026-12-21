@@ -292,9 +292,7 @@ impl CodeWorkbenchView {
                 return None;
             }
             let text = state.value().to_string();
-            let Some(edit) = compute_line_cut(&text, &selections) else {
-                return None;
-            };
+            let edit = compute_line_cut(&text, &selections)?;
             cx.write_to_clipboard(ClipboardItem::new_string(edit.clipboard_text.clone()));
             state.begin_undo_group();
             for range in edit.delete_ranges.iter().rev() {

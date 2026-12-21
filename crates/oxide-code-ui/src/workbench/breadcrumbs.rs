@@ -99,7 +99,7 @@ impl BreadcrumbFilesModal {
         }));
     }
 
-    fn activate_entry(&mut self, entry: FileEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate_entry(&mut self, entry: &FileEntry, window: &mut Window, cx: &mut Context<Self>) {
         let rel = join_rel_dir(&self.dir, &entry.name);
         if entry.is_dir {
             self.dir = rel;
@@ -147,7 +147,7 @@ impl Render for BreadcrumbFilesModal {
                     }
                     "enter" => {
                         if let Some(entry) = this.entries.get(this.selected).cloned() {
-                            this.activate_entry(entry, window, cx);
+                            this.activate_entry(&entry, window, cx);
                         }
                         cx.stop_propagation();
                     }
@@ -242,7 +242,7 @@ impl Render for BreadcrumbFilesModal {
                             .hover(|el| el.bg(theme.list_hover))
                             .active(|el| el.bg(palette.element_active))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_entry(entry_click.clone(), window, cx);
+                                this.activate_entry(&entry_click, window, cx);
                             }))
                             .child(Icon::new(icon).size(px(13.0)).text_color(if entry.is_dir {
                                 palette.text_accent

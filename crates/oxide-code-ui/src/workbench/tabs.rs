@@ -173,10 +173,8 @@ impl CodeWorkbenchView {
                 InputEvent::Change => {
                     this.on_editor_changed(&path_for_sub, state, cx);
                 }
-                InputEvent::Blur => {
-                    if this.settings.auto_save == AutoSaveOption::OnFocusChange {
-                        this.auto_save_path(&path_for_sub, window, cx);
-                    }
+                InputEvent::Blur if this.settings.auto_save == AutoSaveOption::OnFocusChange => {
+                    this.auto_save_path(&path_for_sub, window, cx);
                 }
                 _ => {}
             },
@@ -553,8 +551,8 @@ impl CodeWorkbenchView {
                     return;
                 }
                 if let Some(handle) = window_handle.get() {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
+                    let _updated = handle.update(cx, |_, window, cx| {
+                        let _updated = weak.update(cx, |this, cx| {
                             this.auto_save_path(&path_for_task, window, cx);
                         });
                     });
@@ -856,35 +854,35 @@ impl CodeWorkbenchView {
     /// Reopens the most recently closed file tab in LIFO order, restoring its previous editor
     /// group, tab index, and cursor/scroll position.
     pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        while let Some(entry) = self.model.pop_closed_tab() {
-            if self.model.tab(&entry.path).is_some() {
-                let target_group = entry.group.min(self.model.group_count().saturating_sub(1));
-                if !self.model.activate_in_group(target_group, &entry.path) {
-                    self.model.set_active_group(target_group);
-                    self.model.activate_existing(&entry.path, !entry.unpinned);
-                }
-                if let Some(state) = entry.state {
-                    self.model.queue_restore_state(entry.path.clone(), state);
-                }
-                self.save_error = None;
-                self.persist_open_tabs(cx);
-                cx.notify();
-                return true;
+        let Some(entry) = self.model.pop_closed_tab() else {
+            return false;
+        };
+        if self.model.tab(&entry.path).is_some() {
+            let target_group = entry.group.min(self.model.group_count().saturating_sub(1));
+            if !self.model.activate_in_group(target_group, &entry.path) {
+                self.model.set_active_group(target_group);
+                self.model.activate_existing(&entry.path, !entry.unpinned);
             }
             if let Some(state) = entry.state {
                 self.model.queue_restore_state(entry.path.clone(), state);
             }
-            let target_group = entry.group.min(self.model.group_count().saturating_sub(1));
-            self.open_file_inner(
-                entry.path,
-                !entry.unpinned,
-                Some((target_group, entry.index)),
-                window,
-                cx,
-            );
+            self.save_error = None;
+            self.persist_open_tabs(cx);
+            cx.notify();
             return true;
         }
-        false
+        if let Some(state) = entry.state {
+            self.model.queue_restore_state(entry.path.clone(), state);
+        }
+        let target_group = entry.group.min(self.model.group_count().saturating_sub(1));
+        self.open_file_inner(
+            entry.path,
+            !entry.unpinned,
+            Some((target_group, entry.index)),
+            window,
+            cx,
+        );
+        true
     }
 
     pub(super) fn rewatch_open_tabs(&mut self, cx: &mut Context<Self>) {
@@ -2295,7 +2293,7 @@ mod tests {
         storage.write(&keys::code_tabs(&pid.to_string()), &persisted);
 
         // Fresh workbench restores layout, cursor, and skips missing file without error.
-        let ppath2 = project.path.clone();
+        let ppath2 = project.path;
         let fresh = window.update(|win, cx| {
             let wh = win.window_handle();
             cx.new(|cx| {

@@ -84,6 +84,8 @@ struct TreeSnapshot {
 }
 
 /// Keeps one tree per Terminal, so selecting another Terminal and coming back shows it as left.
+type GitStatusesChangedCallback = Rc<dyn Fn(&HashMap<String, oxide_core::GitFileStatus>, &mut App)>;
+
 #[derive(Default)]
 struct TreeMemory {
     trees: HashMap<u32, TreeSnapshot>,
@@ -160,8 +162,7 @@ pub struct FilesView {
     expanded: BTreeSet<String>,
     entries: BTreeMap<String, Vec<FileEntry>>,
     git_statuses: HashMap<String, oxide_core::GitFileStatus>,
-    on_git_statuses_changed:
-        Option<Rc<dyn Fn(&HashMap<String, oxide_core::GitFileStatus>, &mut App)>>,
+    on_git_statuses_changed: Option<GitStatusesChangedCallback>,
     /// The trees of the Terminals that are not selected.
     memory: TreeMemory,
     cached_rows: Vec<FlattenedRow>,
@@ -399,10 +400,7 @@ impl FilesView {
     }
 
     /// Registers a listener invoked whenever Git statuses refresh for the current folder.
-    pub fn set_on_git_statuses_changed(
-        &mut self,
-        callback: Rc<dyn Fn(&HashMap<String, oxide_core::GitFileStatus>, &mut App)>,
-    ) {
+    pub fn set_on_git_statuses_changed(&mut self, callback: GitStatusesChangedCallback) {
         self.on_git_statuses_changed = Some(callback);
     }
 
@@ -2342,6 +2340,10 @@ mod tests {
 /// - Direct matches win.
 /// - Folders bubble up the highest-priority non-`Ignored` status among descendants.
 /// - Entries under an `Ignored` ancestor directory inherit `Ignored`.
+#[allow(
+    clippy::items_after_test_module,
+    reason = "public helper kept beside the git status tests at the end of the file"
+)]
 pub fn entry_git_status(
     statuses: &HashMap<String, oxide_core::GitFileStatus>,
     path: &str,
@@ -2354,10 +2356,11 @@ pub fn entry_git_status(
         let prefix = format!("{path}/");
         let mut best: Option<oxide_core::GitFileStatus> = None;
         for (key, &status) in statuses {
-            if key.starts_with(&prefix) && status != oxide_core::GitFileStatus::Ignored {
-                if best.is_none_or(|b| status.folder_priority() > b.folder_priority()) {
-                    best = Some(status);
-                }
+            if key.starts_with(&prefix)
+                && status != oxide_core::GitFileStatus::Ignored
+                && best.is_none_or(|b| status.folder_priority() > b.folder_priority())
+            {
+                best = Some(status);
             }
         }
         if best.is_some() {

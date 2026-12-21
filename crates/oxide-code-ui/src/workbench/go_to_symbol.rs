@@ -237,7 +237,7 @@ impl CodeWorkbenchView {
         let effective_lang = tab.effective_language();
         let current_text = tab.editor_text(cx);
         let fetch =
-            self.fetch_document_symbols_with_fallback(&path, &effective_lang, current_text, cx);
+            self.fetch_document_symbols_with_fallback(&path, &effective_lang, &current_text, cx);
         let weak = cx.entity().downgrade();
         let weak_close = cx.entity().downgrade();
         let path_for_pick = path;

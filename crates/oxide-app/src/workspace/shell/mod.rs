@@ -638,6 +638,10 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    #[allow(
+        clippy::type_complexity,
+        reason = "closure matches CodeWorkbenchView::with_reveal_in_files_handler"
+    )]
     fn make_reveal_in_files_handler(&self) -> Rc<dyn Fn(String, &mut Window, &mut App)> {
         let model = self.model.clone();
         let files_view = self.files_view.clone();
@@ -691,7 +695,7 @@ impl WorkspaceShell {
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
         self.code_views.insert(key, entity.clone());
         let entity_for_restore = entity.clone();
-        let _ = window_handle.update(cx, |_, window, cx| {
+        let _updated = window_handle.update(cx, |_, window, cx| {
             entity_for_restore.update(cx, |view, cx| {
                 view.restore_session(window, cx);
             });
@@ -772,7 +776,7 @@ impl WorkspaceShell {
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
         self.code_views.insert(key, entity.clone());
         let entity_for_restore = entity.clone();
-        let _ = window_handle.update(cx, |_, window, cx| {
+        let _updated = window_handle.update(cx, |_, window, cx| {
             entity_for_restore.update(cx, |view, cx| {
                 view.restore_session(window, cx);
             });

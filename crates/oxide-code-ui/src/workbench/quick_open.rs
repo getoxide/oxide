@@ -132,7 +132,7 @@ impl QuickOpenModal {
             |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     let q = state.read(cx).value().to_string();
-                    this.refresh(q, cx);
+                    this.refresh(&q, cx);
                 }
                 InputEvent::PressEnter { .. } => {
                     let query = state.read(cx).value().to_string();
@@ -216,9 +216,9 @@ impl QuickOpenModal {
         }
     }
 
-    fn ensure_symbols_loaded(&mut self, query: String, cx: &mut Context<Self>) {
+    fn ensure_symbols_loaded(&mut self, query: &str, cx: &mut Context<Self>) {
         if self.symbols_loaded {
-            self.filtered_symbols = filter_document_symbols(&self.symbols, &query);
+            self.filtered_symbols = filter_document_symbols(&self.symbols, query);
             self.selected = 0;
             cx.notify();
             return;
@@ -346,41 +346,38 @@ impl QuickOpenModal {
         }));
     }
 
-    fn apply_search_results(&mut self, generation: u64, results: Vec<String>) -> bool {
+    fn apply_search_results(&mut self, generation: u64, results: &[String]) -> bool {
         if self.search_generation != generation || self.cached_files.is_some() {
             return false;
         }
-        self.results = filter_cached_files(&results, "", &self.mru, QUICK_OPEN_MAX_RESULTS);
+        self.results = filter_cached_files(results, "", &self.mru, QUICK_OPEN_MAX_RESULTS);
         self.selected = 0;
         true
     }
 
-    fn refresh(&mut self, query: String, cx: &mut Context<Self>) {
+    fn refresh(&mut self, query: &str, cx: &mut Context<Self>) {
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
         self._search_task = None;
 
-        match parse_quick_open_query(&query) {
+        match parse_quick_open_query(query) {
             QuickOpenMode::GoToLine(_) => {
                 cx.notify();
-                return;
             }
             QuickOpenMode::WorkspaceSymbols(ws_query) => {
                 self.refresh_workspace_symbols(ws_query, cx);
                 cx.notify();
-                return;
             }
             QuickOpenMode::Symbols(sym_query) => {
-                self.ensure_symbols_loaded(sym_query, cx);
+                self.ensure_symbols_loaded(&sym_query, cx);
                 cx.notify();
-                return;
             }
             QuickOpenMode::Files(file_query) => {
                 if let Some(files) = &self.cached_files {
                     self.results = filter_cached_files(
                         files,
                         &file_query,
-                        &this_mru(&self.mru),
+                        this_mru(&self.mru),
                         QUICK_OPEN_MAX_RESULTS,
                     );
                     self.selected = 0;
@@ -401,7 +398,7 @@ impl QuickOpenModal {
                             })
                             .await;
                     let _updated = this.update(cx, |this, cx| {
-                        if this.apply_search_results(generation, found) {
+                        if this.apply_search_results(generation, &found) {
                             cx.notify();
                         }
                     });
@@ -815,7 +812,7 @@ impl CodeWorkbenchView {
                     let path = tab.path.clone();
                     let lang = tab.effective_language();
                     let text = tab.editor_text(cx);
-                    this.fetch_document_symbols_with_fallback(&path, &lang, text, cx)
+                    this.fetch_document_symbols_with_fallback(&path, &lang, &text, cx)
                 })
             }) as QuickOpenSymbolsFetch
         });
@@ -899,7 +896,7 @@ impl CodeWorkbenchView {
                 s.focus(window, cx);
             });
             if !prefix.is_empty() {
-                m.refresh(prefix, cx);
+                m.refresh(&prefix, cx);
             }
         });
         self.active_modal_dialog = Some((EditorModalKind::QuickOpen, dialog_id));
@@ -996,26 +993,26 @@ mod tests {
 
         // Rapid sequential typing filters synchronously from cached_files with no extra scans.
         modal.update(window, |m, cx| {
-            m.refresh("a".to_string(), cx);
-            m.refresh("be".to_string(), cx);
-            m.refresh("bet".to_string(), cx);
-            m.refresh("beta".to_string(), cx);
+            m.refresh("a", cx);
+            m.refresh("be", cx);
+            m.refresh("bet", cx);
+            m.refresh("beta", cx);
             assert_eq!(m.results[0].path, "src/beta.rs");
         });
 
         // Verify generation guard rejects out-of-order responses when uncached.
         modal.update(window, |m, cx| {
             m.cached_files = None;
-            m.refresh("alpha".to_string(), cx);
+            m.refresh("alpha", cx);
             let gen1 = m.search_generation;
-            m.refresh("gamma".to_string(), cx);
+            m.refresh("gamma", cx);
             let gen2 = m.search_generation;
             assert!(gen2 > gen1);
 
             // Stale response for gen1 is dropped.
-            assert!(!m.apply_search_results(gen1, vec!["src/alpha.rs".to_string()]));
+            assert!(!m.apply_search_results(gen1, &["src/alpha.rs".to_string()]));
             // Current response for gen2 is accepted.
-            assert!(m.apply_search_results(gen2, vec!["src/gamma.rs".to_string()]));
+            assert!(m.apply_search_results(gen2, &["src/gamma.rs".to_string()]));
             assert_eq!(m.results[0].path, "src/gamma.rs");
         });
     }

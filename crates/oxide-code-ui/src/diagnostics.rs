@@ -258,7 +258,7 @@ pub fn should_suppress_syntax_fallback(
     truncated: bool,
     loading: bool,
     trusted: bool,
-    server_status: Option<LanguageServerStatus>,
+    server_status: Option<&LanguageServerStatus>,
     has_lsp_diagnostics: bool,
 ) -> bool {
     if binary || truncated || loading {
@@ -763,7 +763,7 @@ mod tests {
             false,
             false,
             true,
-            Some(LanguageServerStatus::Connecting),
+            Some(&LanguageServerStatus::Connecting),
             false
         ));
         assert!(should_suppress_syntax_fallback(
@@ -771,7 +771,7 @@ mod tests {
             false,
             false,
             true,
-            Some(LanguageServerStatus::Ready),
+            Some(&LanguageServerStatus::Ready),
             false
         ));
         assert!(!should_suppress_syntax_fallback(
@@ -779,7 +779,7 @@ mod tests {
             false,
             false,
             true,
-            Some(LanguageServerStatus::Stopped),
+            Some(&LanguageServerStatus::Stopped),
             false
         ));
         assert!(!should_suppress_syntax_fallback(
@@ -787,7 +787,7 @@ mod tests {
             false,
             false,
             false,
-            Some(LanguageServerStatus::Connecting),
+            Some(&LanguageServerStatus::Connecting),
             false
         ));
     }
