@@ -2586,6 +2586,7 @@ fn markdown_local_images_hug_their_aspect_ratio_without_letterboxing(cx: &mut Te
         ("small", 240, 200),
         ("sized", 1200, 300),
         ("height", 1200, 300),
+        ("zero", 240, 200),
     ] {
         std::fs::write(
             repo_dir.join(format!("{name}.svg")),
@@ -2599,7 +2600,8 @@ fn markdown_local_images_hug_their_aspect_ratio_without_letterboxing(cx: &mut Te
         repo_dir.join("README.md"),
         "![Wide](wide.svg)\n\n![Tall](tall.svg)\n\n![Small](small.svg)\n\n\
          <img src=\"sized.svg\" width=\"1200\" height=\"300\" alt=\"Sized\">\n\n\
-         <img src=\"height.svg\" height=\"300\" alt=\"Height\">\n",
+         <img src=\"height.svg\" height=\"300\" alt=\"Height\">\n\n\
+         <img src=\"zero.svg\" width=\"0\" alt=\"Zero\">\n",
     )
     .expect("write README");
     let project = core
@@ -2628,6 +2630,7 @@ fn markdown_local_images_hug_their_aspect_ratio_without_letterboxing(cx: &mut Te
             ("small", 1.2),
             ("sized", 4.0),
             ("height", 4.0),
+            ("zero", 1.2),
         ] {
             let size = window
                 .find(gpui_kit::SharedString::from(format!(
@@ -2643,6 +2646,9 @@ fn markdown_local_images_hug_their_aspect_ratio_without_letterboxing(cx: &mut Te
                 (inner_height - inner_width / aspect).abs() <= 1.0,
                 "{name} should hug its {aspect}:1 image, got {size:?}"
             );
+            if name == "small" {
+                assert_eq!((inner_width, inner_height), (240.0, 200.0), "{name}");
+            }
         }
     })
     .unwrap();
