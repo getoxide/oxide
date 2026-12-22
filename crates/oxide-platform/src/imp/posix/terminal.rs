@@ -70,6 +70,7 @@ _oxide_quiet_prompt() {
 }
 _oxide_rearm() {
   emulate -L zsh
+  setopt hist_ignore_space 2>/dev/null
   precmd_functions=(_oxide_precmd ${precmd_functions:#(_oxide_precmd|_oxide_quiet_prompt)} _oxide_quiet_prompt)
   _oxide_quiet_prompt
 }
@@ -171,6 +172,11 @@ _oxide_quiet_prompt() {
   PS1= PS2=
 }
 _oxide_rearm() {
+  case ":${HISTCONTROL-}:" in
+    *:ignorespace:*|*:ignoreboth:*) ;;
+    *) HISTCONTROL="${HISTCONTROL:+$HISTCONTROL:}ignorespace" ;;
+  esac
+  export HISTCONTROL
   if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
     local _oxide_filtered=() _oxide_entry
     for _oxide_entry in "${PROMPT_COMMAND[@]}"; do

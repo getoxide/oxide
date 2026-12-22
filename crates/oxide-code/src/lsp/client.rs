@@ -18,6 +18,7 @@ use super::messages;
 use super::session::DocumentSession;
 use super::state::{
     LanguageServerState, LanguageServerStatus, classify_server_failure, not_installed_state,
+    rust_analyzer_settings,
 };
 use super::uri::{canonical_uri_key, path_uri};
 use crate::navigation::{DocumentSymbolItem, flatten_document_symbols};
@@ -77,6 +78,7 @@ pub struct Client {
     diagnostics: Arc<Mutex<BTreeMap<String, Vec<Diagnostic>>>>,
     diagnostic_paths: HashMap<String, String>,
     pending_opens: HashMap<String, Vec<Opening>>,
+    open_doc_languages: HashMap<String, String>,
     documents: Arc<Documents>,
 }
 
@@ -131,6 +133,7 @@ impl Client {
             diagnostics: Arc::default(),
             diagnostic_paths: HashMap::new(),
             pending_opens: HashMap::new(),
+            open_doc_languages: HashMap::new(),
             documents: Arc::default(),
         }
     }
@@ -301,9 +304,10 @@ impl Client {
 
     /// Forgets a server's connection and returns the process still to be stopped.
     pub fn disconnect(&mut self, language: &str) -> Option<u32> {
-        self.connections
-            .remove(language)
-            .map(|conn| conn.server_id())
+        self.connections.remove(language).map(|conn| {
+            conn.shutdown_and_exit();
+            conn.server_id()
+        })
     }
 
     /// Forgets every server and document, and returns the processes still to be stopped.
@@ -311,7 +315,10 @@ impl Client {
         let ids = self
             .connections
             .drain()
-            .map(|(_, c)| c.server_id())
+            .map(|(_, c)| {
+                c.shutdown_and_exit();
+                c.server_id()
+            })
             .collect();
         let langs: Vec<String> = self
             .generations
@@ -327,8 +334,16 @@ impl Client {
         self.diagnostics.lock_recover().clear();
         self.diagnostic_paths.clear();
         self.pending_opens.clear();
+        self.open_doc_languages.clear();
         self.documents.clear();
         ids
+    }
+
+    /// Returns whether any document is currently open for `server_lang`.
+    pub fn has_open_documents(&self, server_lang: &str) -> bool {
+        self.open_doc_languages
+            .values()
+            .any(|lang| lang == server_lang)
     }
 
     /// Tells the server about an opened document, or keeps it until the server is ready.
@@ -341,6 +356,8 @@ impl Client {
         text: String,
     ) -> bool {
         let uri = self.file_uri(rel_path);
+        self.open_doc_languages
+            .insert(canonical_uri_key(&uri), server_lang.to_string());
         self.documents.open(&uri, &text);
         let language_id = if rel_path.ends_with(".tsx") {
             "typescriptreact"
@@ -399,6 +416,7 @@ impl Client {
     pub fn did_close(&mut self, rel_path: &str, server_lang: Option<&str>) {
         let uri = self.file_uri(rel_path);
         let key = canonical_uri_key(&uri);
+        self.open_doc_languages.remove(&key);
         self.documents.close(&uri);
         self.diagnostics.lock_recover().remove(&key);
         self.diagnostic_paths.remove(&key);
@@ -411,8 +429,9 @@ impl Client {
     }
 
     /// Routes one message from the server of start `generation`: answers go to their
-    /// [`Reply`], an exit and diagnostics change the client. `locate` turns a new document URI
-    /// into the path to list it under. Returns whether state or diagnostics changed.
+    /// [`Reply`], server-to-client requests are answered, and an exit or diagnostics change the
+    /// client. `locate` turns a new document URI into the path to list it under. Returns whether
+    /// state or diagnostics changed.
     pub fn handle_server_message(
         &mut self,
         language: &str,
@@ -427,7 +446,42 @@ impl Client {
         let Ok(value) = serde_json::from_str::<Value>(raw) else {
             return false;
         };
-        if let Some(id) = value.get("id").and_then(Value::as_i64) {
+        let method = value.get("method").and_then(Value::as_str);
+        // Server-to-client requests carry both `id` and `method`; respond without touching
+        // `PendingResponses`.
+        if let (Some(id), Some(method)) = (value.get("id"), method) {
+            if let Some(conn) = self.connections.get(language) {
+                let result = match method {
+                    "workspace/configuration" => {
+                        let items = value
+                            .pointer("/params/items")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .map(|item| {
+                                        if item.get("section").and_then(Value::as_str)
+                                            == Some("rust-analyzer")
+                                        {
+                                            rust_analyzer_settings()
+                                        } else {
+                                            Value::Null
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        Value::Array(items)
+                    }
+                    _ => Value::Null,
+                };
+                conn.respond(id, &result);
+            }
+            return false;
+        }
+        if method.is_none()
+            && let Some(id) = value.get("id").and_then(Value::as_i64)
+        {
             let result = match value.get("error") {
                 Some(err) => Err(err
                     .get("message")
@@ -440,7 +494,7 @@ impl Client {
             return false;
         }
 
-        let Some(method) = value.get("method").and_then(Value::as_str) else {
+        let Some(method) = method else {
             return false;
         };
         if method == "$/oxide/serverExited" {

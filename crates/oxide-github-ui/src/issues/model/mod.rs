@@ -87,6 +87,7 @@ pub(super) struct IssuesModel {
     unsaved_edits: HashMap<(Option<u32>, GithubTarget, u32), UnsavedEdits>,
     pub(super) error: Option<String>,
     pub(super) submitting: bool,
+    pub(super) assigning_self: bool,
     /// The repository's users and labels.
     pub(super) candidates: Option<Arc<PullRequestCandidates>>,
     pub(super) list: IssueList,

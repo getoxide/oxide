@@ -389,6 +389,44 @@ impl TerminalSessionView {
         }
     }
 
+    pub(super) fn set_block_selection(
+        &mut self,
+        block_ix: usize,
+        next_sel: Option<((u32, u16), (u32, u16))>,
+        cx: &mut Context<Self>,
+    ) {
+        if next_sel.is_none() {
+            for b in &mut self.model.blocks {
+                b.selection = None;
+            }
+            cx.notify();
+            return;
+        }
+        self.fullscreen_selection = None;
+        for (ix, b) in self.model.blocks.iter_mut().enumerate() {
+            b.selection = if ix == block_ix { next_sel } else { None };
+        }
+        // Collapse any stale selection in the command line so Ctrl+C copies the newly
+        // selected command output rather than the composer text.
+        if !self.composer.read(cx).selected_range().is_empty() {
+            self.composer.update(cx, |s, cx| {
+                let c = s.cursor();
+                s.set_selected_range(c..c, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_terminal_selection(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.fullscreen_selection.take().is_some();
+        for b in &mut self.model.blocks {
+            changed |= b.selection.take().is_some();
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub(super) fn copy_selection(&self, cx: &mut App) -> bool {
         if self.model.is_fullscreen_viewport() {
             if let Some(sel) = self.fullscreen_selection {

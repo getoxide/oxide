@@ -79,7 +79,8 @@ mod tests;
 
 use super::model::{
     ConflictsTick, ContextSwitch, CreateFields, MergeActionInFlight, NewCreate, ParkedCreate,
-    PrDetailCache, PrDetailSlot, PrDetailTab, PrListEntry, PrMode, PullRequestsModel, UnsentText,
+    PendingPrAction, PrDetailCache, PrDetailSlot, PrDetailTab, PrListEntry, PrMode,
+    PullRequestsModel, UnsentText,
 };
 
 pub(super) use render::tone_color;

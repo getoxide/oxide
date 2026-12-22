@@ -1063,6 +1063,8 @@ impl CodeWorkbenchView {
         self.dismiss_diagnostic_hover(cx);
         if let Some((path, old_srv)) = old_srv_to_close {
             self.lsp.did_close(&path, Some(&old_srv));
+            self.lsp
+                .schedule_idle_stop_if_unused(Some(&old_srv), cx, |v| &mut v.lsp);
         } else if let Some(active) = self.model.active_path().map(str::to_string) {
             self.lsp.clear_diagnostics_for_path(&active);
         }

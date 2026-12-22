@@ -310,6 +310,8 @@ pub struct CodeWorkbenchView {
     settings: CodeEditorSettings,
     custom_server_languages: Vec<String>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
+    copied_code_block: Option<u64>,
+    _copied_code_block_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     split_preview_focus: FocusHandle,
     focus_language_popover_on_next_render: bool,
@@ -660,6 +662,7 @@ impl CodeWorkbenchView {
         let lsp = LspManager::new(
             project_id.unwrap_or(0),
             root_path.clone(),
+            std::sync::Arc::clone(&CoreGlobal::read(cx).core),
             // Every caller of `on_update` runs while this view is already being updated (inside
             // `did_open` or a `this.update` of an LSP task), so updating it again right away would
             // panic with a double lease. Defer to the end of the current effect cycle instead.
@@ -714,6 +717,8 @@ impl CodeWorkbenchView {
             settings,
             custom_server_languages,
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
+            copied_code_block: None,
+            _copied_code_block_task: None,
             focus_handle: cx.focus_handle(),
             split_preview_focus: cx.focus_handle(),
             focus_language_popover_on_next_render: false,

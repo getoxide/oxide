@@ -6,6 +6,9 @@ use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc;
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
@@ -86,35 +89,55 @@ pub fn relaunch_current_app() -> std::io::Result<()> {
     Ok(())
 }
 
-/// `ShellExecuteW`, then `rundll32` if it fails.
+/// `ShellExecuteW`, then `rundll32` if it fails. Runs on a short-lived background thread so
+/// COM/DDE/browser launch IPC never blocks or re-enters the GPUI UI thread.
 pub fn open_url(url: &str) {
-    let wide_url: Vec<u16> = std::ffi::OsStr::new(url)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let wide_op: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: ShellExecuteW is called with valid null-terminated UTF-16 strings.
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            wide_op.as_ptr(),
-            wide_url.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1, // SW_SHOWNORMAL
-        )
-    };
-    if (result as usize) <= 32 {
-        diag::best_effort(
-            "rundll32",
-            crate::command::os_command("rundll32")
-                .args(["url.dll,FileProtocolHandler", url])
-                .spawn(),
-        );
-    }
+    let url = url.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("oxide-open-url".into())
+        .spawn(move || {
+            let wide_url: Vec<u16> = std::ffi::OsStr::new(&url)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let wide_op: Vec<u16> = std::ffi::OsStr::new("open")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `CoInitializeEx` is called with null reserved pointer and standard STA
+            // flags on a thread we own; `CoUninitialize` is called below only if it succeeded.
+            let co_init = unsafe {
+                CoInitializeEx(
+                    std::ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            // SAFETY: `ShellExecuteW` is called with valid null-terminated UTF-16 strings that
+            // outlive the call.
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    wide_op.as_ptr(),
+                    wide_url.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1, // SW_SHOWNORMAL
+                )
+            };
+            if (result as usize) <= 32 {
+                diag::best_effort(
+                    "rundll32",
+                    crate::command::os_command("rundll32")
+                        .args(["url.dll,FileProtocolHandler", &url])
+                        .spawn(),
+                );
+            }
+            if co_init >= 0 {
+                // SAFETY: matches the successful `CoInitializeEx` on this same thread.
+                unsafe { CoUninitialize() };
+            }
+        });
+    diag::best_effort("spawn open_url thread", spawned);
 }
 
 /// File Explorer.
@@ -122,16 +145,21 @@ pub fn file_manager_name() -> &'static str {
     "File Explorer"
 }
 
-/// Shows `path` selected in Explorer.
+/// Shows `path` selected in Explorer. Runs on a short-lived background thread so spawning cannot
+/// block the UI thread.
 pub fn reveal_in_file_manager(path: &Path) {
-    use std::os::windows::process::CommandExt;
-    // `raw_arg`: the quoted path is one argument, so a comma in a folder name cannot split it.
-    diag::best_effort(
-        "explorer",
-        crate::command::os_command("explorer")
-            .raw_arg(crate::explorer::select_arg(&path.to_string_lossy()))
-            .spawn(),
-    );
+    let arg = crate::explorer::select_arg(&path.to_string_lossy());
+    let spawned = std::thread::Builder::new()
+        .name("oxide-reveal-path".into())
+        .spawn(move || {
+            use std::os::windows::process::CommandExt;
+            // `raw_arg`: the quoted path is one argument, so a comma in a folder name cannot split it.
+            diag::best_effort(
+                "explorer",
+                crate::command::os_command("explorer").raw_arg(arg).spawn(),
+            );
+        });
+    diag::best_effort("spawn reveal_in_file_manager thread", spawned);
 }
 
 /// Windows shows no Dock icon.

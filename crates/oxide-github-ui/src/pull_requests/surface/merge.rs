@@ -178,14 +178,14 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.target.clone() else {
             return;
         };
-        self.model.begin_action();
+        self.model.begin_action_kind(PendingPrAction::Close);
         cx.notify();
         let pid_bg = pid.clone();
         run_core(
             cx,
             move |core| core.close_pull_request_for_target(&pid_bg, number),
             move |this, result, cx| {
-                this.model.submitting = false;
+                this.model.end_action();
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();
@@ -207,14 +207,18 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.target.clone() else {
             return;
         };
-        self.model.begin_action();
+        self.model.begin_action_kind(if draft {
+            PendingPrAction::ConvertToDraft
+        } else {
+            PendingPrAction::MarkReady
+        });
         cx.notify();
         let pid_bg = pid.clone();
         run_core(
             cx,
             move |core| core.set_pull_request_draft_for_target(&pid_bg, number, draft),
             move |this, result, cx| {
-                this.model.submitting = false;
+                this.model.end_action();
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();
@@ -234,14 +238,14 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.target.clone() else {
             return;
         };
-        self.model.begin_action();
+        self.model.begin_action_kind(PendingPrAction::UpdateBranch);
         cx.notify();
         let pid_bg = pid.clone();
         run_core(
             cx,
             move |core| core.update_pull_request_branch_for_target(&pid_bg, number),
             move |this, result, cx| {
-                this.model.submitting = false;
+                this.model.end_action();
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();

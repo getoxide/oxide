@@ -17,6 +17,28 @@ pub(super) fn scroll_line_to_top(
 }
 
 impl CodeWorkbenchView {
+    pub(super) fn copy_markdown_code_block(
+        &mut self,
+        code_hash: u64,
+        code: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.copied_code_block = Some(code_hash);
+        cx.notify();
+        self._copied_code_block_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _updated = weak.update(cx, |this, cx| {
+                if this.copied_code_block == Some(code_hash) {
+                    this.copied_code_block = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub(super) fn render_active_dual_mode_split(
         &self,
         view: &WeakEntity<Self>,
@@ -286,6 +308,8 @@ impl CodeWorkbenchView {
                     // An anchor link asks where its heading was painted.
                     state.update(cx, |state, cx| state.set_hit_testable(true, cx));
                     let view = view.clone();
+                    let view_for_copy = view.clone();
+                    let copied_code_block = self.copied_code_block;
                     let reveal_scroll = scroll_handle.clone();
                     let tv = TextView::new(&state)
                         .style(md_style.clone())
@@ -301,6 +325,8 @@ impl CodeWorkbenchView {
                             let mut hasher = std::collections::hash_map::DefaultHasher::new();
                             code.hash(&mut hasher);
                             let code_hash = hasher.finish();
+                            let is_copied = copied_code_block == Some(code_hash);
+                            let view_for_copy = view_for_copy.clone();
                             h_flex()
                                 .items_center()
                                 .gap_1()
@@ -315,13 +341,21 @@ impl CodeWorkbenchView {
                                     )))
                                     .ghost()
                                     .xsmall()
-                                    .icon(IconName::Copy)
-                                    .tooltip("Copy code")
+                                    .icon(if is_copied {
+                                        Icon::new(IconName::Check).text_color(palette.success)
+                                    } else {
+                                        Icon::new(IconName::Copy)
+                                    })
+                                    .tooltip(if is_copied { "Copied" } else { "Copy code" })
                                     .on_click(
                                         move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code.to_string(),
-                                            ));
+                                            let _updated = view_for_copy.update(cx, |this, cx| {
+                                                this.copy_markdown_code_block(
+                                                    code_hash,
+                                                    code.to_string(),
+                                                    cx,
+                                                );
+                                            });
                                         },
                                     ),
                                 )
