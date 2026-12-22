@@ -208,21 +208,26 @@ pub(crate) fn push_branch_if_needed(cwd: &Path, branch: &str) -> Result<()> {
             "`{branch}` is protected; push a new branch instead."
         )));
     }
+    if !needs_push(cwd, branch) {
+        return Ok(());
+    }
     let local = format!("refs/heads/{branch}");
     let remote = format!("refs/remotes/origin/{branch}");
-    if ref_exists(cwd, &remote) {
-        let ahead = count(cwd, &format!("{remote}..{local}")).unwrap_or(1);
-        if ahead == 0 {
-            return Ok(());
-        }
-        if count(cwd, &format!("{local}..{remote}")).unwrap_or(0) > 0 {
-            return Err(Error::Git(format!(
-                "`{branch}` is behind and ahead of `origin/{branch}`. Pull (fast-forward) before pushing."
-            )));
-        }
+    if ref_exists(cwd, &remote) && count(cwd, &format!("{local}..{remote}")).unwrap_or(0) > 0 {
+        return Err(Error::Git(format!(
+            "`{branch}` is behind and ahead of `origin/{branch}`. Pull (fast-forward) before pushing."
+        )));
     }
     run_user(cwd, &["push", "-u", "origin", &format!("{local}:{local}")])?;
     Ok(())
+}
+
+/// Whether `origin`, as last fetched, misses commits of the local branch `branch` or the whole
+/// branch. `branch` must be an existing, valid branch name.
+pub(crate) fn needs_push(cwd: &Path, branch: &str) -> bool {
+    let remote = format!("refs/remotes/origin/{branch}");
+    !ref_exists(cwd, &remote)
+        || count(cwd, &format!("{remote}..refs/heads/{branch}")).unwrap_or(1) > 0
 }
 
 /// The checked-out branch name, or `None` while HEAD is detached.

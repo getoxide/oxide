@@ -1,7 +1,10 @@
 //! Shared inline error banner for GitHub Surfaces (Issues and Pull requests).
 
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
-use gpui_kit::{IntoElement, ParentElement as _, Styled as _, div, px};
+use gpui_kit::{
+    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, div, px,
+};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::theme::OxidePalette;
 
@@ -28,10 +31,11 @@ pub(crate) fn render_error_banner(message: String, palette: &OxidePalette) -> im
         )
         .child(
             div()
+                .id("error-banner-text")
                 .flex_1()
                 .min_w_0()
                 .max_h(px(96.0))
-                .overflow_hidden()
+                .overflow_y_scroll()
                 .text_xs()
                 .line_height(px(17.0))
                 .text_color(palette.text)

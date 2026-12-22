@@ -103,6 +103,9 @@ pub fn render_split_button(
     let main_btn = h_flex()
         .id(SharedString::from(format!("{prefix}-main")))
         .test_support()
+        .role(gpui_kit::Role::Button)
+        .aria_label(props.label.clone())
+        .aria_disabled(main_disabled)
         .w_full()
         .h(px(32.0))
         .px_2p5()
@@ -154,6 +157,7 @@ pub fn render_split_button(
             .w(px(30.0))
             .h(px(32.0))
             .disabled(props.menu_disabled)
+            .accessibility_label("More options")
             .icon(IconName::ChevronDown);
         if props.risky {
             btn.custom(

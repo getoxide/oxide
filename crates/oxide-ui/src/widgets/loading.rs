@@ -359,6 +359,29 @@ fn list_skeleton(id_prefix: &str, rows: Div) -> AnyElement {
         .into_any_element()
 }
 
+/// Pulsing bars in the place of rows still loading, each as wide as its fraction of the parent.
+pub fn render_bars_skeleton(
+    id_prefix: &str,
+    widths: &[f32],
+    height_px: f32,
+    cx: &App,
+) -> AnyElement {
+    let skel = cx.theme().skeleton;
+    let id = SharedString::from(format!("{id_prefix}-skeleton"));
+    div()
+        .id(id.clone())
+        .test_support()
+        .w_full()
+        .child(wrap_pulse(
+            SharedString::from(format!("{id}-pulse")),
+            v_flex()
+                .w_full()
+                .gap_2()
+                .children(widths.iter().map(|w| skeleton_block(*w, height_px, skel))),
+        ))
+        .into_any_element()
+}
+
 /// Animated skeleton chooser rows matching the Issue templates picker.
 pub fn render_templates_skeleton(id_prefix: &str, cx: &App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;

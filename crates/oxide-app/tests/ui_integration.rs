@@ -8484,6 +8484,9 @@ if args[:2] == ["pr", "list"]:
         if idx + 1 < len(args):
             q = args[idx + 1].lower()
             out = [p for p in out if q in p["title"].lower()]
+    if "--head" in args:
+        head = args[args.index("--head") + 1]
+        out = [p for p in out if p["headRefName"] == head]
     print(json.dumps(out))
     sys.exit(0)
 if args[:2] == ["pr", "view"]:
@@ -9229,67 +9232,65 @@ fn pr_surface_keyboard_create_mode_traversal_submit_and_escape(cx: &mut TestAppC
                 .read(cx)
                 .prs_view()
                 .read(cx)
-                .create_first_field_focused(window, cx),
-            "Create mode must auto-focus the first interactive control"
+                .is_create_title_focused(window, cx),
+            "Create mode must focus the title"
         );
     })
     .unwrap();
 
-    // 2. Tab reaches title, draft checkbox, submit button; Shift+Tab reaches back button.
-    for _ in 0..10 {
-        let title_focused = cx
-            .update_window(handle, |_, window, cx| {
-                window.render_frame(cx);
-                window.find("pr-create-title").focused() == Some(true)
-            })
-            .unwrap();
-        if title_focused {
-            break;
-        }
-        cx.simulate_keystrokes(handle, "tab");
-    }
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("pr-create-title").focused(), Some(true));
-    })
-    .unwrap();
-
-    for _ in 0..20 {
-        let draft_focused = cx
-            .update_window(handle, |_, window, cx| {
-                window.render_frame(cx);
-                window.find("pr-create-draft-toggle").focused() == Some(true)
-            })
-            .unwrap();
-        if draft_focused {
-            break;
-        }
-        cx.simulate_keystrokes(handle, "tab");
-    }
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("pr-create-draft-toggle").focused(), Some(true));
-    })
-    .unwrap();
-    press_key(cx, handle, "space");
-
+    // 2. Escape closes an open branch list before it leaves the form.
     cx.simulate_keystrokes(handle, "tab");
+    press_key(cx, handle, "enter");
+    press_key(cx, handle, "escape");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find("pr-create-submit").focused(), Some(true));
+        assert!(window.try_find("pr-create-back").is_some());
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .contains_focused(window, cx),
+            "Escape on an open list must stay in the form"
+        );
+    })
+    .unwrap();
+    // 3. Tab reaches both parts of the split button, whose menu chooses a draft.
+    for id in ["pr-create-split-main", "pr-create-split-toggle"] {
+        let mut focused = false;
+        for _ in 0..30 {
+            focused = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.find(id).focused() == Some(true)
+                })
+                .unwrap();
+            if focused {
+                break;
+            }
+            cx.simulate_keystrokes(handle, "tab");
+        }
+        assert!(focused, "Tab must reach {id}");
+    }
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("pr-create-kind-draft", cx);
     })
     .unwrap();
 
-    // 3. Mod+Enter submits from Create mode.
+    // 4. Mod+Enter submits from Create mode.
     cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
     cx.run_until_parked();
     let log = std::fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
-        log.contains("pr create"),
-        "Mod+Enter in Create mode must submit PR creation; log={log}"
+        log.lines()
+            .any(|call| call.starts_with("pr create") && call.contains("--draft")),
+        "Mod+Enter in Create mode must create the draft; log={log}"
     );
 
-    // 4. Return to list via Escape, re-open Create mode, and press Escape -> returns to list with prs-surface focused.
+    // 5. Return to list via Escape, re-open Create mode, and press Escape -> returns to list with prs-surface focused.
     cx.simulate_keystrokes(handle, "escape");
     cx.run_until_parked();
     for _ in 0..5 {

@@ -22,18 +22,20 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Size, StyledExt as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div, px,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, ScrollHandle, SharedString,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use oxide_core::{
     GithubAvailability, IssueCloseReason, IssueStatus, LinkedIssue, PullRequestLabel,
 };
 
+use self::compose::CreateInputs;
 use self::look::IssuePhase;
 
 use crate::github_cache::GithubProjectCache;
 use crate::issues::model::compose::Compose;
 use crate::issues::model::{ContextSwitch, IssuesMode, IssuesModel};
+use crate::widgets::create_form::SurfaceFocus;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::run_core;
 use oxide_ui::theme::{FontRole, OxideTheme};
@@ -64,14 +66,10 @@ struct IssueHeaderProps<'a> {
 /// Right-dock GitHub Issues surface.
 type OpenPrCallback = Arc<dyn Fn(u32, &mut gpui_kit::App) + Send + Sync>;
 
-/// A new issue form the user was moved away from before sending it.
+/// A new issue form left before sending it. Its inputs stay alive, so undo still works.
 struct ParkedCreate {
-    title: String,
-    body: String,
     compose: Compose,
-    inputs: HashMap<String, Entity<InputState>>,
-    textareas: HashMap<String, Entity<TextareaState>>,
-    subscriptions: Vec<Subscription>,
+    inputs: CreateInputs,
 }
 
 pub struct IssuesSurface {
@@ -83,8 +81,9 @@ pub struct IssuesSurface {
     parked_create: HashMap<(Option<u32>, oxide_core::GithubTarget), ParkedCreate>,
     issues_list_state: ListState,
     issues_list_synced_generation: u64,
-    pending_create_focus: bool,
-    pending_surface_focus: bool,
+    /// The form, or its first template, takes focus once it can be drawn.
+    pending_create_focus: Option<SurfaceFocus>,
+    pending_surface_focus: Option<SurfaceFocus>,
     search_input: Entity<InputState>,
     _list_fetch_task: Option<Task<()>>,
 
@@ -118,12 +117,9 @@ pub struct IssuesSurface {
     close_reason: IssueCloseReason,
     search_debounce: Option<Task<()>>,
 
-    create_title_input: Entity<InputState>,
-    create_body_input: Entity<TextareaState>,
-    create_body_preview: bool,
-    form_inputs: HashMap<String, Entity<InputState>>,
-    form_textareas: HashMap<String, Entity<TextareaState>>,
-    form_subscriptions: Vec<Subscription>,
+    /// The inputs of the new issue form, while it is open.
+    create: Option<CreateInputs>,
+    create_scroll: ScrollHandle,
 
     on_open_pr: Option<OpenPrCallback>,
     _poll_task: Option<Task<()>>,
@@ -148,12 +144,6 @@ impl IssuesSurface {
             TextareaState::new(window, cx)
                 .auto_grow(3, 10)
                 .placeholder("Edit comment…")
-        });
-        let create_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
-        let create_body_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(6, 16)
-                .placeholder("Add a description, Markdown is supported")
         });
         let duplicate_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Duplicate of #, then Enter"));
@@ -240,8 +230,8 @@ impl IssuesSurface {
             parked_create: HashMap::new(),
             issues_list_state: ListState::new(0, ListAlignment::Top, px(84.0)),
             issues_list_synced_generation: 0,
-            pending_create_focus: false,
-            pending_surface_focus: false,
+            pending_create_focus: None,
+            pending_surface_focus: None,
             search_input,
             _list_fetch_task: None,
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
@@ -269,12 +259,8 @@ impl IssuesSurface {
             assignee_filter_input,
             close_reason: IssueCloseReason::Completed,
             search_debounce: None,
-            create_title_input,
-            create_body_input,
-            create_body_preview: false,
-            form_inputs: HashMap::new(),
-            form_textareas: HashMap::new(),
-            form_subscriptions: Vec::new(),
+            create: None,
+            create_scroll: ScrollHandle::new(),
             on_open_pr: None,
             _poll_task: Some(poll_task),
             _subscriptions: subs,
@@ -334,11 +320,17 @@ impl IssuesSurface {
             .is_focused(window)
     }
 
+    pub fn create_title(&self, cx: &gpui_kit::App) -> String {
+        self.create
+            .as_ref()
+            .map(|form| form.title.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn is_create_title_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        self.create_title_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
+        self.create
+            .as_ref()
+            .is_some_and(|form| form.title.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub(super) fn is_any_text_input_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
@@ -381,24 +373,7 @@ impl IssuesSurface {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
-            || self
-                .create_title_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            || self
-                .create_body_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            || self
-                .form_inputs
-                .values()
-                .any(|i| i.read(cx).focus_handle(cx).is_focused(window))
-            || self
-                .form_textareas
-                .values()
-                .any(|t| t.read(cx).focus_handle(cx).is_focused(window))
+            || self.is_create_text_focused(window, cx)
     }
 
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -434,7 +409,15 @@ impl IssuesSurface {
         }
     }
 
+    /// Shows the list; a form being filled in is there when it opens again. Nothing happens while
+    /// it is being sent.
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
+        if self.model.mode == IssuesMode::Create {
+            if self.model.is_creating() {
+                return;
+            }
+            self.park_create();
+        }
         if self.model.reset_to_list() {
             self.drop_detail_view();
             self.load_list(cx);
@@ -476,7 +459,7 @@ impl IssuesSurface {
         if changes && self.model.target.is_some() {
             match self.model.mode {
                 IssuesMode::Detail(_) => self.park_edits(cx),
-                IssuesMode::Create => self.park_create(cx),
+                IssuesMode::Create => self.park_create(),
                 IssuesMode::List => {}
             }
         }
@@ -590,18 +573,7 @@ impl IssuesSurface {
         match self.model.mode {
             IssuesMode::List => {}
             IssuesMode::Detail(_) => self.navigate_back_from_detail(Some(window), cx),
-            IssuesMode::Create => {
-                if self.model.submitting {
-                    return;
-                }
-                if self.model.compose.back_to_chooser() {
-                    self.pending_create_focus = true;
-                } else {
-                    self.model.mode = IssuesMode::List;
-                    self.focus_handle.focus(window, cx);
-                }
-                cx.notify();
-            }
+            IssuesMode::Create => self.leave_create(window, cx),
         }
     }
 }
@@ -610,7 +582,9 @@ impl Render for IssuesSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_unsent_text(window, cx);
         self.restore_edits(window, cx);
-        if std::mem::take(&mut self.pending_surface_focus) {
+        if let Some(focus) = self.pending_surface_focus.take()
+            && focus.applies(&self.focus_handle, window, cx)
+        {
             self.focus_handle.focus(window, cx);
         }
         let theme_state = OxideTheme::read(cx);
@@ -707,7 +681,11 @@ impl Render for IssuesSurface {
                 .into_any_element();
         }
 
-        let can_go_back = !matches!(self.model.mode, IssuesMode::List) && !self.model.submitting;
+        let can_go_back = match self.model.mode {
+            IssuesMode::List => false,
+            IssuesMode::Create => !self.model.is_creating(),
+            IssuesMode::Detail(_) => !self.model.submitting,
+        };
         let entity = cx.entity();
         let content = match self.model.mode {
             IssuesMode::List => self.render_list(surfaces_font, window, cx),

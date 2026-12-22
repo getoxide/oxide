@@ -2,6 +2,7 @@
 
 pub mod avatar;
 pub mod back_swipe;
+pub(crate) mod create_form;
 pub mod detail_tabs;
 pub mod empty_list;
 pub mod error_banner;

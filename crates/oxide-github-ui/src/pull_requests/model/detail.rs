@@ -125,7 +125,11 @@ impl PullRequestsModel {
             self.detail_refresh_pulse_gen = 0;
             self.reset_detail_choices();
         }
-        self.error = None;
+        let terminal = self.terminal_id;
+        self.error = self
+            .target
+            .clone()
+            .and_then(|target| self.create_notices.remove(&(terminal, target, number)));
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
         DetailFetch {
             request_id: self.detail_request_id,

@@ -5,6 +5,7 @@ State lives next to this script in `state.json`, which the test writes:
   {"auth": "ok" | "logged_out", "default_branch": "main", "next_number": 7, "prs": {"<branch>": {...}},
    "repo": {"mergeCommitAllowed": true, ...}}
 A PR may also carry "author", "body", "comments", "statusCheckRollup" and "diff" (a unified diff).
+"issue_create_error", "pr_create_error" and "templates_error" fail those calls with their text.
 A "review_error" fails every submitted review, and "review_submissions" records the ones accepted.
 Every invocation is recorded in its own file under `calls/` as {"args": [...], "cwd": "...", "git_config": {GIT_CONFIG_*: ...}}:
 concurrent invocations must not share a file, appends are not atomic on Windows.
@@ -111,6 +112,7 @@ if args[:2] == ["repo", "view"]:
     }
     repo.update(state.get("repo", {}))
     repo["defaultBranchRef"] = {"name": state.get("default_branch", "main")}
+    repo.setdefault("nameWithOwner", "fake/repo")
     print(json.dumps(repo))
     sys.exit(0)
 
@@ -274,6 +276,11 @@ if args[:2] == ["pr", "edit"]:
     if state.get("pr_edit_error"):
         sys.stderr.write(state["pr_edit_error"] + "\n")
         sys.exit(1)
+    # "pr_edit_refused" maps a flag to the message that refuses any edit carrying it.
+    for refused, message in state.get("pr_edit_refused", {}).items():
+        if refused in args:
+            sys.stderr.write(message + "\n")
+            sys.exit(1)
     pr = by_number(number_arg())
     if "--body-file" in args or "--body" in args:
         pr["body"] = read_body()
@@ -320,6 +327,9 @@ if len(args) > 1 and args[0] == "api" and args[1].startswith("repos/") and args[
 TEMPLATES_DIR = "repos/{owner}/{repo}/contents/.github/ISSUE_TEMPLATE"
 if len(args) > 1 and args[0] == "api" and args[1].startswith(TEMPLATES_DIR):
     # `state["issue_templates"]` maps file names to their text; absent, the directory is missing.
+    if state.get("templates_error"):
+        sys.stderr.write(state["templates_error"])
+        sys.exit(1)
     files = state.get("issue_templates")
     if files is None:
         sys.stderr.write("gh: Not Found (HTTP 404)")
@@ -346,6 +356,9 @@ if args[:2] == ["pr", "list"]:
     head = flag("--head")
     if head:
         prs = [p for p in prs if p.get("headRefName") == head]
+    base = flag("--base")
+    if base:
+        prs = [p for p in prs if p.get("baseRefName") == base]
     prs.sort(key=lambda p: p["number"])
     if flag("--author") == "@me":
         prs = [p for p in prs if p.get("author", {}).get("login") == "me"]
@@ -409,6 +422,11 @@ if args[:2] == ["repo", "clone"]:
         sys.exit(1)
     sys.exit(subprocess.run(["git", "clone", "-q", source, dest]).returncode)
 
+# "view_error" refuses to show any pull request or issue.
+if args[:2] in (["pr", "view"], ["issue", "view"]) and state.get("view_error"):
+    sys.stderr.write(state["view_error"] + "\n")
+    sys.exit(1)
+
 if args[:2] == ["pr", "view"]:
     n = number_arg()
     pr = by_number(n) if n else state.get("prs", {}).get(branch())
@@ -432,6 +450,9 @@ def issue_by_number(n):
 csv = lambda name: [v for v in (flag(name) or "").split(",") if v]
 
 if args[:2] == ["issue", "create"]:
+    if state.get("issue_create_error"):
+        sys.stderr.write(state["issue_create_error"] + "\n")
+        sys.exit(1)
     title = flag("--title")
     body = read_body()
     num = state.get("next_number", 1)
@@ -529,6 +550,9 @@ if args[:2] == ["run", "view"] and "--log-failed" in args:
     sys.exit(0)
 
 if args[:2] == ["pr", "create"]:
+    if state.get("pr_create_error"):
+        sys.stderr.write(state["pr_create_error"] + "\n")
+        sys.exit(1)
     number = state.get("next_number", 1)
     head = flag("--head") or branch()
     pr = {

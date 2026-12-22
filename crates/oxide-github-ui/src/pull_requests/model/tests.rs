@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::Task;
 use oxide_core::{
     CheckState, MergeMethod, MergeState, PullRequest, PullRequestDetail, PullRequestDraft,
-    PullRequestListStatus, PullRequestPhase, ReactionContent,
+    PullRequestListStatus, PullRequestPhase, PullRequestReadiness, PullRequestSetting,
+    ReactionContent, UnsetPullRequestSetting,
 };
 
 use super::*;
@@ -305,13 +306,10 @@ fn closing_the_detail_forgets_it_and_outdates_its_fetch() {
     assert!(!model.is_current_fetch(fetch.request_id, &GithubTarget::Project(1), 1));
 }
 
-fn parked(title: &str) -> ParkedCreate {
-    ParkedCreate {
-        title: title.to_string(),
-        body: "body".to_string(),
-        head: "feat/x".to_string(),
-        base: "main".to_string(),
-        draft: true,
+fn ready(commits: u32) -> PullRequestReadiness {
+    PullRequestReadiness {
+        commits_beyond: Some(commits),
+        ..PullRequestReadiness::default()
     }
 }
 
@@ -321,7 +319,7 @@ fn draft(head: &str, base: &str) -> PullRequestDraft {
         body: "Suggested body".to_string(),
         base: base.to_string(),
         head: head.to_string(),
-        commits_beyond: Some(2),
+        readiness: ready(2),
         protected: false,
         heads: vec!["feat/y".to_string(), head.to_string()],
     }
@@ -330,7 +328,7 @@ fn draft(head: &str, base: &str) -> PullRequestDraft {
 /// A model of Terminal 1 in project 1.
 fn in_terminal() -> PullRequestsModel {
     let mut model = PullRequestsModel::default();
-    model.switch_context(Some(1), Some(1), None);
+    model.switch_context(Some(1), Some(1));
     model
 }
 
@@ -340,16 +338,16 @@ fn each_terminal_reopens_its_own_pull_request() {
     model.begin_detail_fetch(7);
 
     assert_eq!(
-        model.switch_context(Some(2), Some(1), None),
+        model.switch_context(Some(2), Some(1)),
         ContextSwitch::SameProject(None)
     );
     model.close_detail();
     assert_eq!(
-        model.switch_context(Some(1), Some(1), None),
+        model.switch_context(Some(1), Some(1)),
         ContextSwitch::SameProject(Some(7))
     );
     assert_eq!(
-        model.switch_context(Some(1), Some(1), None),
+        model.switch_context(Some(1), Some(1)),
         ContextSwitch::Unchanged
     );
 }
@@ -362,14 +360,14 @@ fn another_project_starts_from_an_empty_list() {
     model.begin_detail_fetch(7);
 
     assert_eq!(
-        model.switch_context(Some(1), Some(2), None),
+        model.switch_context(Some(1), Some(2)),
         ContextSwitch::NewProject(None)
     );
 
     assert_eq!(model.mode, PrMode::List);
     assert!(model.prs.is_empty() && model.detail.is_none() && model.outcome.is_none());
     assert_eq!(
-        model.switch_context(Some(1), Some(1), None),
+        model.switch_context(Some(1), Some(1)),
         ContextSwitch::NewProject(Some(7))
     );
 }
@@ -383,85 +381,226 @@ fn a_pull_request_shown_in_another_terminal_waits_for_it() {
     assert!(!model.show_pull_request(2, p1, 9));
 
     assert_eq!(
-        model.switch_context(Some(2), Some(1), None),
+        model.switch_context(Some(2), Some(1)),
         ContextSwitch::SameProject(Some(9))
     );
 }
 
-#[test]
-fn a_form_left_half_filled_comes_back_when_opened_again() {
+fn loaded(head: &str, base: &str) -> LoadedBranches {
+    LoadedBranches {
+        draft: draft(head, base),
+        bases: vec!["main".to_string(), "develop".to_string()],
+        base: base.to_string(),
+        readiness: ready(2),
+    }
+}
+
+/// A form of `in_terminal` for `feat/x` into `main`.
+fn filled_form() -> PullRequestsModel {
     let mut model = in_terminal();
-    assert!(model.begin_create().is_some_and(|c| c.parked.is_none()));
-    model.switch_context(Some(2), Some(1), Some(parked("Half")));
-    model.switch_context(Some(1), Some(1), None);
+    assert!(model.begin_create(None));
+    let (request, _) = model.begin_branches().expect("form");
+    model
+        .branches_loaded(request, loaded("feat/x", "main"), "", "")
+        .expect("wanted");
+    model
+}
 
-    let create = model.begin_create().expect("in a project");
-
-    assert_eq!(model.mode, PrMode::Create);
-    assert!(model.create_draft_flag);
-    assert_eq!(
-        create.parked.as_ref().map(|p| p.title.as_str()),
-        Some("Half")
-    );
-    let fields = model.load_draft(
-        draft("feat/x", "develop"),
-        Vec::new(),
-        create.parked.as_ref(),
-    );
-    assert_eq!(fields.title, "Half");
-    assert_eq!(model.create_base, "main");
-    assert_eq!(model.base_branches, vec!["develop".to_string()]);
+fn form(model: &mut PullRequestsModel) -> &mut CreateForm {
+    model.create.as_mut().expect("form")
 }
 
 #[test]
-fn a_fresh_form_takes_the_suggested_text_and_base() {
+fn a_fresh_form_takes_the_suggested_text_and_branches() {
     let mut model = in_terminal();
-    model.begin_create();
+    model.begin_create(None);
+    let (request, head) = model.begin_branches().expect("form");
+    assert_eq!(head, None, "Git says which branch is checked out");
+    assert_eq!(form(&mut model).blocked(), Some(Blocked::Loading));
 
-    let fields = model.load_draft(
-        draft("feat/x", "develop"),
-        vec!["main".to_string(), "develop".to_string()],
-        None,
-    );
-
+    let suggestion = model.branches_loaded(request, loaded("feat/x", "develop"), "", "");
     assert_eq!(
-        (fields.title.as_str(), fields.body.as_str()),
-        ("Suggested", "Suggested body")
+        suggestion,
+        Some(Suggestion {
+            title: Some("Suggested".to_string()),
+            body: Some("Suggested body".to_string()),
+        })
     );
-    assert_eq!(fields.head_index, Some(1));
-    assert_eq!(fields.base_index, Some(1));
-    assert_eq!(model.create_head, "feat/x");
-    assert_eq!(model.commits_beyond, Some(2));
+    let form = form(&mut model);
+    assert_eq!(
+        (form.head.as_str(), form.base.as_str()),
+        ("feat/x", "develop")
+    );
+    assert_eq!(form.blocked(), None);
+    assert!(!form.changed("Suggested", "Suggested body"));
 }
 
 #[test]
-fn a_blank_title_is_refused_before_anything_is_sent() {
+fn text_typed_while_the_branches_load_is_kept() {
     let mut model = in_terminal();
-    model.begin_create();
+    model.begin_create(None);
+    let (request, _) = model.begin_branches().expect("form");
 
-    assert!(model.submit_create("  ", "body").is_none());
-    assert_eq!(model.error.as_deref(), Some("Enter a pull request title."));
-    assert!(!model.submitting);
+    let suggestion = model.branches_loaded(request, loaded("feat/x", "main"), "Mine", "");
+    assert_eq!(
+        suggestion,
+        Some(Suggestion {
+            title: None,
+            body: Some("Suggested body".to_string()),
+        })
+    );
+    assert!(form(&mut model).changed("Mine", "Suggested body"));
+}
 
-    let input = model.submit_create(" Title ", "body").expect("titled");
-    assert_eq!(input.title, "Title");
-    assert!(model.submitting);
-    assert_eq!(model.error, None);
+#[test]
+fn another_head_replaces_only_the_text_nobody_edited() {
+    let mut model = filled_form();
+    model.choose_head("feat/y".to_string());
+    let (request, head) = model.begin_branches().expect("form");
+    assert_eq!(head.as_deref(), Some("feat/y"));
+
+    let mut next = loaded("feat/y", "main");
+    next.draft.title = "Other".to_string();
+    next.draft.body = "Other body".to_string();
+    let suggestion = model.branches_loaded(request, next, "Suggested", "Edited");
+    assert_eq!(
+        suggestion,
+        Some(Suggestion {
+            title: Some("Other".to_string()),
+            body: None,
+        })
+    );
+    assert!(
+        form(&mut model).changed("Other", "Other body"),
+        "another head"
+    );
+}
+
+#[test]
+fn a_late_answer_for_the_branch_chosen_before_is_ignored() {
+    let mut model = filled_form();
+    let (late, _) = model.begin_branches().expect("form");
+    model.choose_head("feat/y".to_string());
+    let (last, _) = model.begin_branches().expect("form");
+
+    assert_eq!(
+        model.branches_loaded(late, loaded("feat/x", "main"), "", ""),
+        None
+    );
+    assert!(!model.branches_failed(late, "offline".to_string()));
+    assert_eq!(form(&mut model).head, "feat/y");
+    assert!(model.branches_failed(last, "offline".to_string()));
+    assert_eq!(
+        form(&mut model).blocked(),
+        Some(Blocked::Failed("offline".to_string()))
+    );
+
+    let mut model = filled_form();
+    let late = model.choose_base("develop".to_string()).expect("lookup");
+    let last = model.choose_base("main".to_string()).expect("lookup");
+    assert!(!model.readiness_loaded(late, ready(0)));
+    assert_eq!(form(&mut model).blocked(), Some(Blocked::Checking));
+    assert!(model.readiness_loaded(last, ready(1)));
+    assert_eq!(form(&mut model).blocked(), None);
+}
+
+#[test]
+fn a_base_chosen_before_the_branches_are_read_has_them_read_again() {
+    let mut model = filled_form();
+    let (request, _) = model.begin_branches().expect("form");
+    assert_eq!(model.choose_base("develop".to_string()), None);
+
+    assert!(model.branches_failed(request, "offline".to_string()));
+    assert_eq!(model.choose_base("main".to_string()), None);
+}
+
+#[test]
+fn a_form_says_what_stops_it_and_is_not_sent() {
+    let mut model = filled_form();
+    form(&mut model).readiness = Some(ready(0));
+    assert_eq!(form(&mut model).blocked(), Some(Blocked::NoCommits));
+
+    form(&mut model).readiness = Some(PullRequestReadiness {
+        open_pull_request: Some(pr(9)),
+        ..ready(2)
+    });
+    assert_eq!(
+        form(&mut model).blocked(),
+        Some(Blocked::AlreadyOpen(pr(9)))
+    );
+    assert_eq!(model.submit_create("Title", ""), Err(NotSent::Blocked));
+
+    form(&mut model).draft.as_mut().expect("draft").protected = true;
+    assert_eq!(form(&mut model).blocked(), Some(Blocked::MainBranch));
+    form(&mut model).base = "feat/x".to_string();
+    assert_eq!(form(&mut model).blocked(), Some(Blocked::SameBranch));
+    assert!(!model.is_creating());
+}
+
+#[test]
+fn a_blank_title_is_refused_until_there_is_one() {
+    let mut model = filled_form();
+    assert!(!form(&mut model).title_missing(""), "not before trying");
+    assert_eq!(
+        model.submit_create("  ", "body"),
+        Err(NotSent::MissingTitle)
+    );
+    assert!(!model.is_creating());
+    assert!(form(&mut model).title_missing(""));
+    assert!(!form(&mut model).title_missing("T"));
+
+    form(&mut model).as_draft = true;
+    form(&mut model).reviewers.push("octocat".to_string());
+    let (key, input) = model.submit_create(" Title ", "body").expect("titled");
+    assert_eq!((input.title.as_str(), input.draft), ("Title", true));
+    assert_eq!(input.reviewers, ["octocat"]);
+    assert!(model.is_creating());
+    assert_eq!(
+        model.submit_create("Title", "body"),
+        Err(NotSent::Blocked),
+        "one request at a time"
+    );
+    assert!(model.end_creating(&key));
+    assert!(!model.is_creating());
 }
 
 #[test]
 fn a_created_pull_request_opens_only_where_it_was_sent_from() {
-    let mut model = in_terminal();
-    model.begin_create();
-    let p1 = GithubTarget::Project(1);
-    assert!(model.settle_created(Some(1), p1.clone(), 4));
+    let mut model = filled_form();
+    let (key, _) = model.submit_create("Title", "").expect("sent");
+    model.end_creating(&key);
+    assert!(model.settle_created(key, 4, &[]));
 
-    model.switch_context(Some(2), Some(1), None);
-    assert!(!model.settle_created(Some(1), p1, 5));
+    let mut model = filled_form();
+    let (key, _) = model.submit_create("Title", "").expect("sent");
+    model.switch_context(Some(2), Some(1));
+    assert!(!model.is_creating(), "another Terminal has its own form");
+    assert!(!model.end_creating(&key));
+    assert!(!model.settle_created(key, 5, &[]));
     assert_eq!(
-        model.switch_context(Some(1), Some(1), None),
+        model.switch_context(Some(1), Some(1)),
         ContextSwitch::SameProject(Some(5))
     );
+}
+
+#[test]
+fn a_created_pull_request_says_what_was_not_set_on_it() {
+    let mut model = filled_form();
+    let (key, _) = model.submit_create("Title", "").expect("sent");
+    let refused = UnsetPullRequestSetting {
+        setting: PullRequestSetting::Reviewers,
+        reason: "octocat is not a collaborator".to_string(),
+    };
+    assert!(model.settle_created(key, 4, &[refused]));
+
+    model.begin_detail_fetch(4);
+    let notice = model.error.clone().expect("notice");
+    assert!(
+        notice.contains("reviewers (octocat is not a collaborator)"),
+        "{notice}"
+    );
+    model.begin_detail_fetch(4);
+    assert_eq!(model.error, None, "said once");
 }
 
 fn key() -> ListKey {

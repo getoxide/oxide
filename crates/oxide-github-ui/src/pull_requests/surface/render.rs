@@ -101,14 +101,18 @@ impl Render for PullRequestsSurface {
             let typing = [
                 self.comment_input.focus_handle(cx),
                 self.edit_comment_input.focus_handle(cx),
-                self.create_title_input.focus_handle(cx),
-                self.create_body_input.focus_handle(cx),
             ]
             .iter()
-            .any(|handle| handle.is_focused(window));
+            .any(|handle| handle.is_focused(window))
+                || self.is_parked_text_focused(window, cx);
             if typing {
                 self.focus_handle.focus(window, cx);
             }
+        }
+        if let Some(focus) = self.pending_surface_focus.take()
+            && focus.applies(&self.focus_handle, window, cx)
+        {
+            self.focus_handle.focus(window, cx);
         }
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
@@ -204,12 +208,16 @@ impl Render for PullRequestsSurface {
                 .into_any_element();
         }
 
-        let can_go_back = !matches!(self.model.mode, PrMode::List) && !self.model.submitting;
+        let can_go_back = match self.model.mode {
+            PrMode::List => false,
+            PrMode::Create => !self.model.is_creating(),
+            PrMode::Detail(_) => !self.model.submitting,
+        };
         let entity = cx.entity();
         let content = match self.model.mode {
             PrMode::List => self.render_list(surfaces_font, window, cx),
 
-            PrMode::Create => self.render_create(cx),
+            PrMode::Create => self.render_create(window, cx),
 
             PrMode::Detail(number) => self.render_detail(number, window, cx),
         };

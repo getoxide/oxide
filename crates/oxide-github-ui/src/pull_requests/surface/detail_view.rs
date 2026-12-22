@@ -439,9 +439,18 @@ impl PullRequestsSurface {
             .bg(palette.background)
             .child(nav)
             .when_some(self.model.error.clone(), |col, err| {
-                col.child(div().px_3().pt_2().child(
-                    crate::widgets::error_banner::render_error_banner(err, &palette),
-                ))
+                col.child(
+                    div()
+                        .id("pr-detail-error")
+                        .test_support()
+                        .role(gpui_kit::Role::Alert)
+                        .aria_label(err.clone())
+                        .px_3()
+                        .pt_2()
+                        .child(crate::widgets::error_banner::render_error_banner(
+                            err, &palette,
+                        )),
+                )
             })
             .children(header)
             .children(tabs)
@@ -497,6 +506,7 @@ impl PullRequestsSurface {
                             .child(render_markdown_editor(
                                 MarkdownEditorProps {
                                     id_prefix: "pr-body-edit-md",
+                                    label: "Description",
                                     textarea: &self.edit_body_input,
                                     preview_active: self.edit_body_preview,
                                     disabled: self.model.submitting,
@@ -853,6 +863,7 @@ impl PullRequestsSurface {
                     .child(render_markdown_editor(
                         MarkdownEditorProps {
                             id_prefix: "pr-comment-md",
+                            label: "Comment",
                             textarea: &self.comment_input,
                             preview_active: self.comment_preview,
                             disabled: self.model.submitting,

@@ -17,7 +17,7 @@ use oxide_core::{
 
 use super::logic::{
     MergeBox, any_pull_request_left, conflicts_recomputing, dedupe_checks, default_merge_method,
-    mark_conflicts_recomputing, merge_box_as, rerunnable_runs, restore_conflicts,
+    describe_not_set, mark_conflicts_recomputing, merge_box_as, rerunnable_runs, restore_conflicts,
 };
 use crate::widgets::reactions::toggle_reaction_groups;
 use oxide_ui::widgets::markdown::MarkdownBlock;
@@ -28,7 +28,7 @@ mod list;
 #[cfg(test)]
 mod tests;
 
-pub(super) use compose::{CreateFields, NewCreate, ParkedCreate};
+pub(super) use compose::{Blocked, CreateForm, FormKey, LoadedBranches, NotSent, Suggestion};
 pub(super) use detail::{
     MergeActionInFlight, PrDetailCache, PrDetailSlot, PrDetailTab, UnsentText,
 };
@@ -62,20 +62,20 @@ pub(super) struct PullRequestsModel {
     pub(super) remote_unlinked: bool,
     /// The pull request each Terminal has open, per repository target.
     open_pr: HashMap<(Option<u32>, GithubTarget), u32>,
-    parked_create: HashMap<(Option<u32>, GithubTarget), ParkedCreate>,
     /// Whether GitHub can be asked about the project.
     pub(super) state: Option<IssuesState>,
-    pub(super) draft: Option<PullRequestDraft>,
-    pub(super) base_branches: Vec<String>,
-    pub(super) create_head: String,
-    pub(super) create_base: String,
-    pub(super) create_draft_flag: bool,
-    /// How many commits the head has beyond the base, when it can be told.
-    pub(super) commits_beyond: Option<u32>,
+    /// The new pull request form, while it is open.
+    pub(super) create: Option<CreateForm>,
+    /// Counts the requests of the forms, so a late answer is told from the last one.
+    create_requests: u64,
+    /// The forms being sent.
+    creating: HashSet<FormKey>,
+    /// What to say when a pull request just created opens, per Terminal.
+    create_notices: HashMap<(Option<u32>, GithubTarget, u32), String>,
     pub(super) mode: PrMode,
     /// What a failed load or action says.
     pub(super) error: Option<String>,
-    /// An action on the shown pull request or the new one is on its way.
+    /// An action on the shown pull request is on its way.
     pub(super) submitting: bool,
     pub(super) pending_action: Option<PendingPrAction>,
 
@@ -174,27 +174,25 @@ impl PullRequestsModel {
         }
     }
 
-    /// Moves to another Terminal or Project, remembering what this one had open; `typed` is the
-    /// new pull request form, if it is shown.
+    /// Moves to another Terminal or Project, remembering what this one had open. The view sets
+    /// the new pull request form aside first.
     #[cfg(test)]
     pub(super) fn switch_context(
         &mut self,
         terminal_id: Option<u32>,
         project_id: Option<u32>,
-        typed: Option<ParkedCreate>,
     ) -> ContextSwitch {
         let context = match project_id {
             Some(pid) => GithubContext::Project(pid),
             None => GithubContext::None,
         };
-        self.switch_github_context(terminal_id, &context, typed)
+        self.switch_github_context(terminal_id, &context)
     }
 
     pub(super) fn switch_github_context(
         &mut self,
         terminal_id: Option<u32>,
         context: &GithubContext,
-        typed: Option<ParkedCreate>,
     ) -> ContextSwitch {
         let next_target = context.target();
         let next_unlinked = context.is_remote_unlinked();
@@ -210,14 +208,8 @@ impl PullRequestsModel {
                 PrMode::Detail(number) => {
                     self.open_pr.insert(key, number);
                 }
-                PrMode::List => {
+                PrMode::List | PrMode::Create => {
                     self.open_pr.remove(&key);
-                }
-                PrMode::Create => {
-                    self.open_pr.remove(&key);
-                    if let Some(typed) = typed {
-                        self.park_create(typed);
-                    }
                 }
             }
         }
@@ -244,7 +236,7 @@ impl PullRequestsModel {
         self.list_request_id = self.list_request_id.wrapping_add(1);
         self.awaiting_prefetch = false;
         self.candidates = None;
-        self.draft = None;
+        self.create = None;
         self.outcome = None;
         self.recently_merged.clear();
         self.merge_in_flight = None;

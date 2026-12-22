@@ -9,7 +9,7 @@ pub(super) mod list;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::GithubContext;
@@ -88,6 +88,8 @@ pub(super) struct IssuesModel {
     pub(super) error: Option<String>,
     pub(super) submitting: bool,
     pub(super) assigning_self: bool,
+    /// The forms being sent, by the Terminal and repository they were filled in for.
+    creating: HashSet<(Option<u32>, GithubTarget)>,
     /// The repository's users and labels.
     pub(super) candidates: Option<Arc<PullRequestCandidates>>,
     pub(super) list: IssueList,
@@ -157,8 +159,7 @@ impl IssuesModel {
         self.open.close();
         self.open.scroll_generation = self.open.scroll_generation.wrapping_add(1);
         self.candidates = None;
-        self.compose.templates = None;
-        self.compose.chosen_template = None;
+        self.compose = Compose::default();
         self.error = None;
         ContextSwitch::OtherProject { reopen }
     }
@@ -300,6 +301,27 @@ impl IssuesModel {
         Some(text)
     }
 
+    /// Whether the form of this dock is being sent; it can't be sent again, left or discarded.
+    pub(super) fn is_creating(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| self.creating.contains(&(self.terminal_id, target.clone())))
+    }
+
+    /// Starts sending the form of this dock. `None` when it already is.
+    pub(super) fn begin_creating(&mut self) -> Option<(Option<u32>, GithubTarget)> {
+        let form = (self.terminal_id, self.target.clone()?);
+        self.creating.insert(form.clone()).then_some(form)
+    }
+
+    /// The form's request ended. Whether that form still shows.
+    pub(super) fn end_creating(&mut self, form: &(Option<u32>, GithubTarget)) -> bool {
+        self.creating.remove(form);
+        self.mode == IssuesMode::Create
+            && self.terminal_id == form.0
+            && self.target.as_ref() == Some(&form.1)
+    }
+
     /// Takes in the issue GitHub created from the form of `terminal_id`'s dock. True when that
     /// form still shows, so the view opens the issue; a dock left meanwhile opens it on return.
     pub(super) fn created(
@@ -315,6 +337,8 @@ impl IssuesModel {
         if self.mode != IssuesMode::Create {
             return false;
         }
+        self.mode = IssuesMode::List;
+        self.compose.restart();
         self.issue_stack.clear();
         true
     }
