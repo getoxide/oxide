@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::base::text::TextView;
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
-use gpui_kit::component::button::{
-    Button, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _,
-};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{
     Copy as InputCopy, Cut as InputCut, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
@@ -126,8 +124,8 @@ use oxide_ui::shortcuts::{
     SelectFileTab2, SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7,
     SelectFileTab8, SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover, ShrinkSelection,
     SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
-    ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
-    TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
+    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSplitFocus, ToggleSplitPreview,
+    TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
 };
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
@@ -166,6 +164,7 @@ mod quick_open;
 mod render;
 mod search;
 mod tabs;
+mod view_mode_switch;
 
 /// What the view keeps for a tab's buffer.
 struct TabBuffer {

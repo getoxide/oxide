@@ -2067,13 +2067,14 @@ mod tests {
         });
         window.run_until_parked();
 
-        // Split the active tab right using the tab-bar button.
+        // Split the active tab right with the shortcut's action: the tab bar has no button for it.
         cx.update_window(handle, |_, win, cx| {
             win.render_frame(cx);
-            assert!(win.try_find("code-split-right-btn").is_some());
-            win.click("code-split-right-btn", cx);
+            assert!(win.try_find("code-split-right-btn").is_none());
         })
         .expect("update window");
+        view.update_in(window, |v, window, cx| v.focus(window, cx));
+        window.dispatch_action(SplitEditorRight);
         cx.run_until_parked();
 
         view.read_with(window, |v, _| {

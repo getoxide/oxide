@@ -43,6 +43,7 @@ icon_assets!(
         ListOrdered,
         ListTodo,
         Maximize2,
+        Minimize2,
         ZoomIn,
         Square,
         FaceSlightlySmiling,
@@ -283,6 +284,17 @@ mod tests {
     };
 
     use super::*;
+
+    /// An icon that is neither in the kit's default bundle nor in `OxideExtraIcons` draws nothing.
+    #[test]
+    fn maximize_and_restore_icons_are_bundled() {
+        for path in ["icons/maximize-2.svg", "icons/minimize-2.svg"] {
+            assert!(
+                OxideAssets.load(path).is_ok_and(|bytes| bytes.is_some()),
+                "{path}"
+            );
+        }
+    }
 
     /// The bundled fonts are variable: a text system that loads only their default instance draws
     /// Markdown `**bold**` and every semibold label as Regular. The test platform fakes its

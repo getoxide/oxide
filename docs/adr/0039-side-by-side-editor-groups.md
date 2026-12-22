@@ -3,6 +3,8 @@
 Status: Accepted. Date: 2026-12-21.
 
 > Amends [ADR-0032](0032-workspace-layout-and-terminal-place.md) (allows up to two side-by-side editor groups inside the Code half).
+>
+> Amended by [ADR-0040](0040-no-split-button-in-the-code-tab-bar.md) (the tab bar has no split button).
 
 The outer centre remains strictly **Terminal half** | **Code half**. Inside the **Code half**, a user may open up to **two** side-by-side **editor groups**, separated by a draggable horizontal divider with a minimum readable column width per group.
 

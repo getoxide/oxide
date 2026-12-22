@@ -22,6 +22,7 @@ Read [docs/agents/domain.md](../agents/domain.md) for how ADRs fit the domain do
 | [ADR-0037](0037-sign-and-notarize-macos-builds.md) | Release | Sign macOS builds with a Developer ID and notarize them; the identity is a secret, so changing Apple account is replacing secrets |
 | [ADR-0038](0038-native-ssh-transport-and-oxide-remote.md) | SSH | Native multiplexed SSHv2/SFTP transport (`russh`) and signed `oxide-remote` persistent PTY sessions |
 | [ADR-0039](0039-side-by-side-editor-groups.md) | Layout | Up to two side-by-side editor groups inside the Code half with shared buffers and auto-collapse |
+| [ADR-0040](0040-no-split-button-in-the-code-tab-bar.md) | Layout | No split button in the Code tab bar; split with the shortcut, the tab context menu or a drag |
 
 ## Superseded ADRs (historical)
 
