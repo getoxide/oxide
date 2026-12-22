@@ -743,6 +743,17 @@ impl Core {
         github::update_pull_request_branch(&self.gh, loc.as_loc(), number)
     }
 
+    /// Runs the failed jobs of these GitHub Actions workflow runs again, and the jobs that need
+    /// them; jobs that passed are kept.
+    pub fn rerun_failed_jobs_for_target(
+        &self,
+        target: &GithubTarget,
+        run_ids: &[u64],
+    ) -> Result<()> {
+        let loc = self.resolve_github_location(target)?;
+        github::rerun_failed_jobs(&self.gh, loc.as_loc(), run_ids)
+    }
+
     /// The people and labels a pull request's settings can pick from.
     pub fn pull_request_candidates(&self, project_id: u32) -> Result<PullRequestCandidates> {
         self.pull_request_candidates_for_target(&GithubTarget::Project(project_id))

@@ -758,6 +758,8 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
         state: CheckState::Success,
         url: None,
         required: true,
+        timed_out: false,
+        run_id: None,
     });
 
     cx.update_window(handle, |_, window, cx| {
@@ -1105,6 +1107,89 @@ fn pr_header_stays_in_place_and_shows_the_whole_title_and_branches(
 }
 
 #[gpui_kit::test]
+fn rerun_takes_the_place_of_merge_while_a_timeout_holds_the_pull_request(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    let job = |name: &str, state, timed_out| oxide_core::PullRequestCheck {
+        name: name.to_string(),
+        state,
+        url: None,
+        required: name == "gate",
+        timed_out,
+        run_id: Some(7),
+    };
+    let mut detail = sample_pr_detail(10, "PR Ten", "Body");
+    detail.merge_state = MergeState::Blocked;
+    detail.checks = vec![
+        job("mac", CheckState::Failure, true),
+        job("gate", CheckState::Failure, false),
+    ];
+    let mut code_failure = detail.clone();
+    code_failure.checks[0].timed_out = false;
+    let mut mergeable = detail.clone();
+    mergeable.merge_state = MergeState::Unstable;
+
+    cx.update_window(handle, |_, window, cx| {
+        open_cached_detail(&surface, code_failure, cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pr-merge-split-main").is_some());
+        assert!(window.try_find("pr-rerun-failed").is_none());
+
+        surface.update(cx, |s, cx| {
+            s.set_detail(mergeable);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-merge-split-main").is_some(),
+            "GitHub still allows the merge"
+        );
+        assert!(window.try_find("pr-rerun-failed").is_none());
+
+        surface.update(cx, |s, cx| {
+            s.set_detail(detail);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("pr-rerun-failed").is_some());
+        assert!(window.try_find("pr-merge-split-main").is_none());
+        assert!(window.try_find("pr-close-btn").is_some());
+        assert!(window.try_find("pr-rerun-disable-auto-merge").is_none());
+
+        surface.update(cx, |s, cx| {
+            s.model.auto_merge = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("pr-rerun-failed").is_some());
+        assert!(window.try_find("pr-rerun-disable-auto-merge").is_some());
+
+        window.click("pr-rerun-failed", cx);
+        window.render_frame(cx);
+        let model = &surface.read(cx).model;
+        assert_eq!(
+            model.merge_in_flight,
+            Some(MergeActionInFlight::RerunningJobs)
+        );
+        assert!(
+            window.try_find("pr-rerun-failed").is_some(),
+            "still loading"
+        );
+
+        // GitHub took it: the jobs run again, so the merge button is back.
+        surface.update(cx, |s, cx| {
+            s.finish_rerun(&oxide_core::GithubTarget::Project(1), 10, &[7], Ok(()), cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("pr-rerun-failed").is_none());
+        assert!(window.try_find("pr-merge-split-main").is_some());
+        assert!(!surface.read(cx).model.submitting);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn add_reaction_button_is_a_26px_square(cx: &mut gpui_kit::TestAppContext) {
     let (_temp, handle, surface) = setup_surface(cx);
     let detail = sample_pr_detail(1, "PR One", "Body");
@@ -1397,6 +1482,65 @@ fn pr_description_edit_button_opens_editor_and_cancel_restores_description(
         window.click("pr-body-cancel", cx);
         window.render_frame(cx);
         assert!(!surface.read(cx).model.editing_body);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_mascot_sleeps_over_an_empty_list_and_wakes_for_filters(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, window, cx| {
+        surface.update(cx, |s, cx| {
+            s.model.target = Some(oxide_core::GithubTarget::Project(1));
+            s.model.state = Some(IssuesState {
+                availability: GithubAvailability::Ready,
+                guidance: None,
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("prs-empty").is_some());
+        assert!(window.try_find("mascot-asleep").is_some());
+
+        surface.update(cx, |s, cx| {
+            s.model.mine_filter = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("mascot-awake").is_some());
+        assert!(window.try_find("mascot-asleep").is_none());
+
+        // A failed load says nothing about how many there are.
+        surface.update(cx, |s, cx| {
+            s.model.error = Some("offline".to_string());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("prs-empty").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_failed_prefetch_shows_its_error_instead_of_an_empty_list(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, _, cx| {
+        // Core knows no Project 1, so everything it is asked about it fails.
+        GithubProjectCache::prefetch(1, cx);
+        surface.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            assert!(s.model.awaiting_prefetch);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = &surface.read(cx).model;
+        assert!(model.error.is_some());
+        assert!(!model.loading);
+        assert!(window.try_find("prs-empty").is_none());
     })
     .unwrap();
 }

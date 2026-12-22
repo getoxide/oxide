@@ -4,6 +4,8 @@ use super::*;
 
 /// How many times in a row the detail asks again for a merge state GitHub does not know yet.
 const UNKNOWN_MERGE_STATE_MAX_POLLS: u32 = 10;
+/// How many times to ask again after a rerun while GitHub still reports the old failures.
+const RERUN_MAX_POLLS: u32 = 10;
 
 /// The tabs under the header of the pull request detail, in display order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub(in crate::pull_requests) enum MergeActionInFlight {
     Merging,
     EnablingAutoMerge,
     DisablingAutoMerge,
+    RerunningJobs,
 }
 
 /// What the shown detail derives from GitHub's answer, computed once per answer.
@@ -46,6 +49,8 @@ pub(in crate::pull_requests) struct PrDetailCache {
     /// Open or draft; finished pull requests show the CI row and its jobs only.
     pub(in crate::pull_requests) live: bool,
     pub(in crate::pull_requests) conversation_count: usize,
+    /// The workflow runs "Rerun failed jobs" starts again; empty when it is not offered.
+    pub(in crate::pull_requests) rerun_runs: Vec<u64>,
 }
 
 impl PrDetailCache {
@@ -65,6 +70,12 @@ impl PrDetailCache {
                 d.viewer_is_admin,
             )
         });
+        // Only a blocked merge gives its button up: with no required check GitHub still merges.
+        let rerun_runs = if live && d.merge_state == MergeState::Blocked {
+            rerunnable_runs(&d.checks)
+        } else {
+            Vec::new()
+        };
         let conversation_count = d
             .timeline
             .iter()
@@ -77,6 +88,7 @@ impl PrDetailCache {
             merge_box,
             live,
             conversation_count,
+            rerun_runs,
         }
     }
 }
@@ -133,6 +145,7 @@ impl PullRequestsModel {
         self.auto_merge = false;
         self.manual_merge_chosen = false;
         self.unknown_merge_polls = 0;
+        self.rerun_polls_left = 0;
     }
 
     /// What to show while `number` is fetched: the cached answer, else what is already shown of
@@ -288,8 +301,8 @@ impl PullRequestsModel {
         Some(slots)
     }
 
-    /// Whether the shown pull request is worth asking about again soon: checks still run, or
-    /// GitHub has not said yet whether it can be merged.
+    /// Whether the shown pull request is worth asking about again soon: checks still run,
+    /// GitHub has not said yet whether it can be merged, or a rerun was just accepted.
     pub(in crate::pull_requests) fn checks_poll_due(&mut self) -> bool {
         let (PrMode::Detail(_), Some(d)) = (self.mode, &self.detail) else {
             return false;
@@ -304,9 +317,35 @@ impl PullRequestsModel {
         {
             self.unknown_merge_polls += 1;
             true
+        } else if self.rerun_polls_left > 0 {
+            self.rerun_polls_left -= 1;
+            true
         } else {
             false
         }
+    }
+
+    /// Shows the failed jobs of `runs` as running, ahead of GitHub's answer, once their rerun was
+    /// accepted. Returns the changed detail, or `None` when `number` is no longer shown.
+    pub(in crate::pull_requests) fn mark_rerun(
+        &mut self,
+        number: u32,
+        runs: &[u64],
+    ) -> Option<PullRequestDetail> {
+        if !self.shows(number) {
+            return None;
+        }
+        let mut detail = self.detail.as_deref()?.clone();
+        for check in &mut detail.checks {
+            if check.state == CheckState::Failure && check.run_id.is_some_and(|r| runs.contains(&r))
+            {
+                check.state = CheckState::Pending;
+                check.timed_out = false;
+            }
+        }
+        self.set_detail(detail.clone());
+        self.rerun_polls_left = RERUN_MAX_POLLS;
+        Some(detail)
     }
 
     /// Flips a reaction on the shown detail ahead of GitHub's answer. Returns whether there was
@@ -376,6 +415,11 @@ impl PullRequestsModel {
 
     pub(in crate::pull_requests) fn begin_disable_auto_merge(&mut self) {
         self.merge_in_flight = Some(MergeActionInFlight::DisablingAutoMerge);
+        self.begin_action();
+    }
+
+    pub(in crate::pull_requests) fn begin_rerun(&mut self) {
+        self.merge_in_flight = Some(MergeActionInFlight::RerunningJobs);
         self.begin_action();
     }
 

@@ -17,7 +17,7 @@ use oxide_core::{
 
 use super::logic::{
     MergeBox, any_pull_request_left, conflicts_recomputing, dedupe_checks, default_merge_method,
-    describe_not_set, mark_conflicts_recomputing, merge_box_as, restore_conflicts,
+    describe_not_set, mark_conflicts_recomputing, merge_box_as, rerunnable_runs, restore_conflicts,
 };
 use crate::widgets::reactions::toggle_reaction_groups;
 use oxide_ui::widgets::markdown::MarkdownBlock;
@@ -96,6 +96,8 @@ pub(super) struct PullRequestsModel {
     pub(super) manual_merge_chosen: bool,
     pub(super) merge_in_flight: Option<MergeActionInFlight>,
     unknown_merge_polls: u32,
+    /// Polls left for GitHub to report the jobs of an accepted rerun as running.
+    rerun_polls_left: u32,
     /// The pull request the comment inputs hold text for, and the text set aside for others.
     inputs_for: Option<(GithubTarget, u32)>,
     unsent: HashMap<(GithubTarget, u32), UnsentText>,

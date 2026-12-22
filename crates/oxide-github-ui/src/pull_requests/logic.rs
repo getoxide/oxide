@@ -19,6 +19,8 @@ pub enum Tone {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckCounts {
     pub failing: usize,
+    /// How many of `failing` ran out of time.
+    pub timed_out: usize,
     pub pending: usize,
     pub passing: usize,
     pub neutral: usize,
@@ -66,11 +68,36 @@ pub fn deciding_checks(checks: &[PullRequestCheck]) -> Vec<PullRequestCheck> {
     }
 }
 
+/// The workflow runs whose failed jobs are worth running again: time ran out in one of their
+/// jobs, they hold the merge up, and they are finished, as GitHub reruns no other.
+pub fn rerunnable_runs(checks: &[PullRequestCheck]) -> Vec<u64> {
+    let deciding = deciding_checks(checks);
+    let has = |checks: &[PullRequestCheck], run: u64, state: CheckState| {
+        checks
+            .iter()
+            .any(|c| c.run_id == Some(run) && c.state == state)
+    };
+    let mut runs: Vec<u64> = checks
+        .iter()
+        .filter(|c| c.timed_out)
+        .filter_map(|c| c.run_id)
+        .filter(|&run| {
+            has(&deciding, run, CheckState::Failure) && !has(checks, run, CheckState::Pending)
+        })
+        .collect();
+    runs.sort_unstable();
+    runs.dedup();
+    runs
+}
+
 pub fn count_checks(checks: &[PullRequestCheck]) -> CheckCounts {
     let mut counts = CheckCounts::default();
     for c in dedupe_checks(checks) {
         match c.state {
-            CheckState::Failure => counts.failing += 1,
+            CheckState::Failure => {
+                counts.failing += 1;
+                counts.timed_out += usize::from(c.timed_out);
+            }
             CheckState::Pending => counts.pending += 1,
             CheckState::Success => counts.passing += 1,
             CheckState::Neutral => counts.neutral += 1,
@@ -84,10 +111,11 @@ pub fn count_deciding_checks(checks: &[PullRequestCheck]) -> CheckCounts {
     count_checks(&deciding_checks(checks))
 }
 
-/// Formats check counts in GitHub's summary order: failed, neutral, skipped, running, passed.
+/// Formats check counts in GitHub's summary order: failed, timed out, neutral, skipped, running, passed.
 pub fn describe_checks(counts: CheckCounts, separator: &str) -> String {
     let parts = [
-        (counts.failing, "failed"),
+        (counts.failing - counts.timed_out, "failed"),
+        (counts.timed_out, "timed out"),
         (counts.neutral, "neutral"),
         (counts.skipped, "skipped"),
         (counts.pending, "running"),
@@ -485,7 +513,81 @@ mod tests {
             state,
             url: None,
             required,
+            timed_out: false,
+            run_id: None,
         }
+    }
+
+    fn job(name: &str, state: CheckState, run_id: u64) -> PullRequestCheck {
+        PullRequestCheck {
+            run_id: Some(run_id),
+            ..chk(name, state, false)
+        }
+    }
+
+    fn timed_out(name: &str, run_id: u64) -> PullRequestCheck {
+        PullRequestCheck {
+            timed_out: true,
+            ..job(name, CheckState::Failure, run_id)
+        }
+    }
+
+    #[test]
+    fn only_finished_runs_with_a_timeout_that_holds_the_merge_can_rerun() {
+        let gate = |run_id| PullRequestCheck {
+            required: true,
+            ..job("gate", CheckState::Failure, run_id)
+        };
+        let green_gate = PullRequestCheck {
+            state: CheckState::Success,
+            ..gate(1)
+        };
+
+        assert_eq!(rerunnable_runs(&[timed_out("mac", 1), gate(1)]), [1]);
+        assert_eq!(
+            rerunnable_runs(&[
+                timed_out("mac", 2),
+                timed_out("win", 1),
+                timed_out("arm", 2)
+            ]),
+            [1, 2],
+            "with no required check every failure holds the merge"
+        );
+        assert!(
+            rerunnable_runs(&[job("rust", CheckState::Failure, 1), gate(1)]).is_empty(),
+            "the code failed"
+        );
+        assert!(
+            rerunnable_runs(&[timed_out("mac", 1), green_gate]).is_empty(),
+            "only an optional job timed out"
+        );
+        assert!(
+            rerunnable_runs(&[timed_out("remote", 2), gate(1)]).is_empty(),
+            "another run holds the merge"
+        );
+        assert!(
+            rerunnable_runs(&[
+                timed_out("mac", 1),
+                gate(1),
+                job("win", CheckState::Pending, 1)
+            ])
+            .is_empty(),
+            "GitHub reruns finished runs only"
+        );
+    }
+
+    #[test]
+    fn timeouts_are_counted_apart_from_other_failures() {
+        let checks = [
+            timed_out("mac", 1),
+            timed_out("arm", 1),
+            job("gate", CheckState::Failure, 1),
+            job("lint", CheckState::Success, 1),
+        ];
+        let mb = merge_box(PullRequestPhase::Open, &checks, MergeState::Clean, None);
+        assert_eq!(mb.rows[0].title, "CI · 1 failed · 2 timed out · 1 passed");
+        assert_eq!(mb.rows[0].detail.as_deref(), Some("3 checks failed"));
+        assert_eq!(mb.verdict, Verdict::Blocked);
     }
 
     #[test]
