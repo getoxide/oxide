@@ -118,6 +118,7 @@ fn a_command_that_lasts_is_working_and_then_done() {
 #[test]
 fn a_shell_that_exits_ends_its_block_without_an_exit_status() {
     let mut model = model();
+    model.attach_shell(1, PtyWriteQueue::new(|_| {}));
     let token = model.begin_block("exit".into());
     model.process_output(started(&token).as_bytes(), COLORS);
 
@@ -127,6 +128,10 @@ fn a_shell_that_exits_ends_its_block_without_an_exit_status() {
     assert!(!model.running);
     assert!(model.blocks[0].ended);
     assert_eq!(model.blocks[0].exit_code, None);
+    assert!(
+        model.write(b"ls".to_vec()).is_none(),
+        "an exited shell takes no more writes"
+    );
 }
 
 #[test]
