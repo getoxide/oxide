@@ -17,7 +17,6 @@ use gpui_kit::{
 use super::IssuesSurface;
 use super::look::{issue_phase, render_blocked_badge, render_issue_state_badge, render_labels_row};
 use crate::widgets::avatar::render_avatar_for_target;
-use crate::widgets::empty_list::render_empty_list;
 use crate::widgets::github_link_drag::GithubLinkDragExt as _;
 use crate::widgets::search_field::render_search_field;
 use crate::widgets::state_badge::CARD_ROW_HEIGHT;
@@ -28,7 +27,7 @@ use oxide_ui::widgets::loading::{
     GithubListSkeletonKind, render_compact_spinner, render_github_list_skeleton,
 };
 use oxide_ui::widgets::markdown::format_relative_iso;
-use oxide_ui::widgets::mascot::MascotMood;
+use oxide_ui::widgets::mascot::{MascotMood, render_mascot_message};
 
 impl IssuesSurface {
     pub(super) fn render_list(
@@ -286,7 +285,7 @@ impl IssuesSurface {
                             ))
                         })
                         .when(show_empty, |col| {
-                            col.child(render_empty_list(
+                            col.child(render_mascot_message(
                                 "issues-empty",
                                 empty_mood,
                                 empty_title,

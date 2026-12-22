@@ -1,8 +1,7 @@
 //! Drawing of the list and its cards.
 
 use super::*;
-use crate::widgets::empty_list::render_empty_list;
-use oxide_ui::widgets::mascot::MascotMood;
+use oxide_ui::widgets::mascot::{MascotMood, render_mascot_message};
 
 pub(super) fn merged_countdown_remaining(elapsed: Duration, duration: Duration) -> f32 {
     if duration.is_zero() {
@@ -202,7 +201,7 @@ impl PullRequestsSurface {
                             ))
                         })
                         .when(show_empty, |col| {
-                            col.child(render_empty_list(
+                            col.child(render_mascot_message(
                                 "prs-empty",
                                 empty_mood,
                                 empty_title,
