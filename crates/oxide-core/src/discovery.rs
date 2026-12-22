@@ -1,5 +1,5 @@
-//! Finds Git repositories under the scan roots. A parallel walk with a depth
-//! limit that never descends into a repository once found.
+//! Finds Git repositories under the scan roots, those inside another repository's
+//! folders included. A parallel walk with a depth limit.
 
 use oxide_platform::sync::LockExt as _;
 use std::collections::HashSet;
@@ -77,14 +77,16 @@ fn walk(dir: &Path, depth: usize, visited: &Mutex<HashSet<PathBuf>>) -> Vec<Path
     if !visited.lock_recover().insert(dir.to_path_buf()) {
         return vec![];
     }
+    // A repository can hold independent ones in its folders, so the walk goes on below it.
+    let mut found = vec![];
     if dir.join(".git").is_dir() {
-        return vec![dir.to_path_buf()];
+        found.push(dir.to_path_buf());
     }
     if depth >= MAX_DEPTH {
-        return vec![];
+        return found;
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return vec![];
+        return found;
     };
     let children: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
@@ -101,8 +103,10 @@ fn walk(dir: &Path, depth: usize, visited: &Mutex<HashSet<PathBuf>>) -> Vec<Path
         .filter_map(|e| e.path().canonicalize().ok())
         .filter(|p| p.is_dir())
         .collect();
-    children
-        .par_iter()
-        .flat_map_iter(|child| walk(child, depth + 1, visited))
-        .collect()
+    found.par_extend(
+        children
+            .par_iter()
+            .flat_map_iter(|child| walk(child, depth + 1, visited)),
+    );
+    found
 }

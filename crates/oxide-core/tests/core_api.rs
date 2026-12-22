@@ -235,11 +235,10 @@ mod discovery {
     }
 
     #[test]
-    fn finds_repositories_within_the_depth_limit_without_descending_into_them() {
+    fn finds_repositories_within_the_depth_limit() {
         let f = fixture();
         repo(&f.root.join("a"));
         repo(&f.root.join("group/b"));
-        repo(&f.root.join("a/nested-in-repo"));
         repo(&f.root.join("l1/l2/l3/deep"));
         repo(&f.root.join("l1/l2/l3/l4/l5/too-deep"));
         fs::create_dir_all(f.root.join("plain")).unwrap();
@@ -249,6 +248,19 @@ mod discovery {
         assert_eq!(names(&found), ["a", "b", "deep"]);
         assert_eq!(names(&f.core.list_projects().unwrap()), ["a", "b", "deep"]);
         assert!(found.iter().all(|p| !p.hidden && !p.missing));
+    }
+
+    #[test]
+    fn finds_repositories_inside_the_folders_of_another_repository() {
+        let f = fixture();
+        let outer = f.root.join("outer");
+        let inner = outer.join("client/inner");
+        repo(&outer);
+        repo(&inner);
+
+        let found = f.core.rescan_projects().unwrap();
+
+        assert_eq!(names(&found), ["inner", "outer"]);
     }
 
     #[test]
