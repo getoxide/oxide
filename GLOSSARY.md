@@ -7,7 +7,7 @@ A desktop terminal app that knows your GitHub Projects: you open as many clean t
 ## Projects
 
 **Project**:
-A folder on the user's machine holding a Git repository, usually linked to a GitHub repository. The unit everything else belongs to. Repositories found by the scan of the scan roots are known Projects, so the **New Terminal picker** lists them.
+A folder on the user's machine holding a Git repository, usually linked to a GitHub repository. The unit everything else belongs to. Repositories found by the scan of the scan roots, those inside another repository's folders included, are known Projects, so the **New Terminal picker** lists them.
 _Avoid_: Workspace, repo (when meaning the Oxide concept)
 
 ## Terminals

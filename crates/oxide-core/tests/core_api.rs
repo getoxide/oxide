@@ -235,11 +235,10 @@ mod discovery {
     }
 
     #[test]
-    fn finds_repositories_within_the_depth_limit_without_descending_into_them() {
+    fn finds_repositories_within_the_depth_limit() {
         let f = fixture();
         repo(&f.root.join("a"));
         repo(&f.root.join("group/b"));
-        repo(&f.root.join("a/nested-in-repo"));
         repo(&f.root.join("l1/l2/l3/deep"));
         repo(&f.root.join("l1/l2/l3/l4/l5/too-deep"));
         fs::create_dir_all(f.root.join("plain")).unwrap();
@@ -249,6 +248,68 @@ mod discovery {
         assert_eq!(names(&found), ["a", "b", "deep"]);
         assert_eq!(names(&f.core.list_projects().unwrap()), ["a", "b", "deep"]);
         assert!(found.iter().all(|p| !p.hidden && !p.missing));
+    }
+
+    #[test]
+    fn finds_repositories_inside_the_folders_of_another_repository() {
+        let f = fixture();
+        let outer = f.root.join("outer");
+        let inner = outer.join("client/inner");
+        repo(&outer);
+        repo(&inner);
+        // The skipped folders and the depth limit hold below a repository too.
+        repo(&outer.join("node_modules/dependency"));
+        repo(&outer.join("l2/l3/l4/l5/too-deep"));
+
+        let found = f.core.rescan_projects().unwrap();
+
+        assert_eq!(names(&found), ["inner", "outer"]);
+    }
+
+    #[test]
+    fn a_symlink_inside_a_repository_does_not_lead_the_scan_out_of_it() {
+        if !crate::support::unix_only("symlinks") {
+            return;
+        }
+        let f = fixture();
+        let elsewhere = tempfile::tempdir().unwrap();
+        repo(&elsewhere.path().join("outside"));
+        let cloned = f.root.join("cloned");
+        repo(&cloned);
+        fs::create_dir_all(cloned.join("docs")).unwrap();
+        symlink(elsewhere.path(), &cloned.join("link"));
+        symlink(elsewhere.path(), &cloned.join("docs/link"));
+
+        assert_eq!(names(&f.core.rescan_projects().unwrap()), ["cloned"]);
+    }
+
+    #[test]
+    fn the_shortest_and_freest_route_to_a_folder_decides_what_is_found_below_it() {
+        if !crate::support::unix_only("symlinks") {
+            return;
+        }
+        // The walk is parallel: repeat it, so either route gets to come first.
+        for _ in 0..20 {
+            let f = fixture();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let outer = f.root.join("outer");
+            repo(&outer);
+            // Past the depth limit from the root, within it from `near`.
+            repo(&outer.join("l2/l3/l4/l5/deep"));
+            symlink(&outer.join("l2/l3/l4"), &f.root.join("near"));
+            // Behind a symlink that only the route outside the repository follows.
+            repo(&elsewhere.path().join("linked"));
+            fs::create_dir_all(outer.join("links")).unwrap();
+            symlink(
+                &elsewhere.path().join("linked"),
+                &outer.join("links/linked"),
+            );
+            symlink(&outer.join("links"), &f.root.join("links"));
+
+            let found = f.core.rescan_projects().unwrap();
+
+            assert_eq!(names(&found), ["deep", "linked", "outer"]);
+        }
     }
 
     #[test]

@@ -128,6 +128,25 @@ fn a_terminal_without_a_project_starts_in_the_home_folder_and_belongs_to_none() 
 }
 
 #[test]
+fn a_terminal_in_a_scanned_repository_inside_another_joins_the_inner_project() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    f.repository("outer");
+    let inner = f.repository("outer/client/inner");
+    let projects = f.core.rescan_projects().unwrap();
+    let (terminal, places, output) = f.terminal();
+
+    f.run(terminal, &output, &cd(&inner), "inner");
+
+    let place = next_place(&places);
+    let joined = projects.iter().find(|p| Some(p.id) == place.project_id);
+    assert_eq!(joined.map(|p| p.name.as_str()), Some("inner"));
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
 fn a_terminal_joins_the_project_it_cds_into_and_leaves_it_when_it_cds_out() {
     if !support::unix_only("a POSIX shell") {
         return;
