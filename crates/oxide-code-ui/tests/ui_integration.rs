@@ -2575,6 +2575,80 @@ fn markdown_comment_wide_image_hugs_aspect_ratio_without_vertical_letterboxing(
 }
 
 #[gpui_kit::test]
+fn markdown_local_images_hug_their_aspect_ratio_without_letterboxing(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-local-frames");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    for (name, width, height) in [
+        ("wide", 1200, 300),
+        ("tall", 300, 1200),
+        ("small", 240, 200),
+        ("sized", 1200, 300),
+        ("height", 1200, 300),
+    ] {
+        std::fs::write(
+            repo_dir.join(format!("{name}.svg")),
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><rect width="{width}" height="{height}" fill="#456" /></svg>"##
+            ),
+        )
+        .expect("write SVG");
+    }
+    std::fs::write(
+        repo_dir.join("README.md"),
+        "![Wide](wide.svg)\n\n![Tall](tall.svg)\n\n![Small](small.svg)\n\n\
+         <img src=\"sized.svg\" width=\"1200\" height=\"300\" alt=\"Sized\">\n\n\
+         <img src=\"height.svg\" height=\"300\" alt=\"Height\">\n",
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 540., 3000., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for (name, aspect) in [
+            ("wide", 4.0),
+            ("tall", 0.25),
+            ("small", 1.2),
+            ("sized", 4.0),
+            ("height", 4.0),
+        ] {
+            let size = window
+                .find(gpui_kit::SharedString::from(format!(
+                    "markdown-local-image:{name}.svg:0"
+                )))
+                .bounds()
+                .size;
+            let (width, height) = (f32::from(size.width), f32::from(size.height));
+            assert!(width > 48.0 && width <= 540.0, "{name}: {size:?}");
+            // The frame's one-pixel border is the only space around the image.
+            let (inner_width, inner_height) = (width - 2.0, height - 2.0);
+            assert!(
+                (inner_height - inner_width / aspect).abs() <= 1.0,
+                "{name} should hug its {aspect}:1 image, got {size:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn code_workbench_markdown_live_edit_save_and_navigation(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));

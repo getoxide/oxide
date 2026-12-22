@@ -16,6 +16,30 @@ pub(super) fn scroll_line_to_top(
     window.refresh();
 }
 
+/// The widest a local image's frame gets, in pixels, and its aspect ratio. The frame takes its
+/// height from the ratio, so it hugs the image at every pane width. HTML size hints win over the
+/// natural size, and `max_height` applies unless the height is explicit. `None` when the ratio is
+/// unknown.
+fn local_image_frame(
+    hints: &MarkdownImageHints,
+    natural_size: Option<(u32, u32)>,
+    max_height: f32,
+) -> Option<(f32, f32)> {
+    let (ratio_width, ratio_height) = hints
+        .width
+        .zip(hints.height)
+        .or(natural_size)
+        .filter(|(width, height)| *width > 0 && *height > 0)?;
+    let aspect = ratio_width as f32 / ratio_height as f32;
+    let width = match (hints.width, hints.height) {
+        (Some(width), Some(_)) => width as f32,
+        (None, Some(height)) => height as f32 * aspect,
+        (Some(width), None) => (width as f32).min(max_height * aspect),
+        (None, None) => (ratio_width as f32).min(max_height * aspect),
+    };
+    Some((width, aspect))
+}
+
 impl CodeWorkbenchView {
     pub(super) fn copy_markdown_code_block(
         &mut self,
@@ -905,24 +929,27 @@ impl CodeWorkbenchView {
                     || (hints.width.is_none()
                         && natural_size.is_some_and(|(w, h)| w <= 192 && h <= 192));
 
+                let max_height = f32::from(theme.font_size) * 28.0;
+                let frame = local_image_frame(hints, natural_size, max_height);
                 let img_el = img(ImageSource::Image(image))
                     .id(format!("markdown-local-image-content:{url}:{occurrence}"))
-                    .max_w_full()
-                    .object_fit(ObjectFit::Contain)
-                    .map(|el| match (hints.width, hints.height) {
-                        (Some(w), Some(h)) => el.w(px(w as f32)).h(px(h as f32)),
-                        (Some(w), None) => el.w(px(w as f32)).max_h(rems(28.0)),
-                        (None, Some(h)) => el.h(px(h as f32)),
-                        (None, None) => {
-                            if let Some((nat_w, _)) = natural_size
-                                && nat_w <= 720
-                            {
-                                el.w(px(nat_w as f32)).max_h(rems(28.0))
-                            } else {
-                                el.w_full().max_h(rems(28.0))
-                            }
-                        }
-                    });
+                    .object_fit(ObjectFit::Contain);
+                let image_content = match frame {
+                    Some((_, aspect)) => div()
+                        .w_full()
+                        .aspect_ratio(aspect)
+                        .child(img_el.size_full())
+                        .into_any_element(),
+                    None => img_el
+                        .max_w_full()
+                        .max_h(px(max_height))
+                        .map(|el| match (hints.width, hints.height) {
+                            (Some(w), _) => el.w(px(w as f32)),
+                            (None, Some(h)) => el.h(px(h as f32)),
+                            (None, None) => el.w_full(),
+                        })
+                        .into_any_element(),
+                };
 
                 let button = Button::new(SharedString::from(format!(
                     "markdown-local-image:{url}:{occurrence}"
@@ -933,7 +960,10 @@ impl CodeWorkbenchView {
                 .p_0()
                 .h_auto()
                 .relative()
-                .max_w_full()
+                .map(|btn| match frame {
+                    Some((width, _)) => btn.w_full().max_w(px(width)),
+                    None => btn.max_w_full(),
+                })
                 .rounded(theme.radius_lg)
                 .overflow_hidden()
                 .when(!is_compact, |btn| {
@@ -951,7 +981,7 @@ impl CodeWorkbenchView {
                         cx,
                     );
                 })
-                .child(img_el)
+                .child(image_content)
                 .when(!is_compact, |btn| {
                     btn.child(
                         div()
