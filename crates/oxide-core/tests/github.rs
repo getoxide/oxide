@@ -1910,6 +1910,116 @@ fn checks_carry_the_link_to_their_run() {
 }
 
 #[test]
+fn a_failed_check_says_whether_time_ran_out() {
+    let f = fixture();
+    let url = |job: u32| format!("https://github.com/fake/repo/actions/runs/77/job/{job}");
+    let run = |job: u32, name: &str, conclusion: &str| serde_json::json!({"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion, "detailsUrl": url(job)});
+    let mut pr = detailed_pr();
+    pr["statusCheckRollup"] = serde_json::json!([
+        run(1, "no runner", "CANCELLED"),
+        run(2, "slow step", "FAILURE"),
+        run(3, "slow named step", "FAILURE"),
+        run(4, "slow job", "CANCELLED"),
+        run(5, "own conclusion", "TIMED_OUT"),
+        run(6, "code", "FAILURE"),
+        run(7, "superseded", "CANCELLED"),
+        run(8, "green", "SUCCESS"),
+        {"__typename": "StatusContext", "context": "legacy", "state": "FAILURE", "targetUrl": url(9)},
+    ]);
+    let mut state = state_with_prs(&[pr]);
+    // The messages GitHub Actions writes on a job.
+    state["check_annotations"] = serde_json::json!([
+        {"url": url(1), "messages": ["The job was not acquired by Runner of type hosted even after multiple attempts"]},
+        {"url": url(2), "messages": ["Process completed with exit code 1.", "The action has timed out."]},
+        {"url": url(3), "messages": ["The action 'Build' has timed out after 2 minutes."]},
+        {"url": url(4), "messages": ["The job running on runner GitHub Actions 5 has exceeded the maximum execution time of 75 minutes.", "The operation was canceled."]},
+        {"url": url(6), "messages": ["Process completed with exit code 1.", "test failed: request has timed out"]},
+        {"url": url(7), "messages": ["Canceling since a higher priority waiting request for ci exists", "The operation was canceled."]},
+        {"url": url(8), "messages": ["The action has timed out."]},
+    ]);
+    install_gh(&f, &state);
+    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let timed_out: Vec<&str> = detail
+        .checks
+        .iter()
+        .filter(|c| c.timed_out)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(
+        timed_out,
+        [
+            "no runner",
+            "slow step",
+            "slow named step",
+            "slow job",
+            "own conclusion"
+        ]
+    );
+    let runs: Vec<Option<u64>> = detail.checks.iter().map(|c| c.run_id).collect();
+    assert_eq!(runs[0], Some(77));
+    assert_eq!(runs[8], None, "a commit status has no workflow run");
+}
+
+#[test]
+fn a_pull_request_opens_when_github_does_not_say_why_checks_failed() {
+    let f = fixture();
+    let mut pr = detailed_pr();
+    pr["statusCheckRollup"] = serde_json::json!([
+        {"__typename": "CheckRun", "name": "web", "status": "COMPLETED", "conclusion": "FAILURE",
+         "detailsUrl": "https://github.com/fake/repo/actions/runs/1/job/2"},
+    ]);
+    install_gh(&f, &state_with_prs(&[pr]));
+    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    assert!(!detail.checks[0].timed_out);
+}
+
+fn read_state(f: &Fixture) -> serde_json::Value {
+    let state = std::fs::read_to_string(f.gh_dir.join("state.json")).unwrap();
+    serde_json::from_str(&state).unwrap()
+}
+
+#[test]
+fn rerunning_failed_jobs_asks_github_for_each_run() {
+    let f = fixture();
+    install_gh(&f, &ok_state());
+    let project = oxide_core::GithubTarget::Project(f.project.id);
+    f.core
+        .rerun_failed_jobs_for_target(&project, &[77, 78])
+        .unwrap();
+    assert_eq!(
+        read_state(&f)["reruns"],
+        serde_json::json!([
+            [
+                "POST",
+                "repos/{owner}/{repo}/actions/runs/77/rerun-failed-jobs"
+            ],
+            [
+                "POST",
+                "repos/{owner}/{repo}/actions/runs/78/rerun-failed-jobs"
+            ],
+        ])
+    );
+
+    let mut refused = ok_state();
+    refused["rerun_error"] = "This workflow is already running".into();
+    refused["rerun_refused"] = "77".into();
+    install_gh(&f, &refused);
+    let err = f
+        .core
+        .rerun_failed_jobs_for_target(&project, &[77, 78])
+        .unwrap_err();
+    assert!(err.to_string().contains("already running"));
+    assert_eq!(
+        read_state(&f)["reruns"],
+        serde_json::json!([[
+            "POST",
+            "repos/{owner}/{repo}/actions/runs/78/rerun-failed-jobs"
+        ]]),
+        "a refused run does not keep the next one from starting"
+    );
+}
+
+#[test]
 fn checks_keep_github_s_exact_conclusion() {
     use oxide_core::CheckState;
     let f = fixture();

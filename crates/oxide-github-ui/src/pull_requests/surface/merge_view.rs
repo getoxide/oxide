@@ -2,14 +2,19 @@
 
 use super::*;
 
-/// Segments of the continuous CI bar, in order: failed, running, passed, skipped.
+/// Segments of the continuous CI bar, in order: failed, timed out, running, passed, skipped.
 pub(super) fn ci_bar_segments(
     checks: &[oxide_core::PullRequestCheck],
     palette: &oxide_ui::theme::OxidePalette,
 ) -> Vec<(usize, Hsla)> {
     let count = |f: fn(CheckState) -> bool| checks.iter().filter(|c| f(c.state)).count();
+    let timed_out = checks.iter().filter(|c| c.timed_out).count();
     [
-        (count(|s| s == CheckState::Failure), palette.error),
+        (
+            count(|s| s == CheckState::Failure) - timed_out,
+            palette.error,
+        ),
+        (timed_out, palette.warning),
         (count(|s| s == CheckState::Pending), palette.warning),
         (count(|s| s == CheckState::Success), palette.success),
         (
@@ -53,8 +58,9 @@ pub(super) fn render_row_glyph(kind: MergeRowKind, state: RowState, color: Hsla)
         .into_any_element()
 }
 
-pub(super) fn check_state_word(state: CheckState) -> &'static str {
-    match state {
+pub(super) fn check_state_word(chk: &oxide_core::PullRequestCheck) -> &'static str {
+    match chk.state {
+        CheckState::Failure if chk.timed_out => "Timed out",
         CheckState::Success => "Passed",
         CheckState::Failure => "Failed",
         CheckState::Pending => "Running",
@@ -63,9 +69,15 @@ pub(super) fn check_state_word(state: CheckState) -> &'static str {
     }
 }
 
-pub(super) fn render_check_icon(id: &str, state: CheckState, cx: &App) -> AnyElement {
+pub(super) fn render_check_icon(
+    id: &str,
+    chk: &oxide_core::PullRequestCheck,
+    cx: &App,
+) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
+    let state = chk.state;
     let (icon, color) = match state {
+        CheckState::Failure if chk.timed_out => (LucideIcon::CircleX, palette.warning),
         CheckState::Success => (LucideIcon::CircleCheck, palette.success),
         CheckState::Failure => (LucideIcon::CircleX, palette.error),
         CheckState::Pending => (LucideIcon::Clock, palette.warning),
@@ -107,6 +119,7 @@ impl PullRequestsSurface {
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
         let state_color = match chk.state {
+            CheckState::Failure if chk.timed_out => palette.warning,
             CheckState::Success => palette.success,
             CheckState::Failure => palette.error,
             CheckState::Pending => palette.warning,
@@ -126,7 +139,7 @@ impl PullRequestsSurface {
             .border_t_1()
             .border_color(palette.border)
             .when(chk.state == CheckState::Failure, |r| {
-                r.bg(palette.tint(palette.error, 0.07))
+                r.bg(palette.tint(state_color, 0.07))
             })
             .when_some(url, |r, u| {
                 r.cursor_pointer()
@@ -136,7 +149,7 @@ impl PullRequestsSurface {
                         open_external_link(&u, window, cx);
                     })
             })
-            .child(render_check_icon(id, chk.state, cx))
+            .child(render_check_icon(id, chk, cx))
             .child(
                 div()
                     .flex_1()
@@ -167,7 +180,7 @@ impl PullRequestsSurface {
                 div()
                     .text_xs()
                     .text_color(state_color)
-                    .child(check_state_word(chk.state)),
+                    .child(check_state_word(chk)),
             )
             .when(chk.url.is_some(), |r| {
                 r.child(
@@ -552,6 +565,73 @@ impl PullRequestsSurface {
                 .into_any_element();
         }
 
+        let rerun_runs = self
+            .model
+            .detail_cache
+            .as_ref()
+            .map(|c| c.rerun_runs.clone())
+            .unwrap_or_default();
+        let rerunning = self.model.merge_in_flight == Some(MergeActionInFlight::RerunningJobs);
+        // A timeout holds the merge up, and running the jobs again is the way forward, so the
+        // rerun takes the merge button's place. An action already on its way keeps its own.
+        if !rerun_runs.is_empty() && (rerunning || self.model.merge_in_flight.is_none()) {
+            return v_flex()
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .gap_2()
+                .bg(palette.surface)
+                .border_t_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(close_btn)
+                        .child(
+                            Button::new("pr-rerun-failed")
+                                .primary()
+                                .small()
+                                .flex_1()
+                                .h(px(32.0))
+                                .disabled(self.model.submitting)
+                                .tooltip("Some jobs ran out of time. Jobs that passed are kept.")
+                                .material_loading(
+                                    "pr-rerun-failed-spinner",
+                                    rerunning,
+                                    Some(LucideIcon::RotateCcw),
+                                    if rerunning {
+                                        "Rerunning…"
+                                    } else {
+                                        "Rerun failed jobs"
+                                    },
+                                    Size::Small,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rerun_failed_jobs(number, rerun_runs.clone(), cx);
+                                })),
+                        ),
+                )
+                // Auto-merge stays on through a rerun, so the way to turn it off stays too.
+                .when(self.model.auto_merge, |col| {
+                    col.child(
+                        Button::new("pr-rerun-disable-auto-merge")
+                            .outline()
+                            .small()
+                            .w_full()
+                            .h(px(32.0))
+                            .disabled(self.model.submitting)
+                            .icon(LucideIcon::GitMerge)
+                            .label("Disable auto-merge")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.disable_auto_merge(number, cx);
+                            })),
+                    )
+                })
+                .into_any_element();
+        }
+
         let Some(method) = self.model.selected_merge_method else {
             return v_flex()
                 .w_full()
@@ -588,6 +668,7 @@ impl PullRequestsSurface {
                     MergeActionInFlight::Merging => "Merging…",
                     MergeActionInFlight::EnablingAutoMerge => "Enabling auto-merge…",
                     MergeActionInFlight::DisablingAutoMerge => "Disabling auto-merge…",
+                    MergeActionInFlight::RerunningJobs => "Rerunning…",
                 };
                 (text.into(), LucideIcon::GitMerge)
             } else if self.model.auto_merge {
