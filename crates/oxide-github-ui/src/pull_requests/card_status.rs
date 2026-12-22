@@ -43,7 +43,7 @@ pub fn glyph_strip(number: u32, mb: &MergeBox, palette: &OxidePalette) -> AnyEle
                 MergeRowKind::Conflicts => (LucideIcon::GitMerge, "conflicts"),
                 MergeRowKind::Review => (LucideIcon::Eye, "review"),
             };
-            let in_progress = row.state == RowState::Progress;
+            let in_progress = row.running;
             let dim = row.state == RowState::NotApplicable;
             div()
                 .relative()

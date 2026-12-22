@@ -553,6 +553,7 @@ where
     deliver_byte_batches(queue, cx, on_chunk, on_end)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn deliver_byte_batches<V, F, E>(
     queue: Arc<ByteQueue>,
     cx: &mut Context<V>,
