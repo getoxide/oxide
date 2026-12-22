@@ -254,8 +254,14 @@ impl Render for TerminalSessionView {
                 this.open_branch_popover(window, cx);
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|this, _: &InputCopy, _, cx| {
-                if this.copy_selection(cx) {
+            .on_action(cx.listener(|this, _: &InputCopy, window, cx| {
+                let composer_has_selection =
+                    this.composer.read(cx).focus_handle(cx).is_focused(window)
+                        && !this.composer.read(cx).selected_range().is_empty();
+                if !composer_has_selection && this.copy_selection(cx) {
+                    if !matches!(TerminalOs::current(), TerminalOs::MacOs) {
+                        this.clear_terminal_selection(cx);
+                    }
                     cx.stop_propagation();
                 } else {
                     cx.propagate();

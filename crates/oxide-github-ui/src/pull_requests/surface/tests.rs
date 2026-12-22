@@ -1487,16 +1487,14 @@ fn merge_in_flight_keeps_convert_to_draft_and_assign_yourself_labels_unchanged(
         });
         window.render_frame(cx);
 
-        assert!(window.try_find("pr-detail-convert-draft").is_some());
-        assert!(window.try_find("pr-detail-assign-self").is_some());
-        let texts: Vec<_> = gpui_kit::base::test_support::texts(window)
-            .into_iter()
-            .map(|t| t.text().to_string())
-            .collect();
-        assert!(texts.iter().any(|t| t == "Convert to draft"));
-        assert!(!texts.iter().any(|t| t == "Converting…"));
-        assert!(texts.iter().any(|t| t == "assign yourself"));
-        assert!(!texts.iter().any(|t| t == "Assigning…"));
+        assert_eq!(
+            window.find("pr-detail-convert-draft").label(),
+            Some("Convert to draft")
+        );
+        assert_eq!(
+            window.find("pr-detail-assign-self").label(),
+            Some("assign yourself")
+        );
 
         // When ConvertToDraft itself is in flight, only its label switches to "Converting…".
         surface.update(cx, |s, cx| {
@@ -1505,13 +1503,14 @@ fn merge_in_flight_keeps_convert_to_draft_and_assign_yourself_labels_unchanged(
             cx.notify();
         });
         window.render_frame(cx);
-        let texts: Vec<_> = gpui_kit::base::test_support::texts(window)
-            .into_iter()
-            .map(|t| t.text().to_string())
-            .collect();
-        assert!(texts.iter().any(|t| t == "Converting…"));
-        assert!(texts.iter().any(|t| t == "assign yourself"));
-        assert!(!texts.iter().any(|t| t == "Assigning…"));
+        assert_eq!(
+            window.find("pr-detail-convert-draft").label(),
+            Some("Converting…")
+        );
+        assert_eq!(
+            window.find("pr-detail-assign-self").label(),
+            Some("assign yourself")
+        );
     })
     .unwrap();
 }

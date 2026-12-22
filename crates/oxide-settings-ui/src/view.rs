@@ -3896,7 +3896,7 @@ mod tests {
         assert!(
             linux_dups
                 .get(&ShortcutActionId::NewTerminalPicker)
-                .is_some_and(|s| s.contains("Command palette"))
+                .is_some_and(|s| s.contains("Open Command Palette"))
         );
         assert!(
             linux_dups

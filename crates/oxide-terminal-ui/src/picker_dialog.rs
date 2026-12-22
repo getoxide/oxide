@@ -1534,6 +1534,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn activate_remote_project_fires_callback_only_once(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        cx.update(|cx| crate::init_app(&core, oxide_ui::storage::UiStorage::in_memory(), cx));
+
         let count = Rc::new(AtomicUsize::new(0));
         let count_cb = Rc::clone(&count);
         let task = cx.update(|cx| {
