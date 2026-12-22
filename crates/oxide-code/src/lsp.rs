@@ -30,6 +30,6 @@ pub use connection::{Connection, PendingResponses, Reply};
 pub use session::{DocumentSession, SignatureHelpRequest};
 pub use state::{
     LanguageServerState, LanguageServerStatus, classify_server_failure, not_installed_state,
-    server_binary_display_name, server_language_display_name,
+    rust_analyzer_settings, server_binary_display_name, server_language_display_name,
 };
 pub use uri::{canonical_uri_key, simplify_verbatim_path};

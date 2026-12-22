@@ -489,6 +489,18 @@ impl LanguageServers {
                         None
                     };
                     serde_json::json!({"hostInfo":"oxide","tsserver":{"path":sdk.map(|path| path.to_string_lossy().into_owned())}}).to_string()
+                } else if language == "rust" {
+                    let threads = std::thread::available_parallelism()
+                        .map(|n| (n.get() / 2).clamp(1, 4))
+                        .unwrap_or(2);
+                    serde_json::json!({
+                        "cachePriming": { "enable": false },
+                        "lru": { "capacity": 64 },
+                        "numThreads": threads,
+                        "cargo": { "targetDir": true },
+                        "files": { "excludeDirs": [".git", "target", "node_modules"] }
+                    })
+                    .to_string()
                 } else {
                     "{}".into()
                 },
@@ -829,5 +841,47 @@ mod tests {
 
         remove(home.path(), "go").unwrap();
         assert!(!tools(home.path()).iter().any(|t| t.language == "go"));
+    }
+
+    #[test]
+    fn rust_language_server_uses_memory_bounded_initialization_options() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let script = home.path().join(if cfg!(windows) {
+            "fake-ra.cmd"
+        } else {
+            "fake-ra.sh"
+        });
+        std::fs::write(
+            &script,
+            if cfg!(windows) {
+                "@echo off\r\n"
+            } else {
+                "#!/bin/sh\nsleep 1\n"
+            },
+        )
+        .unwrap();
+        oxide_platform::fs::make_executable(&script).unwrap();
+        configure(home.path(), "rust", config(&script.to_string_lossy(), &[])).unwrap();
+        let servers = LanguageServers::default();
+        let (summary, _rx) = servers
+            .start(
+                home.path(),
+                workspace.path(),
+                "rust",
+                Arc::new(ProcessRegistry::open(home.path().join("pids.json"))),
+            )
+            .unwrap();
+        let opts: serde_json::Value =
+            serde_json::from_str(&summary.initialization_options).unwrap();
+        assert_eq!(opts["cachePriming"]["enable"], false);
+        assert_eq!(opts["lru"]["capacity"], 64);
+        assert_eq!(opts["cargo"]["targetDir"], true);
+        assert!(
+            opts["files"]["excludeDirs"]
+                .as_array()
+                .is_some_and(|dirs| dirs.iter().any(|d| d == "target"))
+        );
+        servers.shutdown();
     }
 }

@@ -536,11 +536,28 @@ impl PullRequestsSurface {
         let Some(pid) = self.model.target.clone() else {
             return;
         };
+        let is_assign_self = self.model.detail.as_ref().is_some_and(|d| {
+            !d.viewer.is_empty()
+                && edit.add_assignees.len() == 1
+                && edit.add_assignees[0] == d.viewer
+                && edit.remove_assignees.is_empty()
+                && edit.add_reviewers.is_empty()
+                && edit.remove_reviewers.is_empty()
+                && edit.add_labels.is_empty()
+                && edit.remove_labels.is_empty()
+        });
+        if is_assign_self {
+            self.model.begin_action_kind(PendingPrAction::AssignSelf);
+            cx.notify();
+        }
         let pid_bg = pid.clone();
         run_core(
             cx,
             move |core| core.edit_pull_request_for_target(&pid_bg, number, &edit),
             move |this, result, cx| {
+                if is_assign_self {
+                    this.model.end_action();
+                }
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();

@@ -258,6 +258,17 @@ impl IssuesSurface {
         let Some(pid) = self.model.target.clone() else {
             return;
         };
+        let is_assign_self = add
+            && self
+                .model
+                .open
+                .detail
+                .as_ref()
+                .is_some_and(|d| !d.viewer.is_empty() && d.viewer == user);
+        if is_assign_self {
+            self.model.assigning_self = true;
+            cx.notify();
+        }
         let mut edit = IssueEdit::default();
         if add {
             edit.add_assignees.push(user);
@@ -269,6 +280,9 @@ impl IssuesSurface {
             cx,
             move |core| core.edit_issue_for_target(&pid_bg, number, &edit),
             move |this, result, cx| {
+                if is_assign_self {
+                    this.model.assigning_self = false;
+                }
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();

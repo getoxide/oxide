@@ -311,11 +311,12 @@ impl PullRequestsSurface {
         let pill_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
             && pill_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
 
-        div()
+        h_flex()
             .id(pill_id)
             .test_support()
+            .h(px(20.0))
             .px(px(5.0))
-            .py(px(1.0))
+            .items_center()
             .rounded(px(4.0))
             .border_1()
             .border_color(if pill_focused {
@@ -328,6 +329,7 @@ impl PullRequestsSurface {
             .bg(palette.elevated)
             .font_family(mono_font)
             .text_size(px(11.5))
+            .line_height(px(14.0))
             .text_color(if is_copied {
                 palette.success
             } else {

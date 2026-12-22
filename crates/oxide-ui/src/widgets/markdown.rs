@@ -3229,7 +3229,7 @@ pub fn render_label_badge(label: &PullRequestLabel, cx: &App) -> AnyElement {
         .items_center()
         .text_size(px(11.5))
         .font_medium()
-        .line_height(px(12.0))
+        .line_height(px(14.0))
         .text_color(text_color)
         .child(label.name.clone())
         .into_any_element()

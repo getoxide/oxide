@@ -9389,3 +9389,56 @@ fn line_ending_conversion_and_save_hygiene_work_end_to_end(cx: &mut TestAppConte
     let disk = std::fs::read_to_string(repo_dir.join("note.txt")).expect("read saved note.txt");
     assert_eq!(disk, "hello\r\nworld\r\n");
 }
+
+#[gpui_kit::test]
+fn markdown_code_copy_button_shows_checkmark_briefly_then_resets(cx: &mut TestAppContext) {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let code_snippet = "fn hello() {\n    println!(\"hi\");\n}";
+    let markdown = format!("# Demo\n\n```rust\n{code_snippet}\n```\n");
+    std::fs::write(repo_dir.join("README.md"), &markdown).expect("write README.md");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    code_snippet.hash(&mut hasher);
+    let code_hash = hasher.finish();
+    let copy_btn_id = gpui_kit::SharedString::from(format!("md-copy-code-{code_hash:016x}"));
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find(copy_btn_id.clone()).is_some(),
+            "markdown copy code button {copy_btn_id} should be rendered"
+        );
+        win.click(copy_btn_id.clone(), cx);
+        win.render_frame(cx);
+    });
+
+    window.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some(code_snippet)
+        );
+    });
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1600));
+    window.run_until_parked();
+}

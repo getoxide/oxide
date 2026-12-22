@@ -87,6 +87,7 @@ pub(super) struct IssuesModel {
     unsaved_edits: HashMap<(Option<u32>, GithubTarget, u32), UnsavedEdits>,
     pub(super) error: Option<String>,
     pub(super) submitting: bool,
+    pub(super) assigning_self: bool,
     /// The forms being sent, by the Terminal and repository they were filled in for.
     creating: HashSet<(Option<u32>, GithubTarget)>,
     /// The repository's users and labels.

@@ -319,6 +319,8 @@ fn people_picker_popover_keyboard_arrow_and_enter_activation(cx: &mut TestAppCon
                         target: None,
                         editable: true,
                         busy: false,
+                        converting_to_draft: false,
+                        assigning_self: false,
                         viewer: "alice",
                         author: "alice",
                         assignees: &[],

@@ -164,14 +164,16 @@ fn spawn_detached_reaped(label: &'static str, mut command: std::process::Command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    match command.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                diag::best_effort(label, child.wait());
+    let spawned =
+        std::thread::Builder::new()
+            .name("oxide-open".into())
+            .spawn(move || match command.spawn() {
+                Ok(mut child) => {
+                    diag::best_effort(label, child.wait());
+                }
+                Err(err) => diag::best_effort::<(), _>(label, Err(err)),
             });
-        }
-        Err(err) => diag::best_effort::<(), _>(label, Err(err)),
-    }
+    diag::best_effort(label, spawned);
 }
 
 /// `open`.

@@ -184,12 +184,12 @@ pub fn posix_block_script(token: &str, command: &str) -> io::Result<String> {
         (prelude, "\"$_oxide_cmd\"".to_string())
     };
     Ok(format!(
-        "{prelude}\x15 _oxide_token='{token}'; _oxide_exit=; {{ _oxide_rearm; }} 2>/dev/null; builtin printf '\\033]633;Oxide;%s;start\\007' \"$_oxide_token\"; eval -- {command}; _oxide_exit=$?; builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"$_oxide_exit\" \"$PWD\"; _oxide_token=; _oxide_cmd=; {{ _oxide_rearm; }} 2>/dev/null\n",
+        "{prelude}\x15 _oxide_token='{token}'; _oxide_exit=; [ -n \"${{BASH_VERSION-}}\" ] && {{ _ox_h=$(builtin history 1 2>/dev/null); case \"$_ox_h\" in *\"_oxide_token=\"*|*\"_oxide_cmd=\"*) builtin history -d \"${{_ox_h%%[^0-9 ]*}}\" 2>/dev/null || true;; esac; unset _ox_h; }}; {{ _oxide_rearm; }} 2>/dev/null; builtin printf '\\033]633;Oxide;%s;start\\007' \"$_oxide_token\"; eval -- {command}; _oxide_exit=$?; builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"$_oxide_exit\" \"$PWD\"; _oxide_token=; _oxide_cmd=; {{ _oxide_rearm; }} 2>/dev/null\n",
     ))
 }
 
 pub(crate) const POSIX_BLOCK_LINE_LIMIT: usize = 900;
-const POSIX_BLOCK_WRAPPER_LENGTH: usize = 400;
+const POSIX_BLOCK_WRAPPER_LENGTH: usize = 580;
 const POSIX_BLOCK_CHUNK: usize = 512;
 
 fn ansi_c_units(text: &str) -> Vec<String> {
@@ -213,9 +213,10 @@ fn ansi_c_units(text: &str) -> Vec<String> {
 /// the canonical 1024-byte PTY line limit.
 pub fn posix_remote_shell_hook() -> &'static str {
     concat!(
+        " [ -n \"${BASH_VERSION-}\" ] && { case \":${HISTCONTROL-}:\" in *:ignorespace:*|*:ignoreboth:*) ;; *) HISTCONTROL=\"${HISTCONTROL:+$HISTCONTROL:}ignorespace\";; esac; export HISTCONTROL; _ox_h=$(builtin history 1 2>/dev/null); case \"$_ox_h\" in *HISTCONTROL*) builtin history -d \"${_ox_h%%[^0-9 ]*}\" 2>/dev/null || true;; esac; unset _ox_h; }; [ -n \"${ZSH_VERSION-}\" ] && setopt hist_ignore_space 2>/dev/null || true\n",
         " _oxide_tty=$(tty 2>/dev/null || true); _oxide_tty=${_oxide_tty#/dev/}; printf '\\033]633;Oxide;ssh-info;%s;%s\\007' \"$$\" \"$_oxide_tty\"; unset _oxide_tty\n",
-        " if [ -n \"${ZSH_VERSION-}\" ]; then setopt hist_ignore_space 2>/dev/null; unsetopt prompt_cr prompt_sp 2>/dev/null; _oxide_precmd() { local _s=$?; emulate -L zsh; if [[ -n ${_oxide_token-} ]]; then builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"${_oxide_exit:-$_s}\" \"$PWD\"; _oxide_token=; else builtin printf '\\033]633;Oxide;prompt;%s\\007' \"$PWD\"; fi; }; _oxide_quiet_prompt() { PROMPT= RPROMPT= PS2=; }; _oxide_rearm() { emulate -L zsh; precmd_functions=(_oxide_precmd ${precmd_functions:#(_oxide_precmd|_oxide_quiet_prompt)} _oxide_quiet_prompt); _oxide_quiet_prompt; }; _oxide_rearm\n",
-        " elif [ -n \"${BASH_VERSION-}\" ]; then case \":${HISTCONTROL-}:\" in *:ignorespace:*|*:ignoreboth:*) ;; *) HISTCONTROL=\"${HISTCONTROL:+$HISTCONTROL:}ignorespace\";; esac; export HISTCONTROL; _oxide_prompt_command() { local _s=$?; if [ -n \"${_oxide_token-}\" ]; then builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"${_oxide_exit:-$_s}\" \"$PWD\"; _oxide_token=; else builtin printf '\\033]633;Oxide;prompt;%s\\007' \"$PWD\"; fi; }; _oxide_quiet_prompt() { PS1= PS2=; }; _oxide_rearm() { PROMPT_COMMAND=\"_oxide_prompt_command; _oxide_quiet_prompt\"; _oxide_quiet_prompt; }; _oxide_rearm\n",
+        " if [ -n \"${ZSH_VERSION-}\" ]; then setopt hist_ignore_space 2>/dev/null; unsetopt prompt_cr prompt_sp 2>/dev/null; _oxide_precmd() { local _s=$?; emulate -L zsh; if [[ -n ${_oxide_token-} ]]; then builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"${_oxide_exit:-$_s}\" \"$PWD\"; _oxide_token=; else builtin printf '\\033]633;Oxide;prompt;%s\\007' \"$PWD\"; fi; }; _oxide_quiet_prompt() { PROMPT= RPROMPT= PS2=; }; _oxide_rearm() { emulate -L zsh; setopt hist_ignore_space 2>/dev/null; precmd_functions=(_oxide_precmd ${precmd_functions:#(_oxide_precmd|_oxide_quiet_prompt)} _oxide_quiet_prompt); _oxide_quiet_prompt; }; _oxide_rearm\n",
+        " elif [ -n \"${BASH_VERSION-}\" ]; then _oxide_prompt_command() { local _s=$?; if [ -n \"${_oxide_token-}\" ]; then builtin printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"${_oxide_exit:-$_s}\" \"$PWD\"; _oxide_token=; else builtin printf '\\033]633;Oxide;prompt;%s\\007' \"$PWD\"; fi; }; _oxide_quiet_prompt() { PS1= PS2=; }; _oxide_rearm() { case \":${HISTCONTROL-}:\" in *:ignorespace:*|*:ignoreboth:*) ;; *) HISTCONTROL=\"${HISTCONTROL:+$HISTCONTROL:}ignorespace\";; esac; export HISTCONTROL; PROMPT_COMMAND=\"_oxide_prompt_command; _oxide_quiet_prompt\"; _oxide_quiet_prompt; }; _oxide_rearm\n",
         " else _oxide_rearm() { :; }; _oxide_ps1() { _s=$?; if [ -n \"${_oxide_token-}\" ]; then printf '\\033]633;Oxide;%s;end;%s;%s\\007' \"$_oxide_token\" \"${_oxide_exit:-$_s}\" \"$PWD\"; _oxide_token=; else printf '\\033]633;Oxide;prompt;%s\\007' \"$PWD\"; fi; }; PS1='$(_oxide_ps1)' PS2=; fi; stty isig echo 2>/dev/null || true\n",
     )
 }
@@ -319,5 +320,50 @@ mod tests {
         assert!(hook.contains("633;Oxide;ssh-info;"));
         assert!(hook.contains("633;Oxide;prompt;"));
         assert!(hook.contains("633;Oxide;%s;end;%s;%s"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_hook_and_block_script_do_not_pollute_bash_history() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let block = posix_block_script("blk-1", "echo ran_ok").expect("block script");
+        let block_line = block.trim_start_matches('\x15');
+        let script = format!(
+            "set -o history\n{}echo user_cmd\n{block_line}builtin history\n",
+            posix_remote_shell_hook()
+        );
+        let mut child = crate::command::os_command("bash")
+            .env("HISTFILE", "/dev/null")
+            .env("HISTCONTROL", "ignoredups")
+            .args(["--norc", "--noprofile", "-i"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bash");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(script.as_bytes())
+            .expect("write script");
+        let out = child.wait_with_output().expect("bash output");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("ran_ok"), "block did not run: {stdout:?}");
+        assert!(stdout.contains("user_cmd"), "user cmd missing: {stdout:?}");
+        assert!(
+            !stdout.contains("_oxide_token"),
+            "bash history leaked _oxide_token: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("_oxide_rearm"),
+            "bash history leaked _oxide_rearm: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("HISTCONTROL="),
+            "bash history leaked HISTCONTROL: {stdout:?}"
+        );
     }
 }

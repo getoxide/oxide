@@ -515,6 +515,8 @@ impl IssuesSurface {
                 target: self.model.target.clone(),
                 editable: !sending,
                 busy: false,
+                converting_to_draft: false,
+                assigning_self: false,
                 viewer: candidates.map_or("", |c| c.viewer.as_str()),
                 author: "",
                 assignees: &compose.assignees,

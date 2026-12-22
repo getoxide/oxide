@@ -86,8 +86,8 @@ mod tests;
 
 use super::model::{
     Blocked, ConflictsTick, ContextSwitch, CreateForm, FormKey, LoadedBranches,
-    MergeActionInFlight, NotSent, PrDetailCache, PrDetailSlot, PrDetailTab, PrListEntry, PrMode,
-    PullRequestsModel, Suggestion, UnsentText,
+    MergeActionInFlight, NotSent, PendingPrAction, PrDetailCache, PrDetailSlot, PrDetailTab,
+    PrListEntry, PrMode, PullRequestsModel, Suggestion, UnsentText,
 };
 use compose::{CreateInputs, ParkedCreate};
 

@@ -450,10 +450,7 @@ impl TerminalSessionView {
                                         .line_cache(Rc::clone(&block.line_cache))
                                         .on_selection(move |next_sel, cx| {
                                             view_sel.update(cx, |this, cx| {
-                                                if let Some(b) = this.model.blocks.get_mut(ix) {
-                                                    b.selection = next_sel;
-                                                    cx.notify();
-                                                }
+                                                this.set_block_selection(ix, next_sel, cx);
                                             });
                                         })
                                         .on_open_url({

@@ -77,6 +77,7 @@ pub(super) struct PullRequestsModel {
     pub(super) error: Option<String>,
     /// An action on the shown pull request is on its way.
     pub(super) submitting: bool,
+    pub(super) pending_action: Option<PendingPrAction>,
 
     pub(super) detail: Option<Arc<PullRequestDetail>>,
     pub(super) detail_cache: Option<PrDetailCache>,
@@ -125,11 +126,37 @@ pub(super) struct PullRequestsModel {
     conflicts_gave_up: HashSet<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::pull_requests) enum PendingPrAction {
+    Merge,
+    DisableAutoMerge,
+    Close,
+    ConvertToDraft,
+    MarkReady,
+    UpdateBranch,
+    AssignSelf,
+    SaveBody,
+    Comment,
+    Other,
+}
+
 impl PullRequestsModel {
     /// An action is on its way; the last failure no longer applies.
     pub(super) fn begin_action(&mut self) {
         self.submitting = true;
+        self.pending_action = Some(PendingPrAction::Other);
         self.error = None;
+    }
+
+    pub(super) fn begin_action_kind(&mut self, action: PendingPrAction) {
+        self.submitting = true;
+        self.pending_action = Some(action);
+        self.error = None;
+    }
+
+    pub(super) fn end_action(&mut self) {
+        self.submitting = false;
+        self.pending_action = None;
     }
 
     /// The number of the open pull request; `None` on the list and the new pull request form.

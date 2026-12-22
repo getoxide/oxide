@@ -1,8 +1,8 @@
-//! Finds Git repositories under the scan roots. A parallel walk with a depth
-//! limit that never descends into a repository once found.
+//! Finds Git repositories under the scan roots, those inside another repository's
+//! folders included. A parallel walk with a depth limit.
 
 use oxide_platform::sync::LockExt as _;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -59,11 +59,11 @@ pub fn default_roots(user_home: &Path) -> Vec<PathBuf> {
 /// A repository is a folder holding a `.git` directory. Roots that don't exist
 /// are ignored.
 pub fn find_repositories(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let visited = Mutex::new(HashSet::new());
+    let visited = Mutex::new(HashMap::new());
     let mut found: Vec<PathBuf> = roots
         .par_iter()
         .filter_map(|root| root.canonicalize().ok())
-        .flat_map_iter(|root| walk(&root, 0, &visited))
+        .flat_map_iter(|root| walk(&root, 0, false, &visited))
         .map(|path| dunce::simplified(&path).to_path_buf())
         .collect();
     found.sort();
@@ -71,20 +71,61 @@ pub fn find_repositories(roots: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-fn walk(dir: &Path, depth: usize, visited: &Mutex<HashSet<PathBuf>>) -> Vec<PathBuf> {
-    // `dir` is canonical, so a symlink loop or a second route to the same
-    // folder is seen once.
-    if !visited.lock_recover().insert(dir.to_path_buf()) {
+/// The depths at which the walk reached a folder. Keyed by canonical path, so a symlink loop ends:
+/// each turn comes back deeper. A folder is walked again only when a route sees more below it
+/// (less deep, or free to follow symlinks), so what is found does not depend on which came first.
+#[derive(Default)]
+struct Routes {
+    /// The least depth of a route that follows symlinks.
+    outside_repository: Option<usize>,
+    /// The least depth of a route that came through a repository.
+    in_repository: Option<usize>,
+}
+
+impl Routes {
+    /// Records a route; false when an earlier one already saw everything it would.
+    fn improve(&mut self, depth: usize, in_repository: bool) -> bool {
+        let covers = |earlier: Option<usize>| earlier.is_some_and(|least| least <= depth);
+        if covers(self.outside_repository) || (in_repository && covers(self.in_repository)) {
+            return false;
+        }
+        if in_repository {
+            self.in_repository = Some(depth);
+        } else {
+            self.outside_repository = Some(depth);
+        }
+        true
+    }
+}
+
+/// `in_repository`: `dir` is below a repository. Symlinks there are the repository's content,
+/// which a clone brings from elsewhere, so they are not followed.
+fn walk(
+    dir: &Path,
+    depth: usize,
+    in_repository: bool,
+    visited: &Mutex<HashMap<PathBuf, Routes>>,
+) -> Vec<PathBuf> {
+    if !visited
+        .lock_recover()
+        .entry(dir.to_path_buf())
+        .or_default()
+        .improve(depth, in_repository)
+    {
         return vec![];
     }
-    if dir.join(".git").is_dir() {
-        return vec![dir.to_path_buf()];
+    // A repository can hold independent ones in its folders, so the walk goes on below it.
+    let mut found = vec![];
+    let is_repository = dir.join(".git").is_dir();
+    if is_repository {
+        found.push(dir.to_path_buf());
     }
+    let in_repository = in_repository || is_repository;
     if depth >= MAX_DEPTH {
-        return vec![];
+        return found;
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return vec![];
+        return found;
     };
     let children: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
@@ -95,14 +136,16 @@ fn walk(dir: &Path, depth: usize, visited: &Mutex<HashSet<PathBuf>>) -> Vec<Path
                 return false;
             }
             e.file_type()
-                .map(|ft| ft.is_dir() || ft.is_symlink())
+                .map(|ft| ft.is_dir() || (ft.is_symlink() && !in_repository))
                 .unwrap_or(false)
         })
         .filter_map(|e| e.path().canonicalize().ok())
         .filter(|p| p.is_dir())
         .collect();
-    children
-        .par_iter()
-        .flat_map_iter(|child| walk(child, depth + 1, visited))
-        .collect()
+    found.par_extend(
+        children
+            .par_iter()
+            .flat_map_iter(|child| walk(child, depth + 1, in_repository, visited)),
+    );
+    found
 }

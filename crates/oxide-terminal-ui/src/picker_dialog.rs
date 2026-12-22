@@ -296,6 +296,9 @@ impl NewTerminalPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.activated {
+            return;
+        }
         if let Some(cb) = self.on_open_remote_project.clone() {
             self.activated = true;
             close_dialog_slot(&self.dialog_id, window, cx);
@@ -1521,5 +1524,79 @@ impl Render for NewTerminalPicker {
                     )
                     .into_any_element(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[gpui_kit::test]
+    fn activate_remote_project_fires_callback_only_once(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        cx.update(|cx| crate::init_app(&core, oxide_ui::storage::UiStorage::in_memory(), cx));
+
+        let count = Rc::new(AtomicUsize::new(0));
+        let count_cb = Rc::clone(&count);
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut picker = NewTerminalPicker::new(
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                        PickerCallbacks {
+                            on_open_home: Rc::new(|_, _| {}),
+                            on_open_project: Rc::new(|_, _, _| {}),
+                            on_open_ssh_host: Rc::new(|_, _, _| {}),
+                            on_cancel: Rc::new(|_, _| {}),
+                        },
+                        window,
+                        cx,
+                    );
+                    picker.set_remote_mode(
+                        "prod".to_string(),
+                        false,
+                        move |_, _, _| {
+                            count_cb.fetch_add(1, Ordering::Relaxed);
+                        },
+                        cx,
+                    );
+                    picker.set_remote_projects(
+                        vec![RemoteProject {
+                            name: "app".to_string(),
+                            path: "/home/dev/app".to_string(),
+                        }],
+                        cx,
+                    );
+                    picker
+                })
+            })
+        });
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        let std::task::Poll::Ready(opened) = Future::poll(
+            task.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ) else {
+            panic!("open_window task did not finish");
+        };
+        let (handle, picker) = opened.expect("open window");
+
+        cx.update_window(handle, |_, window, cx| {
+            picker.update(cx, |p, cx| {
+                p.activate_highlighted(window, cx);
+                p.activate_highlighted(window, cx);
+            });
+        })
+        .unwrap();
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "remote project callback must fire exactly once"
+        );
     }
 }

@@ -258,6 +258,8 @@ impl CodeWorkbenchView {
         } else if let Some(removed) = self.model.insert(new_tab, pin) {
             let srv = self.server_language_for(&removed.effective_language());
             self.lsp.did_close(&removed.path, srv.as_deref());
+            self.lsp
+                .schedule_idle_stop_if_unused(srv.as_deref(), cx, |v| &mut v.lsp);
         }
 
         self.save_error = None;
@@ -847,6 +849,8 @@ impl CodeWorkbenchView {
         CoreGlobal::read(cx).core.set_editor_dirty(key, false);
         let srv = self.server_language_for(&removed.effective_language());
         self.lsp.did_close(rel_path, srv.as_deref());
+        self.lsp
+            .schedule_idle_stop_if_unused(srv.as_deref(), cx, |v| &mut v.lsp);
         self.persist_open_tabs(cx);
         self.rewatch_open_tabs(cx);
         cx.notify();
