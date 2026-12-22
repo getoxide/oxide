@@ -513,3 +513,45 @@ async fn full_ssh_workflow_connect_group_agent_paste_files_code_branch_disconnec
         })
         .unwrap();
 }
+
+#[gpui_kit::test]
+async fn remote_ssh_sessions_dialog_lists_empty_state_cleanly(cx: &mut TestAppContext) {
+    let storage = UiStorage::in_memory();
+    let h = setup(cx, &storage);
+    let key = "oxide:prod-ssh";
+
+    h.handle
+        .update(cx, |_, window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                shell.open_ssh_terminal_on_host(key, window, cx);
+            });
+        })
+        .unwrap();
+    assert!(
+        wait_for(cx, Duration::from_secs(5), |_| {
+            h.core.is_ssh_host_connected(key)
+        })
+        .await,
+        "expected SSH host connected"
+    );
+
+    h.handle
+        .update(cx, |_, window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                shell.open_remote_ssh_sessions_dialog(key, window, cx);
+            });
+        })
+        .unwrap();
+    assert!(
+        wait_for(cx, Duration::from_secs(5), |cx| {
+            h.handle
+                .update(cx, |_, window, cx| {
+                    let _arena = window.draw(cx);
+                    window.try_find("remote-sessions-dialog-body").is_some()
+                })
+                .unwrap_or(false)
+        })
+        .await,
+        "expected Remote sessions dialog body to render"
+    );
+}

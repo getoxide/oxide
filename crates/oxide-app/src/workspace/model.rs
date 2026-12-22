@@ -1561,7 +1561,7 @@ impl WorkspaceModel {
         .detach();
     }
 
-    fn persist_session(&self, storage: &UiStorage) {
+    pub(super) fn persist_session(&self, storage: &UiStorage) {
         let snapshot = SessionSnapshot {
             terminals: PersistedTerminals {
                 tabs: self

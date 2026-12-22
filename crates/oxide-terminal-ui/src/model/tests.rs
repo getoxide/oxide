@@ -955,3 +955,100 @@ fn oxide_remote_foreground_and_offline_status_replay_update_model_immediately() 
             .any(|e| matches!(e, Effect::StatusChanged(Some(TerminalStatus::Failed))))
     );
 }
+
+#[test]
+fn ssh_terminal_never_emits_return_cd_line() {
+    let mut model = TerminalModel::new(
+        UiStorage::in_memory(),
+        902,
+        None,
+        None,
+        Some("/home/alice/repo".into()),
+    );
+    model.ssh = Some(TerminalSshHost {
+        connection_key: "oxide:prod".into(),
+        alias: "prod".into(),
+        endpoint: "alice@prod".into(),
+    });
+    assert_eq!(model.take_return_line(), None);
+    // Consumed once.
+    assert_eq!(model.take_restore_cwd(), None);
+
+    let mut local = TerminalModel::new(
+        UiStorage::in_memory(),
+        903,
+        None,
+        None,
+        Some("/home/alice/repo".into()),
+    );
+    let line = local.take_return_line().expect("local return line");
+    assert!(line.contains("/home/alice/repo"));
+}
+
+#[test]
+fn oxide_remote_replay_suppresses_stale_replies_and_osc52_then_resumes() {
+    let mut model = TerminalModel::new(UiStorage::in_memory(), 904, None, None, None);
+    model.is_persistent_ssh = true;
+    // Historical chunk containing DSR, DA, OSC 52, and synchronized output start.
+    let replay = b"\x1b[?2026h\x1b[6n\x1b[c\x1b]52;c;c3RhbGU=\x07hi";
+    model.replay_bytes_remaining = replay.len();
+    let _ = model.process_output(
+        replay,
+        TerminalColors {
+            fg: (255, 255, 255),
+            bg: (0, 0, 0),
+        },
+    );
+    let effects = model.take_effects();
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::Write(_))),
+        "replay must not emit query replies"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::CopyToClipboard(_))),
+        "replay must not overwrite clipboard via OSC 52"
+    );
+    assert!(
+        !model.sync_output,
+        "sync_output must be cleared at end of replay"
+    );
+
+    // Live output after replay responds to DSR normally.
+    let _ = model.process_output(
+        b"\x1b[6n",
+        TerminalColors {
+            fg: (255, 255, 255),
+            bg: (0, 0, 0),
+        },
+    );
+    let live_effects = model.take_effects();
+    assert!(live_effects.iter().any(|e| matches!(e, Effect::Write(_))));
+}
+
+#[test]
+fn reattached_primary_screen_foreground_program_activates_fullscreen_viewport() {
+    let mut model = TerminalModel::new(UiStorage::in_memory(), 905, None, None, None);
+    model.is_persistent_ssh = true;
+    assert!(!model.is_fullscreen_viewport());
+    assert!(!model.fullscreen_parser_active());
+
+    model.apply_remote_foreground_programs(&["agy".to_owned()]);
+    assert!(model.remote_foreground_active);
+    assert!(model.is_fullscreen_viewport());
+    assert!(model.fullscreen_parser_active());
+    assert!(model.allows_fullscreen_scrollback());
+
+    let _ = model.take_effects();
+    model.apply_remote_foreground_programs(&[]);
+    assert!(!model.remote_foreground_active);
+    assert!(!model.is_fullscreen_viewport());
+    assert!(!model.fullscreen_parser_active());
+    assert!(
+        model
+            .take_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::CommandEnded))
+    );
+}

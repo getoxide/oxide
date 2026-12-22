@@ -415,6 +415,9 @@ impl TerminalSessionView {
         initial_cwd: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let fallback_cwd = initial_cwd
+            .or_else(|| self.model.shell_cwd.clone())
+            .or_else(|| self.model.take_restore_cwd());
         if let Some(old_id) = self.forget_shell(cx) {
             let core = Arc::clone(&CoreGlobal::read(cx).core);
             cx.background_executor()
@@ -423,9 +426,12 @@ impl TerminalSessionView {
                 })
                 .detach();
         }
+        // Native SSH terminals never type a local `cd` / `Set-Location` return line into the PTY.
+        let _ = self.model.take_restore_cwd();
 
         let cols = self.model.pty_cols.max(1);
         let rows = self.model.pty_rows.max(1);
+        let attached_existing = remote_session_id.is_some();
         run_core(
             cx,
             move |core| {
@@ -437,11 +443,11 @@ impl TerminalSessionView {
                                 &connection_key,
                                 cols,
                                 rows,
-                                initial_cwd.clone(),
+                                fallback_cwd.clone(),
                             )
                         })?,
                     None => {
-                        core.open_ssh_terminal_in_cwd(&connection_key, cols, rows, initial_cwd)?
+                        core.open_ssh_terminal_in_cwd(&connection_key, cols, rows, fallback_cwd)?
                     }
                 };
                 let out_rx = core.subscribe_terminal(summary.id)?;
@@ -454,10 +460,11 @@ impl TerminalSessionView {
                     .transpose()?;
                 Ok::<_, oxide_core::Error>((summary, out_rx, place_rx, branch_rx, remote_rx))
             },
-            |this, result, cx| match result {
+            move |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx, remote_rx)) => {
                     this.model.ssh = summary.ssh.clone();
                     this.model.is_persistent_ssh = summary.remote_session_id.is_some();
+                    this.model.replay_bytes_remaining = summary.replay_bytes;
                     if let Some(ssh) = &summary.ssh {
                         cx.emit(SshRemoteSessionAttached {
                             connection_key: ssh.connection_key.clone(),
@@ -467,6 +474,9 @@ impl TerminalSessionView {
                     this.attach_shell_streams(
                         summary.id, out_rx, place_rx, branch_rx, remote_rx, cx,
                     );
+                    if attached_existing {
+                        cx.notify();
+                    }
                 }
                 Err(err) => {
                     this.model.shell_failed_to_start(err.to_string());

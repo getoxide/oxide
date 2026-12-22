@@ -314,3 +314,35 @@ fn sftp_reads_writes_atomically_with_permissions_and_enforces_caps() {
     let found = core.find_ssh_files(&conn_key, root, "bin.png").unwrap();
     assert_eq!(found, vec!["sub/bin.png"]);
 }
+
+#[test]
+fn ssh_terminal_tab_completion_lists_remote_dirs_and_files_over_sftp() {
+    let server = TestSshServer::start(TestSshServerConfig::new("alice").with_password("pw"));
+    server.seed_dir("/home/test/src");
+    server.seed_file("/home/test/src/main.rs", b"fn main() {}\n", None);
+    server.seed_file("/home/test/setup.sh", b"#!/bin/sh\n", None);
+
+    let (_home, core, _conn_key, tid) = setup_connected_ssh_terminal(&server);
+
+    // `cd s` completes directories only (`src/`), ignoring `setup.sh`.
+    let cd_completion = core.complete_terminal(tid, "cd s", 4).unwrap();
+    let cd_texts: Vec<&str> = cd_completion
+        .matches
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(cd_texts, ["src/"]);
+    assert_eq!(cd_completion.replacement_index, 3);
+    assert_eq!(cd_completion.replacement_length, 1);
+
+    // `cat src/m` completes remote files inside `src/`.
+    let file_completion = core.complete_terminal(tid, "cat src/m", 9).unwrap();
+    let file_texts: Vec<&str> = file_completion
+        .matches
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(file_texts, ["src/main.rs"]);
+    assert_eq!(file_completion.replacement_index, 4);
+    assert_eq!(file_completion.replacement_length, 5);
+}

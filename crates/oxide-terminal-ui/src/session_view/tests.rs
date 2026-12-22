@@ -573,6 +573,121 @@ async fn a_new_shell_goes_back_to_the_folder_the_old_shell_was_in(
 }
 
 #[test]
+fn formats_clipboard_image_path_unquoted_when_shell_safe() {
+    assert_eq!(
+        clipboard::format_clipboard_image_path_for_pty(
+            std::path::Path::new("/home/user/.oxide-drops/oxide-1-shot.png"),
+            false
+        ),
+        "/home/user/.oxide-drops/oxide-1-shot.png"
+    );
+    assert_eq!(
+        clipboard::format_clipboard_image_path_for_pty(
+            std::path::Path::new("/home/user/my drops/shot.png"),
+            false
+        ),
+        "'/home/user/my drops/shot.png'"
+    );
+}
+
+#[gpui_kit::test]
+async fn ssh_clipboard_with_url_text_and_image_uploads_image_not_url(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+    let runner = Arc::new(FakeSshRunner {
+        mode: FakeSshMode::Complete(vec!["/home/alice/.oxide-drops/oxide-1-pasted.png".into()]),
+        seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+        seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    window.update(|_, cx| {
+        CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+    });
+
+    view.update_in(window, |v, window, cx| {
+        start_block(v, "ssh user@prod", cx);
+        v.focus_handle.focus(window, cx);
+    });
+    feed(&view, window, "\x1b[?2004h");
+
+    let img = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]);
+    window.write_to_clipboard(ClipboardItem {
+        entries: vec![
+            ClipboardEntry::String(gpui_kit::ClipboardString::new(
+                "https://example.com/image.png".into(),
+            )),
+            ClipboardEntry::Image(img),
+        ],
+    });
+    view.update_in(window, |v, window, cx| {
+        assert!(v.paste_from_clipboard(window, cx, true));
+    });
+    window.executor().advance_clock(Duration::from_millis(50));
+    window.run_until_parked();
+
+    let all_writes = String::from_utf8_lossy(&writes.lock_recover().concat()).to_string();
+    assert_eq!(
+        all_writes,
+        "\x1b[200~/home/alice/.oxide-drops/oxide-1-pasted.png\x1b[201~"
+    );
+}
+
+#[gpui_kit::test]
+async fn ssh_upload_while_idle_inserts_into_composer_not_pty(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+    let runner = Arc::new(FakeSshRunner {
+        mode: FakeSshMode::Complete(vec!["/home/alice/.oxide-drops/oxide-2-pasted.png".into()]),
+        seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+        seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    window.update(|_, cx| {
+        CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+    });
+
+    view.update_in(window, |v, window, cx| {
+        v.model.ssh = Some(oxide_core::TerminalSshHost {
+            connection_key: "oxide:prod".into(),
+            alias: "prod".into(),
+            endpoint: "alice@prod".into(),
+        });
+        v.focus_composer(window, cx);
+    });
+
+    let img = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]);
+    window.write_to_clipboard(ClipboardItem {
+        entries: vec![
+            ClipboardEntry::String(gpui_kit::ClipboardString::new(
+                "https://example.com/ignored.png".into(),
+            )),
+            ClipboardEntry::Image(img),
+        ],
+    });
+    view.update_in(window, |v, window, cx| {
+        assert!(v.paste_from_clipboard(window, cx, true));
+        assert!(
+            v.model.ssh_upload.is_some(),
+            "idle SSH composer image paste must start ssh_upload instead of pasting URL text"
+        );
+        v.cancel_ssh_upload(cx);
+    });
+    assert!(
+        writes.lock_recover().is_empty(),
+        "idle SSH composer paste must not write raw PTY bytes"
+    );
+    view.update_in(window, |v, window, cx| {
+        v.insert_dropped_text("'/home/alice/.oxide-drops/oxide-2-pasted.png' ", window, cx);
+    });
+    view.read_with(window, |v, cx| {
+        assert_eq!(
+            v.composer.read(cx).value().to_string(),
+            "'/home/alice/.oxide-drops/oxide-2-pasted.png' "
+        );
+    });
+}
+
+#[test]
 fn formats_dropped_paths_with_shell_quoting_and_trailing_space() {
     let paths = vec![
         PathBuf::from("/tmp/simple.rs"),
@@ -1118,11 +1233,26 @@ async fn block_start_resets_fullscreen_parser_cursor_for_dsr(cx: &mut gpui_kit::
     view.update(window, |v, cx| {
         // Simulate prior command output pushing the cursor down to row 10.
         v.process_pty_bytes(b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nhello", cx);
-        assert!(v.model.fullscreen_parser.screen().cursor_position().0 >= 9);
+        assert!(
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .cursor_position()
+                .0
+                >= 9
+        );
 
         // New block starts: fullscreen_parser resets to (0, 0), so DSR \x1b[6n reports row 1, col 1.
         v.process_pty_bytes(b"\x1b]633;Oxide;tok-next;start\x07\x1b[6n", cx);
-        assert_eq!(v.model.fullscreen_parser.screen().cursor_position(), (0, 0));
+        assert_eq!(
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .cursor_position(),
+            (0, 0)
+        );
     });
 }
 
@@ -1307,7 +1437,14 @@ async fn bench_terminal_burst(cx: &mut gpui_kit::TestAppContext) {
         mb_per_sec
     );
     view.read_with(window, |v, _| {
-        assert_eq!(v.model.fullscreen_parser.screen().cursor_position(), (0, 0));
+        assert_eq!(
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .cursor_position(),
+            (0, 0)
+        );
         assert!(v.model.blocks[0].has_visible_output);
     });
     #[cfg(not(debug_assertions))]
@@ -1750,7 +1887,7 @@ async fn ssh_interactive_command_enters_fullscreen_and_resizes_immediately(
 
     assert!(resizes.lock_recover().contains(&(42, 120)));
     view.read_with(window, |v, _| {
-        let (rows, cols) = v.model.fullscreen_parser.screen().size();
+        let (rows, cols) = v.model.fullscreen_parser.lock_recover().screen().size();
         assert_eq!((rows.get(), cols.get()), (42, 120));
     });
 }
@@ -1780,6 +1917,7 @@ async fn ssh_aliased_command_promoted_by_foreground_process_probe(
         assert!(
             v.model
                 .fullscreen_parser
+                .lock_recover()
                 .screen()
                 .contents()
                 .contains("Welcome to prod")
@@ -1947,7 +2085,13 @@ async fn ssh_active_modes_read_from_fullscreen_parser_and_reset_on_clean_exit(
             v.model.active_mouse_protocol().0,
             vt100::MouseProtocolMode::None
         );
-        assert!(!v.model.fullscreen_parser.screen().alternate_screen());
+        assert!(
+            !v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .alternate_screen()
+        );
         assert!(v.composer.read(cx).focus_handle(cx).is_focused(window));
         let last = v.model.blocks.last().expect("ssh summary block");
         assert_eq!(last.ssh_ended_target.as_deref(), Some("user@prod"));
@@ -2067,7 +2211,13 @@ async fn ssh_fullscreen_cmd_click_opens_osc8_and_wrapped_http_links_and_rejects_
 
     // Feed an OSC 8 link, several disallowed OSC 8 links, and a soft-wrapped plain HTTPS URL.
     let cols = view.read_with(window, |v, _| {
-        v.model.fullscreen_parser.screen().size().1.get()
+        v.model
+            .fullscreen_parser
+            .lock_recover()
+            .screen()
+            .size()
+            .1
+            .get()
     });
     let pad = "a".repeat(usize::from(cols).saturating_add(4));
     let wrapped_url = format!("https://example.com/{pad}");
@@ -2492,7 +2642,7 @@ async fn ssh_clipboard_image_paste_streams_and_inserts_bracketed_remote_path(
     let all_writes: Vec<u8> = writes.lock_recover().concat();
     assert_eq!(
         String::from_utf8_lossy(&all_writes),
-        "\x1b[200~'/run/user/1000/oxide-drops-1000/oxide-1-shot.png' \x1b[201~"
+        "\x1b[200~/run/user/1000/oxide-drops-1000/oxide-1-shot.png\x1b[201~"
     );
     view.read_with(window, |v, _| {
         assert!(v.model.ssh_upload.is_none());
@@ -2743,9 +2893,18 @@ async fn ssh_fullscreen_retains_10k_scrollback_and_scrolls_subpixel_with_jump_an
 
     view.read_with(window, |v, _| {
         assert!(
-            v.model.fullscreen_parser.screen().scrollback_len() >= 10_000,
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .scrollback_len()
+                >= 10_000,
             "expected >= 10,000 scrollback lines, got {}",
-            v.model.fullscreen_parser.screen().scrollback_len()
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .scrollback_len()
         );
         assert!(!v.is_fullscreen_scrolled_up());
     });
@@ -2823,7 +2982,11 @@ async fn ssh_nested_alternate_screen_preserves_scrollback_and_routes_mouse_and_w
     feed(&view, window, &primary);
 
     let sb_before = view.read_with(window, |v, _| {
-        v.model.fullscreen_parser.screen().scrollback_len()
+        v.model
+            .fullscreen_parser
+            .lock_recover()
+            .screen()
+            .scrollback_len()
     });
     assert!(sb_before >= 50);
 
@@ -2844,7 +3007,13 @@ async fn ssh_nested_alternate_screen_preserves_scrollback_and_routes_mouse_and_w
     // Enter nested alternate-screen TUI (1049h): primary scrollback is hidden, wheel sends arrows.
     feed(&view, window, "\x1b[?1049hTUI-SCREEN\r\n");
     view.read_with(window, |v, _| {
-        assert!(v.model.fullscreen_parser.screen().alternate_screen());
+        assert!(
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .alternate_screen()
+        );
         assert!(!v.is_fullscreen_scrolled_up());
     });
 
@@ -2920,16 +3089,27 @@ async fn ssh_nested_alternate_screen_preserves_scrollback_and_routes_mouse_and_w
     // Exit nested alternate-screen TUI (1049l): stays in full-screen SSH and restores scrollback.
     feed(&view, window, "\x1b[?1003l\x1b[?1006l\x1b[?1049l");
     view.read_with(window, |v, _| {
-        assert!(!v.model.fullscreen_parser.screen().alternate_screen());
+        assert!(
+            !v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .alternate_screen()
+        );
         assert!(v.model.is_fullscreen_viewport());
         assert!(v.model.ssh_session.is_some());
         assert_eq!(
-            v.model.fullscreen_parser.screen().scrollback_len(),
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .scrollback_len(),
             sb_before
         );
         assert!(
             v.model
                 .fullscreen_parser
+                .lock_recover()
                 .screen()
                 .contents()
                 .contains("primary-079")
@@ -3043,10 +3223,20 @@ async fn fullscreen_ssh_scrollback_drag_selection_and_copy_at_fractional_offset(
 
     let (line_h, sb_len) = view.read_with(window, |v, cx| {
         assert!(v.model.is_fullscreen_viewport());
-        assert!(!v.model.fullscreen_parser.screen().alternate_screen());
+        assert!(
+            !v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .alternate_screen()
+        );
         (
             v.current_terminal_line_height(cx),
-            v.model.fullscreen_parser.screen().scrollback_len(),
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .scrollback_len(),
         )
     });
     assert!(sb_len > 10);
@@ -3226,7 +3416,14 @@ async fn shift_bypass_mouse_reporting_and_fullscreen_context_menu_actions(
         v.fullscreen_scroll_offset_px = 40.0;
         v.clear_fullscreen_scrollback(cx);
         assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
-        assert_eq!(v.model.fullscreen_parser.screen().scrollback_len(), 0);
+        assert_eq!(
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .scrollback_len(),
+            0
+        );
         assert!(v.fullscreen_selection.is_none());
     });
 }
@@ -3662,8 +3859,9 @@ async fn paste_dispatch_unifies_text_images_and_paths_across_all_three_oses(
         window.run_until_parked();
         let written = String::from_utf8(oxide_core::LockExt::lock_recover(&*writes).concat())
             .expect("utf8 pasted path");
+        let expected_ext = if os.is_windows() { ".png'" } else { ".png" };
         assert!(
-            written.contains("oxide-drops") && written.contains(".png' "),
+            written.contains("oxide-drops") && written.contains(expected_ext),
             "expected materialized png path on {os:?}, got {written:?}"
         );
         assert!(
@@ -3832,7 +4030,11 @@ async fn fullscreen_ssh_drag_selection_autoscrolls_at_top_and_bottom_edges(
         assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
         (
             v.drag_geometry.get(),
-            v.model.fullscreen_parser.screen().scrollback_len(),
+            v.model
+                .fullscreen_parser
+                .lock_recover()
+                .screen()
+                .scrollback_len(),
         )
     });
     assert!(sb_len > 10);

@@ -33,10 +33,17 @@ const LINK_SCAN_ROWS: usize = 500;
 impl TerminalModel {
     /// Reads what the shell printed and tells what it changed.
     pub(crate) fn process_output(&mut self, bytes: &[u8], colors: TerminalColors) -> bool {
+        let suppressing_replay = self.replay_bytes_remaining > 0;
+        if suppressing_replay {
+            self.replay_bytes_remaining = self.replay_bytes_remaining.saturating_sub(bytes.len());
+        }
         let before = self.running_program();
-        let was_full_screen = self.fullscreen_parser.screen().alternate_screen();
-        let force_notify = self.feed(bytes, colors);
-        if self.fullscreen_parser.screen().alternate_screen() != was_full_screen {
+        let was_full_screen = self.is_alternate_screen();
+        let force_notify = self.feed(bytes, colors, suppressing_replay);
+        if suppressing_replay && self.replay_bytes_remaining == 0 {
+            self.sync_output = false;
+        }
+        if self.is_alternate_screen() != was_full_screen {
             self.publish_status();
         }
         self.report_running_change(before.as_ref());
@@ -46,8 +53,10 @@ impl TerminalModel {
     /// Reads what the running command showed since the last scan for links to pull requests.
     pub(crate) fn scan_links(&mut self) {
         self.emit(Effect::LinksScanned);
-        let mut links =
-            std::mem::take(&mut self.fullscreen_parser.callbacks_mut().pull_request_links);
+        let mut links = {
+            let mut fs = self.fullscreen_parser.lock_recover();
+            std::mem::take(&mut fs.callbacks_mut().pull_request_links)
+        };
         if let Some(parser) = self.active_block_parser().map(Arc::clone) {
             let mut parser = parser.lock_recover();
             links.append(&mut parser.callbacks_mut().pull_request_links);
@@ -65,8 +74,11 @@ impl TerminalModel {
                 u32::try_from(from).unwrap_or(u32::MAX),
             ));
         }
-        if self.fullscreen_parser.screen().alternate_screen() {
-            links.extend(urls_from_row(self.fullscreen_parser.screen_mut(), 0));
+        {
+            let mut fs = self.fullscreen_parser.lock_recover();
+            if fs.screen().alternate_screen() {
+                links.extend(urls_from_row(fs.screen_mut(), 0));
+            }
         }
         for link in links {
             self.sight_link(&link);
@@ -147,16 +159,19 @@ impl TerminalModel {
                 .map(|b| b.output.clone())
                 .unwrap_or_default();
             let started_at = Instant::now();
-            if !early_output.is_empty() && !self.fullscreen_parser.screen().alternate_screen() {
-                self.feed_fullscreen_parser(early_output.as_bytes(), colors);
+            if !early_output.is_empty() && !self.is_alternate_screen() {
+                self.feed_fullscreen_parser(early_output.as_bytes(), colors, false);
             }
-            let title = self
-                .fullscreen_parser
-                .callbacks_mut()
-                .window_title
-                .take()
-                .and_then(|t| sanitize_ssh_title(&t));
-            let used_alt_screen = self.fullscreen_parser.screen().alternate_screen();
+            let (title, used_alt_screen) = {
+                let mut fs = self.fullscreen_parser.lock_recover();
+                let title = fs
+                    .callbacks_mut()
+                    .window_title
+                    .take()
+                    .and_then(|t| sanitize_ssh_title(&t));
+                let used_alt_screen = fs.screen().alternate_screen();
+                (title, used_alt_screen)
+            };
             self.ssh_session = Some(ActiveSshSession {
                 target,
                 title,
@@ -185,6 +200,16 @@ impl TerminalModel {
             .filter(|&first| found.iter().all(|&agent| agent == first));
 
         let before = self.running_program();
+        if self.is_persistent_ssh && self.active_token.is_none() {
+            if !programs.is_empty() && !self.remote_foreground_active {
+                self.remote_foreground_active = true;
+            } else if programs.is_empty() && self.remote_foreground_active {
+                self.remote_foreground_active = false;
+                if !self.is_alternate_screen() {
+                    self.emit(Effect::CommandEnded);
+                }
+            }
+        }
         if let Some(token) = &self.active_token
             && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
             && detected.is_some()
@@ -249,7 +274,7 @@ impl TerminalModel {
     }
 
     /// Reads one chunk of the shell's output. `true` when what it showed must be drawn at once.
-    fn feed(&mut self, bytes: &[u8], colors: TerminalColors) -> bool {
+    fn feed(&mut self, bytes: &[u8], colors: TerminalColors, suppressing_replay: bool) -> bool {
         let mut force_notify = false;
 
         let decoded = String::from_utf8_lossy(bytes);
@@ -264,17 +289,25 @@ impl TerminalModel {
                             .any(|b| &b.token == token && b.started && !b.ended)
                     });
                     if !has_active_block {
-                        self.feed_fullscreen_parser(text.as_bytes(), colors);
+                        self.feed_fullscreen_parser(text.as_bytes(), colors, suppressing_replay);
                         // No command is running to report for: don't let reports pile up.
-                        self.fullscreen_parser.callbacks_mut().reports.clear();
+                        self.fullscreen_parser
+                            .lock_recover()
+                            .callbacks_mut()
+                            .reports
+                            .clear();
                         continue;
                     }
 
                     if self.ssh_session.is_some() {
-                        self.feed_fullscreen_parser(text.as_bytes(), colors);
-                        let raw_title = self.fullscreen_parser.callbacks_mut().window_title.take();
+                        self.feed_fullscreen_parser(text.as_bytes(), colors, suppressing_replay);
+                        let (raw_title, used_alt) = {
+                            let mut fs = self.fullscreen_parser.lock_recover();
+                            let raw_title = fs.callbacks_mut().window_title.take();
+                            let used_alt = fs.screen().alternate_screen();
+                            (raw_title, used_alt)
+                        };
                         let ssh_title = raw_title.as_deref().and_then(sanitize_ssh_title);
-                        let used_alt = self.fullscreen_parser.screen().alternate_screen();
                         if let Some(ssh) = &mut self.ssh_session {
                             if let Some(title) = ssh_title {
                                 ssh.title = Some(title);
@@ -333,9 +366,18 @@ impl TerminalModel {
 
                     let split = self.alt_screen_filter.push(&text);
                     if !split.alt.is_empty() {
-                        self.feed_fullscreen_parser(split.alt.as_bytes(), colors);
+                        self.feed_fullscreen_parser(
+                            split.alt.as_bytes(),
+                            colors,
+                            suppressing_replay,
+                        );
                     }
-                    let alt_title = self.fullscreen_parser.callbacks_mut().window_title.take();
+                    let alt_title = self
+                        .fullscreen_parser
+                        .lock_recover()
+                        .callbacks_mut()
+                        .window_title
+                        .take();
 
                     let mut pending_replies = Vec::new();
                     let mut next_sync = self.sync_output;
@@ -525,7 +567,10 @@ impl TerminalModel {
 
     /// Takes the status reports the running block's output carried, in either screen.
     fn apply_reports(&mut self) {
-        let mut reports = std::mem::take(&mut self.fullscreen_parser.callbacks_mut().reports);
+        let mut reports = {
+            let mut fs = self.fullscreen_parser.lock_recover();
+            std::mem::take(&mut fs.callbacks_mut().reports)
+        };
         if let Some(parser) = self.active_block_parser() {
             let mut parser = parser.lock_recover();
             reports.append(&mut parser.callbacks_mut().reports);
@@ -567,7 +612,7 @@ impl TerminalModel {
             let agent = self.running_program().and_then(|program| program.agent);
             let quiet_ssh = self.ssh_session.is_some();
             // An editor, pager or multiplexer on a screen of its own is waiting for the user.
-            let full_screen = self.fullscreen_parser.screen().alternate_screen();
+            let full_screen = self.is_alternate_screen();
             (self.show_running && agent.is_none() && !quiet_ssh && !full_screen)
                 .then_some(TerminalStatus::Working)
         };

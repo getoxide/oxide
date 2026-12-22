@@ -45,6 +45,9 @@ pub struct TerminalSummary {
     pub ssh: Option<TerminalSshHost>,
     /// Persistent `oxide-remote` PTY session identifier when backed by `oxide-remote`.
     pub remote_session_id: Option<String>,
+    /// Number of initial replay bytes queued for a reattached persistent session.
+    #[serde(default)]
+    pub replay_bytes: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -374,6 +377,7 @@ impl TerminalSession {
                 shell: shell_name,
                 ssh: None,
                 remote_session_id: None,
+                replay_bytes: 0,
             },
             commands,
             subscribers,
@@ -576,6 +580,7 @@ impl TerminalSession {
                 shell: ssh.alias.clone(),
                 ssh: Some(ssh),
                 remote_session_id: None,
+                replay_bytes: 0,
             },
             commands,
             subscribers,
@@ -607,6 +612,7 @@ impl TerminalSession {
         runtime: &tokio::runtime::Handle,
         ssh_manager: Arc<crate::ssh_transport::SshManager>,
     ) -> Self {
+        let replay_bytes_len = replay_bytes.len();
         let subscribers = Arc::new(Mutex::new(Subscribers {
             senders: Vec::new(),
             ended: false,
@@ -744,6 +750,7 @@ impl TerminalSession {
                 shell: ssh.alias.clone(),
                 ssh: Some(ssh),
                 remote_session_id: Some(remote_session_id),
+                replay_bytes: replay_bytes_len,
             },
             commands,
             subscribers,
@@ -1390,6 +1397,26 @@ impl Core {
         close_sessions(&self.take_all_terminals());
     }
 
+    /// Detaches persistent `oxide-remote` SSH terminals (leaving their remote PTYs running) and
+    /// closes every other terminal, returning once local shells are gone.
+    pub(crate) fn detach_persistent_and_close_local_terminals(&self) {
+        let sessions = self.take_all_terminals();
+        if sessions.is_empty() {
+            return;
+        }
+        std::thread::scope(|scope| {
+            for session in &sessions {
+                scope.spawn(|| {
+                    if session.summary.remote_session_id.is_some() {
+                        let _ = session.detach();
+                    } else {
+                        session.close();
+                    }
+                });
+            }
+        });
+    }
+
     /// Takes every terminal out of Core at once, so none can be written to or listed, and ends
     /// their shells on a background thread: a shell that ignores the hangup takes up to its
     /// grace period to end, and the caller may be the UI thread. For when nothing shows the
@@ -1725,7 +1752,17 @@ impl Core {
         cursor: usize,
     ) -> Result<TerminalCompletion> {
         let session = self.terminal(terminal_id)?;
+        if session.runs_block() {
+            return Ok(TerminalCompletion {
+                replacement_index: cursor,
+                replacement_length: 0,
+                matches: Vec::new(),
+            });
+        }
         let cwd = session.live_cwd();
+        if let Some(ssh) = session.summary.ssh.as_ref() {
+            return self.complete_ssh_terminal(&ssh.connection_key, line, cursor, &cwd);
+        }
         terminal_completion::complete(&session, line, cursor, &cwd, &self.user_home)
     }
 

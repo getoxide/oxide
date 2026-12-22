@@ -636,3 +636,63 @@ fn core_falls_back_to_direct_when_remote_daemon_download_fails_verification() {
     );
     http_handle.join().unwrap();
 }
+
+#[test]
+fn core_shutdown_detaches_persistent_sessions_and_close_remote_ssh_session_terminates_them() {
+    let daemon = Arc::new(oxide_remote::daemon::RemoteDaemon::new());
+    let daemon_stdio = Arc::clone(&daemon);
+    let cfg = TestSshServerConfig::new("alice")
+        .with_password("pw")
+        .with_uname("Linux x86_64")
+        .with_in_process_remote_stdio(Arc::new(move |stream| {
+            let reader = stream.try_clone().unwrap();
+            oxide_core::diag::best_effort(
+                "serve test oxide-remote io",
+                daemon_stdio.handle_io(reader, stream),
+            );
+        }));
+    let server = TestSshServer::start(cfg);
+    let home = tempdir().unwrap();
+    let user_home = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretsSystem::default());
+
+    let core1 = Core::open_with_user_home(home.path(), user_home.path()).unwrap();
+    core1.set_system(Arc::clone(&secrets) as Arc<dyn System>);
+    save_host(&core1, "detach-box", server.port(), true);
+    let info = connect_trusting_host(&core1, "detach-box");
+    assert_eq!(info.transport_mode, SshTransportMode::Persistent);
+    let term = core1
+        .open_ssh_terminal(&info.connection_key, 80, 24)
+        .unwrap();
+    let remote_id = term.remote_session_id.expect("remote session id");
+
+    // Shutting down Core must detach persistent sessions rather than closing/killing them.
+    core1.shutdown();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let core2 = Core::open_with_user_home(home.path(), user_home.path()).unwrap();
+    core2.set_system(secrets);
+    let info2 = connect_trusting_host(&core2, "detach-box");
+    let sessions = core2
+        .list_remote_ssh_sessions(&info2.connection_key)
+        .unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.session_id == remote_id && s.alive),
+        "Core::shutdown() must leave persistent oxide-remote sessions alive"
+    );
+
+    // Explicit close_remote_ssh_session terminates the remote PTY on oxide-remote.
+    core2
+        .close_remote_ssh_session(&info2.connection_key, &remote_id)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let remaining = core2
+        .list_remote_ssh_sessions(&info2.connection_key)
+        .unwrap();
+    assert!(
+        !remaining.iter().any(|s| s.session_id == remote_id),
+        "close_remote_ssh_session must terminate the remote PTY"
+    );
+}

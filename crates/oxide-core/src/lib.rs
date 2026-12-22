@@ -255,7 +255,7 @@ impl Core {
     /// their processes are gone. Safe to call more than once; also runs when Core is dropped.
     pub fn shutdown(&self) {
         self.language_servers.shutdown();
-        self.close_all_terminals();
+        self.detach_persistent_and_close_local_terminals();
         self.disconnect_all_ssh_hosts();
         let closing: Vec<_> = self.closing_terminals.lock_recover().drain(..).collect();
         for handle in closing {

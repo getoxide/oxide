@@ -2,6 +2,7 @@
 //! their programs asked for, and the size of the PTY.
 
 use std::cell::RefCell;
+use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +11,7 @@ use oxide_core::{LockExt as _, normalize_vt_sequences};
 use super::block::{build_finished_block_screen, nz};
 use super::query::{TerminalColors, TerminalQueryHandler, feed_parser_with_callbacks};
 use super::{Effect, TerminalModel};
+use crate::grid_element::Osc8Snapshot;
 
 pub(super) const FULLSCREEN_SCROLLBACK_LINES: usize = 10_000;
 
@@ -50,65 +52,91 @@ impl Rewrap {
 }
 
 impl TerminalModel {
+    pub(crate) fn fullscreen_parser_handle(
+        &self,
+    ) -> Arc<Mutex<vt100::Parser<TerminalQueryHandler>>> {
+        Arc::clone(&self.fullscreen_parser)
+    }
+
+    pub(crate) fn is_alternate_screen(&self) -> bool {
+        self.fullscreen_parser
+            .lock_recover()
+            .screen()
+            .alternate_screen()
+    }
+
+    pub(crate) fn fullscreen_scrollback_len(&self) -> usize {
+        self.fullscreen_parser
+            .lock_recover()
+            .screen()
+            .scrollback_len()
+    }
+
+    pub(crate) fn fullscreen_screen_size(&self) -> (NonZeroU16, NonZeroU16) {
+        self.fullscreen_parser.lock_recover().screen().size()
+    }
+
+    pub(crate) fn fullscreen_osc8_snapshot(&self) -> Osc8Snapshot {
+        let guard = self.fullscreen_parser.lock_recover();
+        guard.callbacks().osc8.snapshot(guard.screen())
+    }
+
+    pub(crate) fn allows_fullscreen_scrollback(&self) -> bool {
+        self.ssh_session.is_some() || self.remote_foreground_active
+    }
+
     pub(crate) fn fullscreen_parser_active(&self) -> bool {
-        self.fullscreen_parser.screen().alternate_screen() || self.ssh_session.is_some()
+        self.is_alternate_screen() || self.ssh_session.is_some() || self.remote_foreground_active
     }
 
     pub(crate) fn is_fullscreen_viewport(&self) -> bool {
-        self.fullscreen_parser.screen().alternate_screen()
+        self.is_alternate_screen()
             || (self.ssh_session.is_some() && !self.ssh_peek_blocks)
-    }
-
-    /// The full-screen parser's screen as drawn until it changes.
-    pub(crate) fn fullscreen_snapshot(&mut self) -> Rc<RefCell<vt100::Screen>> {
-        self.fullscreen_screen
-            .get_or_insert_with(|| Rc::new(RefCell::new(self.fullscreen_parser.screen().clone())))
-            .clone()
+            || self.remote_foreground_active
     }
 
     pub(crate) fn clear_fullscreen_scrollback(&mut self) {
-        self.fullscreen_parser.screen_mut().clear_scrollback();
-        self.fullscreen_screen = None;
+        self.fullscreen_parser
+            .lock_recover()
+            .screen_mut()
+            .clear_scrollback();
     }
 
     /// A command ended: whatever full-screen mode it left on goes with it, as when each command
     /// has its own terminal. A program killed before it restored the screen would otherwise keep
     /// the Terminal full-screen with its last frame.
     pub(crate) fn leave_fullscreen(&mut self) {
-        let screen = self.fullscreen_parser.screen();
-        let needs_reset = screen.alternate_screen()
-            || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
-            || screen.bracketed_paste()
-            || screen.application_cursor()
-            || self.fullscreen_parser.callbacks().focus_reporting
-            || self
-                .fullscreen_parser
-                .callbacks()
-                .kitty_keyboard
-                .any_active()
-            || self.ssh_session.is_some();
+        let needs_reset = {
+            let parser = self.fullscreen_parser.lock_recover();
+            let screen = parser.screen();
+            screen.alternate_screen()
+                || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+                || screen.bracketed_paste()
+                || screen.application_cursor()
+                || parser.callbacks().focus_reporting
+                || parser.callbacks().kitty_keyboard.any_active()
+                || self.ssh_session.is_some()
+        };
         if needs_reset {
-            self.fullscreen_parser.process(
-                b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1l\x1b[?25h",
-            );
-            self.fullscreen_parser.callbacks_mut().focus_reporting = false;
-            self.fullscreen_parser
-                .callbacks_mut()
-                .kitty_keyboard
-                .clear();
-            self.fullscreen_screen = None;
+            {
+                let mut parser = self.fullscreen_parser.lock_recover();
+                parser.process(
+                    b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1l\x1b[?25h",
+                );
+                parser.callbacks_mut().focus_reporting = false;
+                parser.callbacks_mut().kitty_keyboard.clear();
+            }
             self.emit(Effect::LeftFullscreen);
         }
     }
 
     pub(super) fn reset_fullscreen_parser(&mut self) {
-        self.fullscreen_parser = vt100::Parser::new_with_callbacks(
+        self.fullscreen_parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nz(self.pty_rows),
             nz(self.pty_cols),
             FULLSCREEN_SCROLLBACK_LINES,
             TerminalQueryHandler::default(),
-        );
-        self.fullscreen_screen = None;
+        )));
         self.emit(Effect::FullscreenReset);
     }
 
@@ -123,11 +151,15 @@ impl TerminalModel {
     }
 
     pub(crate) fn active_focus_reporting(&self) -> bool {
-        let screen = self.fullscreen_parser.screen();
-        if screen.alternate_screen() || self.ssh_session.is_some() {
-            return self.fullscreen_parser.callbacks().focus_reporting;
-        }
-        if self.fullscreen_parser.callbacks().focus_reporting {
+        let fs_focus = {
+            let parser = self.fullscreen_parser.lock_recover();
+            let screen = parser.screen();
+            if screen.alternate_screen() || self.allows_fullscreen_scrollback() {
+                return parser.callbacks().focus_reporting;
+            }
+            parser.callbacks().focus_reporting
+        };
+        if fs_focus {
             return true;
         }
         self.active_block_parser()
@@ -143,11 +175,15 @@ impl TerminalModel {
     }
 
     pub(crate) fn active_bracketed_paste(&self) -> bool {
-        let screen = self.fullscreen_parser.screen();
-        if screen.alternate_screen() || self.ssh_session.is_some() {
-            return screen.bracketed_paste();
-        }
-        if screen.bracketed_paste() {
+        let fs_paste = {
+            let parser = self.fullscreen_parser.lock_recover();
+            let screen = parser.screen();
+            if screen.alternate_screen() || self.allows_fullscreen_scrollback() {
+                return screen.bracketed_paste();
+            }
+            screen.bracketed_paste()
+        };
+        if fs_paste {
             return true;
         }
         self.active_block_parser()
@@ -155,11 +191,15 @@ impl TerminalModel {
     }
 
     pub(crate) fn active_application_cursor(&self) -> bool {
-        let screen = self.fullscreen_parser.screen();
-        if screen.alternate_screen() || self.ssh_session.is_some() {
-            return screen.application_cursor();
-        }
-        if screen.application_cursor() {
+        let fs_app = {
+            let parser = self.fullscreen_parser.lock_recover();
+            let screen = parser.screen();
+            if screen.alternate_screen() || self.allows_fullscreen_scrollback() {
+                return screen.application_cursor();
+            }
+            screen.application_cursor()
+        };
+        if fs_app {
             return true;
         }
         self.active_block_parser()
@@ -172,19 +212,17 @@ impl TerminalModel {
         if cfg!(windows) {
             return 0;
         }
-        let screen = self.fullscreen_parser.screen();
-        if screen.alternate_screen() || self.ssh_session.is_some() {
-            return self
-                .fullscreen_parser
-                .callbacks()
-                .kitty_keyboard
-                .flags(screen.alternate_screen());
-        }
-        let fs_flags = self
-            .fullscreen_parser
-            .callbacks()
-            .kitty_keyboard
-            .flags(false);
+        let fs_flags = {
+            let parser = self.fullscreen_parser.lock_recover();
+            let screen = parser.screen();
+            if screen.alternate_screen() || self.allows_fullscreen_scrollback() {
+                return parser
+                    .callbacks()
+                    .kitty_keyboard
+                    .flags(screen.alternate_screen());
+            }
+            parser.callbacks().kitty_keyboard.flags(false)
+        };
         if fs_flags != 0 {
             return fs_flags;
         }
@@ -200,14 +238,19 @@ impl TerminalModel {
     pub(crate) fn active_mouse_protocol(
         &self,
     ) -> (vt100::MouseProtocolMode, vt100::MouseProtocolEncoding) {
-        let screen = self.fullscreen_parser.screen();
-        let mode = screen.mouse_protocol_mode();
-        if screen.alternate_screen()
-            || self.ssh_session.is_some()
-            || mode != vt100::MouseProtocolMode::None
-        {
-            return (mode, screen.mouse_protocol_encoding());
-        }
+        let (mode, encoding) = {
+            let parser = self.fullscreen_parser.lock_recover();
+            let screen = parser.screen();
+            let mode = screen.mouse_protocol_mode();
+            let encoding = screen.mouse_protocol_encoding();
+            if screen.alternate_screen()
+                || self.allows_fullscreen_scrollback()
+                || mode != vt100::MouseProtocolMode::None
+            {
+                return (mode, encoding);
+            }
+            (mode, encoding)
+        };
         if let Some(parser) = self.active_block_parser() {
             let guard = parser.lock_recover();
             let bscreen = guard.screen();
@@ -216,33 +259,39 @@ impl TerminalModel {
                 return (bmode, bscreen.mouse_protocol_encoding());
             }
         }
-        (mode, screen.mouse_protocol_encoding())
+        (mode, encoding)
     }
 
-    pub(super) fn feed_fullscreen_parser(&mut self, bytes: &[u8], colors: TerminalColors) {
-        let prev_sb = self.fullscreen_parser.screen().scrollback_len();
-        let was_alt = self.fullscreen_parser.screen().alternate_screen();
+    pub(super) fn feed_fullscreen_parser(
+        &mut self,
+        bytes: &[u8],
+        colors: TerminalColors,
+        suppress_side_effects: bool,
+    ) {
         let normalized = normalize_vt_sequences(bytes);
-        let (replies, sync_output) = feed_parser_with_callbacks(
-            &mut self.fullscreen_parser,
-            &normalized,
-            colors,
-            self.sync_output,
-        );
-        self.apply_clipboard_writes();
-        self.fullscreen_screen = None;
-        let next_sb = self.fullscreen_parser.screen().scrollback_len();
-        let is_alt = self.fullscreen_parser.screen().alternate_screen();
-        if !is_alt {
-            self.fullscreen_parser
-                .callbacks_mut()
-                .kitty_keyboard
-                .clear_alt();
+        let (prev_sb, was_alt, replies, sync_output, next_sb, is_alt) = {
+            let mut parser = self.fullscreen_parser.lock_recover();
+            let prev_sb = parser.screen().scrollback_len();
+            let was_alt = parser.screen().alternate_screen();
+            let (replies, sync_output) =
+                feed_parser_with_callbacks(&mut parser, &normalized, colors, self.sync_output);
+            if suppress_side_effects {
+                parser.callbacks_mut().pending_clipboard = None;
+            }
+            let next_sb = parser.screen().scrollback_len();
+            let is_alt = parser.screen().alternate_screen();
+            if !is_alt {
+                parser.callbacks_mut().kitty_keyboard.clear_alt();
+            }
+            (prev_sb, was_alt, replies, sync_output, next_sb, is_alt)
+        };
+        if !suppress_side_effects {
+            self.apply_clipboard_writes();
         }
         if !was_alt && !is_alt && next_sb > prev_sb {
             self.emit(Effect::ScrollbackGrew(next_sb - prev_sb));
         }
-        if !replies.is_empty() {
+        if !suppress_side_effects && !replies.is_empty() {
             self.emit(Effect::Write(replies));
         }
         self.sync_output = sync_output;
@@ -250,12 +299,13 @@ impl TerminalModel {
 
     /// Takes any validated write-only OSC 52 clipboard payloads for the OS clipboard.
     pub(super) fn apply_clipboard_writes(&mut self) {
-        if let Some(text) = self
+        let fs_text = self
             .fullscreen_parser
+            .lock_recover()
             .callbacks_mut()
             .pending_clipboard
-            .take()
-        {
+            .take();
+        if let Some(text) = fs_text {
             self.emit(Effect::CopyToClipboard(text));
         }
         let text = self.active_block_parser().and_then(|parser| {
@@ -279,9 +329,9 @@ impl TerminalModel {
         self.pty_rows = rows;
         self.pty_cols = cols;
         self.fullscreen_parser
+            .lock_recover()
             .screen_mut()
             .set_size(nz(rows), nz(cols));
-        self.fullscreen_screen = None;
         self.pty_screen = Rc::new(RefCell::new(
             vt100::Parser::new(nz(rows), nz(cols), 0).screen().clone(),
         ));

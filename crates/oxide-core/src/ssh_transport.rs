@@ -137,6 +137,7 @@ struct ActiveSshConnection {
     handle: Arc<Handle<OxideClientHandler>>,
     remote_client: Option<Arc<RemoteSshClient>>,
     default_remote_folder: Option<String>,
+    remote_path_commands: Mutex<Option<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,7 +439,12 @@ impl Core {
             user_known_hosts_path,
             verification: Arc::clone(&verification),
         };
-        let config = Arc::new(Config::default());
+        let config = Arc::new(Config {
+            nodelay: true,
+            keepalive_interval: Some(std::time::Duration::from_secs(15)),
+            keepalive_max: 3,
+            ..Config::default()
+        });
 
         let mut handle = match self.ssh.runtime.block_on(async {
             if let Some(jump) = jump_handle {
@@ -519,6 +525,7 @@ impl Core {
             handle: Arc::new(handle),
             remote_client,
             default_remote_folder: spec.default_remote_folder,
+            remote_path_commands: Mutex::new(None),
         });
         self.ssh
             .connections
@@ -892,6 +899,44 @@ impl Core {
         ))
     }
 
+    /// Terminates a persistent `oxide-remote` PTY session on `connection_key` and closes any
+    /// local Terminal bound to it in this process.
+    pub fn close_remote_ssh_session(
+        &self,
+        connection_key: &str,
+        remote_session_id: &str,
+    ) -> Result<()> {
+        let conn = self.active_ssh_connection(connection_key)?;
+        let client = conn.remote_client.as_ref().ok_or_else(|| {
+            Error::SshHost(format!(
+                "SSH host '{connection_key}' is not running oxide-remote."
+            ))
+        })?;
+        client.send_close(remote_session_id);
+        let local_ids: Vec<u32> = self
+            .terminals
+            .lock_recover()
+            .iter()
+            .filter(|(_, session)| {
+                session
+                    .summary
+                    .ssh
+                    .as_ref()
+                    .map(|s| s.connection_key.as_str())
+                    == Some(connection_key)
+                    && session.summary.remote_session_id.as_deref() == Some(remote_session_id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in local_ids {
+            diag::best_effort(
+                "close local terminal for remote session",
+                self.close_terminal(id),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn watch_ssh_folders_via_daemon(
         &self,
         connection_key: &str,
@@ -967,6 +1012,7 @@ impl Core {
             handle: Arc::clone(&existing.handle),
             remote_client,
             default_remote_folder: existing.default_remote_folder.clone(),
+            remote_path_commands: Mutex::new(existing.remote_path_commands.lock_recover().clone()),
         });
         self.ssh
             .connections
@@ -982,6 +1028,103 @@ impl Core {
             .get(connection_key)
             .cloned()
             .ok_or_else(|| Error::SshHost(format!("SSH host '{connection_key}' is not connected.")))
+    }
+
+    /// Completes `line` at UTF-16 offset `cursor` for an SSH terminal using SFTP directory
+    /// listings and a lazily cached remote `$PATH` command list, without writing to the PTY.
+    pub(crate) fn complete_ssh_terminal(
+        &self,
+        connection_key: &str,
+        line: &str,
+        cursor: usize,
+        cwd: &str,
+    ) -> Result<crate::TerminalCompletion> {
+        if line.len() > 64 * 1024 || cursor > line.encode_utf16().count() {
+            return Err(Error::Terminal("Invalid completion position.".into()));
+        }
+        let word = crate::terminal_completion::parse_completion_word(line, cursor);
+        let need_home = cwd.is_empty() || word.parent.starts_with("~/") || word.word == "~";
+        let cwd_owned = cwd.to_owned();
+        let parent_owned = word.parent.clone();
+
+        let entries = self.with_ssh_sftp(connection_key, |sftp| async move {
+            let home = if need_home {
+                sftp.canonicalize(".").await.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let remote_dir = crate::terminal_completion::resolve_remote_posix_dir(
+                &cwd_owned,
+                &home,
+                &parent_owned,
+            );
+            let Ok(dir_entries) = sftp.read_dir(&remote_dir).await else {
+                return Ok::<Vec<(String, bool)>, Error>(Vec::new());
+            };
+            let mut out = Vec::new();
+            let mut symlink_checks = 0usize;
+            for entry in dir_entries {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let file_type = entry.file_type();
+                let is_dir = if file_type.is_dir() {
+                    true
+                } else if file_type.is_symlink() && symlink_checks < 64 {
+                    symlink_checks += 1;
+                    let full = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
+                    sftp.metadata(full).await.is_ok_and(|m| m.is_dir())
+                } else {
+                    false
+                };
+                out.push((name, is_dir));
+            }
+            Ok(out)
+        })?;
+
+        let path_commands = if word.is_first_word && word.parent.is_empty() {
+            self.cached_remote_path_commands(connection_key)
+        } else {
+            Vec::new()
+        };
+
+        Ok(crate::terminal_completion::complete_remote_entries(
+            line,
+            cursor,
+            &word,
+            &entries,
+            &path_commands,
+        ))
+    }
+
+    fn cached_remote_path_commands(&self, connection_key: &str) -> Vec<String> {
+        let Ok(conn) = self.active_ssh_connection(connection_key) else {
+            return Vec::new();
+        };
+        if let Some(cached) = conn.remote_path_commands.lock_recover().as_ref() {
+            return cached.clone();
+        }
+        const PATH_CMD: &str =
+            "sh -c 'IFS=:; for d in $PATH; do [ -d \"$d\" ] && ls -1 \"$d\" 2>/dev/null; done'";
+        let Ok(output) = self.ssh.exec_command_bounded(
+            connection_key,
+            PATH_CMD,
+            256 * 1024,
+            std::time::Duration::from_secs(3),
+        ) else {
+            return Vec::new();
+        };
+        let mut cmds: Vec<String> = output
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+            .map(str::to_owned)
+            .collect();
+        cmds.sort_unstable();
+        cmds.dedup();
+        *conn.remote_path_commands.lock_recover() = Some(cmds.clone());
+        cmds
     }
 
     /// Runs an async SFTP operation over an existing multiplexed SSH connection.

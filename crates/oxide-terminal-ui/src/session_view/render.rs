@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use super::TerminalSessionView;
 use super::branch::BRANCH_FILTER_FROM;
-use super::clipboard::{TerminalOs, drop_target_style};
+use super::clipboard::{TerminalOs, clipboard_has_uploadable_media, drop_target_style};
 use super::input::{set_command_line, should_copy_on_keystroke};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::drag::DraggedFilePath;
@@ -78,7 +78,7 @@ impl Render for TerminalSessionView {
                     && matches!(key, "pageup" | "pagedown" | "home" | "end")
                 {
                     let fullscreen = this.model.is_fullscreen_viewport();
-                    if !fullscreen || !this.model.fullscreen_parser.screen().alternate_screen() {
+                    if !fullscreen || !this.model.is_alternate_screen() {
                         this.handle_scroll_jump_key(key, fullscreen, window, cx);
                         cx.stop_propagation();
                     }
@@ -145,7 +145,7 @@ impl Render for TerminalSessionView {
                     this.show_completion(window, cx);
                     cx.stop_propagation();
                 } else if !this.model.running
-                    && !this.model.fullscreen_parser.screen().alternate_screen()
+                    && !this.model.is_alternate_screen()
                     && !this.model.history.is_empty()
                     && (this.model.is_navigating_history()
                         || this.composer.read(cx).cursor_position().line == 0)
@@ -163,7 +163,7 @@ impl Render for TerminalSessionView {
                     this.show_completion(window, cx);
                     cx.stop_propagation();
                 } else if !this.model.running
-                    && !this.model.fullscreen_parser.screen().alternate_screen()
+                    && !this.model.is_alternate_screen()
                     && this.model.is_navigating_history()
                 {
                     this.step_history_down(window, cx);
@@ -175,7 +175,7 @@ impl Render for TerminalSessionView {
                     return;
                 }
                 if !this.model.running
-                    && !this.model.fullscreen_parser.screen().alternate_screen()
+                    && !this.model.is_alternate_screen()
                     && this.completion.is_none()
                 {
                     let (value, pos) = {
@@ -226,7 +226,7 @@ impl Render for TerminalSessionView {
                     && this.has_input_focus(window, cx)
                 {
                     let fullscreen = this.model.is_fullscreen_viewport();
-                    if !fullscreen || !this.model.fullscreen_parser.screen().alternate_screen() {
+                    if !fullscreen || !this.model.is_alternate_screen() {
                         this.handle_scroll_jump_key("home", fullscreen, window, cx);
                         cx.stop_propagation();
                     }
@@ -238,7 +238,7 @@ impl Render for TerminalSessionView {
                     && this.has_input_focus(window, cx)
                 {
                     let fullscreen = this.model.is_fullscreen_viewport();
-                    if !fullscreen || !this.model.fullscreen_parser.screen().alternate_screen() {
+                    if !fullscreen || !this.model.is_alternate_screen() {
                         this.handle_scroll_jump_key("end", fullscreen, window, cx);
                         cx.stop_propagation();
                     }
@@ -265,6 +265,15 @@ impl Render for TerminalSessionView {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputPaste, window, cx| {
+                if cx
+                    .read_from_clipboard()
+                    .is_some_and(|item| clipboard_has_uploadable_media(&item))
+                    && this.paste_from_clipboard(window, cx, true)
+                {
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|this, _: &InputPaste, window, cx| {

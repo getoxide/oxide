@@ -53,6 +53,7 @@ impl TerminalModel {
         record_shared_history_entry(&self.storage, entry);
 
         self.active_token = Some(token.clone());
+        self.remote_foreground_active = false;
         self.leave_history();
         self.set_running(true, command);
         self.persist_terminal_state();
@@ -106,16 +107,27 @@ impl TerminalModel {
     fn reset_shell_state(&mut self) {
         self.first_command = None;
         self.active_token = None;
+        self.remote_foreground_active = false;
+        self.replay_bytes_remaining = 0;
         self.alt_screen_filter.reset();
         self.sync_output = false;
         self.emit(Effect::ShellReset);
     }
 
+    /// Takes the folder saved for the next shell without building a `cd` line.
+    pub(crate) fn take_restore_cwd(&mut self) -> Option<String> {
+        self.restore_cwd.take()
+    }
+
     /// The line typed into a new shell first: a `cd` back to the saved or the old shell's folder.
+    /// Native SSH terminals handle their starting folder out of band and never receive a local
+    /// `Set-Location` / `cd` line.
     pub(crate) fn take_return_line(&mut self) -> Option<String> {
-        self.restore_cwd
-            .take()
-            .map(|cwd| change_directory_line(&cwd, cfg!(windows)))
+        let cwd = self.restore_cwd.take()?;
+        if self.ssh.is_some() {
+            return None;
+        }
+        Some(change_directory_line(&cwd, cfg!(windows)))
     }
 
     /// The shell is gone: its unfinished blocks end with no exit status.

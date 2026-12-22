@@ -343,6 +343,156 @@ fn ssh_host_completion(line: &str, cursor: usize, user_home: &Path) -> Option<Te
     })
 }
 
+pub(crate) struct CompletionWord {
+    pub(crate) start_byte: usize,
+    pub(crate) word: String,
+    pub(crate) parent: String,
+    pub(crate) prefix: String,
+    pub(crate) is_first_word: bool,
+    pub(crate) dirs_only: bool,
+}
+
+/// Parses the token at UTF-16 offset `cursor` in `line` for path and command completion.
+pub(crate) fn parse_completion_word(line: &str, cursor: usize) -> CompletionWord {
+    let end = utf16_offset_to_byte_index(line, cursor);
+    let input = &line[..end];
+    let (tokens, start_byte) = tokenize_simple_command(input);
+    let ends_with_token = tokens
+        .last()
+        .is_some_and(|t| t.start == start_byte && start_byte < input.len());
+    let (preceding, raw_word) = if ends_with_token {
+        let split = tokens.len() - 1;
+        (&tokens[..split], tokens[split].text.as_str())
+    } else {
+        (tokens.as_slice(), "")
+    };
+    let word = raw_word.trim_matches(['\'', '"']).replace("\\ ", " ");
+    let (parent, prefix) = word
+        .rsplit_once('/')
+        .map(|(a, b)| (format!("{a}/"), b.to_owned()))
+        .unwrap_or_else(|| (String::new(), word.clone()));
+    let is_first_word = preceding.is_empty();
+    let dirs_only = preceding
+        .first()
+        .is_some_and(|cmd| matches!(cmd.text.as_str(), "cd" | "pushd" | "rmdir"));
+    CompletionWord {
+        start_byte,
+        word,
+        parent,
+        prefix,
+        is_first_word,
+        dirs_only,
+    }
+}
+
+/// Resolves a remote POSIX directory to list for completion without touching the local filesystem.
+pub(crate) fn resolve_remote_posix_dir(cwd: &str, home: &str, parent: &str) -> String {
+    let base_home = if home.is_empty() { "/" } else { home };
+    let joined = if parent.is_empty() {
+        if cwd.is_empty() {
+            base_home.to_owned()
+        } else {
+            cwd.to_owned()
+        }
+    } else if parent.starts_with('/') {
+        parent.to_owned()
+    } else if parent == "~/" {
+        base_home.to_owned()
+    } else if let Some(rest) = parent.strip_prefix("~/") {
+        format!("{}/{rest}", base_home.trim_end_matches('/'))
+    } else {
+        let base = if cwd.is_empty() { base_home } else { cwd };
+        format!("{}/{parent}", base.trim_end_matches('/'))
+    };
+    normalize_posix_path(&joined)
+}
+
+fn normalize_posix_path(path: &str) -> String {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            seg => parts.push(seg),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn quote_posix_completion(text: String) -> String {
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() || "'\"$`;()&|".contains(c))
+    {
+        format!("'{}'", text.replace('\'', "'\"'\"'"))
+    } else {
+        text
+    }
+}
+
+/// Builds a [`TerminalCompletion`] from remote SFTP directory entries and optional remote `$PATH`
+/// command names, without evaluating user input.
+pub(crate) fn complete_remote_entries(
+    line: &str,
+    cursor: usize,
+    word: &CompletionWord,
+    entries: &[(String, bool)],
+    path_commands: &[String],
+) -> TerminalCompletion {
+    let end = utf16_offset_to_byte_index(line, cursor);
+    let input = &line[..end];
+    let mut matches = Vec::new();
+    for (name, is_dir) in entries {
+        if word.dirs_only && !*is_dir {
+            continue;
+        }
+        if name.starts_with(&word.prefix)
+            && (word.prefix.starts_with('.') || !name.starts_with('.'))
+        {
+            let suffix = if *is_dir { "/" } else { "" };
+            let text = quote_posix_completion(format!("{}{name}{suffix}", word.parent));
+            matches.push(TerminalMatch {
+                text,
+                label: format!("{name}{suffix}"),
+                detail: if *is_dir {
+                    "Directory".into()
+                } else {
+                    "File".into()
+                },
+            });
+        }
+    }
+    if word.is_first_word && word.parent.is_empty() {
+        for name in path_commands {
+            if name.starts_with(&word.prefix)
+                && (word.prefix.starts_with('.') || !name.starts_with('.'))
+            {
+                matches.push(TerminalMatch {
+                    text: name.clone(),
+                    label: name.clone(),
+                    detail: "Command".into(),
+                });
+            }
+        }
+    }
+    matches.sort_by(|a, b| a.text.cmp(&b.text));
+    matches.dedup_by(|a, b| a.text == b.text);
+    matches.truncate(200);
+    let replacement_index = input[..word.start_byte].encode_utf16().count();
+    let replacement_length = cursor.saturating_sub(replacement_index);
+    TerminalCompletion {
+        replacement_index,
+        replacement_length,
+        matches,
+    }
+}
+
 /// Files and commands of `path_var` (Oxide's own `PATH`, not the shell's), without evaluating
 /// user input.
 fn path_completion(
@@ -548,6 +698,68 @@ mod tests {
         assert_eq!(texts, ["prod"]);
         assert_eq!(result.replacement_index, "ssh deploy@".len());
         assert_eq!(result.replacement_length, 2);
+    }
+
+    #[test]
+    fn resolves_remote_posix_dirs_and_completes_cd_dirs_only_and_path_commands() {
+        assert_eq!(
+            resolve_remote_posix_dir("/home/alice/repo", "/home/alice", ""),
+            "/home/alice/repo"
+        );
+        assert_eq!(
+            resolve_remote_posix_dir("/home/alice/repo", "/home/alice", "src/../crates/"),
+            "/home/alice/repo/crates"
+        );
+        assert_eq!(
+            resolve_remote_posix_dir("/tmp", "/home/alice", "~/proj/"),
+            "/home/alice/proj"
+        );
+        assert_eq!(
+            resolve_remote_posix_dir("/tmp", "/home/alice", "/var/log/"),
+            "/var/log"
+        );
+        assert_eq!(
+            resolve_remote_posix_dir("", "/home/alice", ""),
+            "/home/alice"
+        );
+
+        let entries = vec![
+            ("src".to_owned(), true),
+            ("my dir".to_owned(), true),
+            ("main.rs".to_owned(), false),
+            (".hidden".to_owned(), true),
+        ];
+
+        // `cd ` completes directories only, hides dotfiles unless prefixed with `.`, and quotes spaces.
+        let cd_word = parse_completion_word("cd ", 3);
+        assert!(cd_word.dirs_only);
+        assert!(!cd_word.is_first_word);
+        let cd_res = complete_remote_entries("cd ", 3, &cd_word, &entries, &[]);
+        let cd_texts: Vec<&str> = cd_res.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(cd_texts, ["'my dir/'", "src/"]);
+        assert_eq!(cd_res.replacement_index, 3);
+        assert_eq!(cd_res.replacement_length, 0);
+
+        // First word merges cached remote PATH commands.
+        let cmd_word = parse_completion_word("gi", 2);
+        assert!(cmd_word.is_first_word);
+        let cmd_res = complete_remote_entries(
+            "gi",
+            2,
+            &cmd_word,
+            &entries,
+            &["git".to_owned(), "grep".to_owned()],
+        );
+        let cmd_texts: Vec<&str> = cmd_res.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(cmd_texts, ["git"]);
+        assert_eq!(cmd_res.replacement_index, 0);
+        assert_eq!(cmd_res.replacement_length, 2);
+
+        // Hidden directories show up when prefix starts with `.`.
+        let dot_word = parse_completion_word("cd .", 4);
+        let dot_res = complete_remote_entries("cd .", 4, &dot_word, &entries, &[]);
+        let dot_texts: Vec<&str> = dot_res.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(dot_texts, [".hidden/"]);
     }
 
     #[test]

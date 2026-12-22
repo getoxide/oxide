@@ -79,6 +79,15 @@ impl WorkspaceShell {
                                 oxide_core::SshTransportMode::Persistent
                             );
                         let installed_alias = info.alias.clone();
+                        let had_existing_tabs = this.model.read(cx).tabs.iter().any(|t| {
+                            t.ssh
+                                .as_ref()
+                                .is_some_and(|s| s.connection_key == info.connection_key)
+                        });
+                        let is_persistent = matches!(
+                            info.transport_mode,
+                            oxide_core::SshTransportMode::Persistent
+                        );
                         this.model.update(cx, |model, cx| {
                             model.set_ssh_host_state(
                                 &info.connection_key,
@@ -91,7 +100,11 @@ impl WorkspaceShell {
                                 cx,
                             );
                         });
-                        this.open_ssh_terminal_for_connection(info, window, cx);
+                        if !had_existing_tabs && is_persistent && this.auto_start_terminals {
+                            this.connect_or_reattach_persistent_ssh_host(info, window, cx);
+                        } else {
+                            this.open_ssh_terminal_for_connection(info, window, cx);
+                        }
                         if show_installed {
                             this.show_oxide_remote_installed_dialog(&installed_alias, window, cx);
                         }
@@ -587,23 +600,112 @@ impl WorkspaceShell {
         }
     }
 
+    /// On a fresh connect to a persistent SSH host with no local tabs yet, checks for live
+    /// `oxide-remote` sessions (e.g. started from another device) and reattaches to them instead of
+    /// opening a blank new shell.
+    fn connect_or_reattach_persistent_ssh_host(
+        &mut self,
+        info: SshConnectionInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = info.connection_key.clone();
+        run_core_in(
+            window,
+            cx,
+            move |core| core.list_remote_ssh_sessions(&key),
+            move |this, result, window, cx| {
+                let live: Vec<_> = result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| s.alive)
+                    .collect();
+                if live.is_empty() {
+                    this.open_ssh_terminal_for_connection(info, window, cx);
+                    return;
+                }
+                let ssh = ssh_host_from_info(&info);
+                for session in live {
+                    this.attach_remote_session_tab(
+                        ssh.clone(),
+                        session.session_id,
+                        session.cwd.as_deref(),
+                        &session.foreground_programs,
+                        window,
+                        cx,
+                    );
+                }
+                this.focus_active_terminal(window, cx);
+            },
+        )
+        .detach();
+    }
+
+    fn attach_remote_session_tab(
+        &mut self,
+        ssh: TerminalSshHost,
+        remote_session_id: String,
+        cwd: Option<&str>,
+        foreground_programs: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let connection_key = ssh.connection_key.clone();
+        let tab = self.model.update(cx, |model, cx| {
+            let tab = model.open_ssh_terminal(ssh, cx);
+            model.set_tab_remote_session_id(tab.id, Some(remote_session_id.clone()), cx);
+            if let Some(label) = remote_session_display_name(cwd, foreground_programs) {
+                model.rename_terminal(tab.id, &label, cx);
+            }
+            tab
+        });
+        let view = self.ensure_terminal_view(&tab, window, cx);
+        if self.auto_start_terminals {
+            view.update(cx, |view, cx| {
+                view.attach_ssh_shell(connection_key, Some(remote_session_id), cx);
+            });
+        }
+    }
+
+    /// Opens the "Remote sessions…" dialog for a connected persistent SSH host (`tmux ls` /
+    /// `tmux attach` / `tmux kill-session` equivalent).
+    pub fn open_remote_ssh_sessions_dialog(
+        &mut self,
+        connection_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = oxide_ui::bridge::CoreGlobal::read(cx)
+            .core
+            .connected_ssh_hosts()
+            .into_iter()
+            .find(|c| c.connection_key == connection_key)
+        else {
+            window.push_notification("Connect to this SSH host first.", cx);
+            return;
+        };
+
+        let ssh_host = ssh_host_from_info(&info);
+        let alias = info.alias.clone();
+        let shell_weak = cx.entity().downgrade();
+        let key = info.connection_key;
+        let view = cx
+            .new(|cx| RemoteSessionsDialogView::new(shell_weak, ssh_host, key, alias.clone(), cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(format!("Remote sessions · {alias}"))
+                .w(px(460.0))
+                .child(view.clone())
+        });
+    }
+
     fn open_ssh_terminal_for_connection(
         &mut self,
         info: SshConnectionInfo,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let endpoint = match &info.user {
-            Some(user) if info.port != 22 => format!("{user}@{}:{}", info.host, info.port),
-            Some(user) => format!("{user}@{}", info.host),
-            None if info.port != 22 => format!("{}:{}", info.host, info.port),
-            None => info.host.clone(),
-        };
-        let ssh = TerminalSshHost {
-            connection_key: info.connection_key.clone(),
-            alias: info.alias,
-            endpoint,
-        };
+        let ssh = ssh_host_from_info(&info);
         let tab = self
             .model
             .update(cx, |model, cx| model.open_ssh_terminal(ssh, cx));
@@ -993,5 +1095,368 @@ impl WorkspaceShell {
                     .update(cx, |footer, cx| footer.add_ssh_host(window, cx));
             });
         });
+    }
+}
+
+fn ssh_host_from_info(info: &SshConnectionInfo) -> TerminalSshHost {
+    let endpoint = match &info.user {
+        Some(user) if info.port != 22 => format!("{user}@{}:{}", info.host, info.port),
+        Some(user) => format!("{user}@{}", info.host),
+        None if info.port != 22 => format!("{}:{}", info.host, info.port),
+        None => info.host.clone(),
+    };
+    TerminalSshHost {
+        connection_key: info.connection_key.clone(),
+        alias: info.alias.clone(),
+        endpoint,
+    }
+}
+
+fn remote_session_display_name(
+    cwd: Option<&str>,
+    foreground_programs: &[String],
+) -> Option<String> {
+    if let Some(fg) = foreground_programs.first().filter(|s| !s.trim().is_empty()) {
+        return Some(fg.clone());
+    }
+    cwd.and_then(|dir| dir.rsplit('/').find(|s| !s.is_empty()).map(str::to_owned))
+}
+
+struct RemoteSessionsDialogView {
+    shell: gpui_kit::WeakEntity<WorkspaceShell>,
+    ssh: TerminalSshHost,
+    connection_key: String,
+    alias: String,
+    loading: bool,
+    sessions: Vec<oxide_core::RemoteSessionInfo>,
+    error: Option<String>,
+}
+
+impl RemoteSessionsDialogView {
+    fn new(
+        shell: gpui_kit::WeakEntity<WorkspaceShell>,
+        ssh: TerminalSshHost,
+        connection_key: String,
+        alias: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self {
+            shell,
+            ssh,
+            connection_key,
+            alias,
+            loading: true,
+            sessions: Vec::new(),
+            error: None,
+        };
+        view.refresh(cx);
+        view
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.error = None;
+        let key = self.connection_key.clone();
+        oxide_ui::bridge::run_core(
+            cx,
+            move |core| core.list_remote_ssh_sessions(&key),
+            |this, res, cx| {
+                this.loading = false;
+                match res {
+                    Ok(list) => {
+                        this.sessions = list.into_iter().filter(|r| r.alive).collect();
+                        this.error = None;
+                    }
+                    Err(err) => {
+                        this.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    fn kill_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let key = self.connection_key.clone();
+        let sid_bg = session_id.clone();
+        let sid_ui = session_id;
+        oxide_ui::bridge::run_core(
+            cx,
+            move |core| core.close_remote_ssh_session(&key, &sid_bg),
+            move |this, res, cx| {
+                if res.is_ok() {
+                    let key_ui = this.connection_key.clone();
+                    let _updated = this.shell.update(cx, |shell, cx| {
+                        let removed: Vec<u32> = shell
+                            .model
+                            .read(cx)
+                            .tabs
+                            .iter()
+                            .filter(|t| {
+                                t.ssh.as_ref().is_some_and(|s| s.connection_key == key_ui)
+                                    && t.remote_session_id.as_deref() == Some(sid_ui.as_str())
+                            })
+                            .map(|t| t.id)
+                            .collect();
+                        for id in &removed {
+                            shell.terminal_views.remove(id);
+                        }
+                        if !removed.is_empty() {
+                            shell.model.update(cx, |m, cx| {
+                                m.tabs.retain(|t| !removed.contains(&t.id));
+                                if m.selected_tab_id.is_some_and(|id| removed.contains(&id)) {
+                                    m.selected_tab_id = m.tabs.first().map(|t| t.id);
+                                }
+                                let storage =
+                                    oxide_ui::bridge::CoreGlobal::read(cx).storage.clone();
+                                m.persist_session(&storage);
+                                cx.notify();
+                            });
+                        }
+                    });
+                    this.sessions.retain(|r| r.session_id != sid_ui);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+}
+
+impl gpui_kit::Render for RemoteSessionsDialogView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::tag::Tag;
+        use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
+        use gpui_kit::{InteractiveElement as _, IntoElement as _, TestSupportExt as _};
+        use oxide_ui::assets::LucideIcon;
+        use oxide_ui::paths::readable_path;
+
+        let palette = OxideTheme::read(cx).palette;
+        let attached_map: std::collections::HashMap<String, u32> = self
+            .shell
+            .read_with(cx, |shell, cx| {
+                shell
+                    .model
+                    .read(cx)
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        t.ssh
+                            .as_ref()
+                            .is_some_and(|s| s.connection_key == self.connection_key)
+                    })
+                    .filter_map(|t| t.remote_session_id.clone().map(|sid| (sid, t.id)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let body = if self.loading && self.sessions.is_empty() {
+            h_flex()
+                .w_full()
+                .py_6()
+                .gap_2()
+                .items_center()
+                .justify_center()
+                .child(
+                    MaterialSpinner::new("remote-sessions-loading")
+                        .small()
+                        .color(palette.accent),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("Loading remote sessions…"),
+                )
+                .into_any_element()
+        } else if let Some(err) = self.error.clone() {
+            h_flex()
+                .w_full()
+                .py_4()
+                .px_2()
+                .text_xs()
+                .text_color(palette.error)
+                .child(err)
+                .into_any_element()
+        } else if self.sessions.is_empty() {
+            h_flex()
+                .w_full()
+                .py_6()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(format!("No live remote sessions on {}.", self.alias))
+                .into_any_element()
+        } else {
+            let rows: Vec<gpui_kit::AnyElement> = self
+                .sessions
+                .iter()
+                .map(|session| {
+                    let sid = session.session_id.clone();
+                    let attached_tab = attached_map.get(&sid).copied();
+                    let title = remote_session_display_name(
+                        session.cwd.as_deref(),
+                        &session.foreground_programs,
+                    )
+                    .unwrap_or_else(|| "Shell".to_owned());
+                    let cwd_label = session
+                        .cwd
+                        .as_deref()
+                        .map(readable_path)
+                        .unwrap_or_else(|| "~".to_owned());
+                    let shell_attach = self.shell.clone();
+                    let ssh_attach = self.ssh.clone();
+                    let sid_attach = sid.clone();
+                    let cwd_attach = session.cwd.clone();
+                    let fg_attach = session.foreground_programs.clone();
+                    let sid_kill = sid.clone();
+
+                    h_flex()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "remote-session-row-{sid}"
+                        )))
+                        .test_support()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .gap(px(10.0))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.0))
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.0))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_sm()
+                                                .text_color(palette.text_bright)
+                                                .child(title),
+                                        )
+                                        .child(Tag::secondary().xsmall().child(
+                                            if attached_tab.is_some() {
+                                                "Attached"
+                                            } else {
+                                                "Detached"
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(11.0))
+                                        .text_color(palette.text_muted)
+                                        .child(format!("{sid} · {cwd_label}")),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap(px(4.0))
+                                .items_center()
+                                .child(
+                                    Button::new(gpui_kit::SharedString::from(format!(
+                                        "remote-session-action-{sid}"
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .label(if attached_tab.is_some() {
+                                        "Focus"
+                                    } else {
+                                        "Attach"
+                                    })
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _updated = shell_attach.update(cx, |shell, cx| {
+                                                if let Some(tab_id) = attached_tab {
+                                                    shell.model.update(cx, |m, cx| {
+                                                        m.select_terminal(tab_id, cx);
+                                                    });
+                                                } else {
+                                                    shell.attach_remote_session_tab(
+                                                        ssh_attach.clone(),
+                                                        sid_attach.clone(),
+                                                        cwd_attach.as_deref(),
+                                                        &fg_attach,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                shell.focus_active_terminal(window, cx);
+                                            });
+                                            window.close_dialog(cx);
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    Button::new(gpui_kit::SharedString::from(format!(
+                                        "remote-session-kill-{sid}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(LucideIcon::Trash))
+                                    .tooltip("Kill remote session")
+                                    .accessibility_label("Kill remote session")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.kill_session(sid_kill.clone(), cx);
+                                    })),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            v_flex().w_full().gap_1().children(rows).into_any_element()
+        };
+
+        let shell_new = self.shell.clone();
+        let key_new = self.connection_key.clone();
+        v_flex()
+            .id("remote-sessions-dialog-body")
+            .test_support()
+            .w_full()
+            .gap_3()
+            .child(body)
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        Button::new("remote-sessions-refresh")
+                            .ghost()
+                            .small()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("remote-sessions-new")
+                            .primary()
+                            .small()
+                            .icon(Icon::new(IconName::Plus))
+                            .label("New terminal")
+                            .on_click(move |_, window, cx| {
+                                let _updated = shell_new.update(cx, |shell, cx| {
+                                    shell.open_ssh_terminal_in_folder(&key_new, None, window, cx);
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
     }
 }

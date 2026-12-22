@@ -108,7 +108,7 @@ impl TerminalSessionView {
             && matches!(key, "pageup" | "pagedown" | "home" | "end")
         {
             let fullscreen = self.model.is_fullscreen_viewport();
-            if !fullscreen || !self.model.fullscreen_parser.screen().alternate_screen() {
+            if !fullscreen || !self.model.is_alternate_screen() {
                 self.handle_scroll_jump_key(key, fullscreen, window, cx);
                 cx.stop_propagation();
                 return;

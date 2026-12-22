@@ -693,10 +693,19 @@ impl RemoteSshClient {
         let (welcome_tx, welcome_rx) = oneshot::channel::<Result<()>>();
 
         tokio::spawn(async move {
+            let mut frame = Vec::new();
             while let Some(msg) = cmd_rx.recv().await {
-                let mut frame = Vec::new();
+                frame.clear();
                 if write_client_message(&mut frame, &msg).is_err() {
                     break;
+                }
+                while frame.len() < 64 * 1024 {
+                    let Ok(next) = cmd_rx.try_recv() else {
+                        break;
+                    };
+                    if write_client_message(&mut frame, &next).is_err() {
+                        break;
+                    }
                 }
                 if writer.write_all(&frame).await.is_err() {
                     break;
@@ -718,12 +727,26 @@ impl RemoteSshClient {
                     Ok(n) => n,
                 };
                 rx_buf.extend_from_slice(&tmp[..n]);
-                loop {
-                    let mut cursor = std::io::Cursor::new(&rx_buf[..]);
+                let mut offset = 0usize;
+                while rx_buf.len() - offset >= 4 {
+                    let frame_len = u32::from_be_bytes([
+                        rx_buf[offset],
+                        rx_buf[offset + 1],
+                        rx_buf[offset + 2],
+                        rx_buf[offset + 3],
+                    ]) as usize;
+                    if frame_len == 0 || frame_len > 16 * 1024 * 1024 {
+                        rx_buf.clear();
+                        offset = 0;
+                        break;
+                    }
+                    if rx_buf.len() - offset < 4 + frame_len {
+                        break;
+                    }
+                    let mut cursor = std::io::Cursor::new(&rx_buf[offset..offset + 4 + frame_len]);
                     match read_daemon_message(&mut cursor) {
                         Ok(Some(msg)) => {
-                            let consumed = cursor.position() as usize;
-                            rx_buf.drain(..consumed);
+                            offset += 4 + frame_len;
                             Self::dispatch_daemon_message(
                                 msg,
                                 &mut welcome_tx,
@@ -736,9 +759,13 @@ impl RemoteSshClient {
                         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
                         Err(_) => {
                             rx_buf.clear();
+                            offset = 0;
                             break;
                         }
                     }
+                }
+                if offset > 0 {
+                    rx_buf.drain(..offset);
                 }
             }
             if let Some(tx) = welcome_tx.take() {
@@ -955,8 +982,14 @@ impl RemoteSshClient {
             .map_err(|_| Error::SshHost("oxide-remote attach_session cancelled".to_owned()))?;
         match res {
             Ok((info, scrollback, state)) => {
-                let mut replay = restore_preamble(&state);
+                let mut replay = Vec::with_capacity(scrollback.len() + 128);
+                if state.alt_screen && !contains_alt_screen_enter(&scrollback) {
+                    replay.extend_from_slice(b"\x1b[?1049h");
+                }
                 replay.extend_from_slice(&scrollback);
+                // Emit live modes after scrollback so authoritative daemon state always wins over
+                // older sequences inside the ring buffer.
+                replay.extend_from_slice(&restore_preamble(&state));
                 Ok((info, replay, state))
             }
             Err(err) => {
@@ -1035,6 +1068,13 @@ impl RemoteSshClient {
             }),
         );
     }
+}
+
+fn contains_alt_screen_enter(bytes: &[u8]) -> bool {
+    const MARKERS: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
+    MARKERS
+        .iter()
+        .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
 }
 
 /// Ensures `Channel<Msg>` type is referenced cleanly.

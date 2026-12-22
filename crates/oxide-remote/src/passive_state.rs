@@ -80,12 +80,17 @@ enum ParserState {
     OscEsc(Vec<u8>),
 }
 
-/// Streaming passive observer for KKP, alternate screen, OSC 7501, and OSC 0/1/2 title.
+/// Streaming passive observer for KKP, alternate screen, input modes, OSC 7501, and OSC 0/1/2 title.
 #[derive(Debug, Clone)]
 pub struct PassiveStateTracker {
     parser: ParserState,
     kkp_stack: Vec<u32>,
     alt_screen: bool,
+    bracketed_paste: bool,
+    application_cursor: bool,
+    focus_reporting: bool,
+    mouse_mode: u16,
+    mouse_encoding: u16,
     last_osc_7501: Option<String>,
     last_title: Option<String>,
     osc_7501_tracker: Osc7501Tracker,
@@ -104,6 +109,11 @@ impl PassiveStateTracker {
             parser: ParserState::Ground,
             kkp_stack: Vec::new(),
             alt_screen: false,
+            bracketed_paste: false,
+            application_cursor: false,
+            focus_reporting: false,
+            mouse_mode: 0,
+            mouse_encoding: 0,
             last_osc_7501: None,
             last_title: None,
             osc_7501_tracker: Osc7501Tracker::default(),
@@ -122,6 +132,11 @@ impl PassiveStateTracker {
         PassiveTerminalState {
             kkp_flags: self.kkp_stack.last().copied().unwrap_or(0),
             alt_screen: self.alt_screen,
+            bracketed_paste: self.bracketed_paste,
+            application_cursor: self.application_cursor,
+            focus_reporting: self.focus_reporting,
+            mouse_mode: self.mouse_mode,
+            mouse_encoding: self.mouse_encoding,
             last_osc_7501: self.last_osc_7501.clone(),
             last_title: self.last_title.clone(),
             osc_7501_status: self.osc_7501_tracker.status,
@@ -228,9 +243,32 @@ impl PassiveStateTracker {
         if (final_byte == b'h' || final_byte == b'l')
             && let Some(rest) = text.strip_prefix('?')
         {
+            let enable = final_byte == b'h';
             for part in rest.split(';') {
-                if matches!(part, "1049" | "1047" | "47") {
-                    self.alt_screen = final_byte == b'h';
+                match part {
+                    "1049" | "1047" | "47" => self.alt_screen = enable,
+                    "2004" => self.bracketed_paste = enable,
+                    "1" => self.application_cursor = enable,
+                    "1004" => self.focus_reporting = enable,
+                    "1000" | "1002" | "1003" => {
+                        if let Ok(code) = part.parse::<u16>() {
+                            if enable {
+                                self.mouse_mode = code;
+                            } else if self.mouse_mode == code {
+                                self.mouse_mode = 0;
+                            }
+                        }
+                    }
+                    "1006" | "1015" => {
+                        if let Ok(code) = part.parse::<u16>() {
+                            if enable {
+                                self.mouse_encoding = code;
+                            } else if self.mouse_encoding == code {
+                                self.mouse_encoding = 0;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -262,6 +300,21 @@ pub fn restore_preamble(state: &PassiveTerminalState) -> Vec<u8> {
     if state.alt_screen {
         out.extend_from_slice(b"\x1b[?1049h");
     }
+    if state.bracketed_paste {
+        out.extend_from_slice(b"\x1b[?2004h");
+    }
+    if state.application_cursor {
+        out.extend_from_slice(b"\x1b[?1h");
+    }
+    if state.focus_reporting {
+        out.extend_from_slice(b"\x1b[?1004h");
+    }
+    if state.mouse_mode != 0 {
+        out.extend_from_slice(format!("\x1b[?{}h", state.mouse_mode).as_bytes());
+    }
+    if state.mouse_encoding != 0 {
+        out.extend_from_slice(format!("\x1b[?{}h", state.mouse_encoding).as_bytes());
+    }
     if state.kkp_flags != 0 {
         out.extend_from_slice(format!("\x1b[>{}u", state.kkp_flags).as_bytes());
     }
@@ -271,6 +324,8 @@ pub fn restore_preamble(state: &PassiveTerminalState) -> Vec<u8> {
     if let Some(status) = &state.last_osc_7501 {
         out.extend_from_slice(format!("\x1b]7501;{status}\x07").as_bytes());
     }
+    // Never leave synchronized output enabled after a truncated scrollback replay.
+    out.extend_from_slice(b"\x1b[?2026l");
     out
 }
 
@@ -305,6 +360,11 @@ mod tests {
         let state = PassiveTerminalState {
             kkp_flags: 9,
             alt_screen: true,
+            bracketed_paste: true,
+            application_cursor: true,
+            focus_reporting: true,
+            mouse_mode: 1002,
+            mouse_encoding: 1006,
             last_osc_7501: Some("waiting".to_owned()),
             last_title: Some("htop".to_owned()),
             osc_7501_status: Some(RemoteTerminalStatus::NeedsInput),
@@ -312,9 +372,39 @@ mod tests {
         let preamble = restore_preamble(&state);
         let text = String::from_utf8(preamble).unwrap();
         assert!(text.contains("\x1b[?1049h"));
+        assert!(text.contains("\x1b[?2004h"));
+        assert!(text.contains("\x1b[?1h"));
+        assert!(text.contains("\x1b[?1004h"));
+        assert!(text.contains("\x1b[?1002h"));
+        assert!(text.contains("\x1b[?1006h"));
         assert!(text.contains("\x1b[>9u"));
         assert!(text.contains("\x1b]2;htop\x07"));
         assert!(text.contains("\x1b]7501;waiting\x07"));
+        assert!(text.ends_with("\x1b[?2026l"));
+    }
+
+    #[test]
+    fn tracks_input_and_mouse_modes() {
+        let mut tracker = PassiveStateTracker::new();
+        tracker.feed(b"\x1b[?2004h\x1b[?1h\x1b[?1004h\x1b[?1000h\x1b[?1006h");
+        let snap = tracker.snapshot();
+        assert!(snap.bracketed_paste);
+        assert!(snap.application_cursor);
+        assert!(snap.focus_reporting);
+        assert_eq!(snap.mouse_mode, 1000);
+        assert_eq!(snap.mouse_encoding, 1006);
+
+        // Switching to 1002 and then turning off 1000 must keep 1002 active.
+        tracker.feed(b"\x1b[?1002h\x1b[?1000l");
+        assert_eq!(tracker.snapshot().mouse_mode, 1002);
+
+        tracker.feed(b"\x1b[?2004l\x1b[?1l\x1b[?1004l\x1b[?1002l\x1b[?1006l");
+        let snap2 = tracker.snapshot();
+        assert!(!snap2.bracketed_paste);
+        assert!(!snap2.application_cursor);
+        assert!(!snap2.focus_reporting);
+        assert_eq!(snap2.mouse_mode, 0);
+        assert_eq!(snap2.mouse_encoding, 0);
     }
 
     #[test]

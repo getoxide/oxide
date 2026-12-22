@@ -129,6 +129,7 @@ pub(super) fn clipboard_upload_items_from_entries(
 
 /// Extracts file or image paths from clipboard entries before falling back to plain text,
 /// since OS file/image copies often include the filename as a companion string entry.
+#[cfg(test)]
 pub(super) fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
     clipboard_upload_items_from_entries(entries)
         .into_iter()
@@ -167,6 +168,37 @@ pub(super) fn classify_paste_keystroke(
         return Some(PasteShortcut::BareCtrlV);
     }
     None
+}
+
+pub(super) fn is_shell_safe_posix_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('-')
+        && !raw.starts_with('~')
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-' | b'+' | b':' | b'@')
+        })
+}
+
+/// Formats a single uploaded/materialized clipboard image path for PTY bracketed paste.
+///
+/// Agent CLIs recognize bare shell-safe POSIX paths as image attachments, whereas single-quoted
+/// paths with trailing spaces are often treated as plain text strings. Paths with spaces or shell
+/// metacharacters remain quoted for safety.
+pub(super) fn format_clipboard_image_path_for_pty(path: &std::path::Path, windows: bool) -> String {
+    let raw = path.to_string_lossy();
+    if !windows && is_shell_safe_posix_path(&raw) {
+        return raw.into_owned();
+    }
+    quote_shell_path(path, windows)
+}
+
+pub(super) fn clipboard_has_uploadable_media(item: &ClipboardItem) -> bool {
+    item.entries().iter().any(|entry| {
+        matches!(
+            entry,
+            ClipboardEntry::ExternalPaths(_) | ClipboardEntry::Image(_)
+        )
+    })
 }
 
 pub(super) fn quote_shell_path(path: &std::path::Path, windows: bool) -> String {
@@ -226,9 +258,16 @@ impl TerminalSessionView {
                 return true;
             }
         } else {
-            let paths = clipboard_paths_from_entries(item.entries());
-            if !paths.is_empty() {
-                self.insert_dropped_paths_for_os(&paths, os, window, cx);
+            let items = clipboard_upload_items_from_entries(item.entries());
+            if !items.is_empty() {
+                let pty_active = self.model.running || self.model.fullscreen_parser_active();
+                if pty_active && items.len() == 1 && items[0].remove_after {
+                    let text = format_clipboard_image_path_for_pty(&items[0].path, os.is_windows());
+                    self.paste_to_pty(&text, cx);
+                } else {
+                    let paths: Vec<PathBuf> = items.into_iter().map(|i| i.path).collect();
+                    self.insert_dropped_paths_for_os(&paths, os, window, cx);
+                }
                 return true;
             }
         }
@@ -430,8 +469,8 @@ impl TerminalSessionView {
     pub(super) fn copy_selection(&self, cx: &mut App) -> bool {
         if self.model.is_fullscreen_viewport() {
             if let Some(sel) = self.fullscreen_selection {
-                let mut screen = self.model.fullscreen_parser.screen().clone();
-                let text = selected_text(&mut screen, sel);
+                let mut parser = oxide_core::LockExt::lock_recover(&*self.model.fullscreen_parser);
+                let text = selected_text(parser.screen_mut(), sel);
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     return true;
