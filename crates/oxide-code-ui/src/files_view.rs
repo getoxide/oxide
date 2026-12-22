@@ -30,6 +30,7 @@ use oxide_ui::bridge::run_core;
 use oxide_ui::drag::DraggedFilePath;
 use oxide_ui::paths::readable_path;
 use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::mascot::{MascotMood, render_mascot_message};
 use oxide_ui::widgets::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
 
 #[derive(Clone)]
@@ -188,6 +189,9 @@ pub struct FilesView {
     last_remote_poll: Option<std::time::Instant>,
     _watch_poll: Task<()>,
     error: Option<String>,
+    /// The folder itself no longer exists: it was moved, renamed or deleted under the shell, which
+    /// reports a new one only when its next command ends.
+    folder_missing: bool,
     focus_handle: FocusHandle,
     on_open_file: OpenFileCallback,
     window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
@@ -251,6 +255,7 @@ impl FilesView {
                 },
             ),
             error: None,
+            folder_missing: false,
             focus_handle: cx.focus_handle(),
             on_open_file,
             window_handle,
@@ -380,6 +385,7 @@ impl FilesView {
             self._copy_reset_task = None;
             self.cancel_new_file(cx);
             self.error = None;
+            self.folder_missing = false;
             self.refresh(cx);
             self.rewatch(cx);
         } else if finished {
@@ -517,6 +523,10 @@ impl FilesView {
                         });
                         if dir.is_empty() {
                             this.error = None;
+                            if std::mem::take(&mut this.folder_missing) {
+                                // The old watcher watched the folder that went away.
+                                this.rewatch(cx);
+                            }
                         }
                         this.entries.insert(dir, items);
                         this.rebuild_flattened_rows();
@@ -527,16 +537,28 @@ impl FilesView {
                         this.entries.remove(&dir);
                         this.rebuild_flattened_rows();
                     }
-                    Err(err) => {
-                        this.entries.clear();
-                        this.rebuild_flattened_rows();
-                        this.error = Some(err.to_string());
-                    }
+                    Err(err) => this.folder_failed(&err, cx),
                 }
                 cx.notify();
             },
         )
         .detach();
+    }
+
+    /// Shows why the folder itself could not be listed.
+    fn folder_failed(&mut self, err: &oxide_core::Error, cx: &mut Context<Self>) {
+        self.entries.clear();
+        self.folder_missing = err.is_not_found();
+        if self.folder_missing {
+            self.error = None;
+            self.selected_path = None;
+            self.cancel_new_file(cx);
+            self.cancel_rename(cx);
+        } else {
+            self.error = Some(err.to_string());
+        }
+        self.rebuild_flattened_rows();
+        cx.notify();
     }
 
     fn toggle_dir(&mut self, dir: String, cx: &mut Context<Self>) {
@@ -600,7 +622,7 @@ impl FilesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_id.is_none() || self.folder.is_none() {
+        if self.terminal_id.is_none() || self.folder.is_none() || self.folder_missing {
             return;
         }
         self.cancel_rename(cx);
@@ -1516,7 +1538,7 @@ impl Render for FilesView {
                                 })
                             }),
                     )
-                    .when(has_folder, |this| {
+                    .when(has_folder && !self.folder_missing, |this| {
                         this.child(
                             h_flex()
                                 .gap_0p5()
@@ -1557,7 +1579,22 @@ impl Render for FilesView {
                         .child(err),
                 )
             })
-            .child(if !has_folder || (row_count == 0 && self.error.is_none()) {
+            .child(if has_folder && self.folder_missing {
+                v_flex()
+                    .id("files-missing-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(render_mascot_message(
+                        "files-folder-missing",
+                        MascotMood::Alarmed,
+                        "This folder is gone.",
+                        "It was moved, renamed or deleted. Go to another folder in the terminal and \
+                         I’ll follow you.",
+                        cx,
+                    ))
+                    .into_any_element()
+            } else if !has_folder || (row_count == 0 && self.error.is_none()) {
                 let (title, body) = if self.terminal_id.is_none() && self.folder.is_none() {
                     ("No terminal selected", "Files shows the folder of the selected terminal.")
                 } else if !has_folder {
@@ -2055,6 +2092,99 @@ mod tests {
     use super::*;
     use gpui_kit::{Bounds, size};
 
+    fn open_view(cx: &mut gpui_kit::TestAppContext) -> Entity<FilesView> {
+        use std::future::Future as _;
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(320.0), px(600.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|cx| FilesView::new(Rc::new(|_, _, _, _| {}), cx)),
+            )
+        });
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        match task
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(res) => res.expect("open window").1,
+            std::task::Poll::Pending => panic!("window did not open"),
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_missing_folder_shows_the_alarmed_mascot_and_other_failures_their_reason(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+        let view = open_view(cx);
+        let handle = cx.windows()[0];
+        let gone = temp.path().join("gone");
+        let missing = oxide_core::list_dir(&gone, "").expect_err("the folder does not exist");
+        let denied = oxide_core::Error::Io {
+            path: gone.clone(),
+            source: std::io::ErrorKind::PermissionDenied.into(),
+        };
+        view.update(cx, |fv, cx| {
+            fv.set_terminal(
+                Some(42),
+                Some(gone.to_string_lossy().into_owned()),
+                None,
+                false,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        handle
+            .update(cx, |_, window, cx| {
+                view.update(cx, |fv, cx| fv.folder_failed(&missing, cx));
+                window.render_frame(cx);
+                assert!(window.try_find("files-folder-missing").is_some());
+                assert!(window.try_find("mascot-alarmed").is_some());
+                assert!(window.try_find("files-new-file").is_none());
+                assert_eq!(view.read(cx).error, None);
+
+                // Nothing can be created in a folder that is gone.
+                view.update(cx, |fv, cx| fv.start_new_file(window, cx));
+                assert!(!view.read(cx).has_inline_input());
+
+                view.update(cx, |fv, cx| fv.folder_failed(&denied, cx));
+                window.render_frame(cx);
+                assert!(window.try_find("files-folder-missing").is_none());
+                assert!(window.try_find("files-new-file").is_some());
+                assert_eq!(view.read(cx).error, Some(denied.to_string()));
+
+                // The shell moves to another folder.
+                view.update(cx, |fv, cx| {
+                    fv.folder_failed(&missing, cx);
+                    fv.set_terminal(
+                        Some(42),
+                        Some(temp.path().to_string_lossy().into_owned()),
+                        None,
+                        false,
+                        cx,
+                    );
+                });
+                window.render_frame(cx);
+                assert!(window.try_find("files-folder-missing").is_none());
+            })
+            .unwrap();
+    }
+
     #[gpui_kit::test]
     async fn ssh_files_view_shows_ssh_badge_omits_reveal_and_builds_remote_drag_payload(
         cx: &mut gpui_kit::TestAppContext,
@@ -2066,31 +2196,7 @@ mod tests {
             crate::test_support::init_app(&core, storage, cx);
         });
 
-        let view = {
-            use std::future::Future as _;
-            let task = cx.update(|cx| {
-                gpui_kit::open_window(
-                    gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(320.0), px(600.0)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    |_, cx| cx.new(|cx| FilesView::new(Rc::new(|_, _, _, _| {}), cx)),
-                )
-            });
-            cx.run_until_parked();
-            let mut task = std::pin::pin!(task);
-            match task
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-            {
-                std::task::Poll::Ready(res) => res.expect("open window").1,
-                std::task::Poll::Pending => panic!("window did not open"),
-            }
-        };
+        let view = open_view(cx);
 
         let ssh = TerminalSshHost {
             connection_key: "oxide:prod".to_owned(),
@@ -2147,31 +2253,7 @@ mod tests {
             crate::test_support::init_app(&core, storage, cx);
         });
 
-        let view = {
-            use std::future::Future as _;
-            let task = cx.update(|cx| {
-                gpui_kit::open_window(
-                    gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(320.0), px(600.0)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    |_, cx| cx.new(|cx| FilesView::new(Rc::new(|_, _, _, _| {}), cx)),
-                )
-            });
-            cx.run_until_parked();
-            let mut task = std::pin::pin!(task);
-            match task
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-            {
-                std::task::Poll::Ready(res) => res.expect("open window").1,
-                std::task::Poll::Pending => panic!("window did not open"),
-            }
-        };
+        let view = open_view(cx);
 
         let watcher = core
             .watch_folder_paths(&watched.path().to_string_lossy(), &[String::new()])
