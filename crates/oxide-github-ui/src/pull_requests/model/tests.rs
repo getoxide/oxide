@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::Task;
 use oxide_core::{
-    MergeMethod, MergeState, PullRequest, PullRequestDetail, PullRequestDraft,
+    CheckState, MergeMethod, MergeState, PullRequest, PullRequestDetail, PullRequestDraft,
     PullRequestListStatus, PullRequestPhase, ReactionContent,
 };
 
@@ -197,6 +197,55 @@ fn a_reaction_shows_before_github_answers() {
     let reactions = &model.detail.as_ref().expect("shown").reactions;
     assert_eq!(reactions.len(), 1);
     assert_eq!(reactions[0].content, ReactionContent::ThumbsUp);
+}
+
+#[test]
+fn a_started_rerun_shows_its_failed_jobs_running_until_github_answers() {
+    let job = |name: &str, state, run_id, timed_out| PullRequestCheck {
+        name: name.to_string(),
+        state,
+        url: None,
+        required: false,
+        timed_out,
+        run_id: Some(run_id),
+    };
+    let mut model = showing(1);
+    let mut failed = detail(1, "body");
+    failed.checks = vec![
+        job("mac", CheckState::Failure, 7, true),
+        job("gate", CheckState::Failure, 7, false),
+        job("lint", CheckState::Success, 7, false),
+        job("other", CheckState::Failure, 8, false),
+    ];
+    model.set_detail(failed);
+    assert_eq!(model.detail_cache.as_ref().expect("cache").rerun_runs, [7]);
+
+    assert!(model.mark_rerun(2, &[7]).is_none(), "another pull request");
+    let marked = model.mark_rerun(1, &[7]).expect("shown");
+
+    let states: Vec<_> = marked
+        .checks
+        .iter()
+        .map(|c| (c.state, c.timed_out))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (CheckState::Pending, false),
+            (CheckState::Pending, false),
+            (CheckState::Success, false),
+            (CheckState::Failure, false),
+        ]
+    );
+    assert!(
+        model
+            .detail_cache
+            .as_ref()
+            .expect("cache")
+            .rerun_runs
+            .is_empty()
+    );
+    assert!(model.checks_poll_due());
 }
 
 #[test]

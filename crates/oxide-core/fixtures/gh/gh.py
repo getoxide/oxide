@@ -144,7 +144,26 @@ if len(args) > 1 and args[0] == "api" and args[1].startswith(REVIEWS) and args[1
     print(json.dumps(dict(review, id=len(state["review_submissions"]))))
     sys.exit(0)
 
+if len(args) > 1 and args[0] == "api" and args[-1].endswith("/rerun-failed-jobs"):
+    # The failed jobs of a workflow run started again; `rerun_error` refuses it.
+    if state.get("rerun_error"):
+        sys.stderr.write(state["rerun_error"] + "\n")
+        sys.exit(1)
+    state.setdefault("reruns", []).append([flag("--method"), args[-1]])
+    save()
+    print("{}")
+    sys.exit(0)
+
 if args[:2] == ["api", "graphql"]:
+    if any("annotations(" in a for a in args):
+        # Why checks failed, one {"url", "messages"} object per line through --jq.
+        # `state["check_annotations"]` unset refuses the query.
+        if "check_annotations" not in state:
+            sys.stderr.write("GraphQL: Resource not accessible\n")
+            sys.exit(1)
+        for check in state["check_annotations"]:
+            print(json.dumps(check))
+        sys.exit(0)
     if any("isRequired" in a for a in args):
         # The names of the checks branch protection requires, one per line through --jq.
         print("\n".join(state.get("required_checks", [])))

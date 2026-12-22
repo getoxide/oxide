@@ -33,6 +33,7 @@ pub(in crate::pull_requests) enum MergeActionInFlight {
     Merging,
     EnablingAutoMerge,
     DisablingAutoMerge,
+    RerunningJobs,
 }
 
 /// What the shown detail derives from GitHub's answer, computed once per answer.
@@ -46,6 +47,8 @@ pub(in crate::pull_requests) struct PrDetailCache {
     /// Open or draft; finished pull requests show the CI row and its jobs only.
     pub(in crate::pull_requests) live: bool,
     pub(in crate::pull_requests) conversation_count: usize,
+    /// The workflow runs "Rerun failed jobs" starts again; empty when it is not offered.
+    pub(in crate::pull_requests) rerun_runs: Vec<u64>,
 }
 
 impl PrDetailCache {
@@ -65,6 +68,11 @@ impl PrDetailCache {
                 d.viewer_is_admin,
             )
         });
+        let rerun_runs = if live {
+            rerunnable_runs(&d.checks)
+        } else {
+            Vec::new()
+        };
         let conversation_count = d
             .timeline
             .iter()
@@ -77,6 +85,7 @@ impl PrDetailCache {
             merge_box,
             live,
             conversation_count,
+            rerun_runs,
         }
     }
 }
@@ -305,6 +314,28 @@ impl PullRequestsModel {
         }
     }
 
+    /// Shows the failed jobs of `runs` as running, ahead of GitHub's answer, once their rerun was
+    /// accepted. Returns the changed detail, or `None` when `number` is no longer shown.
+    pub(in crate::pull_requests) fn mark_rerun(
+        &mut self,
+        number: u32,
+        runs: &[u64],
+    ) -> Option<PullRequestDetail> {
+        if !self.shows(number) {
+            return None;
+        }
+        let mut detail = self.detail.as_deref()?.clone();
+        for check in &mut detail.checks {
+            if check.state == CheckState::Failure && check.run_id.is_some_and(|r| runs.contains(&r))
+            {
+                check.state = CheckState::Pending;
+                check.timed_out = false;
+            }
+        }
+        self.set_detail(detail.clone());
+        Some(detail)
+    }
+
     /// Flips a reaction on the shown detail ahead of GitHub's answer. Returns whether there was
     /// a detail to change.
     pub(in crate::pull_requests) fn toggle_reaction(
@@ -372,6 +403,11 @@ impl PullRequestsModel {
 
     pub(in crate::pull_requests) fn begin_disable_auto_merge(&mut self) {
         self.merge_in_flight = Some(MergeActionInFlight::DisablingAutoMerge);
+        self.begin_action();
+    }
+
+    pub(in crate::pull_requests) fn begin_rerun(&mut self) {
+        self.merge_in_flight = Some(MergeActionInFlight::RerunningJobs);
         self.begin_action();
     }
 

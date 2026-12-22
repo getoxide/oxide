@@ -123,6 +123,54 @@ impl PullRequestsSurface {
         .detach();
     }
 
+    /// Runs the failed jobs of `runs` again.
+    pub(super) fn rerun_failed_jobs(
+        &mut self,
+        number: u32,
+        runs: Vec<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pid) = self.model.target.clone() else {
+            return;
+        };
+        self.merge_menu_open = false;
+        self.model.begin_rerun();
+        cx.notify();
+
+        let pid_bg = pid.clone();
+        let runs_bg = runs.clone();
+        run_core(
+            cx,
+            move |core| core.rerun_failed_jobs_for_target(&pid_bg, &runs_bg),
+            move |this, result, cx| this.finish_rerun(&pid, number, &runs, result, cx),
+        )
+        .detach();
+    }
+
+    /// On success the jobs show as running at once and the fast poll takes over: right after the
+    /// request GitHub can still report the old failures.
+    pub(super) fn finish_rerun(
+        &mut self,
+        target: &oxide_core::GithubTarget,
+        number: u32,
+        runs: &[u64],
+        result: oxide_core::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.end_merge_action();
+        if let Err(err) = result {
+            self.model.error = Some(err.to_string());
+        } else if self.model.target.as_ref() == Some(target)
+            && let Some(detail) = self.model.mark_rerun(number, runs)
+            && let Some(cache) = GithubProjectCache::try_entity(cx)
+        {
+            cache.update(cx, |c, _| {
+                c.put_pr_detail_for_target(target.clone(), number, detail);
+            });
+        }
+        cx.notify();
+    }
+
     pub(super) fn close_pr(&mut self, number: u32, cx: &mut Context<Self>) {
         let Some(pid) = self.model.target.clone() else {
             return;
