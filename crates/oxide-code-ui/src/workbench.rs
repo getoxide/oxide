@@ -141,10 +141,11 @@ use oxide_ui::widgets::markdown::{
     MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,
     MarkdownViewCache, cached_local_markdown_items, markdown_segment_ids,
     obsidian_blockquote_style, obsidian_inline_code_style, obsidian_list_style,
-    obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_shields_badge,
-    render_markdown_image, render_shields_badge,
+    obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_release_badge,
+    parse_shields_badge, render_markdown_image, render_shields_badge,
 };
 use oxide_ui::widgets::menu::context_menu_item;
+use oxide_ui::widgets::release_tags::ReleaseTags;
 use oxide_ui::widgets::resize_handle::resize_handle;
 
 mod breadcrumbs;
@@ -320,6 +321,7 @@ pub struct CodeWorkbenchView {
     on_reveal_code_half: Rc<dyn Fn(&mut App)>,
     on_reveal_in_files: RevealInFilesCallback,
     _theme_sub: Subscription,
+    _release_tags_sub: Option<Subscription>,
     _signature_help_task: Task<()>,
     active_modal_dialog: Option<(EditorModalKind, DialogId)>,
     watcher: Option<FolderWatcher>,
@@ -686,6 +688,8 @@ impl CodeWorkbenchView {
             }
             cx.notify();
         });
+        let release_tags_sub =
+            ReleaseTags::try_entity(cx).map(|tags| cx.observe(&tags, |_, _, cx| cx.notify()));
 
         Self {
             project_id,
@@ -721,6 +725,7 @@ impl CodeWorkbenchView {
             on_reveal_code_half: Rc::new(|_| {}),
             on_reveal_in_files: Rc::new(|_, _, _| {}),
             _theme_sub: theme_sub,
+            _release_tags_sub: release_tags_sub,
             _signature_help_task: Task::ready(()),
             active_modal_dialog: None,
             watcher: None,

@@ -261,7 +261,35 @@ impl CodeWorkbenchView {
         }
     }
 
+    /// Asks for the tags the release badges of a Markdown file show. The file is not trusted, so it
+    /// can name only a few repositories; the badges of the others say `unavailable`.
+    fn request_release_tags(&self, rel_path: &str, cx: &mut Context<Self>) {
+        const MAX_REPOSITORIES: usize = 8;
+        let Some(tab) = self.model.tab(rel_path) else {
+            return;
+        };
+        if !tab.preview_capability.is_markdown() {
+            return;
+        }
+        let document = extract_frontmatter(&tab.preview_state.content);
+        let mut repos = BTreeSet::new();
+        for item in cached_local_markdown_items(&document.markdown).iter() {
+            if let MarkdownSegment::Image { url, .. } = &item.segment
+                && let Some(badge) = parse_release_badge(url)
+            {
+                repos.insert(badge.repo);
+                if repos.len() == MAX_REPOSITORIES {
+                    break;
+                }
+            }
+        }
+        for repo in repos {
+            ReleaseTags::request(&repo, cx);
+        }
+    }
+
     pub(super) fn reconcile_mermaid_diagrams(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        self.request_release_tags(rel_path, cx);
         let palette = OxideTheme::read(cx).palette;
         let mut loads = Vec::new();
         {

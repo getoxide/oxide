@@ -63,6 +63,21 @@ impl CodeWorkbenchView {
                             segment_id.key()
                         ));
                         if let Some(state) = self.markdown_views.borrow().get(&key) {
+                            // Revealing a line that already shows does nothing, but an anchor
+                            // brings its heading to the top wherever it is.
+                            let painted = state.read(cx).bounds_for_source_offset(
+                                source_range.start,
+                                gpui_kit::base::text::CaretAffinity::Downstream,
+                            );
+                            if let Some(line) = painted {
+                                markdown_preview::scroll_line_to_top(
+                                    &tab.preview_state.markdown_scroll_handle,
+                                    line,
+                                    window,
+                                );
+                                cx.notify();
+                                return;
+                            }
                             let target_offset = state
                                 .read(cx)
                                 .rendered_text()

@@ -471,6 +471,7 @@ pub struct Gh {
     default_merge_methods: Cached<String, Option<MergeMethod>>,
     viewer_logins: Cached<PathBuf, Option<String>>,
     bot_avatars: Cached<(PathBuf, String), String>,
+    release_tags: Cached<String, String>,
     timeline_pages: timeline::LaterPages,
     /// Whether the last timeline query failed, so a failure is logged once, not every poll.
     timeline_refused: std::sync::atomic::AtomicBool,
@@ -610,6 +611,7 @@ impl Gh {
         self.default_merge_methods.clear();
         self.viewer_logins.clear();
         self.bot_avatars.clear();
+        self.release_tags.clear();
         self.timeline_pages.clear();
     }
 
@@ -1712,6 +1714,42 @@ pub fn fetch_github_avatar(gh: &Gh, cwd: &Path, login: &str, size_px: u32) -> Re
     fetch_github_image(gh, cwd, &url)
 }
 
+/// The most a release tag answer may hold: Git refuses far shorter names on most systems.
+const MAX_RELEASE_TAG_BYTES: u64 = 1024;
+
+/// The tag of the latest published release of `slug` (`owner/repo`) on github.com, read through
+/// `gh api repos/<owner>/<repo>/releases/latest`. Drafts and pre-releases never count.
+pub(crate) fn latest_release_tag(gh: &Gh, cwd: &Path, slug: &str) -> Result<String> {
+    let (owner, repo) = validate_github_slug(slug).map_err(Error::Github)?;
+    // GitHub's own limits; the names come from a file nobody vetted.
+    if owner.len() > 39 || repo.len() > 100 {
+        return Err(Error::Github("The repository name is too long.".into()));
+    }
+    gh.require_ready(cwd)?;
+    gh.release_tags.get_or(&slug.to_ascii_lowercase(), || {
+        let endpoint = format!("repos/{owner}/{repo}/releases/latest");
+        let out = gh.run_bounded(
+            cwd,
+            &[
+                "api",
+                &endpoint,
+                "--hostname",
+                "github.com",
+                "--jq",
+                ".tag_name",
+            ],
+            MAX_RELEASE_TAG_BYTES,
+        )?;
+        let tag = String::from_utf8_lossy(&out).trim().to_string();
+        if tag.is_empty() || tag == "null" || tag.chars().any(char::is_control) {
+            return Err(Error::Github(format!(
+                "{slug} has no readable release tag."
+            )));
+        }
+        Ok(tag)
+    })
+}
+
 /// Moves a pull request out of draft, or back into it.
 pub(crate) fn set_pull_request_draft(
     gh: &Gh,
@@ -2096,6 +2134,29 @@ mod tests {
             "https://avatars.githubusercontent.com/dependabot?size=40"
         );
         assert!(resolve_avatar_url(&gh, cwd.path(), "../evil", 20).is_err());
+    }
+
+    #[test]
+    fn latest_release_tag_reads_the_named_repository_and_refuses_bad_slugs() {
+        let bin = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            bin.path(),
+            &serde_json::json!({
+                "auth": "ok",
+                "latest_releases": {"fake/repo": "v1.0.7"}
+            }),
+        );
+
+        assert_eq!(
+            latest_release_tag(&gh, cwd.path(), "fake/repo").unwrap(),
+            "v1.0.7"
+        );
+        assert!(latest_release_tag(&gh, cwd.path(), "fake/unreleased").is_err());
+        assert!(latest_release_tag(&gh, cwd.path(), "../evil").is_err());
+        assert!(latest_release_tag(&gh, cwd.path(), "-fake/repo").is_err());
+        let long = format!("fake/{}", "r".repeat(101));
+        assert!(latest_release_tag(&gh, cwd.path(), &long).is_err());
     }
 
     #[test]

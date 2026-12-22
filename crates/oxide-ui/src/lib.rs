@@ -48,6 +48,7 @@ use crate::bridge::CoreGlobal;
 use crate::shortcuts::{ShortcutsGlobal, apply_keybindings_and_menus, install_menu_flash_observer};
 use crate::storage::UiStorage;
 use crate::widgets::images::GithubImageCache;
+use crate::widgets::release_tags::ReleaseTags;
 
 /// Initializes `gpui-kit`, bundled fonts, the foundation's globals, theme, shortcuts, menus and the
 /// updater. `restart` is how a restart to update asks the windows to quit.
@@ -66,6 +67,7 @@ pub fn init(core: &Arc<Core>, storage: UiStorage, restart: updates::RestartHook,
     });
     let image_cache = GithubImageCache::init(cx);
     cx.set_global(image_cache);
+    ReleaseTags::init(cx);
     cx.set_global(shortcuts);
 
     theme::apply_theme(appearance, cx);
