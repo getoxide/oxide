@@ -1102,15 +1102,17 @@ pub fn author_pill(cx: &App) -> AnyElement {
 
 fn mono_chip(text: &str, cx: &App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
-    div()
+    h_flex()
+        .h(px(20.0))
         .px(px(5.0))
-        .py(px(1.0))
+        .items_center()
         .rounded(px(4.0))
         .bg(palette.elevated)
         .border_1()
         .border_color(palette.border)
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(px(11.0))
+        .line_height(px(14.0))
         .text_color(palette.text)
         .child(text.to_string())
         .into_any_element()

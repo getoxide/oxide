@@ -1,11 +1,12 @@
 //! Retained [`SettingsView`]: the Settings page and its seven sections.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
     Icon, IconName, IndexPath, Sizable as _, ThemeStyled as _, h_flex,
@@ -14,9 +15,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, px, relative,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment,
+    ListState, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    div, list, px, relative,
 };
 use oxide_core::{
     AvailableShell, DEFAULT_SSH_UPLOAD_MAX_MB, GithubAccountStatus, InstallChannel,
@@ -271,6 +273,107 @@ struct CodeSelects {
     line_height: SelectEntity,
 }
 
+struct CachedShortcutRow {
+    id: ShortcutActionId,
+    category: ShortcutCategory,
+    index_in_cat: usize,
+    flat_row_index: usize,
+    is_first_in_card: bool,
+    is_last_in_card: bool,
+    label: &'static str,
+    parts: Vec<SharedString>,
+    is_custom: bool,
+    duplicate_note: Option<SharedString>,
+    terminal_conflict: bool,
+}
+
+enum ShortcutListItem {
+    CategoryHeader(ShortcutCategory),
+    Row(CachedShortcutRow),
+}
+
+#[derive(Default)]
+struct ShortcutsCache {
+    overrides: BTreeMap<ShortcutActionId, String>,
+    query: String,
+    items: Vec<ShortcutListItem>,
+    flat_list_indices: Vec<usize>,
+    flat_action_ids: Vec<ShortcutActionId>,
+    focus_handles: HashMap<ShortcutActionId, FocusHandle>,
+    valid: bool,
+}
+
+type ShortcutKey = (bool, bool, bool, bool, String);
+type ShortcutEntryList = Vec<(ShortcutActionId, &'static str)>;
+
+fn normalized_shortcut_key(parsed: &ParsedShortcut, is_mac: bool) -> ShortcutKey {
+    let ctrl = parsed.ctrl || (!is_mac && parsed.mod_key);
+    let platform = parsed.meta || (is_mac && parsed.mod_key);
+    (
+        ctrl,
+        platform,
+        parsed.alt,
+        parsed.shift,
+        parsed.gpui_key_name(),
+    )
+}
+
+fn compute_shortcut_duplicates(
+    shortcuts: &ShortcutsGlobal,
+    is_mac: bool,
+) -> HashMap<ShortcutActionId, SharedString> {
+    let mut by_key: HashMap<ShortcutKey, ShortcutEntryList> = HashMap::new();
+    let mut by_raw: HashMap<String, ShortcutEntryList> = HashMap::new();
+    for spec in SHORTCUT_SPECS {
+        let binding = shortcuts.binding(spec.id);
+        if binding.is_empty() {
+            continue;
+        }
+        if let Some(parsed) = ParsedShortcut::parse(binding) {
+            by_key
+                .entry(normalized_shortcut_key(&parsed, is_mac))
+                .or_default()
+                .push((spec.id, spec.label));
+        } else {
+            by_raw
+                .entry(binding.to_ascii_lowercase())
+                .or_default()
+                .push((spec.id, spec.label));
+        }
+    }
+    let mut out = HashMap::new();
+    for spec in SHORTCUT_SPECS {
+        let binding = shortcuts.binding(spec.id);
+        if binding.is_empty() {
+            continue;
+        }
+        let others: Vec<&str> = if let Some(parsed) = ParsedShortcut::parse(binding) {
+            by_key
+                .get(&normalized_shortcut_key(&parsed, is_mac))
+                .into_iter()
+                .flatten()
+                .filter(|(other_id, _)| *other_id != spec.id)
+                .map(|(_, label)| *label)
+                .collect()
+        } else {
+            by_raw
+                .get(&binding.to_ascii_lowercase())
+                .into_iter()
+                .flatten()
+                .filter(|(other_id, _)| *other_id != spec.id)
+                .map(|(_, label)| *label)
+                .collect()
+        };
+        if !others.is_empty() {
+            out.insert(
+                spec.id,
+                SharedString::from(format!("Also assigned to {}", others.join(", "))),
+            );
+        }
+    }
+    out
+}
+
 /// Settings page mounted in the centre pane.
 pub struct SettingsView {
     active_section: SettingsSectionId,
@@ -307,6 +410,8 @@ pub struct SettingsView {
     shortcut_search: Entity<InputState>,
     recording_shortcut: Option<ShortcutActionId>,
     shortcut_error: Option<String>,
+    shortcuts_cache: ShortcutsCache,
+    shortcuts_list_state: ListState,
 
     tools: Option<Vec<ToolRow>>,
     github_status: Option<GithubAccountStatus>,
@@ -876,6 +981,8 @@ impl SettingsView {
             shortcut_search,
             recording_shortcut: None,
             shortcut_error: None,
+            shortcuts_cache: ShortcutsCache::default(),
+            shortcuts_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
             tools: None,
             github_status: None,
             github_checking: false,
@@ -2548,6 +2655,302 @@ impl SettingsView {
         )
     }
 
+    fn ensure_shortcuts_cache(&mut self, cx: &mut Context<Self>) -> (bool, String) {
+        let is_mac = cfg!(target_os = "macos");
+        let raw_query = self.shortcut_search.read(cx).value().trim().to_string();
+        let query = raw_query.to_lowercase();
+        let shortcuts = cx.global::<ShortcutsGlobal>().clone();
+        let has_overrides = !shortcuts.overrides.is_empty();
+
+        if self.shortcuts_cache.valid
+            && self.shortcuts_cache.query == query
+            && self.shortcuts_cache.overrides == shortcuts.overrides
+        {
+            return (has_overrides, raw_query);
+        }
+
+        let duplicates = compute_shortcut_duplicates(&shortcuts, is_mac);
+        let mut items: Vec<ShortcutListItem> = Vec::new();
+        let mut flat_list_indices: Vec<usize> = Vec::new();
+        let mut flat_action_ids: Vec<ShortcutActionId> = Vec::new();
+
+        for category in ShortcutCategory::ALL {
+            let specs: Vec<_> = SHORTCUT_SPECS
+                .iter()
+                .filter(|spec| {
+                    spec.category == category
+                        && (query.is_empty()
+                            || spec.label.to_lowercase().contains(&query)
+                            || category.label().to_lowercase().contains(&query)
+                            || format_shortcut(shortcuts.binding(spec.id), is_mac)
+                                .to_lowercase()
+                                .contains(&query))
+                })
+                .collect();
+            if specs.is_empty() {
+                continue;
+            }
+            items.push(ShortcutListItem::CategoryHeader(category));
+            let cat_len = specs.len();
+            for (index_in_cat, spec) in specs.into_iter().enumerate() {
+                let id = spec.id;
+                let binding = shortcuts.binding(id);
+                let parsed_binding = ParsedShortcut::parse(binding);
+                let is_custom = match (&parsed_binding, ParsedShortcut::parse(spec.default_binding))
+                {
+                    (Some(cur), Some(def)) => !cur.same_on_os(&def, is_mac),
+                    _ => binding != spec.default_binding,
+                };
+                let parts: Vec<SharedString> = format_shortcut_parts(binding, is_mac)
+                    .into_iter()
+                    .map(SharedString::from)
+                    .collect();
+                let duplicate_note = duplicates.get(&id).cloned();
+                let terminal_conflict = !binding.is_empty()
+                    && parsed_binding
+                        .as_ref()
+                        .is_some_and(|parsed| parsed.is_terminal_conflict(is_mac))
+                    && (is_custom
+                        || (spec.scope != ShortcutScope::Code
+                            && id != ShortcutActionId::NewTerminalPicker));
+                let list_index = items.len();
+                let flat_row_index = flat_action_ids.len();
+                flat_list_indices.push(list_index);
+                flat_action_ids.push(id);
+                self.shortcuts_cache
+                    .focus_handles
+                    .entry(id)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                items.push(ShortcutListItem::Row(CachedShortcutRow {
+                    id,
+                    category,
+                    index_in_cat,
+                    flat_row_index,
+                    is_first_in_card: index_in_cat == 0,
+                    is_last_in_card: index_in_cat + 1 == cat_len,
+                    label: spec.label,
+                    parts,
+                    is_custom,
+                    duplicate_note,
+                    terminal_conflict,
+                }));
+            }
+        }
+
+        let new_len = items.len();
+        self.shortcuts_cache.overrides = shortcuts.overrides;
+        self.shortcuts_cache.query = query;
+        self.shortcuts_cache.items = items;
+        self.shortcuts_cache.flat_list_indices = flat_list_indices;
+        self.shortcuts_cache.flat_action_ids = flat_action_ids;
+        self.shortcuts_cache.valid = true;
+        self.shortcuts_list_state.reset(new_len);
+
+        (has_overrides, raw_query)
+    }
+
+    fn render_shortcut_list_item(
+        &self,
+        item_ix: usize,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(item) = self.shortcuts_cache.items.get(item_ix) else {
+            return div().id(("sc-empty", item_ix)).into_any_element();
+        };
+        let row = match item {
+            ShortcutListItem::CategoryHeader(category) => {
+                return div()
+                    .w_full()
+                    .pb(px(6.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child(category.label().to_uppercase())
+                    .into_any_element();
+            }
+            ShortcutListItem::Row(row) => row,
+        };
+
+        let id = row.id;
+        let bind_focus = self.shortcuts_cache.focus_handles[&id].clone();
+        let prev_target = row.flat_row_index.checked_sub(1).and_then(|i| {
+            let aid = *self.shortcuts_cache.flat_action_ids.get(i)?;
+            let fh = self.shortcuts_cache.focus_handles.get(&aid)?.clone();
+            let list_ix = *self.shortcuts_cache.flat_list_indices.get(i)?;
+            Some((fh, list_ix))
+        });
+        let next_target = {
+            let i = row.flat_row_index + 1;
+            self.shortcuts_cache.flat_action_ids.get(i).and_then(|aid| {
+                let fh = self.shortcuts_cache.focus_handles.get(aid)?.clone();
+                let list_ix = *self.shortcuts_cache.flat_list_indices.get(i)?;
+                Some((fh, list_ix))
+            })
+        };
+        let bind_focused = bind_focus.is_focused(window);
+        let bind_focus_click = bind_focus.clone();
+        let bind_focus_key = bind_focus.clone();
+        let bind_focus_reset = bind_focus.clone();
+        let recording = self.recording_shortcut == Some(id);
+        let cat = row.category.label();
+        let index = row.index_in_cat;
+
+        let card_row = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .bg(p.surface)
+            .border_l_1()
+            .border_r_1()
+            .border_t_1()
+            .border_color(p.border)
+            .when(row.is_first_in_card, |el| el.rounded_t(px(10.0)))
+            .when(row.is_last_in_card, |el| {
+                el.rounded_b(px(10.0)).border_b_1()
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(row.label),
+                    )
+                    .when_some(row.duplicate_note.clone(), |col, note| {
+                        col.child(error_text(p, note))
+                    })
+                    .when(row.terminal_conflict, |col| {
+                        col.child(error_text(p, "Conflicts with Terminal control key"))
+                    }),
+            )
+            .child(
+                controls()
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("sc-bind-{cat}-{index}")))
+                            .test_support()
+                            .track_focus(&bind_focus)
+                            .min_w(px(112.0))
+                            .min_h(px(30.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .gap(px(4.0))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if recording { p.text_accent } else { p.border })
+                            .bg(p.background)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.elevated).border_color(p.element_border))
+                            .active(move |s| s.bg(p.element_active).border_color(p.text_accent))
+                            .when(bind_focused, |el| el.focus_ring_style(window, cx))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if row.parts.is_empty() && !recording {
+                                p.text_muted
+                            } else {
+                                p.text_bright
+                            })
+                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                                if this.recording_shortcut.is_some() {
+                                    return;
+                                }
+                                let no_mods = !ev.keystroke.modifiers.control
+                                    && !ev.keystroke.modifiers.platform
+                                    && !ev.keystroke.modifiers.alt
+                                    && !ev.keystroke.modifiers.shift;
+                                if !no_mods {
+                                    return;
+                                }
+                                match ev.keystroke.key.as_str() {
+                                    "enter" | "space" => {
+                                        this.recording_shortcut = Some(id);
+                                        this.recording_return_focus = Some(bind_focus_key.clone());
+                                        this.shortcut_error = None;
+                                        this.record_focus.focus(window, cx);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                    "up" => {
+                                        if let Some((prev, list_ix)) = &prev_target {
+                                            this.shortcuts_list_state
+                                                .scroll_to_reveal_item(*list_ix);
+                                            prev.focus(window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                    "down" => {
+                                        if let Some((next, list_ix)) = &next_target {
+                                            this.shortcuts_list_state
+                                                .scroll_to_reveal_item(*list_ix);
+                                            next.focus(window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.recording_shortcut == Some(id) {
+                                    this.recording_shortcut = None;
+                                    this.recording_return_focus = None;
+                                } else {
+                                    this.recording_shortcut = Some(id);
+                                    this.recording_return_focus = Some(bind_focus_click.clone());
+                                    this.record_focus.focus(window, cx);
+                                }
+                                this.shortcut_error = None;
+                                cx.notify();
+                            }))
+                            .when(recording, |el| el.child("Press keys…"))
+                            .when(!recording && row.parts.is_empty(), |el| {
+                                el.child("Unassigned")
+                            })
+                            .when(!recording, |el| {
+                                el.children(row.parts.iter().map(|part| kbd(p, part.clone())))
+                            }),
+                    )
+                    .when(row.is_custom, |el| {
+                        el.child(button(
+                            p,
+                            SharedString::from(format!("sc-reset-{cat}-{index}")),
+                            "Reset",
+                            ButtonKind::Normal,
+                            false,
+                            Self::click(cx, move |this, window, cx| {
+                                let mut next = cx.global::<ShortcutsGlobal>().overrides.clone();
+                                next.remove(&id);
+                                let storage = CoreGlobal::read(cx).storage.clone();
+                                ShortcutsGlobal::save_and_apply(next, &storage, cx);
+                                this.recording_shortcut = None;
+                                this.recording_return_focus = None;
+                                this.shortcut_error = None;
+                                bind_focus_reset.focus(window, cx);
+                                cx.notify();
+                            }),
+                            window,
+                            cx,
+                        ))
+                    }),
+            );
+
+        div()
+            .w_full()
+            .when(row.is_last_in_card, |el| el.pb(px(16.0)))
+            .child(card_row)
+            .into_any_element()
+    }
+
     fn render_shortcuts(
         &mut self,
         p: OxidePalette,
@@ -2555,14 +2958,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.section_entry_focus = Some(self.shortcut_search.read(cx).focus_handle(cx));
-        let is_mac = cfg!(target_os = "macos");
-        let shortcuts = cx.global::<ShortcutsGlobal>().clone();
-        let raw_query = self.shortcut_search.read(cx).value().trim().to_string();
-        let query = raw_query.to_lowercase();
-        let has_overrides = !shortcuts.overrides.is_empty();
+        let (has_overrides, raw_query) = self.ensure_shortcuts_cache(cx);
 
         let toolbar = h_flex()
             .w_full()
+            .flex_none()
             .items_center()
             .gap(px(10.0))
             .child(
@@ -2591,253 +2991,9 @@ impl SettingsView {
                 cx,
             ));
 
-        let mut visible_by_cat: Vec<(ShortcutCategory, Vec<&oxide_ui::shortcuts::ShortcutSpec>)> =
-            Vec::new();
-        let mut flat_focuses: Vec<FocusHandle> = Vec::new();
-        for category in ShortcutCategory::ALL {
-            let specs: Vec<_> = SHORTCUT_SPECS
-                .iter()
-                .filter(|spec| {
-                    spec.category == category
-                        && (query.is_empty()
-                            || spec.label.to_lowercase().contains(&query)
-                            || category.label().to_lowercase().contains(&query)
-                            || format_shortcut(shortcuts.binding(spec.id), is_mac)
-                                .to_lowercase()
-                                .contains(&query))
-                })
-                .collect();
-            if !specs.is_empty() {
-                for spec in &specs {
-                    flat_focuses.push(keyed_focus_handle(
-                        SharedString::from(format!("sc-bind-focus-{:?}", spec.id)),
-                        window,
-                        cx,
-                    ));
-                }
-                visible_by_cat.push((category, specs));
-            }
-        }
-
-        let mut flat_idx = 0usize;
-        let mut groups: Vec<AnyElement> = Vec::new();
-        for (category, specs) in visible_by_cat {
-            let mut rows: Vec<AnyElement> = Vec::new();
-            for (index, spec) in specs.into_iter().enumerate() {
-                let id = spec.id;
-                let bind_focus = flat_focuses[flat_idx].clone();
-                let prev_focus = flat_idx
-                    .checked_sub(1)
-                    .and_then(|i| flat_focuses.get(i))
-                    .cloned();
-                let next_focus = flat_focuses.get(flat_idx + 1).cloned();
-                flat_idx += 1;
-                let bind_focused = bind_focus.is_focused(window);
-                let bind_focus_click = bind_focus.clone();
-                let bind_focus_key = bind_focus.clone();
-                let bind_focus_reset = bind_focus.clone();
-                let binding = shortcuts.binding(id).to_string();
-                let recording = self.recording_shortcut == Some(id);
-                let parsed_binding = ParsedShortcut::parse(&binding);
-                let is_custom = match (&parsed_binding, ParsedShortcut::parse(spec.default_binding))
-                {
-                    (Some(cur), Some(def)) => !cur.same_on_os(&def, is_mac),
-                    _ => binding != spec.default_binding,
-                };
-                let parts = format_shortcut_parts(&binding, is_mac);
-                let duplicates: Vec<&str> = if binding.is_empty() {
-                    Vec::new()
-                } else {
-                    SHORTCUT_SPECS
-                        .iter()
-                        .filter(|other| {
-                            other.id != id
-                                && (shortcuts.binding(other.id).eq_ignore_ascii_case(&binding)
-                                    || parsed_binding.as_ref().is_some_and(|cur| {
-                                        ParsedShortcut::parse(shortcuts.binding(other.id))
-                                            .is_some_and(|other_p| cur.same_on_os(&other_p, is_mac))
-                                    }))
-                        })
-                        .map(|other| other.label)
-                        .collect()
-                };
-                let terminal_conflict = !binding.is_empty()
-                    && ParsedShortcut::parse(&binding)
-                        .is_some_and(|parsed| parsed.is_terminal_conflict(is_mac))
-                    && (is_custom
-                        || (spec.scope != ShortcutScope::Code
-                            && id != ShortcutActionId::NewTerminalPicker));
-                let cat = category.label();
-                rows.push(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(16.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text)
-                                        .child(spec.label),
-                                )
-                                .when(!duplicates.is_empty(), |col| {
-                                    col.child(error_text(
-                                        p,
-                                        format!("Also assigned to {}", duplicates.join(", ")),
-                                    ))
-                                })
-                                .when(terminal_conflict, |col| {
-                                    col.child(error_text(p, "Conflicts with Terminal control key"))
-                                }),
-                        )
-                        .child(
-                            controls()
-                                .child(
-                                    h_flex()
-                                        .id(SharedString::from(format!("sc-bind-{cat}-{index}")))
-                                        .test_support()
-                                        .track_focus(&bind_focus)
-                                        .min_w(px(112.0))
-                                        .min_h(px(30.0))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .gap(px(4.0))
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(if recording {
-                                            p.text_accent
-                                        } else {
-                                            p.border
-                                        })
-                                        .bg(p.background)
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(p.elevated).border_color(p.element_border)
-                                        })
-                                        .active(move |s| {
-                                            s.bg(p.element_active).border_color(p.text_accent)
-                                        })
-                                        .when(bind_focused, |el| el.focus_ring_style(window, cx))
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if parts.is_empty() && !recording {
-                                            p.text_muted
-                                        } else {
-                                            p.text_bright
-                                        })
-                                        .on_key_down(cx.listener(
-                                            move |this, ev: &KeyDownEvent, window, cx| {
-                                                if this.recording_shortcut.is_some() {
-                                                    return;
-                                                }
-                                                let no_mods = !ev.keystroke.modifiers.control
-                                                    && !ev.keystroke.modifiers.platform
-                                                    && !ev.keystroke.modifiers.alt
-                                                    && !ev.keystroke.modifiers.shift;
-                                                if !no_mods {
-                                                    return;
-                                                }
-                                                match ev.keystroke.key.as_str() {
-                                                    "enter" | "space" => {
-                                                        this.recording_shortcut = Some(id);
-                                                        this.recording_return_focus =
-                                                            Some(bind_focus_key.clone());
-                                                        this.shortcut_error = None;
-                                                        this.record_focus.focus(window, cx);
-                                                        cx.notify();
-                                                        cx.stop_propagation();
-                                                    }
-                                                    "up" => {
-                                                        if let Some(prev) = &prev_focus {
-                                                            prev.focus(window, cx);
-                                                            cx.stop_propagation();
-                                                        }
-                                                    }
-                                                    "down" => {
-                                                        if let Some(next) = &next_focus {
-                                                            next.focus(window, cx);
-                                                            cx.stop_propagation();
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if this.recording_shortcut == Some(id) {
-                                                this.recording_shortcut = None;
-                                                this.recording_return_focus = None;
-                                            } else {
-                                                this.recording_shortcut = Some(id);
-                                                this.recording_return_focus =
-                                                    Some(bind_focus_click.clone());
-                                                this.record_focus.focus(window, cx);
-                                            }
-                                            this.shortcut_error = None;
-                                            cx.notify();
-                                        }))
-                                        .when(recording, |el| el.child("Press keys…"))
-                                        .when(!recording && parts.is_empty(), |el| {
-                                            el.child("Unassigned")
-                                        })
-                                        .when(!recording, |el| {
-                                            el.children(
-                                                parts.iter().map(|part| kbd(p, part.clone())),
-                                            )
-                                        }),
-                                )
-                                .when(is_custom, |el| {
-                                    el.child(button(
-                                        p,
-                                        SharedString::from(format!("sc-reset-{cat}-{index}")),
-                                        "Reset",
-                                        ButtonKind::Normal,
-                                        false,
-                                        Self::click(cx, move |this, window, cx| {
-                                            let mut next =
-                                                cx.global::<ShortcutsGlobal>().overrides.clone();
-                                            next.remove(&id);
-                                            let storage = CoreGlobal::read(cx).storage.clone();
-                                            ShortcutsGlobal::save_and_apply(next, &storage, cx);
-                                            this.recording_shortcut = None;
-                                            this.recording_return_focus = None;
-                                            this.shortcut_error = None;
-                                            bind_focus_reset.focus(window, cx);
-                                            cx.notify();
-                                        }),
-                                        window,
-                                        cx,
-                                    ))
-                                }),
-                        )
-                        .into_any_element(),
-                );
-            }
-            groups.push(
-                v_flex()
-                    .w_full()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_muted)
-                            .child(category.label().to_uppercase()),
-                    )
-                    .child(card(p, rows))
-                    .into_any_element(),
-            );
-        }
+        let is_empty = self.shortcuts_cache.items.is_empty();
+        let list_state = self.shortcuts_list_state.clone();
+        let view = cx.entity();
 
         v_flex()
             .track_focus(&self.record_focus)
@@ -2850,21 +3006,38 @@ impl SettingsView {
                     cx.stop_propagation();
                 }
             }))
-            .w_full()
-            .gap(px(16.0))
+            .size_full()
+            .min_h_0()
+            .gap(px(12.0))
             .child(toolbar)
             .when_some(self.shortcut_error.clone(), |col, err| {
                 col.child(error_text(p, err))
             })
-            .children(groups.is_empty().then(|| {
-                note_text(
+            .when(is_empty, |col| {
+                col.child(note_text(
                     p,
                     format!("No shortcuts match “{raw_query}”."),
                     SECTION_NOTE_WIDTH,
+                ))
+            })
+            .when(!is_empty, |col| {
+                col.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            list(list_state.clone(), move |ix, window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.render_shortcut_list_item(ix, p, window, cx)
+                                })
+                            })
+                            .size_full(),
+                        )
+                        .child(Scrollbar::vertical(&list_state)),
                 )
-                .into_any_element()
-            }))
-            .children(groups)
+            })
             .into_any_element()
     }
 
@@ -3406,23 +3579,38 @@ impl Render for SettingsView {
             .id(("settings-active-section", section as usize))
             .test_support()
             .w_full()
+            .when(section == SettingsSectionId::Shortcuts, |el| {
+                el.h_full().min_h_0()
+            })
             .gap(px(6.0))
-            .pb(px(40.0))
+            .when(section != SettingsSectionId::Shortcuts, |el| {
+                el.pb(px(40.0))
+            })
             .child(
                 div()
+                    .flex_none()
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_bright)
                     .child(section.label()),
             )
             .when_some(section.description(), |col, text| {
-                col.child(
-                    div()
-                        .mb(px(6.0))
-                        .child(note_text(p, text, SECTION_NOTE_WIDTH)),
-                )
+                col.child(div().flex_none().mb(px(6.0)).child(note_text(
+                    p,
+                    text,
+                    SECTION_NOTE_WIDTH,
+                )))
             })
-            .child(body);
+            .child(if section == SettingsSectionId::Shortcuts {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(body)
+                    .into_any_element()
+            } else {
+                body
+            });
 
         // The id lives on a wrapper: `overflow_y_scrollbar()` replaces the id of
         // the element it wraps, so "settings-view" would vanish from the tree.
@@ -3615,9 +3803,15 @@ impl Render for SettingsView {
                                     .min_w_0()
                                     .h_full()
                                     .track_focus(&self.content_focus_handle)
-                                    .child(
-                                        v_flex().size_full().overflow_y_scrollbar().child(content),
-                                    ),
+                                    .child(if section == SettingsSectionId::Shortcuts {
+                                        content.into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .size_full()
+                                            .overflow_y_scrollbar()
+                                            .child(content)
+                                            .into_any_element()
+                                    }),
                             ),
                     ),
             )
@@ -3678,5 +3872,43 @@ mod tests {
             assets.load(&LucideIcon::Settings.path()),
             Ok(Some(_))
         ));
+    }
+
+    #[test]
+    fn shortcut_duplicate_detection_matches_os_equivalents() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(ShortcutActionId::NewTerminalPicker, "Ctrl+K".to_string());
+        overrides.insert(ShortcutActionId::CommandPalette, "Mod+K".to_string());
+        let mut resolved = BTreeMap::new();
+        for spec in SHORTCUT_SPECS {
+            let val = overrides
+                .get(&spec.id)
+                .map_or(spec.default_binding, String::as_str)
+                .to_string();
+            resolved.insert(spec.id, val);
+        }
+        let shortcuts = ShortcutsGlobal {
+            overrides,
+            resolved,
+        };
+
+        let linux_dups = compute_shortcut_duplicates(&shortcuts, false);
+        assert!(
+            linux_dups
+                .get(&ShortcutActionId::NewTerminalPicker)
+                .is_some_and(|s| s.contains("Command palette"))
+        );
+        assert!(
+            linux_dups
+                .get(&ShortcutActionId::CommandPalette)
+                .is_some_and(|s| s.contains("New terminal"))
+        );
+
+        let mac_dups = compute_shortcut_duplicates(&shortcuts, true);
+        assert!(
+            mac_dups
+                .get(&ShortcutActionId::NewTerminalPicker)
+                .is_none_or(|s| !s.contains("Command palette"))
+        );
     }
 }

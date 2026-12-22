@@ -1202,7 +1202,7 @@ impl ParsedShortcut {
         })
     }
 
-    fn gpui_key_name(&self) -> String {
+    pub fn gpui_key_name(&self) -> String {
         match self.key.as_str() {
             "Enter" => "enter".to_string(),
             "Escape" => "escape".to_string(),

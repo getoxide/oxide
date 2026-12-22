@@ -38,6 +38,7 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(180);
+const IDLE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn within<T>(
     reply: Reply<T>,
@@ -95,20 +96,49 @@ fn stop_servers(core: Arc<Core>, ids: Vec<u32>, cx: &App) {
 /// Manages up to one language server per managed language for a single Project checkout.
 pub struct LspManager {
     project_id: u32,
+    core: Arc<Core>,
     client: Client,
     debounce_tasks: HashMap<String, Task<()>>,
+    idle_stop_tasks: HashMap<String, Task<()>>,
     /// Called whenever server state or diagnostics change, always while the view that owns this
     /// `LspManager` is being updated, so it must not update that view synchronously: defer the
     /// update with `cx.defer`.
     on_update: Arc<dyn Fn(&mut App)>,
 }
 
+impl Drop for LspManager {
+    fn drop(&mut self) {
+        self.debounce_tasks.clear();
+        self.idle_stop_tasks.clear();
+        let ids = self.client.reset();
+        if ids.is_empty() {
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        let spawned = std::thread::Builder::new()
+            .name("oxide-lsp-stop".into())
+            .spawn(move || {
+                for id in ids {
+                    core.stop_language_server(id);
+                }
+            });
+        oxide_core::diag::best_effort("spawn lsp stop thread", spawned);
+    }
+}
+
 impl LspManager {
-    pub fn new(project_id: u32, root_path: String, on_update: Arc<dyn Fn(&mut App)>) -> Self {
+    pub fn new(
+        project_id: u32,
+        root_path: String,
+        core: Arc<Core>,
+        on_update: Arc<dyn Fn(&mut App)>,
+    ) -> Self {
         Self {
             project_id,
+            core,
             client: Client::new(root_path),
             debounce_tasks: HashMap::new(),
+            idle_stop_tasks: HashMap::new(),
             on_update,
         }
     }
@@ -200,6 +230,7 @@ impl LspManager {
         let Some(server_lang) = server_lang else {
             return;
         };
+        self.idle_stop_tasks.remove(server_lang);
         if self
             .client
             .did_open(rel_path, editor_lang, server_lang, text)
@@ -243,6 +274,37 @@ impl LspManager {
         self.client.did_close(rel_path, server_lang);
     }
 
+    pub fn schedule_idle_stop_if_unused<V: 'static>(
+        &mut self,
+        server_lang: Option<&str>,
+        cx: &mut Context<V>,
+        get_mgr: impl Fn(&mut V) -> &mut LspManager + Copy + 'static,
+    ) {
+        let Some(lang) = server_lang else {
+            return;
+        };
+        if self.client.has_open_documents(lang) {
+            self.idle_stop_tasks.remove(lang);
+            return;
+        }
+        let lang_owned = lang.to_string();
+        let task = cx.spawn(async move |this, cx: &mut AsyncApp| {
+            cx.background_executor().timer(IDLE_STOP_TIMEOUT).await;
+            let _updated = this.update(cx, |view, cx| {
+                let mgr = get_mgr(view);
+                mgr.idle_stop_tasks.remove(&lang_owned);
+                if mgr.client.has_open_documents(&lang_owned) {
+                    return;
+                }
+                if let Some(id) = mgr.client.disconnect(&lang_owned) {
+                    stop_servers(Arc::clone(&mgr.core), vec![id], cx);
+                    (mgr.on_update)(cx);
+                }
+            });
+        });
+        self.idle_stop_tasks.insert(lang.to_string(), task);
+    }
+
     pub fn restart_server<V: 'static>(
         &mut self,
         language: &str,
@@ -260,8 +322,9 @@ impl LspManager {
 
     pub fn stop_all(&mut self, cx: &App) {
         self.debounce_tasks.clear();
+        self.idle_stop_tasks.clear();
         let ids = self.client.reset();
-        stop_servers(Arc::clone(&CoreGlobal::read(cx).core), ids, cx);
+        stop_servers(Arc::clone(&self.core), ids, cx);
     }
 
     fn start_server<V: 'static>(
@@ -274,7 +337,8 @@ impl LspManager {
         (self.on_update)(cx);
 
         let project_id = self.project_id;
-        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let core = Arc::clone(&self.core);
+        self.idle_stop_tasks.remove(&language);
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let installed = core
@@ -858,12 +922,16 @@ impl DocumentRangeSemanticTokensProvider for OxideLspProvider {
         self.session.sync(&text.to_string());
 
         let session = self.session.clone();
+        let supports_range = session.capabilities().semantic_tokens_range;
         let executor = cx.background_executor().clone();
         cx.background_executor().spawn(async move {
-            if let Some(reply) = session.semantic_tokens_in_range(start, end)
-                && let Ok(Some(tokens)) = within(reply, REQUEST_TIMEOUT, executor.clone()).await
-            {
-                return Ok(tokens);
+            if supports_range {
+                if let Some(reply) = session.semantic_tokens_in_range(start, end)
+                    && let Ok(Some(tokens)) = within(reply, REQUEST_TIMEOUT, executor).await
+                {
+                    return Ok(tokens);
+                }
+                return Ok(SemanticTokens::default());
             }
             if let Some(reply) = session.semantic_tokens_full(start, end)
                 && let Ok(Some(tokens)) = within(reply, REQUEST_TIMEOUT, executor).await

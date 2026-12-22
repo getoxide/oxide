@@ -48,6 +48,21 @@ pub fn server_language_display_name(server_lang: &str) -> std::borrow::Cow<'stat
     }
 }
 
+/// Memory-bounded default settings sent to `rust-analyzer` via `workspace/configuration` and
+/// `initializationOptions`.
+pub fn rust_analyzer_settings() -> serde_json::Value {
+    let threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(1, 4))
+        .unwrap_or(2);
+    serde_json::json!({
+        "cachePriming": { "enable": false },
+        "lru": { "capacity": 64 },
+        "numThreads": threads,
+        "cargo": { "targetDir": true },
+        "files": { "excludeDirs": [".git", "target", "node_modules"] }
+    })
+}
+
 pub fn server_binary_display_name(server_lang: &str) -> &'static str {
     match server_lang {
         "rust" => "rust-analyzer",

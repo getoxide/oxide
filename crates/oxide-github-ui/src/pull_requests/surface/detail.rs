@@ -317,7 +317,7 @@ impl PullRequestsSurface {
         if body.is_empty() {
             return;
         }
-        self.model.submitting = true;
+        self.model.begin_action_kind(PendingPrAction::Comment);
         self.comment_preview = false;
         let window_handle = window.window_handle();
         cx.notify();
@@ -327,7 +327,7 @@ impl PullRequestsSurface {
             cx,
             move |core| core.comment_pull_request_for_target(&pid_bg, number, &body),
             move |this, result, cx| {
-                this.model.submitting = false;
+                this.model.end_action();
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     cx.notify();
@@ -380,13 +380,13 @@ impl PullRequestsSurface {
         };
         let target_for_core = target.clone();
         let next = self.edit_body_input.read(cx).value().to_string();
-        self.model.submitting = true;
+        self.model.begin_action_kind(PendingPrAction::SaveBody);
         cx.notify();
         run_core(
             cx,
             move |core| core.edit_pull_request_body_for_target(&target_for_core, number, &next),
             move |this, result, cx| {
-                this.model.submitting = false;
+                this.model.end_action();
                 if let Err(err) = result {
                     this.model.error = Some(err.to_string());
                     this.sync_detail_slots();
@@ -574,14 +574,14 @@ impl PullRequestsSurface {
                     let PrMode::Detail(number) = this.model.mode else {
                         return;
                     };
-                    this.model.submitting = true;
+                    this.model.begin_action();
                     cx.notify();
                     let pid_bg = pid.clone();
                     run_core(
                         cx,
                         move |core| core.edit_comment_for_target(&pid_bg, &id, &body),
                         move |this, res, cx| {
-                            this.model.submitting = false;
+                            this.model.end_action();
                             if let Err(e) = res {
                                 this.model.error = Some(e.to_string());
                                 cx.notify();

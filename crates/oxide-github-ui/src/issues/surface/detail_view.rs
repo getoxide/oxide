@@ -389,6 +389,7 @@ impl IssuesSurface {
                 .border_color(palette.border)
                 .bg(palette.elevated)
                 .text_size(px(11.0))
+                .line_height(px(14.0))
                 .cursor_pointer()
                 .hover(|s| s.border_color(palette.element_border))
                 .active(|s| s.bg(palette.element_active))
@@ -466,6 +467,7 @@ impl IssuesSurface {
                     .gap_1()
                     .items_center()
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .children(parent_chip)
                     .children(render_labels_row(labels, cx)),
             )
@@ -1426,6 +1428,8 @@ impl IssuesSurface {
                             target: pid.cloned(),
                             editable: true,
                             busy: self.model.submitting,
+                            converting_to_draft: false,
+                            assigning_self: self.model.assigning_self,
                             viewer: &d.viewer,
                             author: &d.author,
                             assignees: &d.assignees,

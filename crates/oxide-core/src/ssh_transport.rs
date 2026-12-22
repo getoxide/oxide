@@ -717,6 +717,17 @@ impl Core {
                     .await?;
                 Ok::<_, Error>((attached, sink_rx, replay, state))
             })?;
+            // Install ephemeral POSIX shell integration & `HISTCONTROL=ignorespace` on newly
+            // created persistent SSH shells (never on reattach).
+            diag::best_effort(
+                "install remote ssh shell hook",
+                client.send_input(
+                    &session_info.session_id,
+                    oxide_platform::terminal::posix_remote_shell_hook()
+                        .as_bytes()
+                        .to_vec(),
+                ),
+            );
             return Ok(self.register_ssh_persistent_terminal(
                 ssh_host,
                 session_info.session_id,
@@ -771,7 +782,7 @@ impl Core {
                 .map_err(|err| Error::SshHost(format!("Request SSH shell: {err}")))?;
             if let Some(dir) = fallback_cwd.as_deref().filter(|d| !d.is_empty()) {
                 let escaped = dir.replace('\'', "'\\''");
-                let cmd = format!("cd '{escaped}' && clear\n");
+                let cmd = format!(" cd '{escaped}' && clear\n");
                 diag::best_effort(
                     "cd into remote project directory",
                     channel.data(cmd.as_bytes()).await,

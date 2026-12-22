@@ -78,6 +78,8 @@ pub struct PeopleCardProps<'a> {
     pub target: Option<GithubTarget>,
     pub editable: bool,
     pub busy: bool,
+    pub converting_to_draft: bool,
+    pub assigning_self: bool,
     pub viewer: &'a str,
     pub author: &'a str,
     pub assignees: &'a [String],
@@ -179,6 +181,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                 .child(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-convert-draft")))
+                        .test_support()
                         .text_xs()
                         .text_color(palette.text_accent)
                         .tooltip(|window, cx| {
@@ -191,7 +194,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                                 .active(|s| s.opacity(0.7))
                                 .on_click(move |_, _, cx| on_draft(cx))
                         })
-                        .child(if busy {
+                        .child(if props.converting_to_draft {
                             "Converting…"
                         } else {
                             "Convert to draft"
@@ -242,6 +245,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                 row.child("–").child(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-assign-self")))
+                        .test_support()
                         .text_color(palette.text_accent)
                         .when(busy, |el| el.opacity(0.55))
                         .when(!busy, |el| {
@@ -250,7 +254,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                                 .active(|s| s.opacity(0.7))
                                 .on_click(move |_, _, cx| on_assign_self(v.clone(), true, cx))
                         })
-                        .child(if busy {
+                        .child(if props.assigning_self {
                             "Assigning…"
                         } else {
                             "assign yourself"

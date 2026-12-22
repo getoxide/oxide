@@ -216,11 +216,15 @@ fn a_request_first_sends_the_edits_the_server_has_not_seen() {
     server.take();
     let session = client.session("rust", "a.rs").unwrap();
 
-    drop(session.hover("one", Position::new(0, 0)));
+    let hover1 = session.hover("one", Position::new(0, 0));
     assert_eq!(server.methods(), ["textDocument/hover"]);
+    drop(hover1);
+    server.take();
 
-    drop(session.hover("two", Position::new(0, 1)));
+    let hover2 = session.hover("two", Position::new(0, 1));
     let sent = server.take();
+    drop(hover2);
+    server.take();
     assert_eq!(sent[0]["method"], "textDocument/didChange");
     assert_eq!(sent[0]["params"]["textDocument"]["version"], 2);
     assert_eq!(
@@ -272,14 +276,18 @@ fn published_diagnostics_are_kept_per_file_until_it_closes() {
 
     let session = client.session("rust", "a.rs").unwrap();
     let range = |line| Range::new(Position::new(line, 0), Position::new(line, 1));
-    drop(session.code_actions("", range(1)));
+    let a1 = session.code_actions("", range(1));
     let sent = server.take().pop().unwrap();
+    drop(a1);
+    server.take();
     assert_eq!(
         sent["params"]["context"]["diagnostics"][0]["message"],
         "unused"
     );
-    drop(session.code_actions("", range(5)));
+    let a2 = session.code_actions("", range(5));
     let sent = server.take().pop().unwrap();
+    drop(a2);
+    server.take();
     assert_eq!(sent["params"]["context"]["diagnostics"], json!([]));
 
     client.did_close("a.rs", Some("rust"));
@@ -690,4 +698,100 @@ fn inline_intelligence_returns_none_when_capabilities_are_absent() {
             )
             .is_none()
     );
+}
+
+#[test]
+fn dropping_unresolved_reply_removes_pending_and_sends_cancel_request() {
+    let (client, server, _gen) = ready(&json!({}));
+    let session = client.session("rust", "src/main.rs").unwrap();
+    let reply = session.hover("fn main() {}", Position::new(0, 3));
+    assert_eq!(server.pending.len(), 1);
+    server.take();
+
+    drop(reply);
+    assert_eq!(server.pending.len(), 0);
+    let sent = server.take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["method"], "$/cancelRequest");
+    assert!(sent[0]["params"]["id"].as_i64().is_some());
+}
+
+#[test]
+fn server_to_client_requests_are_answered_without_touching_pending_responses() {
+    let (mut client, server, generation) = ready(&json!({}));
+    let session = client.session("rust", "src/main.rs").unwrap();
+    let _reply = session.hover("fn main() {}", Position::new(0, 3));
+    assert_eq!(server.pending.len(), 1);
+    server.take();
+
+    // workspace/configuration returns bounded rust-analyzer settings for the right section.
+    let changed = server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 99,
+            "method": "workspace/configuration",
+            "params": {
+                "items": [
+                    { "section": "rust-analyzer" },
+                    { "section": "other" }
+                ]
+            }
+        }),
+    );
+    assert!(!changed);
+    assert_eq!(server.pending.len(), 1);
+    let replies = server.take();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["id"], 99);
+    assert_eq!(replies[0]["result"][0]["cachePriming"]["enable"], false);
+    assert_eq!(replies[0]["result"][0]["lru"]["capacity"], 64);
+    assert_eq!(replies[0]["result"][1], Value::Null);
+
+    // Other server-to-client requests reply with null.
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": "reg-1",
+            "method": "client/registerCapability",
+            "params": { "registrations": [] }
+        }),
+    );
+    server.send(
+        &mut client,
+        generation,
+        &json!({
+            "id": 100,
+            "method": "window/workDoneProgress/create",
+            "params": { "token": "tok" }
+        }),
+    );
+    let replies = server.take();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["id"], "reg-1");
+    assert_eq!(replies[0]["result"], Value::Null);
+    assert_eq!(replies[1]["id"], 100);
+    assert_eq!(replies[1]["result"], Value::Null);
+    assert_eq!(server.pending.len(), 1);
+}
+
+#[test]
+fn open_documents_are_tracked_and_disconnect_sends_shutdown_and_exit() {
+    let (mut client, server, _gen) = ready(&json!({}));
+    assert!(!client.has_open_documents("rust"));
+    client.did_open("src/a.rs", "rust", "rust", String::new());
+    client.did_open("src/b.rs", "rust", "rust", String::new());
+    assert!(client.has_open_documents("rust"));
+
+    client.did_close("src/a.rs", Some("rust"));
+    assert!(client.has_open_documents("rust"));
+    client.did_close("src/b.rs", Some("rust"));
+    assert!(!client.has_open_documents("rust"));
+
+    server.take();
+    let stopped = client.disconnect("rust");
+    assert_eq!(stopped, Some(7));
+    let methods = server.methods();
+    assert_eq!(methods, vec!["shutdown", "exit"]);
 }

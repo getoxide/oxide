@@ -37,20 +37,35 @@ impl PendingResponses {
         }
     }
 
+    pub(super) fn remove(&self, id: i64) -> bool {
+        self.0.lock_recover().remove(&id).is_some()
+    }
+
     pub(super) fn fail_all(&self, message: &str) {
         for (_, slot) in self.0.lock_recover().drain() {
             slot.resolve(Err(message.to_string()));
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.lock_recover().len()
+    }
 }
 
 type Parse<T> = Box<dyn FnOnce(Value) -> Result<T, String> + Send>;
+type Sender = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// The answer to one request, read as a `T`. It never times out by itself: the caller owns the
-/// clock.
+/// clock. Dropping an unresolved `Reply` removes its pending slot and sends `$/cancelRequest` so
+/// servers like `rust-analyzer` can immediately drop pinned database snapshots.
 pub struct Reply<T> {
+    id: i64,
+    pending: PendingResponses,
+    cancel: Option<Sender>,
     slot: Arc<ResponseSlot>,
     parse: Option<Parse<T>>,
+    resolved: bool,
 }
 
 impl<T> Future for Reply<T> {
@@ -65,7 +80,10 @@ impl<T> Future for Reply<T> {
             res = self.slot.value.lock_recover().take();
         }
         match (res, self.parse.take()) {
-            (Some(res), Some(parse)) => Poll::Ready(res.and_then(parse)),
+            (Some(res), Some(parse)) => {
+                self.resolved = true;
+                Poll::Ready(res.and_then(parse))
+            }
             (_, parse) => {
                 self.parse = parse;
                 Poll::Pending
@@ -74,7 +92,24 @@ impl<T> Future for Reply<T> {
     }
 }
 
-type Sender = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+impl<T> Drop for Reply<T> {
+    fn drop(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.pending.remove(self.id);
+        if let Some(send) = &self.cancel {
+            let encoded = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancelRequest",
+                "params": { "id": self.id },
+            }));
+            if let Ok(msg) = encoded {
+                let _sent = send(&msg);
+            }
+        }
+    }
+}
 
 /// One running server, as far as the protocol is concerned: where to write its messages and
 /// which requests it still owes.
@@ -99,7 +134,7 @@ impl Connection {
             server_id,
             next_id: AtomicI64::new(1),
             pending,
-            send: Box::new(send),
+            send: Arc::new(send),
             _keep_alive: Box::new(keep_alive),
         }
     }
@@ -123,6 +158,27 @@ impl Connection {
         }));
     }
 
+    /// Answers a server-to-client JSON-RPC request.
+    pub(super) fn respond(&self, id: &Value, result: &Value) {
+        let _sent = self.send_message(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }));
+    }
+
+    /// Best-effort graceful shutdown sequence before the host terminates the server process.
+    pub(super) fn shutdown_and_exit(&self) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _shutdown = self.send_message(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "shutdown",
+            "params": Value::Null,
+        }));
+        self.notify("exit", &Value::Null);
+    }
+
     pub(super) fn request<T>(
         &self,
         method: &str,
@@ -132,17 +188,24 @@ impl Connection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(ResponseSlot::default());
         self.pending.0.lock_recover().insert(id, Arc::clone(&slot));
-        if let Err(err) = self.send_message(&json!({
+        let send_failed = if let Err(err) = self.send_message(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         })) {
             self.pending.resolve(id, Err(err));
-        }
+            true
+        } else {
+            false
+        };
         Reply {
+            id,
+            pending: self.pending.clone(),
+            cancel: (!send_failed).then(|| Arc::clone(&self.send)),
             slot,
             parse: Some(Box::new(parse)),
+            resolved: send_failed,
         }
     }
 }

@@ -550,6 +550,11 @@ fn list_card_puts_state_and_number_above_the_title(cx: &mut gpui_kit::TestAppCon
         let base = window.find("pr-row-1-base").bounds();
         assert_eq!(head.top(), base.top(), "branches stay on one line");
         assert!(head.size.width > card.size.width, "branch name is not cut");
+        assert!(
+            head.size.height <= px(CARD_ROW_HEIGHT),
+            "list branch pill height {:?} must fit inside CARD_ROW_HEIGHT",
+            head.size.height
+        );
     })
     .unwrap();
 }
@@ -1081,6 +1086,11 @@ fn pr_header_stays_in_place_and_shows_the_whole_title_and_branches(
         let head = window.find("pr-detail-head").bounds();
         assert_eq!(head.size.height, pill_height, "branch name must not wrap");
         assert!(head.size.width > px(480.), "branch name must not be cut");
+        assert!(
+            head.size.height <= px(CARD_ROW_HEIGHT),
+            "detail branch pill height {:?} must fit inside CARD_ROW_HEIGHT",
+            head.size.height
+        );
 
         window.click("pr-tab-description", cx);
         window.render_frame(cx);
@@ -1456,6 +1466,52 @@ fn a_failed_prefetch_shows_its_error_instead_of_an_empty_list(cx: &mut gpui_kit:
         assert!(model.error.is_some());
         assert!(!model.loading);
         assert!(window.try_find("prs-empty").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn merge_in_flight_keeps_convert_to_draft_and_assign_yourself_labels_unchanged(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    let mut detail = sample_pr_detail(7, "PR Seven", "Body");
+    detail.viewer = "alice".to_string();
+    detail.assignees.clear();
+
+    cx.update_window(handle, |_, window, cx| {
+        open_cached_detail(&surface, detail, cx);
+        surface.update(cx, |s, cx| {
+            s.model.begin_merge(MergeMethod::Squash, false);
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        assert!(window.try_find("pr-detail-convert-draft").is_some());
+        assert!(window.try_find("pr-detail-assign-self").is_some());
+        let texts: Vec<_> = gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .map(|t| t.text().to_string())
+            .collect();
+        assert!(texts.iter().any(|t| t == "Convert to draft"));
+        assert!(!texts.iter().any(|t| t == "Converting…"));
+        assert!(texts.iter().any(|t| t == "assign yourself"));
+        assert!(!texts.iter().any(|t| t == "Assigning…"));
+
+        // When ConvertToDraft itself is in flight, only its label switches to "Converting…".
+        surface.update(cx, |s, cx| {
+            s.model.end_merge_action();
+            s.model.begin_action_kind(PendingPrAction::ConvertToDraft);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let texts: Vec<_> = gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .map(|t| t.text().to_string())
+            .collect();
+        assert!(texts.iter().any(|t| t == "Converting…"));
+        assert!(texts.iter().any(|t| t == "assign yourself"));
+        assert!(!texts.iter().any(|t| t == "Assigning…"));
     })
     .unwrap();
 }

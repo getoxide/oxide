@@ -531,6 +531,8 @@ impl IssuesSurface {
                             target: target.cloned(),
                             editable: true,
                             busy: self.model.submitting,
+                            converting_to_draft: false,
+                            assigning_self: false,
                             viewer: "",
                             author: "",
                             assignees: &self.model.compose.assignees,

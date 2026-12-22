@@ -367,16 +367,16 @@ impl PullRequestsModel {
         } else {
             MergeActionInFlight::Merging
         });
-        self.begin_action();
+        self.begin_action_kind(PendingPrAction::Merge);
     }
 
     pub(in crate::pull_requests) fn begin_disable_auto_merge(&mut self) {
         self.merge_in_flight = Some(MergeActionInFlight::DisablingAutoMerge);
-        self.begin_action();
+        self.begin_action_kind(PendingPrAction::DisableAutoMerge);
     }
 
     pub(in crate::pull_requests) fn end_merge_action(&mut self) {
-        self.submitting = false;
+        self.end_action();
         self.merge_in_flight = None;
     }
 }
