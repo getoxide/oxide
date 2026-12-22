@@ -186,7 +186,7 @@ pub struct FilesView {
     watcher: Option<FolderWatcher>,
     /// Bumped on each new watch, so a watcher that arrives late does not replace a newer one.
     watch_generation: u64,
-    last_remote_poll: Option<std::time::Instant>,
+    last_poll: Option<std::time::Instant>,
     _watch_poll: Task<()>,
     error: Option<String>,
     /// The folder itself no longer exists: it was moved, renamed or deleted under the shell, which
@@ -228,7 +228,7 @@ impl FilesView {
             _rename_sub: None,
             watcher: None,
             watch_generation: 0,
-            last_remote_poll: None,
+            last_poll: None,
             _watch_poll: spawn_watch_poll(
                 Duration::from_millis(100),
                 window_handle.clone(),
@@ -240,16 +240,26 @@ impl FilesView {
                         .is_some_and(FolderWatcher::take_changed)
                     {
                         this.refresh(cx);
+                    } else if this.folder_missing {
+                        // Nothing watches a folder that is gone, and the program that runs in the
+                        // Terminal can go on for hours: look for the folder even when busy.
+                        if this
+                            .last_poll
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                        {
+                            this.last_poll = Some(std::time::Instant::now());
+                            this.load_dir(String::new(), cx);
+                        }
                     } else if this.ssh_host.is_some()
                         && this.watcher.is_none()
                         && this.terminal_id.is_some()
                         && this.folder.is_some()
                         && !this.busy
                         && this
-                            .last_remote_poll
+                            .last_poll
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                     {
-                        this.last_remote_poll = Some(std::time::Instant::now());
+                        this.last_poll = Some(std::time::Instant::now());
                         this.refresh(cx);
                     }
                 },
@@ -368,7 +378,7 @@ impl FilesView {
             self.terminal_id = terminal_id;
             self.folder = folder;
             self.ssh_host = ssh_host;
-            self.last_remote_poll = Some(std::time::Instant::now());
+            self.last_poll = Some(std::time::Instant::now());
             self.expanded.clear();
             self.entries.clear();
             if let Some(snapshot) = restored {
@@ -526,6 +536,7 @@ impl FilesView {
                             if std::mem::take(&mut this.folder_missing) {
                                 // The old watcher watched the folder that went away.
                                 this.rewatch(cx);
+                                this.refresh_git_statuses(cx);
                             }
                         }
                         this.entries.insert(dir, items);
@@ -935,6 +946,9 @@ impl FilesView {
     }
 
     fn reveal_folder(&mut self, cx: &mut Context<Self>) {
+        if self.folder_missing {
+            return;
+        }
         if self.ssh_host.is_some() {
             return;
         }
@@ -2181,6 +2195,74 @@ mod tests {
                 });
                 window.render_frame(cx);
                 assert!(window.try_find("files-folder-missing").is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn a_folder_that_comes_back_replaces_the_mascot_on_its_own(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let folder = temp.path().join("project");
+        std::fs::create_dir_all(folder.join("src")).expect("create folder");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(folder.to_str().expect("utf8 path"))
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+        let terminal = core
+            .start_block_terminal(Some(project.id))
+            .expect("start terminal");
+        let missing = oxide_core::list_dir(&temp.path().join("gone"), "")
+            .expect_err("the folder does not exist");
+        let view = open_view(cx);
+        let handle = cx.windows()[0];
+
+        // Not every OS lets a shell's folder be removed, so the failure is given to the view while
+        // the folder is there: what follows is the same as when it is created again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            // The shell can report its folder spelled another way once it is ready.
+            let reported = core
+                .list_terminal_dir(terminal.id, "")
+                .expect("list folder")
+                .folder;
+            if view.read_with(cx, |fv, _| fv.folder.as_ref() != Some(&reported)) {
+                // A command is running and stays so: once this first listing is done, only the
+                // poll can find the folder.
+                view.update(cx, |fv, cx| {
+                    fv.set_terminal(Some(terminal.id), Some(reported), None, true, cx);
+                });
+                cx.run_until_parked();
+                view.update(cx, |fv, cx| {
+                    assert!(fv.loading_dirs.is_empty());
+                    fv.folder_failed(&missing, cx);
+                    fv.last_poll = None;
+                });
+            }
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            if view.read_with(cx, |fv, _| !fv.folder_missing) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the folder is not found again"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("files-folder-missing").is_none());
+                assert!(window.try_find("files-new-file").is_some());
+                assert!(window.try_find("file-row-src").is_some());
             })
             .unwrap();
     }
