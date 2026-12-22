@@ -1435,3 +1435,27 @@ fn the_mascot_sleeps_over_an_empty_list_and_wakes_for_filters(cx: &mut gpui_kit:
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn a_failed_prefetch_shows_its_error_instead_of_an_empty_list(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, _, cx| {
+        // Core knows no Project 1, so everything it is asked about it fails.
+        GithubProjectCache::prefetch(1, cx);
+        surface.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            assert!(s.model.awaiting_prefetch);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = &surface.read(cx).model;
+        assert!(model.error.is_some());
+        assert!(!model.loading);
+        assert!(window.try_find("prs-empty").is_none());
+    })
+    .unwrap();
+}
