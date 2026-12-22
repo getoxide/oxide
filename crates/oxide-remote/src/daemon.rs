@@ -35,7 +35,9 @@ struct PtyState {
 
 struct ManagedPty {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// Input on its way to the PTY, written by a thread of its own: a shell that is not reading
+    /// blocks the write, and must not hold up the connection that sent it.
+    input: Sender<Vec<u8>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     state: Arc<Mutex<PtyState>>,
 }
@@ -291,7 +293,7 @@ impl RemoteDaemon {
             .master
             .try_clone_reader()
             .map_err(|err| io::Error::other(format!("clone pty reader: {err}")))?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .map_err(|err| io::Error::other(format!("take pty writer: {err}")))?;
@@ -314,9 +316,18 @@ impl RemoteDaemon {
             passive: PassiveStateTracker::new(),
             clients: HashMap::new(),
         }));
+        let (input, pending_input) = unbounded::<Vec<u8>>();
+        thread::spawn(move || {
+            while let Ok(data) = pending_input.recv() {
+                if let Err(err) = writer.write_all(&data).and_then(|()| writer.flush()) {
+                    diag::best_effort("write pty input", Err::<(), _>(err));
+                    break;
+                }
+            }
+        });
         let managed = Arc::new(ManagedPty {
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            input,
             child: Mutex::new(child),
             state: Arc::clone(&state),
         });
@@ -509,9 +520,12 @@ impl RemoteDaemon {
             .get(session_id)
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown remote session"))?;
-        let mut writer = pty.writer.lock_recover();
-        writer.write_all(data)?;
-        writer.flush()
+        pty.input.send(data.to_vec()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "remote session no longer takes input",
+            )
+        })
     }
 
     fn resize_session(&self, session_id: &str, cols: u16, rows: u16) -> io::Result<()> {
@@ -780,6 +794,51 @@ mod tests {
         )
         .unwrap();
         drop(client);
+    }
+
+    #[test]
+    fn input_a_shell_does_not_read_leaves_the_connection_responsive() {
+        let dir = tempfile::tempdir().unwrap();
+        // Windows runs no shebang scripts, so its default shell takes the input there.
+        let shell = (!cfg!(windows)).then(|| {
+            let script = dir.path().join("stalled-shell");
+            std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+            oxide_platform::fs::make_executable(&script).unwrap();
+            script.to_string_lossy().into_owned()
+        });
+        let daemon = Arc::new(RemoteDaemon::new());
+        let session_id = daemon
+            .create_session(80, 24, None, shell)
+            .unwrap()
+            .session_id;
+        let (mut client, server) = tcp_pair();
+        let server_reader = server.try_clone().unwrap();
+        let daemon_srv = Arc::clone(&daemon);
+        thread::spawn(move || {
+            diag::best_effort("serve test io", daemon_srv.handle_io(server_reader, server));
+        });
+
+        // More than any PTY buffers.
+        write_client_message(
+            &mut client,
+            &ClientMessage::Input {
+                session_id: session_id.clone(),
+                data: b" :\n".repeat(128 * 1024),
+            },
+        )
+        .unwrap();
+        write_client_message(&mut client, &ClientMessage::Ping).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let reply = read_daemon_message(&mut client);
+
+        // Ends the shell first, so a failure does not leave it running.
+        daemon.close_session(&session_id);
+        assert_eq!(
+            reply.expect("the connection must answer while input is pending"),
+            Some(DaemonMessage::Pong)
+        );
     }
 
     #[test]
