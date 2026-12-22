@@ -1,10 +1,13 @@
 //! The Code | Preview | Split switch in the tab bar: a recessed track with one raised thumb that
 //! slides under the active mode.
+//!
+//! Not the kit's segmented `TabBar`: it fills the thumb with the theme's background, which in the
+//! dark theme is darker than any track, and it exposes tabs where these are toggles in a toolbar.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::base::{Toggle, ToggleGroup, spring};
+use gpui_kit::base::{ElementExt as _, Toggle, ToggleGroup, spring};
 use gpui_kit::{BoxShadow, RenderOnce};
 
 use super::*;
@@ -54,8 +57,8 @@ impl RenderOnce for ViewModeSwitch {
         let palette = OxideTheme::read(cx).palette;
         let radius = cx.theme().radius;
         let ring = cx.theme().ring;
-        // Concentric with the track, whose padding is 2px.
-        let inner_radius = (radius - px(2.)).max(px(0.));
+        // Concentric with the track, whose padding (`p_0p5`) scales with the UI font.
+        let inner_radius = (radius - rems(0.125).to_pixels(window.rem_size())).max(px(0.));
 
         let measured = window
             .use_keyed_state("file-view-mode-bounds", cx, |_, _| ModeBounds::default())
@@ -130,22 +133,15 @@ impl RenderOnce for ViewModeSwitch {
                         on_select(mode, window, cx);
                     }
                 })
-                .child(
-                    canvas(
-                        move |bounds, window, _| {
-                            let mut measured = measured.borrow_mut();
-                            if let Some(slot) = measured.get_mut(ix)
-                                && *slot != bounds
-                            {
-                                *slot = bounds;
-                                window.on_next_frame(|window, _| window.refresh());
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
+                .on_prepaint(move |bounds, window, _| {
+                    let mut measured = measured.borrow_mut();
+                    if let Some(slot) = measured.get_mut(ix)
+                        && *slot != bounds
+                    {
+                        *slot = bounds;
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                })
                 .child(label)
         });
 

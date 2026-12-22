@@ -18,7 +18,7 @@ The tab bar of the **Code half** has no button for opening a second **editor gro
 ## Considered options
 
 - **Bundle the missing icon and keep the button.** Rejected: the two "split" controls would still sit side by side.
-- **Rename the switch's Split mode.** Rejected: the button was the less used of the two, and it has three other ways in.
+- **Rename the switch's Split mode.** Rejected: the two controls would still sit side by side, and opening a second group already has three other ways in.
 
 ## Consequences
 
