@@ -157,6 +157,7 @@ impl PullRequestsSurface {
                     .h(px(CARD_ROW_HEIGHT))
                     .items_center()
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .child(self.render_branch_pair("pr-detail", head, base, true, window, cx)),
             )
             .into_any_element()
@@ -530,26 +531,24 @@ impl PullRequestsSurface {
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(
+                                    .child({
+                                        let saving_body = self.model.pending_action
+                                            == Some(PendingPrAction::SaveBody);
                                         Button::new("pr-body-save")
                                             .primary()
                                             .xsmall()
                                             .disabled(self.model.submitting)
                                             .material_loading(
                                                 "pr-body-save-spinner",
-                                                self.model.submitting,
+                                                saving_body,
                                                 None,
-                                                if self.model.submitting {
-                                                    "Saving…"
-                                                } else {
-                                                    "Save"
-                                                },
+                                                if saving_body { "Saving…" } else { "Save" },
                                                 Size::XSmall,
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.save_body_edit(number, cx);
-                                            })),
-                                    ),
+                                            }))
+                                    }),
                             ),
                     )
                     .into_any_element()
@@ -685,6 +684,10 @@ impl PullRequestsSurface {
                             target: pid.cloned(),
                             editable: live,
                             busy: self.model.submitting,
+                            converting_to_draft: self.model.pending_action
+                                == Some(PendingPrAction::ConvertToDraft),
+                            assigning_self: self.model.pending_action
+                                == Some(PendingPrAction::AssignSelf),
                             viewer: &d.viewer,
                             author: &pr.author,
                             assignees: &d.assignees,

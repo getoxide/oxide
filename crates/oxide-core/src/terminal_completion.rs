@@ -21,6 +21,10 @@ pub struct TerminalMatch {
     pub detail: String,
 }
 
+fn allow_shell_completion(is_ssh: bool) -> bool {
+    !is_ssh
+}
+
 pub fn complete(
     session: &TerminalSession,
     line: &str,
@@ -42,6 +46,14 @@ pub fn complete(
     }
     if let Some(ssh) = ssh_host_completion(line, cursor, user_home) {
         return Ok(ssh);
+    }
+    // Never send local OS shell completion scripts (such as PowerShell) into a remote SSH PTY.
+    if !allow_shell_completion(session.summary.ssh.is_some()) {
+        return Ok(TerminalCompletion {
+            replacement_index: cursor,
+            replacement_length: 0,
+            matches: Vec::new(),
+        });
     }
     static SEQUENCE: AtomicU32 = AtomicU32::new(1);
     let token = SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -772,5 +784,11 @@ mod tests {
                 "expected None for `{line}`"
             );
         }
+    }
+
+    #[test]
+    fn ssh_sessions_never_use_local_shell_completion_script() {
+        assert!(!allow_shell_completion(true));
+        assert!(allow_shell_completion(false));
     }
 }

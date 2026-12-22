@@ -369,28 +369,28 @@ impl PullRequestsSurface {
                                 )
                             })
                             .when(row.behind, |c| {
-                                c.child(
-                                    div().pt_1().child(
-                                        Button::new("pr-update-branch")
-                                            .outline()
-                                            .xsmall()
-                                            .disabled(self.model.submitting)
-                                            .material_loading(
-                                                "pr-update-branch-spinner",
-                                                self.model.submitting,
-                                                None,
-                                                if self.model.submitting {
-                                                    "Updating…"
-                                                } else {
-                                                    "Update branch"
-                                                },
-                                                Size::XSmall,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.update_branch(number, cx);
-                                            })),
-                                    ),
-                                )
+                                c.child(div().pt_1().child({
+                                    let updating = self.model.pending_action
+                                        == Some(PendingPrAction::UpdateBranch);
+                                    Button::new("pr-update-branch")
+                                        .outline()
+                                        .xsmall()
+                                        .disabled(self.model.submitting)
+                                        .material_loading(
+                                            "pr-update-branch-spinner",
+                                            updating,
+                                            None,
+                                            if updating {
+                                                "Updating…"
+                                            } else {
+                                                "Update branch"
+                                            },
+                                            Size::XSmall,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.update_branch(number, cx);
+                                        }))
+                                }))
                             }),
                     )
                     .when(expandable, |r| {
@@ -539,7 +539,9 @@ impl PullRequestsSurface {
                         .gap_2()
                         .items_center()
                         .child(close_btn)
-                        .child(
+                        .child({
+                            let marking_ready =
+                                self.model.pending_action == Some(PendingPrAction::MarkReady);
                             Button::new("pr-ready-btn")
                                 .primary()
                                 .small()
@@ -548,9 +550,9 @@ impl PullRequestsSurface {
                                 .disabled(self.model.submitting)
                                 .material_loading(
                                     "pr-ready-btn-spinner",
-                                    self.model.submitting,
+                                    marking_ready,
                                     None,
-                                    if self.model.submitting {
+                                    if marking_ready {
                                         "Marking ready…"
                                     } else {
                                         "Ready for review"
@@ -559,8 +561,8 @@ impl PullRequestsSurface {
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_draft_flag(number, false, cx);
-                                })),
-                        ),
+                                }))
+                        }),
                 )
                 .into_any_element();
         }

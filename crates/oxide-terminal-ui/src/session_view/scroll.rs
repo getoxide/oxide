@@ -285,10 +285,8 @@ impl TerminalSessionView {
                 geom.row_origin_y += shift_y;
                 self.drag_geometry.set(Some(geom));
                 let end = geom.cell_at_clamped(f32::from(mouse_pos.x), f32::from(mouse_pos.y));
-                if end != start
-                    && let Some(block) = self.model.blocks.get_mut(block_ix)
-                {
-                    block.selection = Some((start, end));
+                if end != start && block_ix < self.model.blocks.len() {
+                    self.set_block_selection(block_ix, Some((start, end)), cx);
                 }
                 scrolled = true;
                 cx.notify();

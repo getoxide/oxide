@@ -83,6 +83,9 @@ impl TerminalSessionView {
         if should_copy_on_keystroke(TerminalOs::current(), &event.keystroke)
             && self.copy_selection(cx)
         {
+            if m.control && !m.shift && !m.platform && !m.alt {
+                self.clear_terminal_selection(cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -174,7 +177,8 @@ impl TerminalSessionView {
                     ParsedShortcut::parse(shortcuts.binding(spec.id)).is_some_and(|mut parsed| {
                         let allowed_in_terminal = !parsed.is_terminal_conflict(is_mac)
                             || shortcuts.is_explicit_override(spec.id)
-                            || spec.id == ShortcutActionId::NewTerminalPicker;
+                            || spec.id == ShortcutActionId::NewTerminalPicker
+                            || spec.id == ShortcutActionId::NewRemoteTerminalPicker;
                         if !allowed_in_terminal {
                             return false;
                         }

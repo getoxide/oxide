@@ -4937,3 +4937,78 @@ async fn oxide_remote_reattach_surfaces_offline_status_and_out_of_band_agent_wit
         assert_eq!(running.agent.map(|a| a.id), Some("claude"));
     });
 }
+
+#[gpui_kit::test]
+async fn selecting_in_second_block_clears_first_block_and_composer_selection(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    view.update_in(window, |v, window, cx| {
+        v.composer.update(cx, |input, cx| {
+            input.set_value("echo draft", window, cx);
+            input.set_selected_range(0..10, cx);
+        });
+        v.focus_composer(window, cx);
+        start_block(v, "first", cx);
+        oxide_core::LockExt::lock_recover(&*v.model.blocks[0].parser).process(b"FIRST_OUT\r\n");
+        v.model.blocks[0].ended = true;
+        start_block(v, "second", cx);
+        oxide_core::LockExt::lock_recover(&*v.model.blocks[1].parser).process(b"SECOND_OUT\r\n");
+        v.model.blocks[1].ended = true;
+        v.model.running = false;
+        v.set_block_selection(0, Some(((0, 0), (0, 8))), cx);
+        assert!(v.model.blocks[0].selection.is_some());
+        assert!(v.composer.read(cx).selected_range().is_empty());
+
+        // Selecting in block 1 clears block 0 so copy always grabs the latest selection.
+        v.set_block_selection(1, Some(((0, 0), (0, 9))), cx);
+        assert!(v.model.blocks[0].selection.is_none());
+        assert!(v.model.blocks[1].selection.is_some());
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes("ctrl-shift-c");
+    window.run_until_parked();
+
+    let copied = window
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap_or_default();
+    assert_eq!(copied, "SECOND_OUT");
+}
+
+#[gpui_kit::test]
+async fn copy_keystroke_copies_selected_block_output_with_composer_focused(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    view.update_in(window, |v, window, cx| {
+        v.focus_composer(window, cx);
+        start_block(v, "echo hi", cx);
+        oxide_core::LockExt::lock_recover(&*v.model.blocks[0].parser).process(b"BLOCK_COPY_ME\r\n");
+        v.model.blocks[0].ended = true;
+        v.model.running = false;
+        v.set_block_selection(0, Some(((0, 0), (0, 12))), cx);
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    window.run_until_parked();
+
+    let copied = window
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap_or_default();
+    assert_eq!(copied, "BLOCK_COPY_ME");
+    view.read_with(window, |v, _| {
+        assert_eq!(
+            v.model.blocks[0].selection.is_none(),
+            !cfg!(target_os = "macos"),
+            "bare Ctrl+C copy should clear selection on non-macOS so a second Ctrl+C can interrupt"
+        );
+    });
+}
