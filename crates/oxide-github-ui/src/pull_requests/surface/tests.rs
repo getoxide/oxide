@@ -1400,3 +1400,62 @@ fn pr_description_edit_button_opens_editor_and_cancel_restores_description(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn the_mascot_sleeps_over_an_empty_list_and_wakes_for_filters(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, window, cx| {
+        surface.update(cx, |s, cx| {
+            s.model.target = Some(oxide_core::GithubTarget::Project(1));
+            s.model.state = Some(IssuesState {
+                availability: GithubAvailability::Ready,
+                guidance: None,
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("prs-empty").is_some());
+        assert!(window.try_find("mascot-asleep").is_some());
+
+        surface.update(cx, |s, cx| {
+            s.model.mine_filter = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("mascot-awake").is_some());
+        assert!(window.try_find("mascot-asleep").is_none());
+
+        // A failed load says nothing about how many there are.
+        surface.update(cx, |s, cx| {
+            s.model.error = Some("offline".to_string());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("prs-empty").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_failed_prefetch_shows_its_error_instead_of_an_empty_list(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, _, cx| {
+        // Core knows no Project 1, so everything it is asked about it fails.
+        GithubProjectCache::prefetch(1, cx);
+        surface.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            assert!(s.model.awaiting_prefetch);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = &surface.read(cx).model;
+        assert!(model.error.is_some());
+        assert!(!model.loading);
+        assert!(window.try_find("prs-empty").is_none());
+    })
+    .unwrap();
+}

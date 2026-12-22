@@ -1,6 +1,8 @@
 //! Drawing of the list and its cards.
 
 use super::*;
+use crate::widgets::empty_list::render_empty_list;
+use oxide_ui::widgets::mascot::MascotMood;
 
 pub(super) fn merged_countdown_remaining(elapsed: Duration, duration: Duration) -> f32 {
     if duration.is_zero() {
@@ -64,6 +66,19 @@ impl PullRequestsSurface {
         let palette = OxideTheme::read(cx).palette;
         let filtered =
             !self.search_input.read(cx).value().trim().is_empty() || self.model.mine_filter;
+        let (empty_mood, empty_title, empty_body) = if filtered {
+            (
+                MascotMood::Awake,
+                "No pull requests match.",
+                "Nothing in this Project’s repository matches these filters.",
+            )
+        } else {
+            (
+                MascotMood::Asleep,
+                "Nothing to review.",
+                "No open pull requests. Get to work and open one, or let me sleep.",
+            )
+        };
         v_flex()
             .id("prs-surface")
             .test_support()
@@ -88,33 +103,28 @@ impl PullRequestsSurface {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .capture_key_down(cx.listener(
-                                |this, ev: &KeyDownEvent, window, cx| {
-                                    let mods = &ev.keystroke.modifiers;
-                                    let plain = !mods.control
-                                        && !mods.platform
-                                        && !mods.alt
-                                        && !mods.shift;
-                                    if ev.keystroke.key == "escape" && plain {
-                                        if !this.search_input.read(cx).value().is_empty() {
-                                            this.search_input.update(cx, |s, cx| {
-                                                s.set_value("", window, cx)
-                                            });
-                                            this.load_list(cx);
-                                        } else {
-                                            this.focus_handle.focus(window, cx);
-                                        }
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    } else if ev.keystroke.key == "down" && plain {
-                                        this.model.ensure_highlighted_pr();
-                                        this.scroll_highlighted_into_view();
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                let mods = &ev.keystroke.modifiers;
+                                let plain =
+                                    !mods.control && !mods.platform && !mods.alt && !mods.shift;
+                                if ev.keystroke.key == "escape" && plain {
+                                    if !this.search_input.read(cx).value().is_empty() {
+                                        this.search_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.load_list(cx);
+                                    } else {
                                         this.focus_handle.focus(window, cx);
-                                        cx.stop_propagation();
-                                        cx.notify();
                                     }
-                                },
-                            ))
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                } else if ev.keystroke.key == "down" && plain {
+                                    this.model.ensure_highlighted_pr();
+                                    this.scroll_highlighted_into_view();
+                                    this.focus_handle.focus(window, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
                             .child(render_search_field_with_id(
                                 "prs-search",
                                 &self.search_input,
@@ -122,19 +132,24 @@ impl PullRequestsSurface {
                                 cx,
                             )),
                     )
-                    .when(self.model.loading && self.model.visible_pr_count() > 0, |row| {
-                        row.child(
-                            div()
-                                .id("prs-list-refresh-spinner")
-                                .test_support()
-                                .flex_shrink_0()
-                                .child(render_compact_spinner(cx)),
-                        )
-                    })
+                    .when(
+                        self.model.loading && self.model.visible_pr_count() > 0,
+                        |row| {
+                            row.child(
+                                div()
+                                    .id("prs-list-refresh-spinner")
+                                    .test_support()
+                                    .flex_shrink_0()
+                                    .child(render_compact_spinner(cx)),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("prs-filter-mine")
                             .outline()
-                            .small().h_8().px_3()
+                            .small()
+                            .h_8()
+                            .px_3()
                             .selected(self.model.mine_filter)
                             .label("Mine")
                             .tooltip("Only pull requests you opened")
@@ -147,7 +162,9 @@ impl PullRequestsSurface {
                         div().id("prs-new-btn").test_support().child(
                             Button::new("prs-new-btn-inner")
                                 .primary()
-                                .small().h_8().px_3()
+                                .small()
+                                .h_8()
+                                .px_3()
                                 .icon(LucideIcon::GitPullRequest)
                                 .label("New pull request")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -157,18 +174,18 @@ impl PullRequestsSurface {
                     ),
             )
             .when_some(self.model.error.clone(), |col, err| {
-                col.child(
-                    div().px_3().pt_2().child(
-                        crate::widgets::error_banner::render_error_banner(err, &palette),
-                    ),
-                )
+                col.child(div().px_3().pt_2().child(
+                    crate::widgets::error_banner::render_error_banner(err, &palette),
+                ))
             })
             .child({
                 let outcome = self.model.outcome;
                 let visible_count = self.model.visible_pr_count();
                 let has_visible_prs = visible_count > 0;
                 let show_skeleton = self.model.loading && !has_visible_prs;
-                let show_empty = !self.model.loading && !has_visible_prs;
+                // An error can mean the list is unknown rather than empty, so its banner speaks alone.
+                let show_empty =
+                    self.model.error.is_none() && !self.model.loading && !has_visible_prs;
                 if show_skeleton || show_empty {
                     v_flex()
                         .id("prs-list-scroll")
@@ -185,51 +202,13 @@ impl PullRequestsSurface {
                             ))
                         })
                         .when(show_empty, |col| {
-                            col.child(
-                                v_flex()
-                                    .w_full()
-                                    .py_8()
-                                    .px_4()
-                                    .gap_2p5()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(LucideIcon::GitPullRequest)
-                                            .size(px(32.0))
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(palette.text_bright)
-                                            .child(if filtered {
-                                                "No pull requests match."
-                                            } else {
-                                                "No open pull requests."
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(palette.text_muted)
-                                            .child(if filtered {
-                                                "Nothing in this Project’s repository matches these filters."
-                                            } else {
-                                                "Pull requests opened from this Project’s branches appear here."
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("prs-empty-new")
-                                            .primary()
-                                            .small()
-                                            .icon(LucideIcon::GitPullRequest)
-                                            .label("New pull request")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_create(window, cx);
-                                            })),
-                                    ),
-                            )
+                            col.child(render_empty_list(
+                                "prs-empty",
+                                empty_mood,
+                                empty_title,
+                                empty_body,
+                                cx,
+                            ))
                         })
                         .into_any_element()
                 } else {

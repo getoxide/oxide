@@ -17,6 +17,7 @@ use gpui_kit::{
 use super::IssuesSurface;
 use super::look::{issue_phase, render_blocked_badge, render_issue_state_badge, render_labels_row};
 use crate::widgets::avatar::render_avatar_for_target;
+use crate::widgets::empty_list::render_empty_list;
 use crate::widgets::github_link_drag::GithubLinkDragExt as _;
 use crate::widgets::search_field::render_search_field;
 use crate::widgets::state_badge::CARD_ROW_HEIGHT;
@@ -27,6 +28,7 @@ use oxide_ui::widgets::loading::{
     GithubListSkeletonKind, render_compact_spinner, render_github_list_skeleton,
 };
 use oxide_ui::widgets::markdown::format_relative_iso;
+use oxide_ui::widgets::mascot::MascotMood;
 
 impl IssuesSurface {
     pub(super) fn render_list(
@@ -43,326 +45,296 @@ impl IssuesSurface {
             .model
             .list
             .is_filtered(&self.search_input.read(cx).value());
+        let (empty_mood, empty_title, empty_body) = if filtered {
+            (
+                MascotMood::Awake,
+                "No issues match.",
+                "Nothing in this Project’s repository matches these filters.",
+            )
+        } else {
+            (
+                MascotMood::Asleep,
+                "Nothing to do.",
+                "No open issues. Get to work and find some, or let me sleep.",
+            )
+        };
 
         v_flex()
-                    .id("issues-surface")
-                    .test_support()
-                    .track_focus(&self.focus_handle)
-                    .on_key_down(cx.listener(Self::handle_list_key_down))
-                    .size_full()
-                    .font_family(surfaces_font)
-                    .bg(palette.background)
+            .id("issues-surface")
+            .test_support()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_list_key_down))
+            .size_full()
+            .font_family(surfaces_font)
+            .bg(palette.background)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_h(px(48.0))
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .bg(palette.surface)
+                    .border_b_1()
+                    .border_color(palette.border)
                     .child(
-                        h_flex()
-                            .w_full()
-                            .min_h(px(48.0))
-                            .px_3()
-                            .py_2()
-                            .gap_2()
-                            .items_center()
-                            .bg(palette.surface)
-                            .border_b_1()
-                            .border_color(palette.border)
-                            .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_kit::component::input::Escape, window, cx| {
+                                    if !this.search_input.read(cx).value().is_empty() {
+                                        this.search_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.load_list(cx);
+                                    } else {
+                                        this.focus_handle.focus(window, cx);
+                                    }
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_kit::component::input::MoveDown, window, cx| {
+                                    if !this.model.list.issues.is_empty() {
+                                        this.highlight_issue_at(0, cx);
+                                        this.focus_handle.focus(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(render_search_field(&self.search_input, window, cx)),
+                    )
+                    .when(
+                        self.model.list.loading && !self.model.list.issues.is_empty(),
+                        |row| {
+                            row.child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .capture_action(cx.listener(
-                                        |this,
-                                         _: &gpui_kit::component::input::Escape,
-                                         window,
-                                         cx| {
-                                            if !this.search_input.read(cx).value().is_empty() {
-                                                this.search_input.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx)
+                                    .id("issues-list-refresh-spinner")
+                                    .test_support()
+                                    .flex_shrink_0()
+                                    .child(render_compact_spinner(cx)),
+                            )
+                        },
+                    )
+                    .child({
+                        let filter_popover_focus = window
+                            .use_keyed_state("issues-filter-popover-focus", cx, |_, cx| {
+                                cx.focus_handle()
+                            })
+                            .read(cx)
+                            .clone();
+                        let filter_popover_focus_content = filter_popover_focus.clone();
+                        Popover::new("issues-filter-popover")
+                            .track_focus(&filter_popover_focus)
+                            .trigger(
+                                Button::new("issues-filter-trigger")
+                                    .outline()
+                                    .small()
+                                    .h_8()
+                                    .px_3()
+                                    .selected(closed_filter || mine_filter)
+                                    .dropdown_caret(true)
+                                    .label(if closed_filter {
+                                        "Closed"
+                                    } else if mine_filter {
+                                        "Mine"
+                                    } else {
+                                        "Open"
+                                    }),
+                            )
+                            .content(move |_, _, _| {
+                                let se1 = surface_entity.clone();
+                                let se2 = surface_entity.clone();
+                                let se3 = surface_entity.clone();
+                                oxide_ui::widgets::wire_vertical_arrow_focus_nav(
+                                    v_flex()
+                                        .w(px(160.0))
+                                        .gap_1()
+                                        .track_focus(&filter_popover_focus_content),
+                                )
+                                .child({
+                                    let se = se1.clone();
+                                    Button::new("issues-filter-open-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .w_full()
+                                        .selected(!closed_filter)
+                                        .label("Open")
+                                        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                ev.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                se.update(cx, |this, cx| {
+                                                    this.model.list.closed_filter = false;
+                                                    this.load_list(cx);
                                                 });
-                                                this.load_list(cx);
-                                            } else {
-                                                this.focus_handle.focus(window, cx);
-                                            }
-                                            cx.stop_propagation();
-                                        },
-                                    ))
-                                    .capture_action(cx.listener(
-                                        |this,
-                                         _: &gpui_kit::component::input::MoveDown,
-                                         window,
-                                         cx| {
-                                            if !this.model.list.issues.is_empty() {
-                                                this.highlight_issue_at(0, cx);
-                                                this.focus_handle.focus(window, cx);
                                                 cx.stop_propagation();
                                             }
-                                        },
-                                    ))
-                                    .child(
-                                        render_search_field(&self.search_input, window, cx),
-                                    ),
-                            )
-                            .when(self.model.list.loading && !self.model.list.issues.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .id("issues-list-refresh-spinner")
-                                        .test_support()
-                                        .flex_shrink_0()
-                                        .child(render_compact_spinner(cx)),
-                                )
-                            })
-                            .child({
-                                let filter_popover_focus = window
-                                    .use_keyed_state("issues-filter-popover-focus", cx, |_, cx| {
-                                        cx.focus_handle()
-                                    })
-                                    .read(cx)
-                                    .clone();
-                                let filter_popover_focus_content = filter_popover_focus.clone();
-                                Popover::new("issues-filter-popover")
-                                    .track_focus(&filter_popover_focus)
-                                    .trigger(
-                                        Button::new("issues-filter-trigger")
-                                            .outline()
-                                            .small().h_8().px_3()
-                                            .selected(closed_filter || mine_filter)
-                                            .dropdown_caret(true)
-                                            .label(if closed_filter {
-                                                "Closed"
-                                            } else if mine_filter {
-                                                "Mine"
-                                            } else {
-                                                "Open"
-                                            }),
-                                    )
-                                    .content(move |_, _, _| {
-                                        let se1 = surface_entity.clone();
-                                        let se2 = surface_entity.clone();
-                                        let se3 = surface_entity.clone();
-                                        oxide_ui::widgets::wire_vertical_arrow_focus_nav(
-                                            v_flex()
-                                                .w(px(160.0))
-                                                .gap_1()
-                                                .track_focus(&filter_popover_focus_content),
-                                        )
-                                            .child({
-                                                let se = se1.clone();
-                                                Button::new("issues-filter-open-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(!closed_filter)
-                                                    .label("Open")
-                                                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                                                        if matches!(
-                                                            ev.keystroke.key.as_str(),
-                                                            "enter" | "space"
-                                                        ) {
-                                                            se.update(cx, |this, cx| {
-                                                                this.model.list.closed_filter = false;
-                                                                this.load_list(cx);
-                                                            });
-                                                            cx.stop_propagation();
-                                                        }
-                                                    })
-                                                    .on_click(move |_, _, cx| {
-                                                        se1.update(cx, |this, cx| {
-                                                            this.model.list.closed_filter = false;
-                                                            this.load_list(cx);
-                                                        });
-                                                    })
-                                            })
-                                            .child({
-                                                let se = se2.clone();
-                                                Button::new("issues-filter-closed-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(closed_filter)
-                                                    .label("Closed")
-                                                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                                                        if matches!(
-                                                            ev.keystroke.key.as_str(),
-                                                            "enter" | "space"
-                                                        ) {
-                                                            se.update(cx, |this, cx| {
-                                                                this.model.list.closed_filter = true;
-                                                                this.load_list(cx);
-                                                            });
-                                                            cx.stop_propagation();
-                                                        }
-                                                    })
-                                                    .on_click(move |_, _, cx| {
-                                                        se2.update(cx, |this, cx| {
-                                                            this.model.list.closed_filter = true;
-                                                            this.load_list(cx);
-                                                        });
-                                                    })
-                                            })
-                                            .child({
-                                                let se = se3.clone();
-                                                Button::new("issues-filter-mine")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(mine_filter)
-                                                    .label("Mine")
-                                                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                                                        if matches!(
-                                                            ev.keystroke.key.as_str(),
-                                                            "enter" | "space"
-                                                        ) {
-                                                            se.update(cx, |this, cx| {
-                                                                this.model.list.mine_filter =
-                                                                    !this.model.list.mine_filter;
-                                                                this.load_list(cx);
-                                                            });
-                                                            cx.stop_propagation();
-                                                        }
-                                                    })
-                                                    .on_click(move |_, _, cx| {
-                                                        se3.update(cx, |this, cx| {
-                                                            this.model.list.mine_filter = !this.model.list.mine_filter;
-                                                            this.load_list(cx);
-                                                        });
-                                                    })
-                                            })
-                                    })
-                            })
-                            .child(
-                                div().id("issues-new-btn").test_support().child(
-                                    Button::new("issues-new-btn-inner")
-                                        .primary()
-                                        .small().h_8().px_3()
-                                        .icon(LucideIcon::CircleDot)
-                                        .label("New issue")
-                                        .on_key_down(cx.listener(
-                                            |this, ev: &KeyDownEvent, window, cx| {
-                                                if matches!(
-                                                    ev.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    this.open_create(window, cx);
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_create(window, cx);
-                                        })),
-                                ),
-                            ),
-                    )
-                    .when_some(self.model.error.clone(), |col, err| {
-                        col.child(
-                            div().px_3().pt_2().child(
-                                crate::widgets::error_banner::render_error_banner(err, &palette),
-                            ),
-                        )
-                    })
-                    .child({
-                        let show_skeleton = self.model.list.loading && self.model.list.issues.is_empty();
-                        let show_empty = !self.model.list.loading && self.model.list.issues.is_empty();
-                        if show_skeleton || show_empty {
-                            v_flex()
-                                .id("issues-list-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .p_3()
-                                .gap_2()
-                                .overflow_y_scrollbar()
-                                .when(show_skeleton, |col| {
-                                    col.child(render_github_list_skeleton(
-                                        "issues",
-                                        GithubListSkeletonKind::Issues,
-                                        cx,
-                                    ))
-                                })
-                                .when(show_empty, |col| {
-                                    col.child(
-                                        v_flex()
-                                            .w_full()
-                                            .py_8()
-                                            .px_4()
-                                            .gap_2p5()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                Icon::new(LucideIcon::CircleDot)
-                                                    .size(px(32.0))
-                                                    .text_color(palette.text_muted),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(palette.text_bright)
-                                                    .child(if filtered {
-                                                        "No issues match."
-                                                    } else {
-                                                        "No open issues."
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(palette.text_muted)
-                                                    .child(if filtered {
-                                                        "Nothing in this Project’s repository matches these filters."
-                                                    } else {
-                                                        "Issues opened in this Project’s repository appear here."
-                                                    }),
-                                            )
-                                            .child(
-                                                Button::new("issues-empty-new")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(LucideIcon::CircleDot)
-                                                    .label("New issue")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_create(window, cx);
-                                                    })),
-                                            ),
-                                    )
-                                })
-                                .into_any_element()
-                        } else {
-                            let total_rows = self.model.list.issues.len();
-                            if self.issues_list_synced_generation != self.model.list.generation
-                                || self.issues_list_state.item_count() != total_rows
-                            {
-                                self.issues_list_synced_generation = self.model.list.generation;
-                                self.issues_list_state
-                                    .reset_with_uniform_height(total_rows, px(120.0));
-                            }
-                            let list_state = self.issues_list_state.clone();
-                            let surface = cx.entity();
-                            let list_active = self.focus_handle.is_focused(window)
-                                || self.list_focus_handle.is_focused(window);
-                            div()
-                                .id("issues-list-scroll")
-                                .track_focus(&self.list_focus_handle)
-                                .relative()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .overflow_hidden()
-                                .child(
-                                    list(list_state.clone(), move |ix, window, cx| {
-                                        surface.update(cx, |this, cx| {
-                                            this.render_issue_list_row(
-                                                ix,
-                                                total_rows,
-                                                list_active,
-                                                window,
-                                                cx,
-                                            )
                                         })
-                                    })
-                                    .size_full(),
-                                )
-                                .child(Scrollbar::vertical(&list_state))
-                                .into_any_element()
-                        }
+                                        .on_click(move |_, _, cx| {
+                                            se1.update(cx, |this, cx| {
+                                                this.model.list.closed_filter = false;
+                                                this.load_list(cx);
+                                            });
+                                        })
+                                })
+                                .child({
+                                    let se = se2.clone();
+                                    Button::new("issues-filter-closed-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .w_full()
+                                        .selected(closed_filter)
+                                        .label("Closed")
+                                        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                ev.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                se.update(cx, |this, cx| {
+                                                    this.model.list.closed_filter = true;
+                                                    this.load_list(cx);
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            se2.update(cx, |this, cx| {
+                                                this.model.list.closed_filter = true;
+                                                this.load_list(cx);
+                                            });
+                                        })
+                                })
+                                .child({
+                                    let se = se3.clone();
+                                    Button::new("issues-filter-mine")
+                                        .ghost()
+                                        .xsmall()
+                                        .w_full()
+                                        .selected(mine_filter)
+                                        .label("Mine")
+                                        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                ev.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                se.update(cx, |this, cx| {
+                                                    this.model.list.mine_filter =
+                                                        !this.model.list.mine_filter;
+                                                    this.load_list(cx);
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            se3.update(cx, |this, cx| {
+                                                this.model.list.mine_filter =
+                                                    !this.model.list.mine_filter;
+                                                this.load_list(cx);
+                                            });
+                                        })
+                                })
+                            })
                     })
-                    .into_any_element()
+                    .child(
+                        div().id("issues-new-btn").test_support().child(
+                            Button::new("issues-new-btn-inner")
+                                .primary()
+                                .small()
+                                .h_8()
+                                .px_3()
+                                .icon(LucideIcon::CircleDot)
+                                .label("New issue")
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        this.open_create(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_create(window, cx);
+                                })),
+                        ),
+                    ),
+            )
+            .when_some(self.model.error.clone(), |col, err| {
+                col.child(div().px_3().pt_2().child(
+                    crate::widgets::error_banner::render_error_banner(err, &palette),
+                ))
+            })
+            .child({
+                let show_skeleton = self.model.list.loading && self.model.list.issues.is_empty();
+                // An error can mean the list is unknown rather than empty, so its banner speaks alone.
+                let show_empty = self.model.error.is_none()
+                    && !self.model.list.loading
+                    && self.model.list.issues.is_empty();
+                if show_skeleton || show_empty {
+                    v_flex()
+                        .id("issues-list-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .p_3()
+                        .gap_2()
+                        .overflow_y_scrollbar()
+                        .when(show_skeleton, |col| {
+                            col.child(render_github_list_skeleton(
+                                "issues",
+                                GithubListSkeletonKind::Issues,
+                                cx,
+                            ))
+                        })
+                        .when(show_empty, |col| {
+                            col.child(render_empty_list(
+                                "issues-empty",
+                                empty_mood,
+                                empty_title,
+                                empty_body,
+                                cx,
+                            ))
+                        })
+                        .into_any_element()
+                } else {
+                    let total_rows = self.model.list.issues.len();
+                    if self.issues_list_synced_generation != self.model.list.generation
+                        || self.issues_list_state.item_count() != total_rows
+                    {
+                        self.issues_list_synced_generation = self.model.list.generation;
+                        self.issues_list_state
+                            .reset_with_uniform_height(total_rows, px(120.0));
+                    }
+                    let list_state = self.issues_list_state.clone();
+                    let surface = cx.entity();
+                    let list_active = self.focus_handle.is_focused(window)
+                        || self.list_focus_handle.is_focused(window);
+                    div()
+                        .id("issues-list-scroll")
+                        .track_focus(&self.list_focus_handle)
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            list(list_state.clone(), move |ix, window, cx| {
+                                surface.update(cx, |this, cx| {
+                                    this.render_issue_list_row(
+                                        ix,
+                                        total_rows,
+                                        list_active,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            })
+                            .size_full(),
+                        )
+                        .child(Scrollbar::vertical(&list_state))
+                        .into_any_element()
+                }
+            })
+            .into_any_element()
     }
 
     pub(super) fn render_issue_list_row(

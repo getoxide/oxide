@@ -238,7 +238,12 @@ impl PullRequestsSurface {
                     return;
                 };
                 if cache.read(cx).last_updated_target() == Some(&target) {
-                    this.hydrate_from_cache(&target, cx);
+                    let awaited = this.model.awaiting_prefetch;
+                    let (has_data, _, prefetching) = this.hydrate_from_cache(&target, cx);
+                    if awaited && !has_data && !prefetching {
+                        // The prefetch failed and kept no reason: load here, which shows one.
+                        this.refresh(cx);
+                    }
                     cx.notify();
                 }
             }));

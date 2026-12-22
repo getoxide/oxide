@@ -4,6 +4,7 @@ pub mod image_inspection;
 pub mod images;
 pub mod loading;
 pub mod markdown;
+pub mod mascot;
 pub mod menu;
 pub mod release_tags;
 pub mod resize_handle;
