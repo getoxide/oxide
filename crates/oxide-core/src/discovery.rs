@@ -2,7 +2,7 @@
 //! folders included. A parallel walk with a depth limit.
 
 use oxide_platform::sync::LockExt as _;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -59,7 +59,7 @@ pub fn default_roots(user_home: &Path) -> Vec<PathBuf> {
 /// A repository is a folder holding a `.git` directory. Roots that don't exist
 /// are ignored.
 pub fn find_repositories(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let visited = Mutex::new(HashSet::new());
+    let visited = Mutex::new(HashMap::new());
     let mut found: Vec<PathBuf> = roots
         .par_iter()
         .filter_map(|root| root.canonicalize().ok())
@@ -71,17 +71,47 @@ pub fn find_repositories(roots: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
+/// The depths at which the walk reached a folder. Keyed by canonical path, so a symlink loop ends:
+/// each turn comes back deeper. A folder is walked again only when a route sees more below it
+/// (less deep, or free to follow symlinks), so what is found does not depend on which came first.
+#[derive(Default)]
+struct Routes {
+    /// The least depth of a route that follows symlinks.
+    outside_repository: Option<usize>,
+    /// The least depth of a route that came through a repository.
+    in_repository: Option<usize>,
+}
+
+impl Routes {
+    /// Records a route; false when an earlier one already saw everything it would.
+    fn improve(&mut self, depth: usize, in_repository: bool) -> bool {
+        let covers = |earlier: Option<usize>| earlier.is_some_and(|least| least <= depth);
+        if covers(self.outside_repository) || (in_repository && covers(self.in_repository)) {
+            return false;
+        }
+        if in_repository {
+            self.in_repository = Some(depth);
+        } else {
+            self.outside_repository = Some(depth);
+        }
+        true
+    }
+}
+
 /// `in_repository`: `dir` is below a repository. Symlinks there are the repository's content,
 /// which a clone brings from elsewhere, so they are not followed.
 fn walk(
     dir: &Path,
     depth: usize,
     in_repository: bool,
-    visited: &Mutex<HashSet<PathBuf>>,
+    visited: &Mutex<HashMap<PathBuf, Routes>>,
 ) -> Vec<PathBuf> {
-    // `dir` is canonical, so a symlink loop or a second route to the same
-    // folder is seen once.
-    if !visited.lock_recover().insert(dir.to_path_buf()) {
+    if !visited
+        .lock_recover()
+        .entry(dir.to_path_buf())
+        .or_default()
+        .improve(depth, in_repository)
+    {
         return vec![];
     }
     // A repository can hold independent ones in its folders, so the walk goes on below it.
