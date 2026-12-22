@@ -3951,7 +3951,7 @@ fn code_workbench_status_bar_content_is_centred_above_the_window_edge(cx: &mut T
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        // macOS draws a one-pixel line inside the window, over the bottom of the bar.
+        // macOS draws a one-point line inside the window, over the bottom of the bar.
         let window_edge = if cfg!(target_os = "macos") { 1.0 } else { 0.0 };
         let padding = f32::from(window.rem_size()) * 0.25;
         let problems = window.find("code-problems-toggle").bounds();
