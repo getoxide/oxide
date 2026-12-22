@@ -1566,6 +1566,15 @@ impl WorkspaceShell {
         let Some(tab_id) = self.model.read(cx).selected_tab_id else {
             return;
         };
+        self.detach_terminal_by_id(tab_id, window, cx);
+    }
+
+    pub(super) fn detach_terminal_by_id(
+        &mut self,
+        tab_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(shell_id) = self
             .terminal_views
             .get(&tab_id)
@@ -1587,6 +1596,8 @@ impl WorkspaceShell {
                         if m.selected_tab_id == Some(tab_id) {
                             m.selected_tab_id = m.tabs.first().map(|t| t.id);
                         }
+                        let storage = oxide_ui::bridge::CoreGlobal::read(cx).storage.clone();
+                        m.persist_session(&storage);
                         cx.notify();
                     });
                     window.push_notification("Detached from SSH session.", cx);

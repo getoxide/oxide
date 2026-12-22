@@ -273,6 +273,44 @@ impl WorkspaceShell {
             Rc::new(|s, w, cx| s.add_ssh_host(w, cx)),
         ));
         entries.push(shell_cmd(
+            "remote-ssh-sessions",
+            "Terminal",
+            "Remote SSH Sessions…",
+            None,
+            Rc::new(|s, w, cx| {
+                let target_key = {
+                    let m = s.model.read(cx);
+                    m.selected_tab()
+                        .and_then(|t| t.ssh.as_ref())
+                        .map(|ssh| ssh.connection_key.clone())
+                        .filter(|k| {
+                            matches!(
+                                m.ssh_transport_mode(k),
+                                Some(oxide_core::SshTransportMode::Persistent)
+                            )
+                        })
+                        .or_else(|| {
+                            oxide_ui::bridge::CoreGlobal::read(cx)
+                                .core
+                                .connected_ssh_hosts()
+                                .into_iter()
+                                .find(|c| {
+                                    matches!(
+                                        c.transport_mode,
+                                        oxide_core::SshTransportMode::Persistent
+                                    )
+                                })
+                                .map(|c| c.connection_key)
+                        })
+                };
+                if let Some(key) = target_key {
+                    s.open_remote_ssh_sessions_dialog(&key, w, cx);
+                } else {
+                    w.push_notification("Connect to a persistent SSH host first.", cx);
+                }
+            }),
+        ));
+        entries.push(shell_cmd(
             "new-terminal-here",
             "Terminal",
             "New Terminal Here",

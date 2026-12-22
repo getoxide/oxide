@@ -4,11 +4,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::{AsyncApp, Context, Window};
+use gpui_kit::{AsyncApp, Context, Focusable as _, Window};
 use oxide_core::{LockExt as _, SshUploadItem, SshUploadProgress, diag};
 
 use super::TerminalSessionView;
-use super::clipboard::format_dropped_paths_text;
+use super::clipboard::{
+    format_clipboard_image_path_for_pty, format_dropped_paths_text, merge_composer_dropped_text,
+};
+use super::input::set_command_line;
 use crate::model::SshUploadStatusSnapshot;
 use oxide_ui::bridge::CoreGlobal;
 
@@ -43,6 +46,8 @@ impl TerminalSessionView {
             .map(|ssh| ssh.connection_key.clone());
         let ssh_command = self.model.running_command.clone();
         let core = CoreGlobal::read(cx).core.clone();
+        let is_clipboard_image = items.len() == 1 && items[0].remove_after;
+        let window_handle = window.window_handle();
         let file_count = items.len();
         let first_file_name = items[0]
             .path
@@ -104,8 +109,25 @@ impl TerminalSessionView {
                     Ok(remote_paths) => {
                         let pathbufs: Vec<PathBuf> =
                             remote_paths.into_iter().map(PathBuf::from).collect();
-                        if let Some(text) = format_dropped_paths_text(&pathbufs, false) {
+                        let pty_active =
+                            this.model.running || this.model.fullscreen_parser_active();
+                        if pty_active && is_clipboard_image && pathbufs.len() == 1 {
+                            let text = format_clipboard_image_path_for_pty(&pathbufs[0], false);
                             this.paste_to_pty(&text, cx);
+                        } else if pty_active {
+                            if let Some(text) = format_dropped_paths_text(&pathbufs, false) {
+                                this.paste_to_pty(&text, cx);
+                            }
+                        } else if let Some(text) = format_dropped_paths_text(&pathbufs, false) {
+                            let composer = this.composer.clone();
+                            let _updated = window_handle.update(cx, |_, window, cx| {
+                                let current = composer.read(cx).value().to_string();
+                                let next = merge_composer_dropped_text(&current, &text);
+                                composer.update(cx, |input, cx| {
+                                    set_command_line(input, next, window, cx);
+                                });
+                                composer.read(cx).focus_handle(cx).focus(window, cx);
+                            });
                         }
                     }
                     Err(err) => {
@@ -118,7 +140,9 @@ impl TerminalSessionView {
 
         self._ssh_upload_task = Some(task);
         self.apply_effects(cx);
-        self.focus_handle.focus(window, cx);
+        if self.model.running || self.model.fullscreen_parser_active() {
+            self.focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 

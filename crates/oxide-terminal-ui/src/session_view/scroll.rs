@@ -44,14 +44,14 @@ impl TerminalSessionView {
     }
 
     pub(super) fn max_fullscreen_scroll_px(&self, line_height: f32) -> f32 {
-        (self.model.fullscreen_parser.screen().scrollback_len() as f32) * line_height
+        (self.model.fullscreen_scrollback_len() as f32) * line_height
     }
 
     #[cfg(test)]
     pub(super) fn is_fullscreen_scrolled_up(&self) -> bool {
-        self.model.ssh_session.is_some()
+        self.model.allows_fullscreen_scrollback()
             && !self.model.ssh_peek_blocks
-            && !self.model.fullscreen_parser.screen().alternate_screen()
+            && !self.model.is_alternate_screen()
             && self.fullscreen_scroll_offset_px > 0.5
     }
 
@@ -241,16 +241,16 @@ impl TerminalSessionView {
 
         let mut scrolled = false;
         if let Some(start) = self.drag_anchor.get() {
-            let alt_screen = self.model.fullscreen_parser.screen().alternate_screen();
-            if self.model.ssh_session.is_some() && !alt_screen && geom.line_height > 0.0 {
+            let alt_screen = self.model.is_alternate_screen();
+            if self.model.allows_fullscreen_scrollback() && !alt_screen && geom.line_height > 0.0 {
                 self.fullscreen_scroll_ease.cancel();
                 let max_px = self.max_fullscreen_scroll_px(geom.line_height);
                 let next = (self.fullscreen_scroll_offset_px - delta_px).clamp(0.0, max_px);
                 if (next - self.fullscreen_scroll_offset_px).abs() > 1e-4 {
                     self.fullscreen_scroll_offset_px = next;
-                    let (screen_rows, _) = self.model.fullscreen_parser.screen().size();
+                    let (screen_rows, _) = self.model.fullscreen_screen_size();
                     let (_, start_row, _, subpixel_shift) = fullscreen_scroll_window(
-                        self.model.fullscreen_parser.screen().scrollback_len(),
+                        self.model.fullscreen_scrollback_len(),
                         screen_rows.get(),
                         (geom.viewport_bottom - geom.viewport_top).max(0.0),
                         geom.line_height,
@@ -310,9 +310,9 @@ impl TerminalSessionView {
             cx.notify();
         }
         let (mouse_mode, mouse_encoding) = self.model.active_mouse_protocol();
-        let screen = self.model.fullscreen_parser.screen();
-        if mouse_mode == vt100::MouseProtocolMode::None && !screen.alternate_screen() {
-            if self.model.ssh_session.is_some() && scroll.line_height > 0.0 {
+        let alt_screen = self.model.is_alternate_screen();
+        if mouse_mode == vt100::MouseProtocolMode::None && !alt_screen {
+            if self.model.allows_fullscreen_scrollback() && scroll.line_height > 0.0 {
                 if scroll.is_pixels {
                     self.fullscreen_scroll_ease.cancel();
                 }
@@ -364,8 +364,8 @@ impl TerminalSessionView {
                     }
                 }
             }
-        } else if screen.alternate_screen() {
-            let key: &[u8] = match (up, screen.application_cursor()) {
+        } else if alt_screen {
+            let key: &[u8] = match (up, self.model.active_application_cursor()) {
                 (true, true) => b"\x1bOA",
                 (true, false) => b"\x1b[A",
                 (false, true) => b"\x1bOB",

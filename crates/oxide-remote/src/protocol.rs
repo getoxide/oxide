@@ -45,6 +45,16 @@ pub struct RemoteSessionInfo {
 pub struct PassiveTerminalState {
     pub kkp_flags: u32,
     pub alt_screen: bool,
+    #[serde(default)]
+    pub bracketed_paste: bool,
+    #[serde(default)]
+    pub application_cursor: bool,
+    #[serde(default)]
+    pub focus_reporting: bool,
+    #[serde(default)]
+    pub mouse_mode: u16,
+    #[serde(default)]
+    pub mouse_encoding: u16,
     pub last_osc_7501: Option<String>,
     pub last_title: Option<String>,
     #[serde(default)]
@@ -163,9 +173,11 @@ fn write_raw_frame(writer: &mut impl Write, kind: u8, payload: &[u8]) -> io::Res
     }
     let len = u32::try_from(total)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
-    writer.write_all(&len.to_be_bytes())?;
-    writer.write_all(&[kind])?;
-    writer.write_all(payload)?;
+    let mut frame = Vec::with_capacity(4 + total);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.push(kind);
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame)?;
     writer.flush()
 }
 
@@ -398,6 +410,11 @@ mod tests {
                 state: PassiveTerminalState {
                     kkp_flags: 9,
                     alt_screen: true,
+                    bracketed_paste: true,
+                    application_cursor: true,
+                    focus_reporting: true,
+                    mouse_mode: 1002,
+                    mouse_encoding: 1006,
                     last_osc_7501: Some("working".to_owned()),
                     last_title: Some("vim".to_owned()),
                     osc_7501_status: Some(RemoteTerminalStatus::Working),

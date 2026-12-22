@@ -17,7 +17,7 @@ use oxide_ui::widgets::menu::context_menu_item;
 impl TerminalSessionView {
     pub(super) fn render_fullscreen(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let view_entity = cx.entity();
-        let screen = self.model.fullscreen_snapshot();
+        let screen = self.model.fullscreen_parser_handle();
         let view_resize = view_entity.clone();
         let view_scroll = view_entity.clone();
         let view_mouse = view_entity.clone();
@@ -29,13 +29,7 @@ impl TerminalSessionView {
         let link_hint_anchor = self.link_hint_anchor.clone();
         let link_hover_state = self.link_hover_state.clone();
         let mouse_track = self.mouse_track.clone();
-        let osc8_links = Rc::new(
-            self.model
-                .fullscreen_parser
-                .callbacks()
-                .osc8
-                .snapshot(self.model.fullscreen_parser.screen()),
-        );
+        let osc8_links = Rc::new(self.model.fullscreen_osc8_snapshot());
         div()
             .id(("terminal-alt-container", self.model.tab_id))
             .test_support()

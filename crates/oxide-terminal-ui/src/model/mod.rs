@@ -18,7 +18,7 @@ mod tests;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent_icons::CliAgent;
@@ -103,6 +103,8 @@ pub(super) struct TerminalModel {
     pub(super) ssh_session: Option<ActiveSshSession>,
     pub(super) ssh: Option<TerminalSshHost>,
     pub(super) is_persistent_ssh: bool,
+    pub(super) remote_foreground_active: bool,
+    pub(super) replay_bytes_remaining: usize,
     pub(super) remote_agent: Option<CliAgent>,
     pub(super) remote_status: Option<TerminalStatus>,
     pub(super) ssh_peek_blocks: bool,
@@ -134,9 +136,7 @@ pub(super) struct TerminalModel {
     pub(super) branch_choices: Vec<BranchChoice>,
     pub(super) branch_loading: bool,
     pub(super) branch_error: Option<String>,
-    pub(super) fullscreen_parser: vt100::Parser<TerminalQueryHandler>,
-    /// The full-screen parser's screen as last drawn; cleared when it changes.
-    fullscreen_screen: Option<Rc<RefCell<vt100::Screen>>>,
+    pub(super) fullscreen_parser: Arc<Mutex<vt100::Parser<TerminalQueryHandler>>>,
     /// An empty screen the size of the PTY, which the measuring grid compares its cells against.
     pub(super) pty_screen: Rc<RefCell<vt100::Screen>>,
     pub(super) pty_rows: u16,
@@ -201,6 +201,8 @@ impl TerminalModel {
             ssh_session: None,
             ssh: None,
             is_persistent_ssh: false,
+            remote_foreground_active: false,
+            replay_bytes_remaining: 0,
             remote_agent: None,
             remote_status: None,
             ssh_peek_blocks: false,
@@ -227,13 +229,12 @@ impl TerminalModel {
             branch_choices: Vec::new(),
             branch_loading: false,
             branch_error: None,
-            fullscreen_parser: vt100::Parser::new_with_callbacks(
+            fullscreen_parser: Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
                 block::nz(pty_rows),
                 block::nz(pty_cols),
                 screens::FULLSCREEN_SCROLLBACK_LINES,
                 TerminalQueryHandler::default(),
-            ),
-            fullscreen_screen: None,
+            ))),
             pty_screen: Rc::new(RefCell::new(
                 vt100::Parser::new(block::nz(pty_rows), block::nz(pty_cols), 0)
                     .screen()

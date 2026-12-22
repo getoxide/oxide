@@ -1149,9 +1149,38 @@ impl WorkspaceShell {
                             ))
                         })
                         .when(!is_disconnected && is_persistent, |m3| {
+                            let weak_sessions = weak_reconn.clone();
+                            let key_sessions = key.clone();
+                            let weak_detach_one = weak_reconn.clone();
                             m3.item(context_menu_item(
+                                ("ctx-term-ssh-sessions", tab_id),
+                                "Remote sessions…",
+                                None,
+                                !is_reconnecting,
+                                move |_, window, cx| {
+                                    let _updated = weak_sessions.update(cx, |shell, cx| {
+                                        shell.open_remote_ssh_sessions_dialog(
+                                            &key_sessions,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ))
+                            .item(context_menu_item(
+                                ("ctx-term-ssh-detach-one", tab_id),
+                                "Detach terminal",
+                                None,
+                                !is_reconnecting,
+                                move |_, window, cx| {
+                                    let _updated = weak_detach_one.update(cx, |shell, cx| {
+                                        shell.detach_terminal_by_id(tab_id, window, cx);
+                                    });
+                                },
+                            ))
+                            .item(context_menu_item(
                                 ("ctx-term-ssh-detach", tab_id),
-                                "Detach",
+                                "Detach host",
                                 None,
                                 !is_reconnecting,
                                 move |_, _, cx| {
@@ -2139,7 +2168,25 @@ impl WorkspaceShell {
                                                 ))
                                             })
                                             .when(!is_disconnected && is_persistent, |m3| {
+                                                let s_sessions = s_conn.clone();
+                                                let k_sessions = k_conn.clone();
                                                 m3.item(context_menu_item(
+                                                    ("ctx-ssh-sessions", host_key),
+                                                    "Remote sessions…",
+                                                    None,
+                                                    !is_reconnecting,
+                                                    move |_, window, cx| {
+                                                        let _updated =
+                                                            s_sessions.update(cx, |shell, cx| {
+                                                                shell.open_remote_ssh_sessions_dialog(
+                                                                    &k_sessions,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                    },
+                                                ))
+                                                .item(context_menu_item(
                                                     ("ctx-ssh-detach", host_key),
                                                     "Detach",
                                                     None,
