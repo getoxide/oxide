@@ -211,6 +211,7 @@ fn a_started_rerun_shows_its_failed_jobs_running_until_github_answers() {
     };
     let mut model = showing(1);
     let mut failed = detail(1, "body");
+    failed.merge_state = MergeState::Blocked;
     failed.checks = vec![
         job("mac", CheckState::Failure, 7, true),
         job("gate", CheckState::Failure, 7, false),
@@ -246,6 +247,14 @@ fn a_started_rerun_shows_its_failed_jobs_running_until_github_answers() {
             .is_empty()
     );
     assert!(model.checks_poll_due());
+
+    // GitHub still reports the old failures: it is asked again, a limited number of times.
+    let mut stale = marked;
+    for check in &mut stale.checks {
+        check.state = CheckState::Failure;
+    }
+    model.set_detail(stale);
+    assert_eq!((0..20).filter(|_| model.checks_poll_due()).count(), 10);
 }
 
 #[test]

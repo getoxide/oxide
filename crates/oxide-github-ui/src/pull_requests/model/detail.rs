@@ -4,6 +4,8 @@ use super::*;
 
 /// How many times in a row the detail asks again for a merge state GitHub does not know yet.
 const UNKNOWN_MERGE_STATE_MAX_POLLS: u32 = 10;
+/// How many times to ask again after a rerun while GitHub still reports the old failures.
+const RERUN_MAX_POLLS: u32 = 10;
 
 /// The tabs under the header of the pull request detail, in display order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -68,7 +70,8 @@ impl PrDetailCache {
                 d.viewer_is_admin,
             )
         });
-        let rerun_runs = if live {
+        // Only a blocked merge gives its button up: with no required check GitHub still merges.
+        let rerun_runs = if live && d.merge_state == MergeState::Blocked {
             rerunnable_runs(&d.checks)
         } else {
             Vec::new()
@@ -138,6 +141,7 @@ impl PullRequestsModel {
         self.auto_merge = false;
         self.manual_merge_chosen = false;
         self.unknown_merge_polls = 0;
+        self.rerun_polls_left = 0;
     }
 
     /// What to show while `number` is fetched: the cached answer, else what is already shown of
@@ -293,8 +297,8 @@ impl PullRequestsModel {
         Some(slots)
     }
 
-    /// Whether the shown pull request is worth asking about again soon: checks still run, or
-    /// GitHub has not said yet whether it can be merged.
+    /// Whether the shown pull request is worth asking about again soon: checks still run,
+    /// GitHub has not said yet whether it can be merged, or a rerun was just accepted.
     pub(in crate::pull_requests) fn checks_poll_due(&mut self) -> bool {
         let (PrMode::Detail(_), Some(d)) = (self.mode, &self.detail) else {
             return false;
@@ -308,6 +312,9 @@ impl PullRequestsModel {
             && self.unknown_merge_polls < UNKNOWN_MERGE_STATE_MAX_POLLS
         {
             self.unknown_merge_polls += 1;
+            true
+        } else if self.rerun_polls_left > 0 {
+            self.rerun_polls_left -= 1;
             true
         } else {
             false
@@ -333,6 +340,7 @@ impl PullRequestsModel {
             }
         }
         self.set_detail(detail.clone());
+        self.rerun_polls_left = RERUN_MAX_POLLS;
         Some(detail)
     }
 

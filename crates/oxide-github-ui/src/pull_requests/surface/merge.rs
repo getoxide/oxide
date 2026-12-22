@@ -148,7 +148,8 @@ impl PullRequestsSurface {
     }
 
     /// On success the jobs show as running at once and the fast poll takes over: right after the
-    /// request GitHub can still report the old failures.
+    /// request GitHub can still report the old failures. On a refusal the detail is read again, as
+    /// some of the runs may have started.
     pub(super) fn finish_rerun(
         &mut self,
         target: &oxide_core::GithubTarget,
@@ -159,6 +160,8 @@ impl PullRequestsSurface {
     ) {
         self.model.end_merge_action();
         if let Err(err) = result {
+            // The fetch clears the error, so it is set after.
+            self.refetch_if_open(target, number, cx);
             self.model.error = Some(err.to_string());
         } else if self.model.target.as_ref() == Some(target)
             && let Some(detail) = self.model.mark_rerun(number, runs)

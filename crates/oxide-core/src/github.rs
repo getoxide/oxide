@@ -269,7 +269,8 @@ pub struct PullRequestCheck {
     /// only these, so a matrix job or an optional check does not hold the merge up.
     pub required: bool,
     /// A failure because time ran out (no runner picked the job up, or a job or step reached its
-    /// limit), not because of the code. Only the detail of a live pull request says.
+    /// limit), not because of the code. Complete only in the detail of a live pull request, which
+    /// reads the annotations; elsewhere only GitHub's own `TIMED_OUT` conclusion counts.
     pub timed_out: bool,
     /// The GitHub Actions workflow run it belongs to.
     pub run_id: Option<u64>,
@@ -1652,7 +1653,7 @@ fn required_check_names(gh: &Gh, loc: RepoLocation<'_>, number: u32) -> Vec<Stri
 fn timed_out_check_urls(gh: &Gh, loc: RepoLocation<'_>, number: u32) -> Vec<String> {
     let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){\
         pullRequest(number:$number){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{\
-        ... on CheckRun{detailsUrl annotations(first:20){nodes{annotationLevel message}}}}}}}}}}}}";
+        ... on CheckRun{detailsUrl annotations(first:50){nodes{annotationLevel message}}}}}}}}}}}}";
     let jq = ".data.repository.pullRequest.commits.nodes[].commit.statusCheckRollup.contexts.nodes[] \
         | select(.detailsUrl) | {url: .detailsUrl, messages: [.annotations.nodes[]? \
         | select(.annotationLevel == \"FAILURE\") | .message]} | select(.messages | length > 0)";
@@ -1855,18 +1856,23 @@ pub(crate) fn set_pull_request_draft(
     Ok(())
 }
 
-/// Merges the base branch into the pull request's branch.
-/// "Re-run failed jobs" on each workflow run. Through `gh api`, whose path names the repository
+/// "Re-run failed jobs" on each workflow run. One GitHub refuses does not keep the others from
+/// starting; the first refusal is returned. Through `gh api`, whose path names the repository
 /// for a remote one too; `gh run rerun` would need a `--repo` of its own.
 pub(crate) fn rerun_failed_jobs(gh: &Gh, loc: RepoLocation<'_>, run_ids: &[u64]) -> Result<()> {
     gh.require_ready(loc.cwd())?;
+    let mut outcome = Ok(());
     for id in run_ids {
         let path = format!("repos/{{owner}}/{{repo}}/actions/runs/{id}/rerun-failed-jobs");
-        gh.run_loc(loc, &["api", "--method", "POST", &path])?;
+        let started = gh.run_loc(loc, &["api", "--method", "POST", &path]);
+        if outcome.is_ok() {
+            outcome = started.map(|_| ());
+        }
     }
-    Ok(())
+    Ok(outcome?)
 }
 
+/// Merges the base branch into the pull request's branch.
 pub(crate) fn update_pull_request_branch(
     gh: &Gh,
     loc: RepoLocation<'_>,

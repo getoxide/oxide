@@ -2002,12 +2002,21 @@ fn rerunning_failed_jobs_asks_github_for_each_run() {
 
     let mut refused = ok_state();
     refused["rerun_error"] = "This workflow is already running".into();
+    refused["rerun_refused"] = "77".into();
     install_gh(&f, &refused);
     let err = f
         .core
-        .rerun_failed_jobs_for_target(&project, &[77])
+        .rerun_failed_jobs_for_target(&project, &[77, 78])
         .unwrap_err();
     assert!(err.to_string().contains("already running"));
+    assert_eq!(
+        read_state(&f)["reruns"],
+        serde_json::json!([[
+            "POST",
+            "repos/{owner}/{repo}/actions/runs/78/rerun-failed-jobs"
+        ]]),
+        "a refused run does not keep the next one from starting"
+    );
 }
 
 #[test]

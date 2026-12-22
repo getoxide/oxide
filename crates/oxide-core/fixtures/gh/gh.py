@@ -145,8 +145,10 @@ if len(args) > 1 and args[0] == "api" and args[1].startswith(REVIEWS) and args[1
     sys.exit(0)
 
 if len(args) > 1 and args[0] == "api" and args[-1].endswith("/rerun-failed-jobs"):
-    # The failed jobs of a workflow run started again; `rerun_error` refuses it.
-    if state.get("rerun_error"):
+    # The failed jobs of a workflow run started again; `rerun_error` refuses it, for the run
+    # `rerun_refused` only when that is set.
+    run = args[-1].split("/")[-2]
+    if state.get("rerun_error") and state.get("rerun_refused", run) == run:
         sys.stderr.write(state["rerun_error"] + "\n")
         sys.exit(1)
     state.setdefault("reruns", []).append([flag("--method"), args[-1]])

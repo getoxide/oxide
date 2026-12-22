@@ -1127,11 +1127,24 @@ fn rerun_takes_the_place_of_merge_while_a_timeout_holds_the_pull_request(
     ];
     let mut code_failure = detail.clone();
     code_failure.checks[0].timed_out = false;
+    let mut mergeable = detail.clone();
+    mergeable.merge_state = MergeState::Unstable;
 
     cx.update_window(handle, |_, window, cx| {
         open_cached_detail(&surface, code_failure, cx);
         window.render_frame(cx);
         assert!(window.try_find("pr-merge-split-main").is_some());
+        assert!(window.try_find("pr-rerun-failed").is_none());
+
+        surface.update(cx, |s, cx| {
+            s.set_detail(mergeable);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-merge-split-main").is_some(),
+            "GitHub still allows the merge"
+        );
         assert!(window.try_find("pr-rerun-failed").is_none());
 
         surface.update(cx, |s, cx| {
@@ -1142,6 +1155,15 @@ fn rerun_takes_the_place_of_merge_while_a_timeout_holds_the_pull_request(
         assert!(window.try_find("pr-rerun-failed").is_some());
         assert!(window.try_find("pr-merge-split-main").is_none());
         assert!(window.try_find("pr-close-btn").is_some());
+        assert!(window.try_find("pr-rerun-disable-auto-merge").is_none());
+
+        surface.update(cx, |s, cx| {
+            s.model.auto_merge = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("pr-rerun-failed").is_some());
+        assert!(window.try_find("pr-rerun-disable-auto-merge").is_some());
 
         window.click("pr-rerun-failed", cx);
         window.render_frame(cx);

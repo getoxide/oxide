@@ -579,6 +579,7 @@ impl PullRequestsSurface {
                 .w_full()
                 .px_3()
                 .py_2p5()
+                .gap_2()
                 .bg(palette.surface)
                 .border_t_1()
                 .border_color(palette.border)
@@ -612,6 +613,22 @@ impl PullRequestsSurface {
                                 })),
                         ),
                 )
+                // Auto-merge stays on through a rerun, so the way to turn it off stays too.
+                .when(self.model.auto_merge, |col| {
+                    col.child(
+                        Button::new("pr-rerun-disable-auto-merge")
+                            .outline()
+                            .small()
+                            .w_full()
+                            .h(px(32.0))
+                            .disabled(self.model.submitting)
+                            .icon(LucideIcon::GitMerge)
+                            .label("Disable auto-merge")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.disable_auto_merge(number, cx);
+                            })),
+                    )
+                })
                 .into_any_element();
         }
 

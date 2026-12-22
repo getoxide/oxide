@@ -96,6 +96,8 @@ pub(super) struct PullRequestsModel {
     pub(super) manual_merge_chosen: bool,
     pub(super) merge_in_flight: Option<MergeActionInFlight>,
     unknown_merge_polls: u32,
+    /// Polls left for GitHub to report the jobs of an accepted rerun as running.
+    rerun_polls_left: u32,
     /// The pull request the comment inputs hold text for, and the text set aside for others.
     inputs_for: Option<(GithubTarget, u32)>,
     unsent: HashMap<(GithubTarget, u32), UnsentText>,
