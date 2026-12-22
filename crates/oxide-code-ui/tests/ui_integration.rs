@@ -3926,6 +3926,47 @@ fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn code_workbench_status_bar_content_is_centred_above_the_window_edge(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("status-bar-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("notes.txt"), "a\n").expect("write notes");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("notes.txt".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // macOS draws a one-point line inside the window, over the bottom of the bar.
+        let window_edge = if cfg!(target_os = "macos") { 1.0 } else { 0.0 };
+        let padding = f32::from(window.rem_size()) * 0.25;
+        let problems = window.find("code-problems-toggle").bounds();
+        let language = window.find("code-language-btn").bounds();
+        assert_eq!(problems.center().y, language.center().y);
+        let below = 700.0 - f32::from(problems.bottom()) - window_edge;
+        assert!(
+            (below - padding).abs() < 0.01,
+            "expected {padding} below the content, got {below}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &mut TestAppContext) {
     use oxide_code::indentation::LineEnding;
 

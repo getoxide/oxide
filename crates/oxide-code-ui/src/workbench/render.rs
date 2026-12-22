@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// The space under the status bar's content: the component's own, plus the line macOS draws
+/// inside a window along its edge, over the bottom of the bar. A full-screen window has no edge.
+fn status_bar_bottom_padding(rem_size: Pixels, macos: bool, fullscreen: bool) -> Pixels {
+    let window_edge = if macos && !fullscreen {
+        px(1.0)
+    } else {
+        px(0.0)
+    };
+    rem_size * 0.25 + window_edge
+}
+
 fn documentation_text(doc: &Documentation) -> &str {
     match doc {
         Documentation::String(s) => s.as_str(),
@@ -2155,6 +2166,12 @@ impl Render for CodeWorkbenchView {
                 };
 
                 StatusBar::new()
+                    // Keeps the content centred in the part of the bar the window edge leaves visible.
+                    .pb(status_bar_bottom_padding(
+                        window.rem_size(),
+                        cfg!(target_os = "macos"),
+                        window.is_fullscreen(),
+                    ))
                     .left(
                         h_flex()
                             .flex_none()
@@ -3181,5 +3198,19 @@ impl Render for CodeWorkbenchView {
                     )
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_macos_window_with_an_edge_adds_it_to_the_status_bar_padding() {
+        let rem = px(16.0);
+        assert_eq!(status_bar_bottom_padding(rem, true, false), px(5.0));
+        assert_eq!(status_bar_bottom_padding(rem, true, true), px(4.0));
+        assert_eq!(status_bar_bottom_padding(rem, false, false), px(4.0));
+        assert_eq!(status_bar_bottom_padding(rem, false, true), px(4.0));
     }
 }
