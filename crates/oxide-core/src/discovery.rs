@@ -63,7 +63,7 @@ pub fn find_repositories(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = roots
         .par_iter()
         .filter_map(|root| root.canonicalize().ok())
-        .flat_map_iter(|root| walk(&root, 0, &visited))
+        .flat_map_iter(|root| walk(&root, 0, false, &visited))
         .map(|path| dunce::simplified(&path).to_path_buf())
         .collect();
     found.sort();
@@ -71,7 +71,14 @@ pub fn find_repositories(roots: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-fn walk(dir: &Path, depth: usize, visited: &Mutex<HashSet<PathBuf>>) -> Vec<PathBuf> {
+/// `in_repository`: `dir` is below a repository. Symlinks there are the repository's content,
+/// which a clone brings from elsewhere, so they are not followed.
+fn walk(
+    dir: &Path,
+    depth: usize,
+    in_repository: bool,
+    visited: &Mutex<HashSet<PathBuf>>,
+) -> Vec<PathBuf> {
     // `dir` is canonical, so a symlink loop or a second route to the same
     // folder is seen once.
     if !visited.lock_recover().insert(dir.to_path_buf()) {
@@ -79,9 +86,11 @@ fn walk(dir: &Path, depth: usize, visited: &Mutex<HashSet<PathBuf>>) -> Vec<Path
     }
     // A repository can hold independent ones in its folders, so the walk goes on below it.
     let mut found = vec![];
-    if dir.join(".git").is_dir() {
+    let is_repository = dir.join(".git").is_dir();
+    if is_repository {
         found.push(dir.to_path_buf());
     }
+    let in_repository = in_repository || is_repository;
     if depth >= MAX_DEPTH {
         return found;
     }
@@ -97,7 +106,7 @@ fn walk(dir: &Path, depth: usize, visited: &Mutex<HashSet<PathBuf>>) -> Vec<Path
                 return false;
             }
             e.file_type()
-                .map(|ft| ft.is_dir() || ft.is_symlink())
+                .map(|ft| ft.is_dir() || (ft.is_symlink() && !in_repository))
                 .unwrap_or(false)
         })
         .filter_map(|e| e.path().canonicalize().ok())
@@ -106,7 +115,7 @@ fn walk(dir: &Path, depth: usize, visited: &Mutex<HashSet<PathBuf>>) -> Vec<Path
     found.par_extend(
         children
             .par_iter()
-            .flat_map_iter(|child| walk(child, depth + 1, visited)),
+            .flat_map_iter(|child| walk(child, depth + 1, in_repository, visited)),
     );
     found
 }

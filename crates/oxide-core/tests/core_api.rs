@@ -257,10 +257,30 @@ mod discovery {
         let inner = outer.join("client/inner");
         repo(&outer);
         repo(&inner);
+        // The skipped folders and the depth limit hold below a repository too.
+        repo(&outer.join("node_modules/dependency"));
+        repo(&outer.join("l2/l3/l4/l5/too-deep"));
 
         let found = f.core.rescan_projects().unwrap();
 
         assert_eq!(names(&found), ["inner", "outer"]);
+    }
+
+    #[test]
+    fn a_symlink_inside_a_repository_does_not_lead_the_scan_out_of_it() {
+        if !crate::support::unix_only("symlinks") {
+            return;
+        }
+        let f = fixture();
+        let elsewhere = tempfile::tempdir().unwrap();
+        repo(&elsewhere.path().join("outside"));
+        let cloned = f.root.join("cloned");
+        repo(&cloned);
+        fs::create_dir_all(cloned.join("docs")).unwrap();
+        symlink(elsewhere.path(), &cloned.join("link"));
+        symlink(elsewhere.path(), &cloned.join("docs/link"));
+
+        assert_eq!(names(&f.core.rescan_projects().unwrap()), ["cloned"]);
     }
 
     #[test]
