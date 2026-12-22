@@ -13,19 +13,19 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, FocusHandle, InteractiveElement as _, IntoElement as _, KeyDownEvent,
-    ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window, div, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, div, px,
 };
 use oxide_core::{FormAnswer, FormElement, GithubTarget, IssueTemplateSet, PullRequestLabel};
 
 use super::IssuesSurface;
 use super::compose::{AnswerInput, template_name};
 use crate::issues::model::compose::IssueField;
-use crate::widgets::create_form::render_repository;
 use crate::widgets::create_form::{
     ChoiceRowProps, CreateFooterProps, CreateHeaderProps, CreateNavProps, FOOTER_BUTTON_HEIGHT,
     FieldProps, choice_focus_key, field_name, known_repository, render_card, render_choice_row,
     render_create_fields, render_create_footer, render_create_header, render_create_nav,
-    render_field,
+    render_field, render_repository, set_chosen,
 };
 use crate::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::widgets::people::{PeopleCardProps, render_people_card};
@@ -651,7 +651,14 @@ impl IssuesSurface {
                             }))
                             .into_any_element()
                         });
-                        render_check_group(group, boxes.collect(), window, cx)
+                        render_check_group(
+                            group,
+                            idx,
+                            field_name(label, *required),
+                            boxes.collect(),
+                            window,
+                            cx,
+                        )
                     }
                 };
                 render_field(
@@ -693,7 +700,14 @@ impl IssuesSurface {
                         }))
                         .into_any_element()
                 });
-                let control = render_check_group(input_of(id), boxes.collect(), window, cx);
+                let control = render_check_group(
+                    input_of(id),
+                    idx,
+                    field_name(label, false),
+                    boxes.collect(),
+                    window,
+                    cx,
+                );
                 render_field(
                     FieldProps {
                         label,
@@ -711,6 +725,8 @@ impl IssuesSurface {
 
 fn render_check_group(
     input: Option<&AnswerInput>,
+    idx: usize,
+    name: impl Into<SharedString>,
     boxes: Vec<AnyElement>,
     window: &mut Window,
     cx: &mut App,
@@ -727,6 +743,9 @@ fn render_check_group(
         });
     }
     v_flex()
+        .id(SharedString::from(format!("issue-form-group-{idx}")))
+        .role(gpui_kit::Role::Group)
+        .aria_label(name)
         .w_full()
         .gap_1p5()
         .when_some(input, |group, input| match input {
@@ -735,12 +754,4 @@ fn render_check_group(
         })
         .children(boxes)
         .into_any_element()
-}
-
-/// Adds `name` to the chosen ones, or takes it off.
-fn set_chosen(chosen: &mut Vec<String>, name: String, add: bool) {
-    chosen.retain(|other| other != &name);
-    if add {
-        chosen.push(name);
-    }
 }

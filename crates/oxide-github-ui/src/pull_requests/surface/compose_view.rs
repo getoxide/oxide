@@ -429,11 +429,7 @@ impl PullRequestsSurface {
             Rc::new(move |name, add, cx| {
                 surface.update(cx, |this, cx| {
                     if let Some(form) = &mut this.model.create {
-                        let chosen = chosen(form);
-                        chosen.retain(|other| other != &name);
-                        if add {
-                            chosen.push(name);
-                        }
+                        crate::widgets::create_form::set_chosen(chosen(form), name, add);
                     }
                     cx.notify();
                 });

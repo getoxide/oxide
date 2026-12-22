@@ -55,7 +55,7 @@ impl PullRequestsSurface {
         if self.is_sending_create() {
             return;
         }
-        self.park_create();
+        self.park_create(cx);
         self.model.highlighted_pr = Some(number);
         self.model.reset_detail_choices();
         self.reset_detail_disclosures();

@@ -210,9 +210,12 @@ fn scalar<'a>(
     indent: usize,
     lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
 ) -> String {
-    let folded = match raw.trim() {
-        "|" | "|-" | "|+" => false,
-        ">" | ">-" | ">+" => true,
+    // The mark may be followed by how to indent and end the block, and by a comment.
+    let header = raw.split(" #").next().unwrap_or_default().trim();
+    let folded = match header.strip_prefix(['|', '>']) {
+        Some(rest) if rest.chars().all(|c| matches!(c, '-' | '+' | '1'..='9')) => {
+            header.starts_with('>')
+        }
         _ => return strip_quotes(raw),
     };
     let depth = |line: &str| line.len() - line.trim_start().len();
@@ -775,6 +778,17 @@ body:
         let md = render_form_body(form, &answers);
         assert!(md.contains("### Problem\n\nToo slow"));
         assert!(md.contains("- [x] I searched existing issues"));
+    }
+
+    #[test]
+    fn the_mark_of_a_block_may_say_more_than_where_it_starts() {
+        for (mark, expected) in [("|2- # as typed", "One\nTwo"), (">+ # folded", "One Two")] {
+            let mut lines = "    One\n    Two\nnext: key".lines().peekable();
+            assert_eq!(scalar(mark, 0, &mut lines), expected);
+            assert_eq!(lines.next(), Some("next: key"));
+        }
+        let mut none = "".lines().peekable();
+        assert_eq!(scalar("|x| of a", 0, &mut none), "|x| of a");
     }
 
     #[test]

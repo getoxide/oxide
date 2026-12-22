@@ -166,6 +166,11 @@ impl Fixture {
         fixture
     }
 
+    /// Runs Git in the Project's repository, as the user would in its Terminal.
+    fn git(&self, args: &[&str]) {
+        git(&self._temp.path().join("work"), args);
+    }
+
     fn write(&self, state: &Value) {
         std::fs::write(self.gh_dir.join("state.json"), state.to_string()).expect("write state");
     }
@@ -769,6 +774,7 @@ fn branches_that_cannot_be_read_can_be_asked_again(cx: &mut TestAppContext) {
 fn another_base_is_tried_after_the_branches_could_not_be_read(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx, json!({}));
     let ui = pull_requests(&fixture, cx, DOCK);
+    ui.type_text(cx, " and more");
     ui.press(cx, "escape");
     fixture.change(json!({"branches_error": "error connecting to github.com"}));
     new_pull_request(&ui, cx);
@@ -780,6 +786,75 @@ fn another_base_is_tried_after_the_branches_could_not_be_read(cx: &mut TestAppCo
     assert!(!ui.shows(cx, "pr-create-retry"), "the old error is gone");
     ui.press(cx, "mod-enter");
     assert_eq!(fixture.github()["prs"]["feature"]["baseRefName"], "release");
+}
+
+#[gpui_kit::test]
+fn an_untouched_pull_request_form_follows_the_branch_checked_out(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, json!({}));
+    let ui = pull_requests(&fixture, cx, DOCK);
+    assert_eq!(pull_request_title(&ui, cx), "Add the thing");
+    ui.press(cx, "escape");
+
+    fixture.git(&["checkout", "-q", "-b", "later", "main"]);
+    fixture.git(&["commit", "-qm", "Another thing", "--allow-empty"]);
+    new_pull_request(&ui, cx);
+    assert_eq!(pull_request_title(&ui, cx), "Another thing");
+}
+
+#[gpui_kit::test]
+fn a_form_kept_for_a_branch_that_is_gone_moves_to_the_one_checked_out(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, json!({}));
+    let ui = pull_requests(&fixture, cx, DOCK);
+    ui.type_text(cx, " and more");
+    ui.press(cx, "escape");
+
+    fixture.git(&["checkout", "-q", "-b", "later", "main"]);
+    fixture.git(&["commit", "-qm", "Another thing", "--allow-empty"]);
+    fixture.git(&["branch", "-qD", "feature"]);
+    new_pull_request(&ui, cx);
+    assert!(!ui.shows(cx, "pr-create-retry"));
+    assert_eq!(pull_request_title(&ui, cx), "Add the thing and more");
+    ui.press(cx, "mod-enter");
+    assert_eq!(
+        fixture.github()["prs"]["later"]["title"],
+        "Add the thing and more"
+    );
+}
+
+#[gpui_kit::test]
+fn a_form_opened_on_the_main_branch_works_once_there_is_another(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, json!({}));
+    fixture.git(&["checkout", "-q", "main"]);
+    fixture.git(&["branch", "-qD", "feature"]);
+    let ui = pull_requests(&fixture, cx, DOCK);
+    ui.type_text(cx, " and more");
+    ui.press(cx, "escape");
+
+    fixture.git(&["checkout", "-q", "-b", "later"]);
+    fixture.git(&["commit", "-qm", "Another thing", "--allow-empty"]);
+    new_pull_request(&ui, cx);
+    assert!(!ui.shows(cx, "pr-create-retry"));
+    ui.press(cx, "mod-enter");
+    assert!(fixture.github()["prs"]["later"].is_object());
+}
+
+#[gpui_kit::test]
+fn discard_confirmed_after_another_pull_request_opened_drops_only_the_form(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx, json!({}));
+    let ui = pull_requests(&fixture, cx, DOCK);
+    ui.type_text(cx, " and more");
+    ui.click(cx, "pr-create-discard");
+    let surface = ui.surface.clone();
+    ui.act(cx, |_, cx| surface.update(cx, |s, cx| s.open_detail(5, cx)));
+    ui.press(cx, "tab enter");
+    assert!(
+        ui.shows(cx, "pr-detail-back"),
+        "the pull request stays open"
+    );
+    new_pull_request(&ui, cx);
+    assert_eq!(pull_request_title(&ui, cx), "Add the thing");
 }
 
 #[gpui_kit::test]

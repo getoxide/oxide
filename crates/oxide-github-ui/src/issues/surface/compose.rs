@@ -220,7 +220,7 @@ impl IssuesSurface {
     }
 
     /// Sets the form aside, to be there when it is opened again.
-    pub(super) fn park_create(&mut self, _cx: &App) {
+    pub(super) fn park_create(&mut self) {
         let (Some(target), Some(inputs)) = (self.model.target.clone(), self.create.take()) else {
             return;
         };
@@ -237,7 +237,7 @@ impl IssuesSurface {
         if self.model.is_creating() {
             return;
         }
-        self.park_create(cx);
+        self.park_create();
         self.model.mode = IssuesMode::List;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -271,8 +271,12 @@ impl IssuesSurface {
         if self.model.is_creating() {
             return;
         }
+        let Some(target) = self.model.target.clone() else {
+            return;
+        };
+        let key = (self.model.terminal_id, target);
         if !self.create_changed(cx) {
-            self.forget_create(cx);
+            self.forget_create(&key, cx);
             return;
         }
         let surface = cx.entity();
@@ -280,13 +284,21 @@ impl IssuesSurface {
             "Discard this new issue?",
             "The title, description and everything else you entered will be lost.",
             "Discard",
-            move |_, cx| surface.update(cx, |this, cx| this.forget_create(cx)),
+            move |_, cx| surface.update(cx, |this, cx| this.forget_create(&key, cx)),
             window,
             cx,
         );
     }
 
-    fn forget_create(&mut self, cx: &mut Context<Self>) {
+    /// Drops the form of `key`, which may have been set aside while the user was asked.
+    fn forget_create(&mut self, key: &(Option<u32>, GithubTarget), cx: &mut Context<Self>) {
+        self.parked_create.remove(key);
+        if self.model.mode != IssuesMode::Create
+            || self.model.terminal_id != key.0
+            || self.model.target.as_ref() != Some(&key.1)
+        {
+            return;
+        }
         self.create = None;
         self.model.compose.restart();
         self.model.mode = IssuesMode::List;

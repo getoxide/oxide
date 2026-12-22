@@ -178,17 +178,31 @@ impl PullRequestsSurface {
             .any(|parked| parked.inputs.is_text_focused(window, cx))
     }
 
-    /// Sets the form aside, if one is open, to be there when it is opened again.
-    pub(super) fn park_create(&mut self) {
+    /// Sets the form aside, if one is open, to be there when it is opened again. One nobody
+    /// touched is dropped, so the next starts from the branch checked out by then.
+    pub(super) fn park_create(&mut self, cx: &App) {
+        let keep = self.model.is_creating() || self.create_changed(cx);
         if let (Some(key), Some(form), Some(inputs)) = (
             self.model.form_key(),
             self.model.create.take(),
             self.create.take(),
-        ) {
+        ) && keep
+        {
             self.parked_create
                 .insert(key, ParkedCreate { form, inputs });
         }
         self.create_menu_open = false;
+    }
+
+    /// Whether the open form holds something the user entered.
+    fn create_changed(&self, cx: &App) -> bool {
+        self.create.as_ref().is_some_and(|inputs| {
+            let (title, body) = inputs.text(cx);
+            self.model
+                .create
+                .as_ref()
+                .is_some_and(|form| form.changed(&title, &body))
+        })
     }
 
     /// Goes back to the list, keeping what was entered.
@@ -196,7 +210,7 @@ impl PullRequestsSurface {
         if self.model.is_creating() {
             return;
         }
-        self.park_create();
+        self.park_create(cx);
         self.model.mode = PrMode::List;
         self.focus_handle.focus(window, cx);
         self.scroll_highlighted_into_view();
@@ -208,15 +222,11 @@ impl PullRequestsSurface {
         if self.model.is_creating() {
             return;
         }
-        let changed = self.create.as_ref().is_some_and(|inputs| {
-            let (title, body) = inputs.text(cx);
-            self.model
-                .create
-                .as_ref()
-                .is_some_and(|form| form.changed(&title, &body))
-        });
-        if !changed {
-            self.forget_create(cx);
+        let Some(key) = self.model.form_key() else {
+            return;
+        };
+        if !self.create_changed(cx) {
+            self.forget_create(&key, cx);
             return;
         }
         let surface = cx.entity();
@@ -224,13 +234,18 @@ impl PullRequestsSurface {
             "Discard this new pull request?",
             "The title, description and everything else you entered will be lost.",
             "Discard",
-            move |_, cx| surface.update(cx, |this, cx| this.forget_create(cx)),
+            move |_, cx| surface.update(cx, |this, cx| this.forget_create(&key, cx)),
             window,
             cx,
         );
     }
 
-    fn forget_create(&mut self, cx: &mut Context<Self>) {
+    /// Drops the form of `key`, which may have been set aside while the user was asked.
+    fn forget_create(&mut self, key: &FormKey, cx: &mut Context<Self>) {
+        self.parked_create.remove(key);
+        if self.model.mode != PrMode::Create || self.model.form_key().as_ref() != Some(key) {
+            return;
+        }
         self.create = None;
         self.model.create = None;
         self.model.mode = PrMode::List;
@@ -302,7 +317,15 @@ impl PullRequestsSurface {
         run_core(
             cx,
             move |core| {
-                let draft = core.pull_request_draft_for_target(&target, head.as_deref())?;
+                let draft = match core.pull_request_draft_for_target(&target, head.as_deref()) {
+                    // A head chosen before may be gone, or no longer one to propose.
+                    Err(err) if head.is_some() => core
+                        .pull_request_draft_for_target(&target, None)
+                        .ok()
+                        .filter(|draft| !draft.heads.iter().any(|h| Some(h) == head.as_ref()))
+                        .ok_or(err)?,
+                    draft => draft?,
+                };
                 let mut bases = core.pull_request_base_branches_for_target(&target)?;
                 if !bases.contains(&draft.base) {
                     bases.insert(0, draft.base.clone());

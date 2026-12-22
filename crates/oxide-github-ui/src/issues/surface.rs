@@ -411,7 +411,7 @@ impl IssuesSurface {
             if self.model.is_creating() {
                 return;
             }
-            self.park_create(cx);
+            self.park_create();
         }
         if self.model.reset_to_list() {
             self.drop_detail_view();
@@ -454,7 +454,7 @@ impl IssuesSurface {
         if changes && self.model.target.is_some() {
             match self.model.mode {
                 IssuesMode::Detail(_) => self.park_edits(cx),
-                IssuesMode::Create => self.park_create(cx),
+                IssuesMode::Create => self.park_create(),
                 IssuesMode::List => {}
             }
         }

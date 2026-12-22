@@ -387,7 +387,7 @@ impl PullRequestsSurface {
         if self.is_sending_create() {
             return;
         }
-        self.park_create();
+        self.park_create(cx);
         self.model.forget_open();
         if !matches!(self.model.mode, PrMode::List) {
             self.model.close_detail();
@@ -458,7 +458,7 @@ impl PullRequestsSurface {
             || self.model.target != next_target
             || self.model.remote_unlinked != context.is_remote_unlinked()
         {
-            self.park_create();
+            self.park_create(cx);
         }
         let number = match self.model.switch_github_context(terminal_id, context) {
             ContextSwitch::Unchanged => return,

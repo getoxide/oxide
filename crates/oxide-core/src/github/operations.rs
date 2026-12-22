@@ -535,7 +535,8 @@ impl Core {
 
     /// Title, body and base prefilled for a new pull request from `head`, or from the head
     /// the form starts with when `None`, plus the local branches it can be opened from.
-    /// `head` is validated as an existing local branch that is not a main one. Starts `git`.
+    /// `head` is validated as an existing local branch that is not a main one. Starts `git`, and
+    /// `gh` for the pull request already open.
     pub fn pull_request_draft(
         &self,
         project_id: u32,

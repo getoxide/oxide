@@ -165,6 +165,14 @@ pub(crate) fn render_create_nav(
         .into_any_element()
 }
 
+/// Adds `name` to the chosen ones, or takes it off.
+pub(crate) fn set_chosen(chosen: &mut Vec<String>, name: String, add: bool) {
+    chosen.retain(|other| other != &name);
+    if add {
+        chosen.push(name);
+    }
+}
+
 /// Where the form creates; a name too long for its row is read in full on hover.
 pub(crate) fn render_repository(prefix: &str, repository: &str, cx: &App) -> AnyElement {
     let name = SharedString::from(repository.to_string());

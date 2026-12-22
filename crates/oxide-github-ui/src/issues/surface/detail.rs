@@ -192,7 +192,7 @@ impl IssuesSurface {
             if self.model.is_creating() {
                 return;
             }
-            self.park_create(cx);
+            self.park_create();
         }
         self.model.open(number);
         self.fetch_detail(number, cx);
