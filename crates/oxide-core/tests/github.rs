@@ -1365,6 +1365,18 @@ fn list_keeps_the_pull_requests_waiting_for_the_users_review() {
         last.contains(&"review-requested:@me label:bug".to_string()),
         "{last:?}"
     );
+
+    // GitHub reads `OR` last: without parentheses the filter would hold for one side only.
+    to_review("fix OR feat in:title");
+    let calls = f.gh_calls();
+    let last = calls
+        .iter()
+        .rfind(|call| call.contains(&"--search".to_string()))
+        .unwrap();
+    assert!(
+        last.contains(&"review-requested:@me (fix OR feat in:title)".to_string()),
+        "{last:?}"
+    );
 }
 
 #[test]

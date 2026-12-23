@@ -17,7 +17,8 @@ use oxide_core::{
 
 use super::logic::{
     MergeBox, any_pull_request_left, conflicts_recomputing, dedupe_checks, default_merge_method,
-    describe_not_set, mark_conflicts_recomputing, merge_box_as, rerunnable_runs, restore_conflicts,
+    describe_not_set, keeps_created, mark_conflicts_recomputing, merge_box_as, rerunnable_runs,
+    restore_conflicts,
 };
 use crate::widgets::reactions::toggle_reaction_groups;
 use oxide_ui::widgets::markdown::MarkdownBlock;

@@ -1718,3 +1718,30 @@ fn a_created_pr_stays_out_of_the_ones_to_review(cx: &mut gpui_kit::TestAppContex
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn a_poll_started_before_the_filter_changed_leaves_the_list_alone(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, window, cx| {
+        cache_filtered_lists(cx);
+        surface.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            s.set_filter(PullRequestFilter::ReviewRequested, cx);
+            s.show_polled_list(
+                vec![sample_pr(1, "PR One"), sample_pr(2, "PR Two")],
+                (
+                    Some(oxide_core::GithubTarget::Project(1)),
+                    PullRequestFilter::All,
+                    String::new(),
+                ),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-2").is_some());
+        assert!(window.try_find("pr-row-1").is_none());
+    })
+    .unwrap();
+}

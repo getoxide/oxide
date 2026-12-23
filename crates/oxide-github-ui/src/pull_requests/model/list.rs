@@ -287,8 +287,8 @@ impl PullRequestsModel {
         self.highlighted_pr.is_some()
     }
 
-    /// Puts a pull request just opened at the top of the list, unless a search is on or the list
-    /// shows the ones to review: the user's own never waits for their review.
+    /// Puts a pull request just opened at the top of the list, unless a search is on or the
+    /// filter leaves it out.
     pub(in crate::pull_requests) fn insert_created(
         &mut self,
         target: &GithubTarget,
@@ -297,7 +297,7 @@ impl PullRequestsModel {
     ) {
         if self.target.as_ref() == Some(target)
             && search_empty
-            && self.filter != PullRequestFilter::ReviewRequested
+            && keeps_created(self.filter)
             && !self.prs.iter().any(|existing| existing.number == pr.number)
         {
             self.prs.insert(0, pr.clone());

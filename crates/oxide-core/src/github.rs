@@ -1622,6 +1622,10 @@ pub(crate) fn list_pull_requests(
     let list = search_rows(search, |query| {
         let mut query = query.unwrap_or_default().to_string();
         if filter == PullRequestFilter::ReviewRequested {
+            // GitHub reads `OR` last: the parentheses keep the filter on both of its sides.
+            if query.split_whitespace().any(|word| word == "OR") {
+                query = format!("({query})");
+            }
             query = format!("{REVIEW_REQUESTED} {query}").trim_end().to_string();
         }
         let mut args = args.clone();

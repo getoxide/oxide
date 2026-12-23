@@ -34,8 +34,8 @@ use oxide_core::{
 
 use super::card_status;
 use super::logic::{
-    MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, filter_help,
-    filter_label, format_create_pr_error, merge_action_label, merge_method_help,
+    FILTERS, MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, filter_help,
+    filter_label, format_create_pr_error, keeps_created, merge_action_label, merge_method_help,
     merge_method_label,
 };
 use crate::github_cache::{GithubProjectCache, PrListKey};
@@ -87,7 +87,7 @@ mod render;
 mod tests;
 
 use super::model::{
-    Blocked, ConflictsTick, ContextSwitch, CreateForm, FormKey, LoadedBranches,
+    Blocked, ConflictsTick, ContextSwitch, CreateForm, FormKey, ListKey, LoadedBranches,
     MergeActionInFlight, NotSent, PendingPrAction, PrDetailCache, PrDetailSlot, PrDetailTab,
     PrListEntry, PrMode, PullRequestsModel, Suggestion, UnsentText,
 };
@@ -519,6 +519,17 @@ impl PullRequestsSurface {
         cx.notify();
     }
 
+    /// Shows a list a poll brought back, unless the dock moved on to something else meanwhile.
+    fn show_polled_list(&mut self, list: Vec<PullRequest>, key: ListKey, cx: &mut Context<Self>) {
+        let current = (self.model.target.clone(), self.list_cache_key(cx));
+        let moved_on = current != (key.0.clone(), (key.1, key.2.clone()));
+        if !moved_on && self.model.mode == PrMode::List {
+            let now = cx.background_executor().now();
+            self.model.replace_list(list, key, now);
+            cx.notify();
+        }
+    }
+
     fn silent_poll(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.model.target.clone() else {
             return;
@@ -546,13 +557,7 @@ impl PullRequestsSurface {
                                     c.put_prs_list_for_target(target.clone(), key, list.clone());
                                 });
                             }
-                            if this.model.target.as_ref() == Some(&target)
-                                && this.model.mode == PrMode::List
-                            {
-                                let now = cx.background_executor().now();
-                                this.model.replace_list(list, list_key, now);
-                                cx.notify();
-                            }
+                            this.show_polled_list(list, list_key, cx);
                         }
                     },
                 )

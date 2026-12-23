@@ -8749,17 +8749,24 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
         .unwrap();
     }
 
-    // Escape closes the menu and leaves the filter as it is.
-    press_key(cx, handle, "space");
-    cx.run_until_parked();
-    cx.simulate_keystrokes(handle, "escape");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("prs-filter-all").is_none());
-        assert_eq!(window.find("prs-filter-trigger").focused(), Some(true));
-        assert!(window.try_find("pr-row-101").is_none());
-    })
-    .unwrap();
+    // Escape closes the menu and leaves the filter as it is. The list's own keys do nothing while
+    // the menu is open, so they cannot take the focus out of it.
+    for keys in ["escape", "j escape", "end escape", "/ escape"] {
+        press_key(cx, handle, "space");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle, keys);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("prs-filter-all").is_none(), "{keys}");
+            assert_eq!(
+                window.find("prs-filter-trigger").focused(),
+                Some(true),
+                "{keys}"
+            );
+            assert!(window.try_find("pr-row-101").is_none(), "{keys}");
+        })
+        .unwrap();
+    }
 
     // Tab to New pull request button and press Enter to open Create mode.
     cx.simulate_keystrokes(handle, "tab");

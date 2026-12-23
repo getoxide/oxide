@@ -276,15 +276,15 @@ impl PullRequestsSurface {
                 let menu = cx.entity();
                 let mut options = oxide_ui::widgets::wire_vertical_arrow_focus_nav(
                     v_flex().w(px(220.0)).gap_1().track_focus(&menu_focus),
-                );
-                for (id, filter) in [
-                    ("prs-filter-all", PullRequestFilter::All),
-                    ("prs-filter-mine", PullRequestFilter::Mine),
-                    (
-                        "prs-filter-review-requested",
-                        PullRequestFilter::ReviewRequested,
-                    ),
-                ] {
+                )
+                // The list's own keys would move the focus out of the open menu.
+                .on_key_down(|_, _, cx| cx.stop_propagation());
+                for filter in FILTERS {
+                    let id = match filter {
+                        PullRequestFilter::All => "prs-filter-all",
+                        PullRequestFilter::Mine => "prs-filter-mine",
+                        PullRequestFilter::ReviewRequested => "prs-filter-review-requested",
+                    };
                     let surface = surface.clone();
                     let menu = menu.clone();
                     options = options.child(render_split_menu_item(

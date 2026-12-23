@@ -455,7 +455,7 @@ impl PullRequestsSurface {
         if let Some(cache) = GithubProjectCache::try_entity(cx) {
             cache.update(cx, |c, _| {
                 let mut updated_lists = Vec::new();
-                for filter in [PullRequestFilter::All, PullRequestFilter::Mine] {
+                for filter in FILTERS.into_iter().filter(|filter| keeps_created(*filter)) {
                     let key = (filter, String::new());
                     if let Some((list, _)) = c.get_prs_list_for_target(pid, &key) {
                         let mut next = list.clone();

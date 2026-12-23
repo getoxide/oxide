@@ -210,8 +210,8 @@ pub fn render_split_button(
         .into_any_element()
 }
 
-/// Renders one rich option row inside a [`render_split_button`] menu (bold title, muted help text,
-/// optional checkmark and accent highlight).
+/// Renders one rich option row of a popover menu, such as [`render_split_button`]'s (bold title,
+/// muted help text, optional checkmark and accent highlight).
 #[allow(clippy::too_many_arguments)]
 pub fn render_split_menu_item(
     id: impl Into<SharedString>,
