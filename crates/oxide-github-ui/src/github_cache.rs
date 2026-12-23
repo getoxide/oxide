@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{App, AppContext as _, Context, Entity, Global};
 use oxide_core::{
     GithubAvailability, GithubTarget, IssueDetail, IssueSummary, IssueTemplateSet, IssuesState,
-    PullRequest, PullRequestCandidates, PullRequestDetail,
+    PullRequest, PullRequestCandidates, PullRequestDetail, PullRequestFilter,
 };
 
 use oxide_ui::bridge::CoreGlobal;
@@ -20,7 +20,7 @@ pub const MAX_CACHED_PR_DETAILS: usize = 24;
 pub const MAX_CACHED_LIST_KEYS_PER_PROJECT: usize = 8;
 
 pub type IssueListKey = (bool, bool, String);
-pub type PrListKey = (bool, String);
+pub type PrListKey = (PullRequestFilter, String);
 
 fn touch_lru<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
     if let Some(pos) = order.iter().position(|existing| existing == &key) {
@@ -374,7 +374,7 @@ impl GithubProjectCache {
             .is_some_and(|(_, at)| Self::is_fresh(*at));
         let prs_ok = data
             .prs_lists
-            .get(&(false, String::new()))
+            .get(&(PullRequestFilter::All, String::new()))
             .is_some_and(|(_, at)| Self::is_fresh(*at));
         issues_ok && prs_ok
     }
@@ -421,7 +421,11 @@ impl GithubProjectCache {
                         core_issues.list_issues_for_target(&target_issues, false, false, "")
                     });
                     let prs_task = cx.background_executor().spawn(async move {
-                        core_prs.list_pull_requests_for_target(&target_prs, false, "")
+                        core_prs.list_pull_requests_for_target(
+                            &target_prs,
+                            PullRequestFilter::All,
+                            "",
+                        )
                     });
                     let (issues_res, prs_res) = (issues_task.await, prs_task.await);
                     (Some(st), issues_res.ok(), prs_res.ok())
@@ -443,7 +447,11 @@ impl GithubProjectCache {
                     );
                 }
                 if let Some(prs) = prs_opt {
-                    this.put_prs_list_for_target(target.clone(), (false, String::new()), prs);
+                    this.put_prs_list_for_target(
+                        target.clone(),
+                        (PullRequestFilter::All, String::new()),
+                        prs,
+                    );
                 }
                 this.last_updated_project = Some(target);
                 cx.notify();
@@ -479,7 +487,7 @@ mod tests {
 
         cache.put_state(1, ready_state());
         cache.put_issues_list(1, (false, false, String::new()), Vec::new());
-        cache.put_prs_list(1, (false, String::new()), Vec::new());
+        cache.put_prs_list(1, (PullRequestFilter::All, String::new()), Vec::new());
         assert!(cache.has_fresh_defaults(&p1));
         assert_eq!(
             cache.get_state(1).map(|(s, _)| s.availability),
@@ -490,7 +498,11 @@ mod tests {
                 .get_issues_list(1, &(false, false, String::new()))
                 .is_some()
         );
-        assert!(cache.get_prs_list(1, &(false, String::new())).is_some());
+        assert!(
+            cache
+                .get_prs_list(1, &(PullRequestFilter::All, String::new()))
+                .is_some()
+        );
 
         cache.invalidate_issues_lists(1);
         assert!(
@@ -499,7 +511,11 @@ mod tests {
                 .is_none()
         );
         assert!(!cache.has_fresh_defaults(&p1));
-        assert!(cache.get_prs_list(1, &(false, String::new())).is_some());
+        assert!(
+            cache
+                .get_prs_list(1, &(PullRequestFilter::All, String::new()))
+                .is_some()
+        );
     }
 
     #[test]
@@ -602,7 +618,7 @@ mod tests {
                 },
             );
             cache.put_issues_list(1, (false, false, format!("q-{idx}")), Vec::new());
-            cache.put_prs_list(1, (false, format!("q-{idx}")), Vec::new());
+            cache.put_prs_list(1, (PullRequestFilter::All, format!("q-{idx}")), Vec::new());
         }
 
         let total_issue_details: usize =

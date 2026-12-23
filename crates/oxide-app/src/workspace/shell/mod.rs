@@ -27,6 +27,7 @@ use gpui_kit::{
 };
 use oxide_code_ui::files_view::FilesView;
 use oxide_code_ui::workbench::CodeWorkbenchView;
+use oxide_ui::widgets::menu::OpenMenuRow;
 use oxide_ui::widgets::resize_handle::{HandleEdge, resize_handle};
 
 use super::model::{PullRequestOpened, RightTool, WorkspaceModel};
@@ -180,6 +181,8 @@ pub struct WorkspaceShell {
     terminals_focus_handle: FocusHandle,
     terminals_scroll_handle: ScrollHandle,
     sidebar_focused_item: Option<SidebarFocusItem>,
+    /// The Terminals view row a context menu is open for.
+    sidebar_menu_row: OpenMenuRow<SidebarFocusItem>,
     sidebar_keyboard_focus_visible: bool,
     sidebar_mouse_clicked: bool,
     right_dock_keyboard_focus_visible: bool,
@@ -476,6 +479,7 @@ impl WorkspaceShell {
             terminals_focus_handle,
             terminals_scroll_handle: ScrollHandle::new(),
             sidebar_focused_item: None,
+            sidebar_menu_row: OpenMenuRow::default(),
             sidebar_keyboard_focus_visible: false,
             sidebar_mouse_clicked: false,
             right_dock_keyboard_focus_visible: false,

@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, Focusable as _, Image as GpuiImage,
@@ -8535,6 +8536,19 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
     });
 }
 
+/// Whether the first file tab, inactive, is painted with the hover colour.
+fn tab_is_marked(window: &Window, cx: &gpui_kit::App) -> bool {
+    let bounds = window
+        .find(("code-tab", 0usize))
+        .bounds()
+        .scale(window.scale_factor());
+    let fill: gpui_kit::Background = cx.theme().list_hover.into();
+    window
+        .painted_quads()
+        .iter()
+        .any(|quad| quad.background == fill && quad.bounds == bounds)
+}
+
 #[gpui_kit::test]
 fn code_workspace_file_tab_navigation_pinning_closing_and_context_menu(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -8640,11 +8654,16 @@ fn code_workspace_file_tab_navigation_pinning_closing_and_context_menu(cx: &mut 
             win.try_find(("ctx-tab-close", 0usize)).is_some(),
             "Shift+F10 on focused file tab must open tab context menu"
         );
+        assert!(
+            tab_is_marked(win, cx),
+            "the tab the menu is open for must be marked"
+        );
     });
     window.simulate_keystrokes("escape");
     window.update(|win, cx| {
         win.render_frame(cx);
         assert!(win.try_find(("ctx-tab-close", 0usize)).is_none());
+        assert!(!tab_is_marked(win, cx));
     });
 }
 

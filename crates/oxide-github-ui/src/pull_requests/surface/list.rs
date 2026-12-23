@@ -3,9 +3,9 @@
 use super::*;
 
 impl PullRequestsSurface {
-    pub(super) fn list_cache_key(&self, cx: &App) -> (bool, String) {
+    pub(super) fn list_cache_key(&self, cx: &App) -> PrListKey {
         (
-            self.model.mine_filter,
+            self.model.filter,
             self.search_input.read(cx).value().trim().to_string(),
         )
     }
@@ -59,14 +59,21 @@ impl PullRequestsSurface {
         }
     }
 
+    pub(super) fn set_filter(&mut self, filter: PullRequestFilter, cx: &mut Context<Self>) {
+        if self.model.filter != filter {
+            self.model.filter = filter;
+            self.load_list(cx);
+        }
+    }
+
     pub fn load_list(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.model.target.clone() else {
             return;
         };
-        let mine = self.model.mine_filter;
+        let filter = self.model.filter;
         let search = self.search_input.read(cx).value().trim().to_string();
-        let key = (mine, search.clone());
-        let list_key = (Some(target.clone()), mine, search.clone());
+        let key = (filter, search.clone());
+        let list_key = (Some(target.clone()), filter, search.clone());
         self.model.list_request_id = self.model.list_request_id.wrapping_add(1);
         let req_id = self.model.list_request_id;
         self._list_fetch_task = None;
@@ -97,7 +104,7 @@ impl PullRequestsSurface {
         let target_bg = target.clone();
         self._list_fetch_task = Some(run_core(
             cx,
-            move |core| core.list_pull_requests_for_target(&target_bg, mine, &search),
+            move |core| core.list_pull_requests_for_target(&target_bg, filter, &search),
             move |this, result, cx| {
                 let result = result.map(|mut list| {
                     list.retain(|pr| !this.model.is_recently_merged(pr.number));

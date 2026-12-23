@@ -5,8 +5,8 @@ use super::*;
 /// How long the list keeps polling quickly for conflicts GitHub is still computing.
 const CONFLICTS_RECOMPUTE_WINDOW_SECS: u64 = 60;
 
-/// The project, "Mine" filter and search a list belongs to.
-pub(in crate::pull_requests) type ListKey = (Option<GithubTarget>, bool, String);
+/// The project, filter and search a list belongs to.
+pub(in crate::pull_requests) type ListKey = (Option<GithubTarget>, PullRequestFilter, String);
 
 /// A pull request merged from here, still shown in its row for a while.
 pub(in crate::pull_requests) struct RecentlyMergedPr {
@@ -287,7 +287,8 @@ impl PullRequestsModel {
         self.highlighted_pr.is_some()
     }
 
-    /// Puts a pull request just opened at the top of the list, unless a search is on.
+    /// Puts a pull request just opened at the top of the list, unless a search is on or the
+    /// filter leaves it out.
     pub(in crate::pull_requests) fn insert_created(
         &mut self,
         target: &GithubTarget,
@@ -296,6 +297,7 @@ impl PullRequestsModel {
     ) {
         if self.target.as_ref() == Some(target)
             && search_empty
+            && keeps_created(self.filter)
             && !self.prs.iter().any(|existing| existing.number == pr.number)
         {
             self.prs.insert(0, pr.clone());

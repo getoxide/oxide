@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use oxide_core::{
-    CheckState, MergeMethod, MergeState, PullRequest, PullRequestCheck, PullRequestPhase,
-    PullRequestReviewer, PullRequestSetting, ReviewDecision, ReviewState, UnsetPullRequestSetting,
+    CheckState, MergeMethod, MergeState, PullRequest, PullRequestCheck, PullRequestFilter,
+    PullRequestPhase, PullRequestReviewer, PullRequestSetting, ReviewDecision, ReviewState,
+    UnsetPullRequestSetting,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +146,39 @@ pub fn default_merge_method(
         return Some(p);
     }
     allowed.first().copied()
+}
+
+/// What a filter of the list is called.
+pub(super) fn filter_label(filter: PullRequestFilter) -> &'static str {
+    match filter {
+        PullRequestFilter::All => "All",
+        PullRequestFilter::Mine => "Mine",
+        PullRequestFilter::ReviewRequested => "To review",
+    }
+}
+
+/// The filters of the list, in the order their menu shows them.
+pub(super) const FILTERS: [PullRequestFilter; 3] = [
+    PullRequestFilter::All,
+    PullRequestFilter::Mine,
+    PullRequestFilter::ReviewRequested,
+];
+
+/// Whether a filter keeps a pull request the user just opened: it never waits for their review.
+pub(super) fn keeps_created(filter: PullRequestFilter) -> bool {
+    match filter {
+        PullRequestFilter::All | PullRequestFilter::Mine => true,
+        PullRequestFilter::ReviewRequested => false,
+    }
+}
+
+/// Which pull requests a filter of the list keeps.
+pub(super) fn filter_help(filter: PullRequestFilter) -> &'static str {
+    match filter {
+        PullRequestFilter::All => "Every open pull request.",
+        PullRequestFilter::Mine => "Opened by you.",
+        PullRequestFilter::ReviewRequested => "Waiting for your review.",
+    }
 }
 
 pub fn merge_method_label(method: MergeMethod) -> &'static str {

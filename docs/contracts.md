@@ -26,7 +26,7 @@ Each row lists every field name Oxide asks for. A test (`every_json_field_asked_
 
 | Command | Fields requested | Used for |
 | --- | --- | --- |
-| `gh pr list --state open --limit 100 --json …` (`--author @me`; `--search` as below) | `PR_FIELDS`: `number`, `title`, `url`, `state`, `isDraft`, `baseRefName`, `headRefName`, `isCrossRepository`, `author`, `createdAt`, `mergedAt`, plus `PR_LIST_EXTRA_FIELDS`: `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request list |
+| `gh pr list --state open --limit 100 --json …` (`--author @me` for the user's own, `--search review-requested:@me` for the ones to review; `--search` as below) | `PR_FIELDS`: `number`, `title`, `url`, `state`, `isDraft`, `baseRefName`, `headRefName`, `isCrossRepository`, `author`, `createdAt`, `mergedAt`, plus `PR_LIST_EXTRA_FIELDS`: `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request list |
 | `gh pr view <number> --json …`, `gh pr list --head <branch> --author @me --state open --json …` | `ORIGIN_FIELDS`: `number`, `url`, `state`, `author`, `createdAt` | Opening a new pull request a Terminal showed |
 | `gh pr list --head <branch> --base <branch> --state open --json …` | `PR_FIELDS` | The pull request already open for the branches a new one would join |
 | `gh pr view <n> --json …` | `PR_FIELDS`, plus `PR_DETAIL_EXTRA_FIELDS`: `body`, `headRefOid`, `comments`, `reviews`, `latestReviews`, `reviewRequests`, `assignees`, `labels`, `additions`, `deletions`, `changedFiles`, `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request detail; `PR_FIELDS` alone for one summary |
