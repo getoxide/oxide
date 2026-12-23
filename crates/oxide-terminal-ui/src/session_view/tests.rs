@@ -2466,6 +2466,82 @@ async fn local_block_resolves_local_files_for_cmd_click_and_ssh_ignores_them(
 }
 
 #[gpui_kit::test]
+async fn hover_marks_only_existing_local_files_and_urls(cx: &mut gpui_kit::TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let target_file = tmp.path().join("notes.md");
+    std::fs::write(&target_file, "# hi").expect("write file");
+    let canonical = dunce::canonicalize(&target_file).expect("canonicalize");
+
+    let (view, window, _) = view_reporting_running(cx);
+    view.update(window, |v, _| {
+        v.set_on_open_file(Rc::new(|_, _, _| {}));
+        v.model.shell_cwd = Some(tmp.path().to_string_lossy().into_owned());
+    });
+    view.update_in(window, |v, window, cx| {
+        v.focus_handle.focus(window, cx);
+        start_block(v, "agy", cx);
+    });
+    window.run_until_parked();
+
+    // `notes.md` (0-7) `foo/bar` (9-15) `10/20` (17-21) `text/plain` (23-32) `https://…` (34-52)
+    feed(
+        &view,
+        window,
+        "\x1b[?1049hnotes.md foo/bar 10/20 text/plain https://example.com\r\n",
+    );
+    window.update(|window, cx| {
+        use gpui_kit::test::TestWindowExt as _;
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    let origin = window.update(|window, _| {
+        use gpui_kit::test::TestWindowExt as _;
+        window
+            .find(("terminal-alt-container", 104u32))
+            .bounds()
+            .origin
+    });
+    let cell_w = px(8.0);
+    let cell_point = |col: f32| point(origin.x + cell_w * col + px(2.0), origin.y + px(6.0));
+    let mut hover = |col: f32| {
+        window.simulate_mouse_move(cell_point(col), None, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+        view.read_with(window, |v, _| v.link_hover_state.get())
+    };
+
+    // Hovering the middle of each token.
+    assert!(hover(3.0), "an existing local file is a link");
+    assert!(
+        !hover(12.0),
+        "`foo/bar` names no file here, so it must not be a link"
+    );
+    assert!(!hover(19.0), "`10/20` is a ratio, not a link");
+    assert!(!hover(27.0), "`text/plain` is a MIME type, not a link");
+    assert!(hover(43.0), "a URL is a link");
+
+    // A plain click shows the hint only for a link that resolves.
+    let slash = cell_point(12.0);
+    window.simulate_mouse_down(slash, MouseButton::Left, gpui_kit::Modifiers::none());
+    window.simulate_mouse_up(slash, MouseButton::Left, gpui_kit::Modifiers::none());
+    window.run_until_parked();
+    assert!(
+        view.read_with(window, |v, _| v.link_hint.is_none()),
+        "`foo/bar` must not show a link hint"
+    );
+    let file = cell_point(3.0);
+    window.simulate_mouse_down(file, MouseButton::Left, gpui_kit::Modifiers::none());
+    window.simulate_mouse_up(file, MouseButton::Left, gpui_kit::Modifiers::none());
+    window.run_until_parked();
+    let hinted = view.read_with(window, |v, _| {
+        v.link_hint
+            .as_ref()
+            .and_then(|hint| hint.resolved_path.clone())
+    });
+    assert_eq!(hinted, Some(canonical));
+}
+
+#[gpui_kit::test]
 async fn idle_ssh_session_shows_sanitized_target_with_no_working_status(
     cx: &mut gpui_kit::TestAppContext,
 ) {

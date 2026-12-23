@@ -76,30 +76,50 @@ impl TerminalSessionView {
     }
 
     pub(super) fn resolve_local_path_candidate(&self, raw: &str) -> Option<PathBuf> {
-        if self.model.ssh_session.is_some() {
-            return None;
-        }
-        let raw = strip_windows_verbatim_prefix(raw);
-        let expanded = if raw == "~" || raw.starts_with("~/") {
-            let home = std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from)?;
-            if raw == "~" {
-                home
-            } else {
-                home.join(&raw[2..])
-            }
-        } else {
-            let p = std::path::Path::new(raw.as_ref());
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                let base = self.model.shell_cwd.as_deref().unwrap_or(&self.model.cwd);
-                std::path::Path::new(base).join(p)
-            }
-        };
-        dunce::canonicalize(&expanded).ok()
+        resolve_local_path(
+            self.model.ssh_session.is_some(),
+            self.model.shell_cwd.as_deref(),
+            &self.model.cwd,
+            raw,
+        )
     }
+
+    /// The check the grid runs on a path token before it becomes a link, so the pointer only turns
+    /// into a hand over a path that exists. It reads the working directory once per render.
+    pub(super) fn local_path_check(&self) -> impl Fn(&str) -> bool + 'static {
+        let ssh = self.model.ssh_session.is_some();
+        let shell_cwd = self.model.shell_cwd.clone();
+        let cwd = self.model.cwd.clone();
+        move |raw: &str| resolve_local_path(ssh, shell_cwd.as_deref(), &cwd, raw).is_some()
+    }
+}
+
+/// Resolves a path token printed in the output to a path that exists: relative tokens against the
+/// shell's directory (or the Terminal's), `~` against the home directory. An SSH session has no
+/// local path to resolve, because the token names a file on the remote host.
+fn resolve_local_path(ssh: bool, shell_cwd: Option<&str>, cwd: &str, raw: &str) -> Option<PathBuf> {
+    if ssh {
+        return None;
+    }
+    let raw = strip_windows_verbatim_prefix(raw);
+    let expanded = if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)?;
+        if raw == "~" {
+            home
+        } else {
+            home.join(&raw[2..])
+        }
+    } else {
+        let p = std::path::Path::new(raw.as_ref());
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::path::Path::new(shell_cwd.unwrap_or(cwd)).join(p)
+        }
+    };
+    dunce::canonicalize(&expanded).ok()
 }
 
 impl TerminalSessionView {
