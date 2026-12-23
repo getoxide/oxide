@@ -23,6 +23,9 @@ use gpui_kit::{
 };
 use oxide_core::{FileEntry, FolderWatcher, TerminalSshHost};
 
+mod file_drop;
+
+use self::file_drop::FileDrag;
 use crate::spawn_watch_poll;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::assets::file_icons::{file_icon_path, folder_icon_path};
@@ -30,6 +33,7 @@ use oxide_ui::bridge::run_core;
 use oxide_ui::drag::DraggedFilePath;
 use oxide_ui::paths::readable_path;
 use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::loading::MaterialSpinner;
 use oxide_ui::widgets::mascot::{MascotMood, render_mascot_message};
 use oxide_ui::widgets::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
 
@@ -192,6 +196,10 @@ pub struct FilesView {
     /// The folder itself no longer exists: it was moved, renamed or deleted under the shell, which
     /// reports a new one only when its next command ends.
     folder_missing: bool,
+    /// Files dragged from the OS over the view, before they are dropped.
+    file_drag: Option<FileDrag>,
+    /// How many drops are still being copied.
+    importing: usize,
     focus_handle: FocusHandle,
     on_open_file: OpenFileCallback,
     window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
@@ -266,6 +274,8 @@ impl FilesView {
             ),
             error: None,
             folder_missing: false,
+            file_drag: None,
+            importing: 0,
             focus_handle: cx.focus_handle(),
             on_open_file,
             window_handle,
@@ -1306,6 +1316,9 @@ impl Render for FilesView {
         let kb_visible = oxide_ui::widgets::is_keyboard_focus_visible(cx);
         let show_container_ring = kb_visible && is_focused && self.selected_path.is_none();
         let entity_for_menu = cx.entity();
+        let drop_dir = self.drop_dir(cx).map(str::to_owned);
+        let drop_in_root = drop_dir.as_deref() == Some("");
+        let drop_background = theme.primary.opacity(0.12);
 
         v_flex()
             .id("files-view")
@@ -1315,8 +1328,15 @@ impl Render for FilesView {
             .border_1()
             .border_color(if show_container_ring {
                 theme.ring
+            } else if drop_in_root {
+                theme.primary
             } else {
                 theme.transparent
+            })
+            .when(drop_in_root, |el| el.bg(drop_background))
+            .when(self.accepts_files(), |el| {
+                el.on_drag_move(cx.listener(Self::on_file_drag_move))
+                    .on_drop(cx.listener(Self::on_drop_files))
             })
             .on_action(
                 cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
@@ -1556,6 +1576,14 @@ impl Render for FilesView {
                         this.child(
                             h_flex()
                                 .gap_0p5()
+                                .items_center()
+                                .when(self.importing > 0, |actions| {
+                                    actions.child(
+                                        MaterialSpinner::new("files-importing")
+                                            .xsmall()
+                                            .color(theme.muted_foreground),
+                                    )
+                                })
                                 .child(
                                     div().id("files-new-file").test_support().child(
                                         Button::new("files-new-file-btn")
@@ -1745,6 +1773,13 @@ impl Render for FilesView {
                                         let is_selected =
                                             this.selected_path.as_deref() == Some(path.as_str());
                                         let is_row_highlighted = is_focused && is_selected;
+                                        let is_in_drop_dir =
+                                            drop_dir.as_deref().is_some_and(|dir| {
+                                                !dir.is_empty()
+                                                    && path.strip_prefix(dir).is_some_and(|rest| {
+                                                        rest.is_empty() || rest.starts_with('/')
+                                                    })
+                                            });
                                         let is_copied =
                                             this.copied_path.as_deref() == Some(path.as_str());
                                         let indent = px(8.0 + (row.depth as f32) * 14.0);
@@ -1784,6 +1819,9 @@ impl Render for FilesView {
                                                 el.hover(|el| el.bg(theme.list_hover))
                                             })
                                             .active(|el| el.bg(palette.element_active))
+                                            .when(is_in_drop_dir, |el| el.bg(drop_background))
+                                            // The row hides the view behind it from the pointer.
+                                            .on_drop(cx.listener(Self::on_drop_files))
                                             .on_drag(drag_payload, |drag, _, _, cx| {
                                                 cx.new(|_| DraggedFileGhost {
                                                     label: drag.label.clone(),
@@ -2106,7 +2144,7 @@ mod tests {
     use super::*;
     use gpui_kit::{Bounds, size};
 
-    fn open_view(cx: &mut gpui_kit::TestAppContext) -> Entity<FilesView> {
+    pub(super) fn open_view(cx: &mut gpui_kit::TestAppContext) -> Entity<FilesView> {
         use std::future::Future as _;
         let task = cx.update(|cx| {
             gpui_kit::open_window(
