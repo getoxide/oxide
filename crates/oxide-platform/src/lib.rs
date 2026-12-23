@@ -5,9 +5,9 @@
 //!    platform offers. Each public function is documented once there, says what it does on every
 //!    OS, and delegates to the implementation for the OS it was compiled for.
 //! 2. **Code that is the same on every OS.** [`command`], [`diag`], [`sync`], [`registry`],
-//!    [`child`] and [`bounded_lines`], plus any logic a contract function runs before it delegates
-//!    (such as the validation of a Command block token). They sit here because the implementations
-//!    need them and this crate depends on no other Oxide crate.
+//!    [`child`], [`bounded_lines`] and [`log`], plus any logic a contract function runs before it
+//!    delegates (such as the validation of a Command block token). They sit here because the
+//!    implementations need them and this crate depends on no other Oxide crate.
 //! 3. **The implementations.** `imp/macos/`, `imp/linux/` and `imp/windows/` offer the same
 //!    functions with the same signatures. Each is compiled only for its OS and holds no
 //!    conditional compilation; the two Unix ones share `imp/posix/`. They are private: callers
@@ -28,6 +28,7 @@ pub mod env;
 mod explorer;
 mod fonts;
 pub mod fs;
+pub mod log;
 pub mod process;
 pub mod registry;
 pub mod remote;

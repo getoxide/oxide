@@ -31,6 +31,7 @@ use gpui_kit::{
     WindowDecorations, WindowOptions,
 };
 use oxide_core::{Core, diag};
+use oxide_platform::log;
 
 use crate::system::HostSystem;
 use crate::workspace::shell::WorkspaceShell;
@@ -223,10 +224,31 @@ pub fn run() {
 
     let startup_check = startup_check_enabled();
     let home = oxide_home_dir();
+    diag::best_effort(
+        "initialize the file log",
+        log::init(&home.join("logs"), env!("CARGO_PKG_VERSION"), &home),
+    );
+    log::install_panic_hook();
+    log::info(
+        "app",
+        &format!(
+            "Oxide {} starting ({} {}, {} build)",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+        ),
+    );
     let core = match Core::open(&home) {
         Ok(core) => Arc::new(core),
         Err(err) => {
+            log::error("app", &format!("the core failed to open: {err}"));
             diag::best_effort("open oxide core", Err::<(), _>(err));
+            log::shutdown();
             if startup_check {
                 std::process::exit(1);
             }
@@ -251,6 +273,7 @@ pub fn run() {
             let core_on_quit = Arc::clone(&core_for_run);
             cx.on_app_quit(move |cx| {
                 CoreGlobal::read(cx).storage.flush_sync();
+                log::info("app", "clean shutdown requested");
                 core_on_quit.quit();
                 let restart = core_on_quit.take_update_restart_request();
                 core_on_quit.run_staged_update_install();
@@ -262,6 +285,7 @@ pub fn run() {
                         oxide_platform::system::relaunch_current_app(),
                     );
                 }
+                log::shutdown();
                 async {}
             })
             .detach();
@@ -276,6 +300,13 @@ pub fn run() {
                 cx.update(|cx| {
                     if window_result.is_ok() {
                         oxide_platform::system::configure_hybrid_window();
+                    }
+                    match &window_result {
+                        Ok(_) => log::info("window", "the main window opened"),
+                        Err(err) => log::error(
+                            "window",
+                            &format!("the main window failed to open: {err:#}"),
+                        ),
                     }
                     if startup_check {
                         match window_result {
@@ -293,6 +324,7 @@ pub fn run() {
                                 eprintln!(
                                     "oxide startup check failed to open main window: {err:#}"
                                 );
+                                log::shutdown();
                                 std::process::exit(1);
                             }
                         }
