@@ -4979,9 +4979,11 @@ async fn oxide_remote_reattach_surfaces_offline_status_and_out_of_band_agent_wit
     ]))
     .unwrap();
 
+    // Held until the bridge is gone: a closed output channel makes its reader thread wake the
+    // task from outside the test scheduler, which panics.
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
     view.update(window, |v, cx| {
         v.model.is_persistent_ssh = true;
-        let (_out_tx, out_rx) = crossbeam_channel::unbounded();
         let (_place_tx, place_rx) = crossbeam_channel::unbounded();
         let (_branch_tx, branch_rx) = crossbeam_channel::unbounded();
         v.attach_shell_streams(42, out_rx, place_rx, branch_rx, Some(rx), cx);
@@ -4997,6 +4999,10 @@ async fn oxide_remote_reattach_surfaces_offline_status_and_out_of_band_agent_wit
         let running = v.model.running_program().expect("running agent");
         assert_eq!(running.agent.map(|a| a.id), Some("claude"));
     });
+
+    view.update(window, |v, cx| v.forget_shell(cx));
+    window.run_until_parked();
+    drop(out_tx);
 }
 
 #[gpui_kit::test]

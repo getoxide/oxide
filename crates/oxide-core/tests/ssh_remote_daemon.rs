@@ -325,16 +325,14 @@ fn core_receives_out_of_band_cwd_foreground_offline_osc_7501_and_live_watch_from
         .watch_ssh_folders(&info.connection_key, &watched_path, &[String::new()])
         .unwrap()
         .expect("expected oxide-remote FolderWatcher");
-    std::thread::sleep(Duration::from_millis(100));
-    std::fs::write(watched_dir.path().join("edited.rs"), b"fn main() {}\n").unwrap();
+    // Nothing tells the client that the remote watch has started, and an edit made before that is
+    // never reported: keep editing until one is.
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_change = false;
-    while Instant::now() < deadline {
-        if watcher.take_changed() {
-            saw_change = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    while !saw_change && Instant::now() < deadline {
+        std::fs::write(watched_dir.path().join("edited.rs"), b"fn main() {}\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        saw_change = watcher.take_changed();
     }
     assert!(saw_change, "expected live remote WatchChanged notification");
     drop(watcher);
