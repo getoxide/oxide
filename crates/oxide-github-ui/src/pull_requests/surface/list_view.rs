@@ -63,8 +63,8 @@ impl PullRequestsSurface {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
-        let filtered =
-            !self.search_input.read(cx).value().trim().is_empty() || self.model.mine_filter;
+        let filtered = !self.search_input.read(cx).value().trim().is_empty()
+            || self.model.filter != PullRequestFilter::All;
         let (empty_mood, empty_title, empty_body) = if filtered {
             (
                 MascotMood::Awake,
@@ -143,20 +143,7 @@ impl PullRequestsSurface {
                             )
                         },
                     )
-                    .child(
-                        Button::new("prs-filter-mine")
-                            .outline()
-                            .small()
-                            .h_8()
-                            .px_3()
-                            .selected(self.model.mine_filter)
-                            .label("Mine")
-                            .tooltip("Only pull requests you opened")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.model.mine_filter = !this.model.mine_filter;
-                                this.load_list(cx);
-                            })),
-                    )
+                    .child(self.render_filter_menu(window, cx))
                     .child(
                         div().id("prs-new-btn").test_support().child(
                             Button::new("prs-new-btn-inner")
@@ -253,6 +240,70 @@ impl PullRequestsSurface {
                 }
             })
             .into_any_element()
+    }
+
+    /// The funnel button and its menu. While a filter is on, the button also names it.
+    fn render_filter_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.model.filter;
+        let surface = cx.entity();
+        let menu_focus = window
+            .use_keyed_state("prs-filter-menu-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let trigger = Button::new("prs-filter-trigger")
+            .outline()
+            .small()
+            .h_8()
+            .icon(LucideIcon::Funnel)
+            .map(|button| match current {
+                PullRequestFilter::All => button
+                    .w_8()
+                    .accessibility_label("Filter pull requests")
+                    .tooltip("Filter pull requests"),
+                filter => button
+                    .px_3()
+                    .selected(true)
+                    .label(filter_label(filter))
+                    .accessibility_label(format!("Filter: {}", filter_label(filter))),
+            });
+
+        Popover::new("prs-filter-popover")
+            .anchor(Anchor::TopRight)
+            .p_1()
+            .track_focus(&menu_focus)
+            .trigger(trigger)
+            .content(move |_, window, cx| {
+                let menu = cx.entity();
+                let mut options = oxide_ui::widgets::wire_vertical_arrow_focus_nav(
+                    v_flex().w(px(220.0)).gap_1().track_focus(&menu_focus),
+                );
+                for (id, filter) in [
+                    ("prs-filter-all", PullRequestFilter::All),
+                    ("prs-filter-mine", PullRequestFilter::Mine),
+                    (
+                        "prs-filter-review-requested",
+                        PullRequestFilter::ReviewRequested,
+                    ),
+                ] {
+                    let surface = surface.clone();
+                    let menu = menu.clone();
+                    options = options.child(render_split_menu_item(
+                        id,
+                        filter_label(filter),
+                        filter_help(filter),
+                        filter == current,
+                        false,
+                        false,
+                        Rc::new(move |window, cx| {
+                            surface.update(cx, |this, cx| this.set_filter(filter, cx));
+                            menu.update(cx, |menu, cx| menu.dismiss(window, cx));
+                        }),
+                        window,
+                        cx,
+                    ));
+                }
+                options
+            })
     }
 
     pub(super) fn render_pr_list_row(

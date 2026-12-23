@@ -202,7 +202,7 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
                     }],
                 );
                 cache.put_issue_detail(1, 1, issue_detail);
-                cache.put_prs_list(1, (false, String::new()), vec![pr_detail.pull_request.clone()]);
+                cache.put_prs_list(1, (oxide_core::PullRequestFilter::All, String::new()), vec![pr_detail.pull_request.clone()]);
                 cache.put_pr_detail(1, 1, pr_detail);
             });
 
@@ -491,7 +491,7 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
                     }],
                 );
                 cache.put_issue_detail(1, 724, issue_detail);
-                cache.put_prs_list(1, (false, String::new()), vec![pr_detail.pull_request.clone()]);
+                cache.put_prs_list(1, (oxide_core::PullRequestFilter::All, String::new()), vec![pr_detail.pull_request.clone()]);
                 cache.put_pr_detail(1, 724, pr_detail);
             });
 

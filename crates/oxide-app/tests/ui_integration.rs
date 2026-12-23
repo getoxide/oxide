@@ -8483,6 +8483,9 @@ if args[:2] == ["pr", "list"]:
         idx = args.index("--search")
         if idx + 1 < len(args):
             q = args[idx + 1].lower()
+            if q == "review-requested:@me":
+                out = [p for p in out if p["number"] == 102]
+                q = ""
             out = [p for p in out if q in p["title"].lower()]
     if "--head" in args:
         head = args[args.index("--head") + 1]
@@ -8698,36 +8701,65 @@ fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) 
     })
     .unwrap();
 
-    // 5. Tab reaches Mine filter toggle and New pull request button.
-    // From prs-surface, Tab visits prs-search, then prs-filter-mine, then prs-new-btn-inner.
+    // 5. Tab reaches the filter button and New pull request button.
+    // From prs-surface, Tab visits prs-search, then prs-filter-trigger, then prs-new-btn-inner.
     for _ in 0..5 {
-        let mine_focused = cx
+        let filter_focused = cx
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                window.find("prs-filter-mine").focused() == Some(true)
+                window.find("prs-filter-trigger").focused() == Some(true)
             })
             .unwrap();
-        if mine_focused {
+        if filter_focused {
             break;
         }
         cx.simulate_keystrokes(handle, "tab");
     }
+    // The menu opens with Space; Down walks All, Mine, To review; Space picks one, closes the
+    // menu and gives the focus back to the button.
+    for (option, downs, shown, hidden) in [
+        ("prs-filter-mine", "down down", "pr-row-101", "pr-row-102"),
+        (
+            "prs-filter-review-requested",
+            "down down down",
+            "pr-row-102",
+            "pr-row-101",
+        ),
+    ] {
+        press_key(cx, handle, "space");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle, downs);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(option).focused(), Some(true), "{downs}");
+        })
+        .unwrap();
+        press_key(cx, handle, "space");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(shown).is_some(), "{option} shows {shown}");
+            assert!(window.try_find(hidden).is_none(), "{option} hides {hidden}");
+            assert!(
+                window.try_find(option).is_none(),
+                "{option} closes the menu"
+            );
+            assert_eq!(window.find("prs-filter-trigger").focused(), Some(true));
+        })
+        .unwrap();
+    }
+
+    // Escape closes the menu and leaves the filter as it is.
+    press_key(cx, handle, "space");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "escape");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find("prs-filter-mine").focused(), Some(true));
+        assert!(window.try_find("prs-filter-all").is_none());
+        assert_eq!(window.find("prs-filter-trigger").focused(), Some(true));
+        assert!(window.try_find("pr-row-101").is_none());
     })
     .unwrap();
-    press_key(cx, handle, "space");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window.try_find("pr-row-102").is_none(),
-            "Mine filter must hide bob's PR #102"
-        );
-        assert!(window.try_find("pr-row-101").is_some());
-    })
-    .unwrap();
-    press_key(cx, handle, "space");
 
     // Tab to New pull request button and press Enter to open Create mode.
     cx.simulate_keystrokes(handle, "tab");

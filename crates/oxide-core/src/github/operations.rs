@@ -4,8 +4,8 @@ use crate::{
     Core, CreatedPullRequest, Error, GithubAccountStatus, GithubRepository, GithubTarget,
     IssueCloseReason, IssueDetail, IssueEdit, IssueSummary, IssueTemplateFile, IssuesState,
     MergeMethod, NewPullRequest, PullRequest, PullRequestCandidates, PullRequestDetail,
-    PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestReadiness, ReactionContent,
-    Result, branch, github,
+    PullRequestDraft, PullRequestEdit, PullRequestFilter, PullRequestInput, PullRequestReadiness,
+    ReactionContent, Result, branch, github,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -449,27 +449,26 @@ impl Core {
         Ok(())
     }
 
-    /// Open pull requests of the Project's repository: only the user's own, if
-    /// `mine`, and matching the search, if not empty: titles and numbers, or GitHub
-    /// qualifiers such as `label:bug`.
+    /// Open pull requests of the Project's repository that `filter` keeps, matching the
+    /// search, if not empty: titles and numbers, or GitHub qualifiers such as `label:bug`.
     pub fn list_pull_requests(
         &self,
         project_id: u32,
-        mine: bool,
+        filter: PullRequestFilter,
         search: &str,
     ) -> Result<Vec<PullRequest>> {
-        self.list_pull_requests_for_target(&GithubTarget::Project(project_id), mine, search)
+        self.list_pull_requests_for_target(&GithubTarget::Project(project_id), filter, search)
     }
 
     /// Open pull requests of `target`.
     pub fn list_pull_requests_for_target(
         &self,
         target: &GithubTarget,
-        mine: bool,
+        filter: PullRequestFilter,
         search: &str,
     ) -> Result<Vec<PullRequest>> {
         let loc = self.resolve_github_location(target)?;
-        github::list_pull_requests(&self.gh, loc.as_loc(), mine, search)
+        github::list_pull_requests(&self.gh, loc.as_loc(), filter, search)
     }
 
     /// A pull request's description, checks, conversation, allowed merge

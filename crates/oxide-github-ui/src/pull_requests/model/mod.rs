@@ -11,8 +11,8 @@ use crate::GithubContext;
 use gpui_kit::Task;
 use oxide_core::{
     CheckState, GithubTarget, IssuesState, MergeMethod, MergeState, PullRequest,
-    PullRequestCandidates, PullRequestCheck, PullRequestDetail, PullRequestDraft, PullRequestInput,
-    PullRequestPhase, ReactionContent, TimelineItem,
+    PullRequestCandidates, PullRequestCheck, PullRequestDetail, PullRequestDraft,
+    PullRequestFilter, PullRequestInput, PullRequestPhase, ReactionContent, TimelineItem,
 };
 
 use super::logic::{
@@ -108,7 +108,7 @@ pub(super) struct PullRequestsModel {
     /// Bumped when the rows of the list change, so the view lays them out again.
     pub(super) pr_list_generation: u64,
     pub(super) list_refresh_pulse_gen: u64,
-    pub(super) mine_filter: bool,
+    pub(super) filter: PullRequestFilter,
     pub(super) loading: bool,
     pub(super) awaiting_prefetch: bool,
     pub(super) list_request_id: u64,

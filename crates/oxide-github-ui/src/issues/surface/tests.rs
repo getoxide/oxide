@@ -502,7 +502,11 @@ fn issue_and_pull_request_cards_are_the_same_height(cx: &mut gpui_kit::TestAppCo
                         (false, false, String::new()),
                         vec![sample_summary(1, "Title")],
                     );
-                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(1, "Title")]);
+                    cache.put_prs_list(
+                        1,
+                        (oxide_core::PullRequestFilter::All, String::new()),
+                        vec![sample_pr(1, "Title")],
+                    );
                 });
             issues.update(cx, |s, cx| s.set_project(Some(1), cx));
             window.render_frame(cx);
