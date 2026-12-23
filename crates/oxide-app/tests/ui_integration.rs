@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::IconName;
 use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement, MouseButton,
@@ -6990,6 +6990,264 @@ fn files_view_keyboard_actions_and_context_menu(cx: &mut TestAppContext) {
         );
     })
     .expect("enter creates folder");
+}
+
+/// Presses and releases the right button at the centre of the element `id`.
+fn right_click(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    id: impl Into<gpui_kit::ElementId>,
+) {
+    let id = id.into();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let position = window.find(id).bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: MouseButton::Right,
+                position,
+                click_count: 1,
+                modifiers: Default::default(),
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: MouseButton::Right,
+                position,
+                click_count: 1,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    })
+    .expect("right click");
+    cx.run_until_parked();
+}
+
+/// Moves the pointer to the centre of the element `id`.
+fn hover(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    id: impl Into<gpui_kit::ElementId>,
+) {
+    let id = id.into();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let position = window.find(id).bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    })
+    .expect("hover");
+    cx.run_until_parked();
+}
+
+/// Whether the element `id` is painted with `color` across its whole width.
+fn is_filled_with(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    id: impl Into<gpui_kit::ElementId>,
+    color: gpui_kit::Hsla,
+) -> bool {
+    let id = id.into();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window.find(id).bounds().scale(window.scale_factor());
+        let fill: gpui_kit::Background = color.into();
+        window
+            .painted_quads()
+            .iter()
+            .any(|quad| quad.background == fill && quad.bounds == bounds)
+    })
+    .expect("read painted quads")
+}
+
+#[gpui_kit::test]
+fn files_view_marks_the_row_its_context_menu_is_open_for(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(repo_dir.join(name), "\n").expect("write file");
+    }
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1400., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    let term = core
+        .start_block_terminal(Some(project.id))
+        .expect("start terminal");
+    cx.update_window(handle, |_, _, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_at_folder(term.cwd.clone(), cx);
+            let tab_id = m.selected_tab().expect("tab").id;
+            m.set_terminal_shell_id(tab_id, term.id, cx);
+        });
+    })
+    .expect("open terminal");
+    cx.run_until_parked();
+    let marked = cx.update(|cx| cx.theme().list_hover);
+
+    hover(cx, handle, "file-row-a.rs");
+    assert!(
+        is_filled_with(cx, handle, "file-row-a.rs", marked),
+        "hover marks the row"
+    );
+
+    // The menu takes the pointer, so the row's hover is gone while it is open.
+    right_click(cx, handle, "file-row-a.rs");
+    hover(cx, handle, "ctx-file-copy-a.rs");
+    assert!(
+        is_filled_with(cx, handle, "file-row-a.rs", marked),
+        "the row the menu is open for must stay marked"
+    );
+    assert!(!is_filled_with(cx, handle, "file-row-c.rs", marked));
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            None,
+            "a right click must not change the selection"
+        );
+    })
+    .expect("selection");
+
+    // A press outside the menu closes it and clears the mark; the next menu marks its own row.
+    right_click(cx, handle, "files-folder");
+    assert!(!is_filled_with(cx, handle, "file-row-a.rs", marked));
+    right_click(cx, handle, "file-row-c.rs");
+    hover(cx, handle, "ctx-file-copy-c.rs");
+    assert!(is_filled_with(cx, handle, "file-row-c.rs", marked));
+    assert!(!is_filled_with(cx, handle, "file-row-a.rs", marked));
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    hover(cx, handle, "files-folder");
+    assert!(
+        !is_filled_with(cx, handle, "file-row-c.rs", marked),
+        "closing the menu must clear the mark"
+    );
+
+    // Shift+F10 opens the menu from the view, not the row: the selected row is marked.
+    cx.update_window(handle, |_, window, cx| {
+        let files = shell.read(cx).files_view().clone();
+        files.update(cx, |files, cx| files.focus(window, cx));
+        window.render_frame(cx);
+    })
+    .expect("focus files view");
+    cx.simulate_keystrokes(handle, "down shift-f10");
+    cx.run_until_parked();
+    assert!(is_filled_with(cx, handle, "file-row-a.rs", marked));
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+
+    // A file that appears above moves the row from under its menu, which is then no longer drawn.
+    right_click(cx, handle, "file-row-b.rs");
+    hover(cx, handle, "ctx-file-copy-b.rs");
+    assert!(is_filled_with(cx, handle, "file-row-b.rs", marked));
+    std::fs::write(repo_dir.join("0.rs"), "\n").expect("write file above");
+    cx.update_window(handle, |_, _, cx| {
+        let files = shell.read(cx).files_view().clone();
+        files.update(cx, |files, cx| files.refresh(cx));
+    })
+    .expect("refresh");
+    cx.run_until_parked();
+    for _ in 0..2 {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("draw");
+        cx.run_until_parked();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("file-row-0.rs").is_some());
+        assert!(window.try_find("popup-menu").is_none());
+    })
+    .expect("row moved");
+    assert!(
+        !is_filled_with(cx, handle, "file-row-b.rs", marked),
+        "a row whose menu is gone must not stay marked"
+    );
+}
+
+#[gpui_kit::test]
+fn terminals_view_marks_the_row_its_context_menu_is_open_for(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    // Project 10 is a group of two Terminals; the selected Terminal 3 is outside it.
+    cx.update_window(handle, |_, _, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.projects = vec![oxide_core::ProjectSummary {
+                id: 10,
+                name: "alpha".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(None, cx);
+        });
+    })
+    .expect("open terminals");
+    cx.run_until_parked();
+    let marked = cx.update(|cx| OxideTheme::read(cx).palette.elevated);
+
+    let rows: [(gpui_kit::ElementId, gpui_kit::ElementId); 2] = [
+        (
+            ("sidebar-terminal", 1u32).into(),
+            ("ctx-term-rename", 1u32).into(),
+        ),
+        (
+            ("sidebar-group", 10u32).into(),
+            ("ctx-proj-new", 10u32).into(),
+        ),
+    ];
+    for (row, item) in rows {
+        right_click(cx, handle, row.clone());
+        hover(cx, handle, item);
+        assert!(
+            is_filled_with(cx, handle, row.clone(), marked),
+            "{row:?} must stay marked while its menu is open"
+        );
+        cx.simulate_keystrokes(handle, "escape");
+        cx.run_until_parked();
+        hover(cx, handle, "files-view");
+        assert!(
+            !is_filled_with(cx, handle, row.clone(), marked),
+            "{row:?} must not stay marked after its menu closes"
+        );
+    }
 }
 
 #[gpui_kit::test]
