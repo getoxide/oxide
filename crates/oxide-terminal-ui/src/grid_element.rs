@@ -6,11 +6,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
-    App, Bounds, ContentMask, CursorStyle, Element, ElementId, Font, FontStyle, FontWeight,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, Size, Style, TextAlign, TextRun, UnderlineStyle, Window,
-    fill, point, px, rgb, size,
+    App, Bounds, ContentMask, CursorStyle, Element, ElementId, Font, FontFeatureTag, FontFeatures,
+    FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Size, Style, TextAlign, TextRun,
+    UnderlineStyle, Window, fill, point, px, rgb, size,
 };
 use oxide_core::diag;
 
@@ -57,6 +57,14 @@ pub struct TerminalLineCache {
     is_dark: bool,
     cursor: Option<(u32, u16)>,
     cursor_style: vt100::CursorStyle,
+    /// `(scrollback_len, rows, cols, alternate_screen)` of the screen the cached rows were
+    /// shaped from.
+    ///
+    /// A cached row is keyed by *logical* row, and these decide which grid that key reads:
+    /// a resize rewraps every row, and entering or leaving the alternate screen swaps in a
+    /// different grid altogether. Without them a row keeps painting the text it held before
+    /// the switch, because its key never changed.
+    screen_layout: (u32, u16, u16, bool),
     rows: HashMap<u32, CachedTerminalRow>,
 }
 
@@ -501,6 +509,26 @@ fn weight_from_u16(weight: u16) -> FontWeight {
     }
 }
 
+/// Turns off every ligature feature a programming font ships with, so each terminal
+/// character shapes to exactly one glyph.
+///
+/// A terminal locks characters to the cell grid by shaping a run with a forced cell
+/// width, which places glyph *n* at `n * cell_width`. That count is only correct while
+/// one character is one glyph: with `calt`/`liga`/`clig`/`dlig` on, a font like Fira
+/// Code or JetBrains Mono merges `...` or `=>` into a single glyph, so every character
+/// after it is drawn one or more cells left of its column. The row then jumps sideways
+/// whenever the shaped text changes — typing a third dot, or a colour highlight crossing
+/// the dots and splitting the run — which reads as characters scrambling or the cursor
+/// jumping forward and back.
+fn terminal_font_features() -> FontFeatures {
+    FontFeatures::new([
+        (FontFeatureTag::expect_valid(*b"calt"), 0),
+        (FontFeatureTag::expect_valid(*b"liga"), 0),
+        (FontFeatureTag::expect_valid(*b"clig"), 0),
+        (FontFeatureTag::expect_valid(*b"dlig"), 0),
+    ])
+}
+
 fn xterm_256_color(index: u8, ansi: &[Hsla; 16]) -> Hsla {
     if index < 16 {
         return ansi[index as usize];
@@ -899,7 +927,7 @@ impl Element for TerminalGridElement {
                 len: 1,
                 font: Font {
                     family: font_family.clone(),
-                    features: Default::default(),
+                    features: terminal_font_features(),
                     fallbacks: None,
                     weight: font_weight,
                     style: FontStyle::Normal,
@@ -1066,6 +1094,12 @@ impl Element for TerminalGridElement {
                     scrollback_len.saturating_add(u32::from(cursor_row)),
                     cursor_col,
                 ));
+                let screen_layout = (
+                    scrollback_len,
+                    screen_rows.get(),
+                    cols,
+                    screen.alternate_screen(),
+                );
                 let font_key = (
                     layout.font_family.clone(),
                     layout.font_size,
@@ -1080,6 +1114,7 @@ impl Element for TerminalGridElement {
                         || guard.is_dark != palette.is_dark
                         || guard.cursor != active_cursor
                         || guard.cursor_style != cursor_style
+                        || guard.screen_layout != screen_layout
                     {
                         guard.rows.clear();
                         guard.font_key = Some(font_key);
@@ -1089,6 +1124,7 @@ impl Element for TerminalGridElement {
                         guard.is_dark = palette.is_dark;
                         guard.cursor = active_cursor;
                         guard.cursor_style = cursor_style;
+                        guard.screen_layout = screen_layout;
                     }
                 }
 
@@ -1289,7 +1325,7 @@ impl Element for TerminalGridElement {
                                         len: byte_len,
                                         font: Font {
                                             family: layout.font_family.clone(),
-                                            features: Default::default(),
+                                            features: terminal_font_features(),
                                             fallbacks: None,
                                             weight: layout.font_weight,
                                             style: FontStyle::Normal,
@@ -1338,7 +1374,7 @@ impl Element for TerminalGridElement {
                                     len: ch_str.len(),
                                     font: Font {
                                         family: layout.font_family.clone(),
-                                        features: Default::default(),
+                                        features: terminal_font_features(),
                                         fallbacks: None,
                                         weight,
                                         style,
@@ -1375,7 +1411,7 @@ impl Element for TerminalGridElement {
                                     len: byte_len,
                                     font: Font {
                                         family: layout.font_family.clone(),
-                                        features: Default::default(),
+                                        features: terminal_font_features(),
                                         fallbacks: None,
                                         weight,
                                         style,
@@ -3463,6 +3499,234 @@ mod tests {
                 .collect()
         };
         assert_eq!(cols_frame2, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    /// The text of every shaped span in a cached row, in paint order.
+    fn cached_row_texts(cache: &LineShapeCache, row: u32) -> Vec<String> {
+        cache
+            .borrow()
+            .rows
+            .get(&row)
+            .unwrap_or_else(|| panic!("row {row} should be cached"))
+            .text_spans
+            .iter()
+            .map(|span| (*span.shaped.text).to_string())
+            .collect()
+    }
+
+    /// The start column of every background run in a cached row.
+    fn cached_row_bg_runs(cache: &LineShapeCache, row: u32) -> Vec<u16> {
+        cache
+            .borrow()
+            .rows
+            .get(&row)
+            .unwrap_or_else(|| panic!("row {row} should be cached"))
+            .bg_runs
+            .iter()
+            .map(|&(start, _, _)| start)
+            .collect()
+    }
+
+    /// Every character of a shaped span must shape to a glyph of its own. A ligature
+    /// merges several characters into one glyph, and GPUI places glyph `n` at
+    /// `n * cell_width`, so every character past the merge lands left of its column.
+    fn assert_one_glyph_per_character(cache: &LineShapeCache, rows: u32) {
+        let cache = cache.borrow();
+        for row in 0..rows {
+            let cached = cache
+                .rows
+                .get(&row)
+                .unwrap_or_else(|| panic!("row {row} should be cached"));
+            for span in &cached.text_spans {
+                let glyphs: usize = span.shaped.runs.iter().map(|run| run.glyphs.len()).sum();
+                let text: &str = &span.shaped.text;
+                let colon = span.start_col;
+                assert_eq!(
+                    glyphs,
+                    text.chars().count(),
+                    "row {row}, span at column {colon}: {text:?} merged glyphs",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_font_features_turn_off_every_ligature_feature() {
+        let features = terminal_font_features();
+        assert_eq!(features.is_calt_enabled(), Some(false));
+        for tag in [b"calt", b"liga", b"clig", b"dlig"] {
+            let tag = FontFeatureTag::expect_valid(*tag);
+            assert_eq!(
+                features
+                    .tag_value_list()
+                    .iter()
+                    .find(|(candidate, _)| *candidate == tag)
+                    .map(|(_, value)| *value),
+                Some(0),
+                "{tag} must be off, or a ligature font merges cells",
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn consecutive_dots_and_colour_runs_keep_one_glyph_per_cell(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{IntoElement, Render};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::assets::register_bundled_fonts(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        struct GridHarness {
+            screen: Rc<RefCell<vt100::Screen>>,
+            line_cache: LineShapeCache,
+        }
+
+        impl Render for GridHarness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                TerminalGridElement::new("dots-grid", Rc::clone(&self.screen))
+                    .start_row(0)
+                    .content_rows(4)
+                    .line_cache(Rc::clone(&self.line_cache))
+            }
+        }
+
+        let mut parser = vt100::Parser::new(nz(4), nz(40), 0);
+        // The dots of `Generating...` carry their own colour, the way a highlight
+        // animating across them splits the row into several runs. The last row mixes
+        // the punctuation runs a programming font ligates, so a merge shows up here.
+        parser.process(b"Generating\x1b[38;5;9m...\x1b[39m\r\n..\r\n...\r\na=>b!=c->d::e||f");
+        let screen = Rc::new(RefCell::new(parser.screen().clone()));
+        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
+
+        let (_view, window) = cx.add_window_view(|_, _| GridHarness {
+            screen: Rc::clone(&screen),
+            line_cache: Rc::clone(&line_cache),
+        });
+        window.run_until_parked();
+
+        assert_one_glyph_per_character(&line_cache, 4);
+    }
+
+    #[gpui_kit::test]
+    async fn line_cache_is_dropped_when_the_screen_switches_under_a_stationary_cursor(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{IntoElement, Render};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        struct GridHarness {
+            screen: Rc<RefCell<vt100::Screen>>,
+            line_cache: LineShapeCache,
+        }
+
+        impl Render for GridHarness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                TerminalGridElement::new("alt-grid", Rc::clone(&self.screen))
+                    .start_row(0)
+                    .content_rows(1)
+                    .show_cursor(true)
+                    .line_cache(Rc::clone(&self.line_cache))
+            }
+        }
+
+        let mut parser = vt100::Parser::new(nz(3), nz(20), 0);
+        parser.process(b"abc");
+        let screen = Rc::new(RefCell::new(parser.screen().clone()));
+        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
+
+        let (view, window) = cx.add_window_view(|_, _| GridHarness {
+            screen: Rc::clone(&screen),
+            line_cache: Rc::clone(&line_cache),
+        });
+        window.run_until_parked();
+
+        let before = cached_row_texts(&line_cache, 0);
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert!(before[0].starts_with("abc"), "{before:?}");
+
+        // A TUI takes the alternate screen while the cursor stays where it was, so
+        // nothing about the render changes between the two frames but the screen.
+        // `\x1b[4G` puts the cursor back on the column it occupied before the switch.
+        parser.process(b"\x1b[?1049h\x1b[4G");
+        *screen.borrow_mut() = parser.screen().clone();
+        view.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+
+        assert!(
+            cached_row_texts(&line_cache, 0).is_empty(),
+            "the alternate screen is blank, so the cached row must not survive it",
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn moving_the_cursor_reshapes_the_row_so_the_block_follows_it(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{IntoElement, Render};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        struct GridHarness {
+            screen: Rc<RefCell<vt100::Screen>>,
+            line_cache: LineShapeCache,
+        }
+
+        impl Render for GridHarness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                TerminalGridElement::new("cursor-grid", Rc::clone(&self.screen))
+                    .start_row(0)
+                    .content_rows(1)
+                    .show_cursor(true)
+                    .line_cache(Rc::clone(&self.line_cache))
+            }
+        }
+
+        let mut parser = vt100::Parser::new(nz(3), nz(20), 0);
+        parser.process(b"abc");
+        let screen = Rc::new(RefCell::new(parser.screen().clone()));
+        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
+
+        let (view, window) = cx.add_window_view(|_, _| GridHarness {
+            screen: Rc::clone(&screen),
+            line_cache: Rc::clone(&line_cache),
+        });
+        window.run_until_parked();
+
+        // The block cursor fills its cell, so the cached row carries one background run
+        // exactly where the cursor sits.
+        assert_eq!(cached_row_bg_runs(&line_cache, 0), vec![3u16]);
+
+        // Ctrl+arrow style word moves land the cursor elsewhere on the same row; the
+        // cached row has to be rebuilt or the block stays where it was.
+        parser.process(b"\x1b[6G");
+        *screen.borrow_mut() = parser.screen().clone();
+        view.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+
+        assert_eq!(cached_row_bg_runs(&line_cache, 0), vec![5u16]);
     }
 
     #[test]
