@@ -1525,7 +1525,7 @@ fn pr_description_edit_button_opens_editor_and_cancel_restores_description(
 }
 
 #[gpui_kit::test]
-fn the_mascot_sleeps_over_an_empty_list_and_wakes_for_filters(cx: &mut gpui_kit::TestAppContext) {
+fn the_mascot_sleeps_over_an_empty_list_whatever_the_filter(cx: &mut gpui_kit::TestAppContext) {
     let (_temp, handle, surface) = setup_surface(cx);
     cx.update_window(handle, |_, window, cx| {
         surface.update(cx, |s, cx| {
@@ -1540,13 +1540,14 @@ fn the_mascot_sleeps_over_an_empty_list_and_wakes_for_filters(cx: &mut gpui_kit:
         assert!(window.try_find("prs-empty").is_some());
         assert!(window.try_find("mascot-asleep").is_some());
 
-        surface.update(cx, |s, cx| {
-            s.model.filter = PullRequestFilter::Mine;
-            cx.notify();
-        });
-        window.render_frame(cx);
-        assert!(window.try_find("mascot-awake").is_some());
-        assert!(window.try_find("mascot-asleep").is_none());
+        for filter in [PullRequestFilter::Mine, PullRequestFilter::ReviewRequested] {
+            surface.update(cx, |s, cx| {
+                s.model.filter = filter;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("mascot-asleep").is_some(), "{filter:?}");
+        }
 
         // A failed load says nothing about how many there are.
         surface.update(cx, |s, cx| {

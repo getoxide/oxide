@@ -44,15 +44,13 @@ impl IssuesSurface {
             .model
             .list
             .is_filtered(&self.search_input.read(cx).value());
-        let (empty_mood, empty_title, empty_body) = if filtered {
+        let (empty_title, empty_body) = if filtered {
             (
-                MascotMood::Awake,
                 "No issues match.",
                 "Nothing in this Project’s repository matches these filters.",
             )
         } else {
             (
-                MascotMood::Asleep,
                 "Nothing to do.",
                 "No open issues. Get to work and find some, or let me sleep.",
             )
@@ -287,7 +285,7 @@ impl IssuesSurface {
                         .when(show_empty, |col| {
                             col.child(render_mascot_message(
                                 "issues-empty",
-                                empty_mood,
+                                MascotMood::Asleep,
                                 empty_title,
                                 empty_body,
                                 cx,

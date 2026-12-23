@@ -43,8 +43,8 @@ Local language servers provide language intelligence without an extension system
 
 Oxide's identity is the Braces mark, always in Titanium, on warm Titanium neutral
 surfaces. GitHub blue is for actions, focus and links and never appears in the
-logo. The mark doubles as a mascot, a still picture. On empty lists it is asleep when there is no
-work, and awake when only the filters hide it. In the Files view it is alarmed, under an
+logo. The mark doubles as a mascot, a still picture. On empty lists it is always
+asleep, whatever the filter or search. In the Files view it is alarmed, under an
 exclamation mark in the warning colour, when the Terminal's folder no longer exists. The interface uses bundled Inter; the editor and terminal use bundled JetBrains Mono
 with ligatures off. Keep a clean geometric/Octicons-inspired icon vocabulary (rendered via `gpui-kit` icons). `assets/palette/` and `crates/oxide-ui/src/theme/` are the
 source of truth for the colours.

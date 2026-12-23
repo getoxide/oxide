@@ -65,15 +65,13 @@ impl PullRequestsSurface {
         let palette = OxideTheme::read(cx).palette;
         let filtered = !self.search_input.read(cx).value().trim().is_empty()
             || self.model.filter != PullRequestFilter::All;
-        let (empty_mood, empty_title, empty_body) = if filtered {
+        let (empty_title, empty_body) = if filtered {
             (
-                MascotMood::Awake,
                 "No pull requests match.",
                 "Nothing in this Project’s repository matches these filters.",
             )
         } else {
             (
-                MascotMood::Asleep,
                 "Nothing to review.",
                 "No open pull requests. Get to work and open one, or let me sleep.",
             )
@@ -190,7 +188,7 @@ impl PullRequestsSurface {
                         .when(show_empty, |col| {
                             col.child(render_mascot_message(
                                 "prs-empty",
-                                empty_mood,
+                                MascotMood::Asleep,
                                 empty_title,
                                 empty_body,
                                 cx,
