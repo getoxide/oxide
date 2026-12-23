@@ -65,6 +65,7 @@ pub use branch::{BranchChoice, GitOperation, TerminalBranch};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use db::MIGRATIONS;
 pub use error::{Error, Result};
+pub use files::import::ImportedEntry;
 pub use files::{
     BinaryFileContent, BinaryFileRead, FileContent, FileEntry, FolderListing, FolderWatcher,
     MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget, list_dir,

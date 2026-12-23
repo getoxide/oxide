@@ -379,3 +379,40 @@ fn a_file_maps_to_the_innermost_project_holding_it() {
 
     f.core.close_terminal(terminal).unwrap();
 }
+
+#[test]
+fn a_drop_lands_only_in_the_folder_the_caller_saw() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("seen/sub")).unwrap();
+    std::fs::create_dir_all(f.home.join("desktop/kit")).unwrap();
+    std::fs::write(f.home.join("desktop/kit/a.txt"), "a").unwrap();
+    std::fs::write(f.home.join("desktop/b.txt"), "b").unwrap();
+    let sources = ["kit", "gone", "b.txt"].map(|name| f.home.join("desktop").join(name));
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("seen")), "seen");
+    let folder = f.folder(terminal);
+
+    let results = f
+        .core
+        .import_terminal_entries(terminal, &folder, "sub", &sources)
+        .unwrap();
+    let paths: Vec<Option<&str>> = results
+        .iter()
+        .map(|result| result.as_ref().ok().map(|entry| entry.path.as_str()))
+        .collect();
+    assert_eq!(paths, [Some("sub/kit"), None, Some("sub/b.txt")]);
+    assert_eq!(names(&f.core, terminal, "sub/kit"), ["sub/kit/a.txt"]);
+
+    f.run(terminal, &output, "cd ..", "moved");
+    assert!(matches!(
+        f.core
+            .import_terminal_entries(terminal, &folder, "", &sources),
+        Err(Error::InvalidPath(_))
+    ));
+    assert!(!f.home.join("b.txt").exists());
+    assert!(!f.home.join("seen/b.txt").exists());
+    f.core.close_terminal(terminal).unwrap();
+}

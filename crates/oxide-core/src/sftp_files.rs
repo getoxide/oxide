@@ -8,6 +8,9 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use crate::files::import::{
+    ImportPlan, ImportedEntry, ItemKind, STAGING_PREFIX, candidate_names, is_hidden, join_relative,
+};
 use crate::{
     BinaryFileContent, BinaryFileRead, Error, FileContent, FileEntry, MAX_FILE_BYTES,
     MAX_MEDIA_BYTES, Result,
@@ -123,7 +126,7 @@ pub(crate) async fn list_sftp_dir(
     let mut entries = Vec::new();
     for entry in read {
         let name = entry.file_name();
-        if name == "." || name == ".." || name == ".git" {
+        if name == "." || name == ".." || is_hidden(name.as_ref()) {
             continue;
         }
         let path = if prefix.is_empty() {
@@ -251,6 +254,139 @@ fn delete_sftp_path_recursive<'a>(
                 .map_err(|e| sftp_err("remove remote file", e))
         }
     })
+}
+
+/// Uploads a planned import (see `files::import`) into `dir` inside `root`, under the first free
+/// name.
+pub(crate) async fn import_sftp_entry(
+    sftp: &SftpSession,
+    root: &str,
+    dir: &str,
+    plan: &ImportPlan,
+) -> Result<ImportedEntry> {
+    let (_root, target, dir) = resolve_sftp_path(sftp, root, dir).await?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let staging = join_posix(
+        &target,
+        &format!("{STAGING_PREFIX}{}-{unique}", std::process::id()),
+    );
+    sftp.create_dir(&staging)
+        .await
+        .map_err(|e| sftp_err("create remote directory", e))?;
+    let imported = stage_and_place(sftp, &staging, &target, plan).await;
+    crate::diag::best_effort(
+        "remove remote import folder",
+        delete_sftp_path_recursive(sftp, &staging).await,
+    );
+    imported.map(|(name, skipped)| ImportedEntry {
+        path: join_relative(&dir, &name),
+        skipped,
+    })
+}
+
+/// Returns the name the copy got and how many entries were skipped.
+async fn stage_and_place(
+    sftp: &SftpSession,
+    staging: &str,
+    target: &str,
+    plan: &ImportPlan,
+) -> Result<(String, usize)> {
+    let staged = join_posix(staging, &plan.name);
+    let mut skipped = plan.skipped;
+    for item in &plan.items {
+        let mut path = staged.clone();
+        for part in &item.relative {
+            let part = part
+                .to_str()
+                .ok_or_else(|| Error::InvalidPath(item.source.display().to_string()))?;
+            path = join_posix(&path, part);
+        }
+        match &item.kind {
+            ItemKind::Folder => sftp
+                .create_dir(&path)
+                .await
+                .map_err(|e| sftp_err("create remote directory", e))?,
+            ItemKind::File => upload_file(sftp, &item.source, &path).await?,
+            // Never made as a link: OpenSSH reads the two arguments in the opposite order from the
+            // specification, so a server could create it at the path it points at.
+            ItemKind::Link { file_inside, .. } => match file_inside {
+                Some(file) => upload_file(sftp, file, &path).await?,
+                None => skipped += 1,
+            },
+        }
+    }
+    for candidate in candidate_names(&plan.name, plan.is_dir()) {
+        let destination = join_posix(target, &candidate);
+        if sftp.symlink_metadata(&destination).await.is_ok() {
+            continue;
+        }
+        sftp.rename(&staged, &destination)
+            .await
+            .map_err(|e| sftp_err("move the copy into place", e))?;
+        return Ok((candidate, skipped));
+    }
+    Err(Error::InvalidPath(plan.name.clone()))
+}
+
+/// Streams a local file to a new remote one, which may be run when the local one may.
+async fn upload_file(sftp: &SftpSession, source: &std::path::Path, path: &str) -> Result<()> {
+    let io = |err| Error::Io {
+        path: source.to_path_buf(),
+        source: err,
+    };
+    let mut local = crate::files::open_without_blocking(source).map_err(io)?;
+    let metadata = local.metadata().map_err(io)?;
+    if !metadata.is_file() {
+        return Err(Error::InvalidPath(source.display().to_string()));
+    }
+    let mut remote = sftp
+        .open_with_flags(
+            path,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        )
+        .await
+        .map_err(|e| sftp_err("create remote file", e))?;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut local, &mut chunk).map_err(io)?;
+        if read == 0 {
+            break;
+        }
+        remote
+            .write_all(&chunk[..read])
+            .await
+            .map_err(|e| sftp_err("write remote file", e))?;
+    }
+    remote
+        .shutdown()
+        .await
+        .map_err(|e| sftp_err("close new remote file", e))?;
+    if oxide_platform::fs::is_executable(&metadata) {
+        allow_running(sftp, path).await?;
+    }
+    Ok(())
+}
+
+/// Adds the execute bit for everyone the server lets read the file.
+async fn allow_running(sftp: &SftpSession, path: &str) -> Result<()> {
+    let current = sftp
+        .metadata(path)
+        .await
+        .map_err(|e| sftp_err("stat remote file", e))?;
+    let Some(mode) = current.permissions.map(|mode| mode & 0o7777) else {
+        return Ok(());
+    };
+    sftp.set_metadata(
+        path,
+        FileAttributes {
+            permissions: Some(mode | ((mode & 0o444) >> 2)),
+            ..FileAttributes::empty()
+        },
+    )
+    .await
+    .map_err(|e| sftp_err("make remote file executable", e))
 }
 
 async fn read_bounded(sftp: &SftpSession, path: &str, limit: u64) -> Result<Vec<u8>> {
@@ -468,7 +604,7 @@ pub(crate) async fn list_sftp_files_bounded(
         };
         for entry in entries {
             let name = entry.file_name();
-            if name == "." || name == ".." || name == ".git" {
+            if name == "." || name == ".." || is_hidden(name.as_ref()) {
                 continue;
             }
             let rel = if rel_dir.is_empty() {
