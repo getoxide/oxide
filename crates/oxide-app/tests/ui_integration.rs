@@ -2822,6 +2822,15 @@ fn new_terminal_picker_clone_url_keyboard_flow(cx: &mut TestAppContext) {
             tv.read(cx).has_input_focus(window, cx),
             "confirming Clone from Git URL must focus the opened Terminal"
         );
+        let model = shell.read(cx).model().clone();
+        assert!(
+            model
+                .read(cx)
+                .projects
+                .iter()
+                .any(|p| p.name == "cloned-repo"),
+            "the cloned Project must reach the model without a restart"
+        );
     })
     .expect("cloned repo and focused terminal");
 }
@@ -9689,6 +9698,87 @@ fn settings_open_and_escape_restores_terminal_focus(cx: &mut TestAppContext) {
         );
     })
     .expect("update window");
+}
+
+#[gpui_kit::test]
+fn settings_rescan_reaches_the_model_and_the_new_terminal_picker(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user_home");
+    std::fs::create_dir_all(&user_home).expect("create user_home");
+    let core = Arc::new(Core::open_with_user_home(temp.path(), &user_home).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.run_until_parked();
+
+    // A repository that appears after start-up is indexed only by a rescan.
+    const NAME: &str = "rescanned-repo";
+    std::fs::create_dir_all(user_home.join(NAME).join(".git")).expect("create repository");
+    let indexed_before = cx
+        .update_window(handle, |_, _window, cx| {
+            shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .projects
+                .iter()
+                .any(|p| p.name == NAME)
+        })
+        .expect("read model before rescan");
+    assert!(
+        !indexed_before,
+        "the repository must not be indexed before the Settings rescan"
+    );
+
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+    cx.simulate_keystrokes(handle, mod_comma);
+    // The rail opens on Appearance, so one step down selects Projects.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-rescan-projects", cx);
+    })
+    .expect("click Rescan now");
+    cx.run_until_parked();
+
+    let project_id = cx
+        .update_window(handle, |_, _window, cx| {
+            let model = shell.read(cx).model().clone();
+            model
+                .read(cx)
+                .projects
+                .iter()
+                .find(|p| p.name == NAME)
+                .map(|p| p.id)
+        })
+        .expect("read model after rescan")
+        .expect("the Settings rescan must index the repository into the model");
+
+    // Escape out of Settings, then open the picker: it is built from the model, so it lists the
+    // Project without a restart.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminalPicker), cx);
+    })
+    .expect("open picker");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("picker-row-project", project_id))
+                .is_some(),
+            "Ctrl+N must list the Project the Settings rescan indexed"
+        );
+    })
+    .expect("picker lists the rescanned project");
 }
 
 #[gpui_kit::test]

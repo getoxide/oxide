@@ -340,6 +340,18 @@ impl WorkspaceShell {
             )
         });
 
+        let shell_weak_settings_projects = cx.entity().downgrade();
+        settings_view.update(cx, |sv, _| {
+            sv.set_on_projects_changed(Rc::new(move |projects, cx| {
+                let _updated = shell_weak_settings_projects.update(cx, |shell, cx| {
+                    shell.model.update(cx, |m, cx| {
+                        m.projects = projects;
+                        cx.notify();
+                    });
+                });
+            }));
+        });
+
         let menu_bar = AppMenuBar::new(cx);
         let menu_bar_for_sub = menu_bar.clone();
 
@@ -1278,7 +1290,16 @@ impl WorkspaceShell {
             }),
             on_open_project: Rc::new(move |project, _, cx| {
                 confirmed_proj.store(true, Ordering::Relaxed);
-                model_proj.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
+                model_proj.update(cx, |m, cx| {
+                    // A cloned or created Project is not among the picker's Projects.
+                    let id = project.id;
+                    if let Some(existing) = m.projects.iter_mut().find(|p| p.id == id) {
+                        *existing = project;
+                    } else {
+                        m.projects.push(project);
+                    }
+                    m.open_terminal_for_project(id, cx);
+                });
             }),
             on_open_ssh_host: Rc::new(move |target, window, cx| {
                 confirmed_ssh.store(true, Ordering::Relaxed);
