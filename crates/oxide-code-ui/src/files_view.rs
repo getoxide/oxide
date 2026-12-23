@@ -31,7 +31,9 @@ use oxide_ui::drag::DraggedFilePath;
 use oxide_ui::paths::readable_path;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::mascot::{MascotMood, render_mascot_message};
-use oxide_ui::widgets::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
+use oxide_ui::widgets::menu::{
+    OpenMenuRow, context_menu_item, context_menu_item_lucide, reveal_label,
+};
 
 #[derive(Clone)]
 struct FlattenedRow {
@@ -169,6 +171,7 @@ pub struct FilesView {
     cached_rows: Vec<FlattenedRow>,
     loading_dirs: BTreeSet<String>,
     selected_path: Option<String>,
+    menu_row: OpenMenuRow<String>,
     pending_scroll_to: Option<String>,
     type_ahead_query: String,
     _type_ahead_reset_task: Option<Task<()>>,
@@ -213,6 +216,7 @@ impl FilesView {
             cached_rows: Vec::new(),
             loading_dirs: BTreeSet::new(),
             selected_path: None,
+            menu_row: OpenMenuRow::default(),
             pending_scroll_to: None,
             type_ahead_query: String::new(),
             _type_ahead_reset_task: None,
@@ -1470,16 +1474,18 @@ impl Render for FilesView {
                 else {
                     return menu;
                 };
+                let path = row.entry.path.clone();
                 let is_dir = row.entry.is_dir;
-                let is_expanded = is_dir && view.expanded.contains(&row.entry.path);
+                let is_expanded = is_dir && view.expanded.contains(&path);
                 let allow_reveal = view.ssh_host.is_none();
                 build_row_context_menu(
                     menu,
                     entity_for_menu.clone(),
-                    &row.entry.path,
+                    &path,
                     is_dir,
                     is_expanded,
                     allow_reveal,
+                    cx,
                 )
             })
             .child(
@@ -1745,6 +1751,7 @@ impl Render for FilesView {
                                         let is_selected =
                                             this.selected_path.as_deref() == Some(path.as_str());
                                         let is_row_highlighted = is_focused && is_selected;
+                                        let is_menu_row = this.menu_row.is(&path);
                                         let is_copied =
                                             this.copied_path.as_deref() == Some(path.as_str());
                                         let indent = px(8.0 + (row.depth as f32) * 14.0);
@@ -1781,7 +1788,8 @@ impl Render for FilesView {
                                             .cursor_pointer()
                                             .when(is_row_highlighted, |el| el.bg(theme.list_active))
                                             .when(!is_row_highlighted, |el| {
-                                                el.hover(|el| el.bg(theme.list_hover))
+                                                el.when(is_menu_row, |el| el.bg(theme.list_hover))
+                                                    .hover(|el| el.bg(theme.list_hover))
                                             })
                                             .active(|el| el.bg(palette.element_active))
                                             .on_drag(drag_payload, |drag, _, _, cx| {
@@ -1808,7 +1816,7 @@ impl Render for FilesView {
                                                     cx.notify();
                                                 },
                                             ))
-                                            .context_menu(move |menu, _, _| {
+                                            .context_menu(move |menu, _, cx| {
                                                 build_row_context_menu(
                                                     menu,
                                                     entity_ctx.clone(),
@@ -1816,6 +1824,7 @@ impl Render for FilesView {
                                                     is_dir,
                                                     is_expanded,
                                                     !is_ssh,
+                                                    cx,
                                                 )
                                             })
                                             .occlude(true)
@@ -1935,7 +1944,14 @@ fn build_row_context_menu(
     is_dir: bool,
     is_expanded: bool,
     allow_reveal: bool,
+    cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
 ) -> gpui_kit::component::menu::PopupMenu {
+    OpenMenuRow::mark(
+        &entity.downgrade(),
+        path.to_string(),
+        |view| &mut view.menu_row,
+        cx,
+    );
     let p_open = path.to_string();
     let p_new_file = path.to_string();
     let p_new_dir = path.to_string();

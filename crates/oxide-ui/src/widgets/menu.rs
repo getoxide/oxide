@@ -1,15 +1,54 @@
 //! Shared context-menu item builders with hover and active click feedback.
 
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClickEvent, ElementId, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, rems,
+    App, ClickEvent, Context, DismissEvent, ElementId, InteractiveElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    WeakEntity, Window, div, rems,
 };
 
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
+
+/// The row a context menu is open for, held by the view that draws the rows.
+///
+/// An open menu takes the pointer and the focus, so the row loses its hover and focus styles. The
+/// view asks [`Self::is`] to keep that row marked until the menu closes.
+pub struct OpenMenuRow<K>(Option<(K, Subscription)>);
+
+impl<K> Default for OpenMenuRow<K> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<K: PartialEq + 'static> OpenMenuRow<K> {
+    /// Whether the open menu belongs to the row `key`.
+    pub fn is(&self, key: &K) -> bool {
+        self.0.as_ref().is_some_and(|(open, _)| open == key)
+    }
+
+    /// Marks the row `key` of `view` until the menu being built closes. Call it from the row's
+    /// `context_menu` builder; `field` finds this state in the view.
+    pub fn mark<V: 'static>(
+        view: &WeakEntity<V>,
+        key: K,
+        field: fn(&mut V) -> &mut Self,
+        cx: &mut Context<PopupMenu>,
+    ) {
+        let menu = cx.entity();
+        let _updated = view.update(cx, |view, cx| {
+            let closed = cx.subscribe(&menu, move |view, _, _: &DismissEvent, cx| {
+                field(view).0 = None;
+                cx.notify();
+            });
+            field(view).0 = Some((key, closed));
+            cx.notify();
+        });
+    }
+}
 
 #[derive(Clone)]
 enum MenuIcon {

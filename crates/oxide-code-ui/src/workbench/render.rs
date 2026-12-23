@@ -301,6 +301,7 @@ impl CodeWorkbenchView {
                                 let p_select = path.clone();
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
+                                let is_menu_tab = self.menu_tab.is(&(group_idx, path.clone()));
                                 let p_ctx = path.clone();
                                 let p_drag = path;
                                 let id_offset = group_idx * 1000 + idx;
@@ -324,7 +325,10 @@ impl CodeWorkbenchView {
                                         .border_color(theme.border)
                                         .cursor_pointer()
                                         .when(is_active, |el| el.bg(theme.tab_active))
-                                        .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
+                                        .when(!is_active, |el| {
+                                            el.when(is_menu_tab, |el| el.bg(theme.list_hover))
+                                                .hover(|h| h.bg(theme.list_hover))
+                                        })
                                         .active(|h| h.bg(palette.element_active))
                                         .on_drag(
                                             DragEditorTab {
@@ -378,7 +382,13 @@ impl CodeWorkbenchView {
                                                 );
                                             }),
                                         )
-                                        .context_menu(move |menu, _, _| {
+                                        .context_menu(move |menu, _, cx| {
+                                            OpenMenuRow::mark(
+                                                &ent_ctx.downgrade(),
+                                                (group_idx, p_ctx.clone()),
+                                                |view| &mut view.menu_tab,
+                                                cx,
+                                            );
                                             build_tab_context_menu(
                                                 menu,
                                                 group_idx,
@@ -908,6 +918,8 @@ impl Render for CodeWorkbenchView {
                                 let p_key_del = path.clone();
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
+                                let is_menu_tab =
+                                    self.menu_tab.is(&(active_group_idx, path.clone()));
                                 let p_ctx = path.clone();
                                 let p_drag = path;
                                 let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
@@ -945,7 +957,10 @@ impl Render for CodeWorkbenchView {
                                     })
                                     .cursor_pointer()
                                     .when(is_active, |el| el.bg(theme.tab_active))
-                                    .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
+                                    .when(!is_active, |el| {
+                                        el.when(is_menu_tab, |el| el.bg(theme.list_hover))
+                                            .hover(|h| h.bg(theme.list_hover))
+                                    })
                                     .active(|h| h.bg(palette.element_active))
                                     .on_drag(
                                         DragEditorTab {
@@ -1043,7 +1058,13 @@ impl Render for CodeWorkbenchView {
                                             );
                                         }),
                                     )
-                                    .context_menu(move |menu, _, _| {
+                                    .context_menu(move |menu, _, cx| {
+                                        OpenMenuRow::mark(
+                                            &ent_ctx.downgrade(),
+                                            (active_group_idx, p_ctx.clone()),
+                                            |view| &mut view.menu_tab,
+                                            cx,
+                                        );
                                         build_tab_context_menu(
                                             menu,
                                             active_group_idx,

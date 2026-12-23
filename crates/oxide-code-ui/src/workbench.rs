@@ -144,7 +144,7 @@ use oxide_ui::widgets::markdown::{
     obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_release_badge,
     parse_shields_badge, render_markdown_image, render_shields_badge,
 };
-use oxide_ui::widgets::menu::context_menu_item;
+use oxide_ui::widgets::menu::{OpenMenuRow, context_menu_item};
 use oxide_ui::widgets::release_tags::ReleaseTags;
 use oxide_ui::widgets::resize_handle::resize_handle;
 
@@ -295,6 +295,8 @@ pub struct CodeWorkbenchView {
     trust_prompt_open: bool,
     lsp: LspManager,
     model: WorkbenchModel<TabBuffer, RenamePrompt>,
+    /// The file tab a context menu is open for: its editor group and path.
+    menu_tab: OpenMenuRow<(usize, String)>,
     problems_open: bool,
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
@@ -702,6 +704,7 @@ impl CodeWorkbenchView {
             trust_prompt_open: false,
             lsp,
             model: WorkbenchModel::default(),
+            menu_tab: OpenMenuRow::default(),
             problems_open: false,
             problems_severity_filter: ProblemsSeverityFilter::default(),
             problems_scope_filter: ProblemsScopeFilter::default(),
