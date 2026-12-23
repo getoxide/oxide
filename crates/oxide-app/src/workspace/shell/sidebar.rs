@@ -1087,11 +1087,13 @@ impl WorkspaceShell {
                     });
                 })
             })
-            .context_menu(move |menu, _, cx| {
+            .context_menu(move |menu, window, cx| {
                 OpenMenuRow::mark(
                     &shell_weak,
                     SidebarFocusItem::Terminal(tab_id),
                     |shell| &mut shell.sidebar_menu_row,
+                    &menu,
+                    window,
                     cx,
                 );
                 let weak_rename = shell_weak.clone();
@@ -1743,11 +1745,13 @@ impl WorkspaceShell {
                                                 m.toggle_project_fold(pid, cx);
                                             });
                                         })
-                                    .context_menu(move |menu, _, cx| {
+                                    .context_menu(move |menu, window, cx| {
                                         OpenMenuRow::mark(
                                             &shell_ctx,
                                             SidebarFocusItem::ProjectGroup(pid),
                                             |shell| &mut shell.sidebar_menu_row,
+                                            &menu,
+                                            window,
                                             cx,
                                         );
                                         let m_new = model_ctx_new.clone();
@@ -2152,11 +2156,13 @@ impl WorkspaceShell {
                                                 m.toggle_ssh_host_fold(&key_fold, cx);
                                             });
                                         })
-                                        .context_menu(move |menu, _, cx| {
+                                        .context_menu(move |menu, window, cx| {
                                             OpenMenuRow::mark(
                                                 &shell_ctx_new,
                                                 SidebarFocusItem::SshGroup(host_key),
                                                 |shell| &mut shell.sidebar_menu_row,
+                                                &menu,
+                                                window,
                                                 cx,
                                             );
                                             let s_new = shell_ctx_new.clone();

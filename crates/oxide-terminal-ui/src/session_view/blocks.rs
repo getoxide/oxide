@@ -286,11 +286,13 @@ impl TerminalSessionView {
                                                 })
                                             }),
                                     )
-                                    .context_menu(move |menu, _, cx| {
+                                    .context_menu(move |menu, window, cx| {
                                         OpenMenuRow::mark(
                                             &view_ctx.downgrade(),
                                             block_token.clone(),
                                             |view| &mut view.menu_block,
+                                            &menu,
+                                            window,
                                             cx,
                                         );
                                         let v_copy = view_ctx.clone();

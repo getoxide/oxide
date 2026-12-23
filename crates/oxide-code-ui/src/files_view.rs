@@ -1459,7 +1459,7 @@ impl Render for FilesView {
                     }
                 }
             }))
-            .context_menu(move |menu, _, cx| {
+            .context_menu(move |menu, window, cx| {
                 let view = entity_for_menu.read(cx);
                 if view.new_file_input.is_some() || view.rename_input.is_some() {
                     return menu;
@@ -1478,6 +1478,14 @@ impl Render for FilesView {
                 let is_dir = row.entry.is_dir;
                 let is_expanded = is_dir && view.expanded.contains(&path);
                 let allow_reveal = view.ssh_host.is_none();
+                OpenMenuRow::mark(
+                    &entity_for_menu.downgrade(),
+                    path.clone(),
+                    |view| &mut view.menu_row,
+                    &menu,
+                    window,
+                    cx,
+                );
                 build_row_context_menu(
                     menu,
                     entity_for_menu.clone(),
@@ -1485,7 +1493,6 @@ impl Render for FilesView {
                     is_dir,
                     is_expanded,
                     allow_reveal,
-                    cx,
                 )
             })
             .child(
@@ -1816,7 +1823,15 @@ impl Render for FilesView {
                                                     cx.notify();
                                                 },
                                             ))
-                                            .context_menu(move |menu, _, cx| {
+                                            .context_menu(move |menu, window, cx| {
+                                                OpenMenuRow::mark(
+                                                    &entity_ctx.downgrade(),
+                                                    path_for_ctx.clone(),
+                                                    |view| &mut view.menu_row,
+                                                    &menu,
+                                                    window,
+                                                    cx,
+                                                );
                                                 build_row_context_menu(
                                                     menu,
                                                     entity_ctx.clone(),
@@ -1824,7 +1839,6 @@ impl Render for FilesView {
                                                     is_dir,
                                                     is_expanded,
                                                     !is_ssh,
-                                                    cx,
                                                 )
                                             })
                                             .occlude(true)
@@ -1944,14 +1958,7 @@ fn build_row_context_menu(
     is_dir: bool,
     is_expanded: bool,
     allow_reveal: bool,
-    cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
 ) -> gpui_kit::component::menu::PopupMenu {
-    OpenMenuRow::mark(
-        &entity.downgrade(),
-        path.to_string(),
-        |view| &mut view.menu_row,
-        cx,
-    );
     let p_open = path.to_string();
     let p_new_file = path.to_string();
     let p_new_dir = path.to_string();

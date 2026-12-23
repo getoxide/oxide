@@ -383,11 +383,13 @@ impl CodeWorkbenchView {
                                                 );
                                             }),
                                         )
-                                        .context_menu(move |menu, _, cx| {
+                                        .context_menu(move |menu, window, cx| {
                                             OpenMenuRow::mark(
                                                 &ent_ctx.downgrade(),
                                                 (group_idx, p_ctx.clone()),
                                                 |view| &mut view.menu_tab,
+                                                &menu,
+                                                window,
                                                 cx,
                                             );
                                             build_tab_context_menu(
@@ -1059,11 +1061,13 @@ impl Render for CodeWorkbenchView {
                                             );
                                         }),
                                     )
-                                    .context_menu(move |menu, _, cx| {
+                                    .context_menu(move |menu, window, cx| {
                                         OpenMenuRow::mark(
                                             &ent_ctx.downgrade(),
                                             (active_group_idx, p_ctx.clone()),
                                             |view| &mut view.menu_tab,
+                                            &menu,
+                                            window,
                                             cx,
                                         );
                                         build_tab_context_menu(
