@@ -313,7 +313,7 @@ mod tests {
     impl DropFixture {
         fn new(cx: &mut gpui_kit::TestAppContext) -> Self {
             let temp = tempfile::tempdir().expect("tempdir");
-            let base = temp.path().canonicalize().expect("canonical tempdir");
+            let base = temp.path();
             let folder = base.join("project");
             let desktop = base.join("desktop");
             for dir in [&desktop, &folder.join("assets"), &folder.join("src")] {
@@ -342,6 +342,11 @@ mod tests {
                 let chunk = output
                     .recv_timeout(Duration::from_secs(30))
                     .expect("the shell never got ready");
+                // ConPTY asks where the cursor is and waits for the answer a terminal gives.
+                for _ in chunk.windows(4).filter(|w| *w == b"\x1b[6n") {
+                    core.write_terminal(terminal.id, b"\x1b[1;1R")
+                        .expect("answer the cursor position");
+                }
                 seen.push_str(&String::from_utf8_lossy(&chunk));
             }
             let reported = core
