@@ -28,7 +28,7 @@ pub(super) struct FileDrag {
     /// How long the drag has been at the top or bottom edge of the tree.
     at_edge: Duration,
     _open_folder: Option<Task<()>>,
-    _scroll: Task<()>,
+    _follow: Task<()>,
 }
 
 impl FilesView {
@@ -107,7 +107,7 @@ impl FilesView {
                 dir,
                 at_edge: Duration::ZERO,
                 _open_folder: open_folder,
-                _scroll: Self::scroll_while_dragging(window, cx),
+                _follow: Self::follow_while_dragging(window, cx),
             });
         }
         cx.notify();
@@ -128,23 +128,32 @@ impl FilesView {
         }))
     }
 
-    /// Runs for as long as the drag: the OS does not report a pointer that rests.
-    fn scroll_while_dragging(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+    /// Runs for as long as the drag: not every OS reports a pointer that rests, and none reports
+    /// to this view that the drag left the window.
+    fn follow_while_dragging(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |weak, cx| {
             loop {
                 cx.background_executor().timer(SCROLL_INTERVAL).await;
-                let dragging = weak.update_in(cx, |this, window, cx| {
-                    let dragging = this.drop_dir(cx).is_some();
-                    if dragging {
-                        this.scroll_at_edge(window, cx);
-                    }
-                    dragging
-                });
+                let dragging =
+                    weak.update_in(cx, |this, window, cx| this.follow_file_drag(window, cx));
                 if !matches!(dragging, Ok(true)) {
                     break;
                 }
             }
         })
+    }
+
+    /// Keeps the mark on the row under the pointer, also when the tree changes or scrolls below it.
+    /// Returns whether the drag is still going.
+    fn follow_file_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !cx.has_active_drag() {
+            self.file_drag = None;
+            cx.notify();
+            return false;
+        }
+        self.scroll_at_edge(window, cx);
+        self.aim_file_drag(window.mouse_position(), window, cx);
+        true
     }
 
     fn scroll_at_edge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -169,7 +178,6 @@ impl FilesView {
         }
         offset.y = scrolled;
         list.set_offset(offset);
-        self.aim_file_drag(position, window, cx);
         cx.notify();
     }
 
@@ -476,6 +484,48 @@ mod tests {
         f.send(FileDropEvent::Submit { position: inner }, cx);
         cx.run_until_parked();
         assert!(f.folder.join("assets/a.txt").is_file());
+    }
+
+    #[gpui_kit::test]
+    async fn a_drag_that_left_the_window_and_came_back_still_opens_folders(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = DropFixture::new(cx);
+        let assets = f.bounds("file-row-assets", cx).center();
+        f.drag("a.txt", assets, cx);
+        f.send(FileDropEvent::Exited, cx);
+        cx.executor().advance_clock(OPEN_DELAY * 2);
+        cx.run_until_parked();
+        assert!(!f.view.read_with(cx, |fv, _| fv.is_expanded("assets")));
+
+        f.drag("a.txt", assets, cx);
+        cx.executor().advance_clock(OPEN_DELAY);
+        cx.run_until_parked();
+        assert!(f.view.read_with(cx, |fv, _| fv.is_expanded("assets")));
+    }
+
+    #[gpui_kit::test]
+    async fn the_mark_follows_a_tree_that_changes_under_a_still_pointer(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = DropFixture::new(cx);
+        let main_rs = f.bounds("file-row-src/main.rs", cx).center();
+        f.drag("a.txt", main_rs, cx);
+        // Two new folders sort above `src` and push its file away from the pointer.
+        std::fs::create_dir(f.folder.join("a-new-one")).expect("create folder");
+        std::fs::create_dir(f.folder.join("b-new-one")).expect("create folder");
+        f.view.update(cx, |fv, cx| fv.refresh(cx));
+        cx.run_until_parked();
+        f.frame(cx);
+        cx.executor().advance_clock(SCROLL_INTERVAL);
+        cx.run_until_parked();
+        f.view.read_with(cx, |fv, cx| {
+            assert_eq!(
+                fv.drop_dir(cx),
+                Some("b-new-one"),
+                "the row now drawn there"
+            );
+        });
     }
 
     #[gpui_kit::test]
