@@ -1647,4 +1647,23 @@ describe("oxide-remote release pipeline", () => {
     assert.match(release, /oxide-remote-/);
     assert.match(devops, /oxide-remote/);
   });
+
+  test("oxide-remote.yml triggers only on oxide-remote's own paths, never on the GPUI app or oxide-platform", () => {
+    const oxideRemote = readRepo(".github/workflows/oxide-remote.yml");
+    // The `paths:` filter of both the pull_request and the push trigger, as quoted list entries.
+    const triggers = [...oxideRemote.matchAll(/^ {4}paths:\n((?: {6}- "[^"]+"\n)+)/gm)]
+      .map(([, block]) => [...block.matchAll(/- "([^"]+)"/g)].map((match) => match[1]));
+    assert.ok(triggers.length >= 2, "expected a paths filter on both the pull_request and the push trigger");
+    for (const trigger of triggers) {
+      // The daemon links oxide-platform, but a platform-only change must not run this release
+      // build matrix: the CI `rust` lane compiles and tests the whole workspace on every crates change.
+      assert.deepEqual(new Set(trigger), new Set([
+        "crates/oxide-remote/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "tools/ci/**",
+        ".github/workflows/oxide-remote.yml",
+      ]));
+    }
+  });
 });
