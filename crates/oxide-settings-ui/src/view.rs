@@ -54,6 +54,9 @@ use oxide_ui::widgets::loading::MaterialSpinner;
 
 pub type SettingsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Invoked with every Project once a rescan has indexed them.
+pub type ProjectsChangedCallback = Rc<dyn Fn(Vec<oxide_core::ProjectSummary>, &mut App)>;
+
 type SelectEntity = Entity<SelectState<SearchableVec<SelectOption>>>;
 type SelectEv = SelectEvent<SearchableVec<SelectOption>>;
 
@@ -398,6 +401,7 @@ pub struct SettingsView {
     projects_rescanning: bool,
     projects_status: Option<String>,
     projects_error: Option<String>,
+    on_projects_changed: Option<ProjectsChangedCallback>,
 
     code_settings: CodeEditorSettings,
     code_selects: CodeSelects,
@@ -971,6 +975,7 @@ impl SettingsView {
             projects_rescanning: false,
             projects_status: None,
             projects_error: None,
+            on_projects_changed: None,
             code_settings,
             code_selects,
             language_tools,
@@ -1005,6 +1010,11 @@ impl SettingsView {
             on_code_settings_changed,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Registers a listener invoked with every Project after a rescan indexes them.
+    pub fn set_on_projects_changed(&mut self, callback: ProjectsChangedCallback) {
+        self.on_projects_changed = Some(callback);
     }
 
     fn bind_code_select<T: DeserializeOwned + 'static>(
@@ -1173,20 +1183,24 @@ impl SettingsView {
             cx,
             move |core| {
                 let saved = core.set_project_scan_roots(next)?;
-                let count = if rescan {
-                    Some(core.rescan_projects()?.len())
+                let rescanned = if rescan {
+                    Some(core.rescan_projects()?)
                 } else {
                     None
                 };
-                Ok::<_, oxide_core::Error>((saved, count))
+                Ok::<_, oxide_core::Error>((saved, rescanned))
             },
             |this, result, cx| {
                 this.projects_rescanning = false;
                 match result {
-                    Ok::<_, oxide_core::Error>((saved, count)) => {
+                    Ok::<_, oxide_core::Error>((saved, rescanned)) => {
                         this.project_scan_roots = saved;
-                        if let Some(total) = count {
-                            this.projects_status = Some(format!("{total} Projects indexed."));
+                        if let Some(projects) = rescanned {
+                            this.projects_status =
+                                Some(format!("{} Projects indexed.", projects.len()));
+                            if let Some(on_projects_changed) = &this.on_projects_changed {
+                                on_projects_changed(projects, cx);
+                            }
                         }
                     }
                     Err(err) => this.projects_error = Some(err.to_string()),
@@ -1207,12 +1221,16 @@ impl SettingsView {
         self.projects_status = None;
         run_core(
             cx,
-            |core| core.rescan_projects().map(|ps| ps.len()),
+            |core| core.rescan_projects(),
             |this, result, cx| {
                 this.projects_rescanning = false;
                 match result {
-                    Ok(total) => {
-                        this.projects_status = Some(format!("{total} Projects indexed."));
+                    Ok(projects) => {
+                        this.projects_status =
+                            Some(format!("{} Projects indexed.", projects.len()));
+                        if let Some(on_projects_changed) = &this.on_projects_changed {
+                            on_projects_changed(projects, cx);
+                        }
                     }
                     Err(err) => this.projects_error = Some(err.to_string()),
                 }
