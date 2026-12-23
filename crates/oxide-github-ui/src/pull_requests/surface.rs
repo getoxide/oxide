@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
@@ -19,24 +20,25 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
-    Entity, FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem,
+    Context, Entity, FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, bounce, canvas, div, ease_in_out, fill, list, px, size,
 };
 use oxide_core::{
     CheckState, GithubAvailability, MergeMethod, MergeState, PullRequest, PullRequestCandidates,
-    PullRequestDetail, PullRequestEdit, PullRequestLabel, PullRequestPhase, PullRequestReviewer,
-    ReactionContent, ReviewState,
+    PullRequestDetail, PullRequestEdit, PullRequestFilter, PullRequestLabel, PullRequestPhase,
+    PullRequestReviewer, ReactionContent, ReviewState,
 };
 
 use super::card_status;
 use super::logic::{
-    MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, format_create_pr_error,
-    merge_action_label, merge_method_help, merge_method_label,
+    FILTERS, MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, filter_help,
+    filter_label, format_create_pr_error, keeps_created, merge_action_label, merge_method_help,
+    merge_method_label,
 };
-use crate::github_cache::GithubProjectCache;
+use crate::github_cache::{GithubProjectCache, PrListKey};
 use crate::widgets::avatar::render_avatar_for_target;
 use crate::widgets::create_form::{
     CreateFooterProps, CreateHeaderProps, CreateNavProps, FieldProps, SurfaceFocus,
@@ -85,7 +87,7 @@ mod render;
 mod tests;
 
 use super::model::{
-    Blocked, ConflictsTick, ContextSwitch, CreateForm, FormKey, LoadedBranches,
+    Blocked, ConflictsTick, ContextSwitch, CreateForm, FormKey, ListKey, LoadedBranches,
     MergeActionInFlight, NotSent, PendingPrAction, PrDetailCache, PrDetailSlot, PrDetailTab,
     PrListEntry, PrMode, PullRequestsModel, Suggestion, UnsentText,
 };
@@ -517,6 +519,17 @@ impl PullRequestsSurface {
         cx.notify();
     }
 
+    /// Shows a list a poll brought back, unless the dock moved on to something else meanwhile.
+    fn show_polled_list(&mut self, list: Vec<PullRequest>, key: ListKey, cx: &mut Context<Self>) {
+        let current = (self.model.target.clone(), self.list_cache_key(cx));
+        let moved_on = current != (key.0.clone(), (key.1, key.2.clone()));
+        if !moved_on && self.model.mode == PrMode::List {
+            let now = cx.background_executor().now();
+            self.model.replace_list(list, key, now);
+            cx.notify();
+        }
+    }
+
     fn silent_poll(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.model.target.clone() else {
             return;
@@ -527,14 +540,14 @@ impl PullRequestsSurface {
                     return;
                 }
                 self.model.list_poll_in_flight = true;
-                let mine = self.model.mine_filter;
+                let filter = self.model.filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
-                let key = (mine, search.clone());
-                let list_key = (Some(target.clone()), mine, search.clone());
+                let key = (filter, search.clone());
+                let list_key = (Some(target.clone()), filter, search.clone());
                 let target_bg = target.clone();
                 run_core(
                     cx,
-                    move |core| core.list_pull_requests_for_target(&target_bg, mine, &search),
+                    move |core| core.list_pull_requests_for_target(&target_bg, filter, &search),
                     move |this, result, cx| {
                         this.model.list_poll_in_flight = false;
                         if let Ok(mut list) = result {
@@ -544,13 +557,7 @@ impl PullRequestsSurface {
                                     c.put_prs_list_for_target(target.clone(), key, list.clone());
                                 });
                             }
-                            if this.model.target.as_ref() == Some(&target)
-                                && this.model.mode == PrMode::List
-                            {
-                                let now = cx.background_executor().now();
-                                this.model.replace_list(list, list_key, now);
-                                cx.notify();
-                            }
+                            this.show_polled_list(list, list_key, cx);
                         }
                     },
                 )

@@ -207,6 +207,17 @@ pub enum PullRequestPhase {
     Closed,
 }
 
+/// Which open pull requests a list keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PullRequestFilter {
+    #[default]
+    All,
+    /// The ones the user opened.
+    Mine,
+    /// The ones waiting for a review from the user, or from a team they are in.
+    ReviewRequested,
+}
+
 /// How `gh pr merge` combines the commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1589,12 +1600,15 @@ fn search_rows(
     Ok(found)
 }
 
-/// Open pull requests of the repository, optionally only the user's own and
-/// narrowed by a search (see [`search_rows`]).
+/// The search qualifier of [`PullRequestFilter::ReviewRequested`]: `gh pr list` has no flag for it.
+const REVIEW_REQUESTED: &str = "review-requested:@me";
+
+/// Open pull requests of the repository that `filter` keeps, narrowed by a search (see
+/// [`search_rows`]).
 pub(crate) fn list_pull_requests(
     gh: &Gh,
     loc: RepoLocation<'_>,
-    mine: bool,
+    filter: PullRequestFilter,
     search: &str,
 ) -> Result<Vec<PullRequest>> {
     gh.require_ready(loc.cwd())?;
@@ -1602,13 +1616,21 @@ pub(crate) fn list_pull_requests(
     let mut args = vec![
         "pr", "list", "--state", "open", "--limit", MAX_LISTED, "--json", &fields,
     ];
-    if mine {
+    if filter == PullRequestFilter::Mine {
         args.extend(["--author", "@me"]);
     }
     let list = search_rows(search, |query| {
+        let mut query = query.unwrap_or_default().to_string();
+        if filter == PullRequestFilter::ReviewRequested {
+            // GitHub reads `OR` last: the parentheses keep the filter on both of its sides.
+            if query.split_whitespace().any(|word| word == "OR") {
+                query = format!("({query})");
+            }
+            query = format!("{REVIEW_REQUESTED} {query}").trim_end().to_string();
+        }
         let mut args = args.clone();
-        if let Some(query) = query {
-            args.extend(["--search", query]);
+        if !query.is_empty() {
+            args.extend(["--search", &query]);
         }
         // On a large repository GitHub can time out computing CI and conflicts for 100 pull
         // requests; the list then comes without them rather than not at all.

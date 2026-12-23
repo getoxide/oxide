@@ -56,6 +56,7 @@ icon_assets!(
         ListChecks,
         Tag,
         Users,
+        Funnel,
         Code,
         FolderGit2,
         BookMarked,
