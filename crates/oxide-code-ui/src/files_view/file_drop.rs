@@ -258,11 +258,12 @@ fn import_problem(result: &Result<Vec<Result<ImportedEntry>>>) -> Option<String>
     let mut problems = Vec::new();
     match failures.as_slice() {
         [] => {}
-        [only] => problems.push(only.to_string()),
-        [first, ..] => problems.push(format!(
-            "{} of {} items were not copied. {first}",
+        [only] if results.len() == 1 => problems.push(format!("Not copied. {only}")),
+        [first, others @ ..] => problems.push(format!(
+            "{} of {} items {} not copied. {first}",
             failures.len(),
-            results.len()
+            results.len(),
+            if others.is_empty() { "was" } else { "were" }
         )),
     }
     if skipped > 0 {
@@ -701,8 +702,14 @@ mod tests {
             import_problem(&Ok(vec![copied(1), copied(0)])).as_deref(),
             Some("Copied without 1 link or special file that cannot be copied here.")
         );
-        let one = import_problem(&Ok(vec![copied(0), failed("No.")])).expect("a problem");
-        assert!(one.contains("No.") && !one.contains("items"), "{one}");
+        assert_eq!(
+            import_problem(&Ok(vec![failed("Gone.")])).as_deref(),
+            Some("Not copied. Gone.")
+        );
+        assert_eq!(
+            import_problem(&Ok(vec![copied(0), failed("Gone.")])).as_deref(),
+            Some("1 of 2 items was not copied. Gone.")
+        );
         let refused = Err(oxide_core::Error::Editor("Moved.".into()));
         assert_eq!(import_problem(&refused).as_deref(), Some("Moved."));
     }
