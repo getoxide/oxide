@@ -379,3 +379,55 @@ fn a_file_maps_to_the_innermost_project_holding_it() {
 
     f.core.close_terminal(terminal).unwrap();
 }
+
+#[test]
+fn a_dropped_entry_lands_only_in_the_folder_the_caller_saw() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("seen/sub")).unwrap();
+    std::fs::create_dir_all(f.home.join("desktop/kit")).unwrap();
+    std::fs::write(f.home.join("desktop/kit/a.txt"), "a").unwrap();
+    support::symlink(Path::new("a.txt"), &f.home.join("desktop/kit/link.txt"));
+    support::symlink(Path::new("nowhere"), &f.home.join("desktop/kit/dangling"));
+    let kit = f.home.join("desktop/kit");
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("seen")), "seen");
+    let folder = f.folder(terminal);
+
+    assert_eq!(
+        f.core
+            .import_terminal_entry(terminal, &folder, "sub", &kit)
+            .unwrap(),
+        "sub/kit"
+    );
+    assert_eq!(
+        names(&f.core, terminal, "sub/kit"),
+        ["sub/kit/a.txt", "sub/kit/link.txt"]
+    );
+    assert!(
+        std::fs::symlink_metadata(f.home.join("seen/sub/kit/link.txt"))
+            .unwrap()
+            .is_file(),
+        "a link arrives as the file it points at"
+    );
+
+    // A link back to a folder being copied would never end.
+    support::symlink(&kit, &kit.join("again"));
+    assert!(
+        f.core
+            .import_terminal_entry(terminal, &folder, "", &kit)
+            .is_err()
+    );
+    assert_eq!(names(&f.core, terminal, ""), ["sub"]);
+
+    f.run(terminal, &output, "cd ..", "moved");
+    assert!(matches!(
+        f.core
+            .import_terminal_entry(terminal, &folder, "", &f.home.join("desktop/kit/a.txt")),
+        Err(Error::InvalidPath(_))
+    ));
+    assert!(!f.home.join("a.txt").exists());
+    f.core.close_terminal(terminal).unwrap();
+}

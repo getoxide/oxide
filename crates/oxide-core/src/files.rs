@@ -9,6 +9,8 @@ use std::sync::mpsc::{Receiver, channel};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use oxide_platform::diag::{self, SenderExt as _};
 
+pub(crate) mod import;
+
 /// Largest slice of a file Core hands to the editor; the rest is cut off.
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Largest complete binary file Core hands to a native media preview.
