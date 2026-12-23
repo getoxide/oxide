@@ -9090,6 +9090,56 @@ fn code_workbench_view_mode_toggle_group_switches_modes_via_pointer_and_keyboard
     });
 }
 
+#[gpui_kit::test]
+fn view_mode_thumb_sits_under_the_active_mode(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("view-mode-thumb-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("README.md"), "# Heading\n").expect("write readme");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        // Without the slide, so each switch lands at once.
+        cx.set_reduce_motion(true);
+        wb.update(cx, |view, cx| {
+            view.set_maximized_code(true, cx);
+            view.open_file("README.md".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    for mode in ["split-view-mode", "code-view-mode", "preview-view-mode"] {
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            win.click(mode, cx);
+            win.render_frame(cx);
+            assert_eq!(
+                win.find("file-view-mode-thumb").bounds(),
+                win.find(mode).bounds(),
+                "{mode}"
+            );
+        });
+    }
+
+    // Restoring the split removes the Split mode; the thumb stays under Preview.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| view.set_maximized_code(false, cx));
+        win.render_frame(cx);
+        win.render_frame(cx);
+        assert!(win.try_find("split-view-mode").is_none());
+        assert_eq!(
+            win.find("file-view-mode-thumb").bounds(),
+            win.find("preview-view-mode").bounds()
+        );
+    });
+}
+
 fn window_has_toolbar_label(win: &Window, expected_label: &str) -> bool {
     let Some(tree_json) = win.debug_a11y_tree_json() else {
         return false;

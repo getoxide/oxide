@@ -386,6 +386,24 @@ impl OxidePalette {
             syntax_operator: hex(0x5F5E5A),
         }
     }
+
+    /// The recessed track of a segmented control on a `surface` bar.
+    pub fn segmented_track(&self) -> Hsla {
+        if self.is_dark {
+            self.background
+        } else {
+            self.element_hover
+        }
+    }
+
+    /// The raised thumb on [`Self::segmented_track`]: lighter than the track in both themes.
+    pub fn segmented_thumb(&self) -> Hsla {
+        if self.is_dark {
+            self.element
+        } else {
+            self.background
+        }
+    }
 }
 
 /// Global Oxide theme snapshot synchronized with [`gpui_kit::component::Theme`].

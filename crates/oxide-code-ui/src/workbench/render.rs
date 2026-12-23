@@ -1,5 +1,6 @@
 //! Drawing the Code workspace.
 
+use super::view_mode_switch::ViewModeSwitch;
 use super::*;
 
 /// The space under the status bar's content: the component's own, plus the line macOS draws
@@ -258,7 +259,6 @@ impl CodeWorkbenchView {
             self.model.tabs().iter().map(|t| t.path.clone()).collect();
         let disambiguated = model::disambiguate_tab_parents(&all_open_paths);
         let group_active = self.model.group_active_path(group_idx).map(str::to_string);
-        let active_for_split = group_active.clone();
         let strip_drop_view = entity.downgrade();
 
         h_flex()
@@ -505,21 +505,6 @@ impl CodeWorkbenchView {
                             }),
                     ),
             )
-            .child(h_flex().px_1p5().gap_1().items_center().when_some(
-                active_for_split,
-                |el, split_path| {
-                    el.child(
-                        Button::new(("code-split-right-btn", group_idx))
-                            .ghost()
-                            .xsmall()
-                            .icon(LucideIcon::Columns2)
-                            .tooltip("Split editor right")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.split_tab_to_side(&split_path, true, window, cx);
-                            })),
-                    )
-                },
-            ))
             .into_any_element()
     }
 
@@ -1193,78 +1178,16 @@ impl Render for CodeWorkbenchView {
                             .when(
                                 active_preview_capability.is_some_and(PreviewCapability::is_dual_mode),
                                 |el| {
-                                    let maximized_code = self.model.maximized_code();
-                                    el.child(
-                                        div().id("file-view-mode-toggle").test_support().child(
-                                            ToggleGroup::new("file-view-mode-toggle-group")
-                                                .outline()
-                                                .segmented()
-                                                .single()
-                                                .xsmall()
-                                                .accessibility_label("File view mode")
-                                                .accessibility_id("file-view-mode-toggle-group")
-                                                .child(
-                                                    Toggle::new("code-view-mode")
-                                                        .px_1p5()
-                                                        .checked(
-                                                            active_view_mode
-                                                                == Some(FileViewMode::Code),
-                                                        )
-                                                        .label("Code"),
-                                                )
-                                                .child(
-                                                    Toggle::new("preview-view-mode")
-                                                        .px_1p5()
-                                                        .checked(
-                                                            active_view_mode
-                                                                == Some(FileViewMode::Preview),
-                                                        )
-                                                        .label("Preview"),
-                                                )
-                                                .when(maximized_code, |modes| {
-                                                    modes.child(
-                                                        Toggle::new("split-view-mode")
-                                                            .px_1p5()
-                                                            .checked(
-                                                                active_view_mode
-                                                                    == Some(FileViewMode::Split),
-                                                            )
-                                                            .label("Split"),
-                                                    )
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, checks: &Vec<bool>, window, cx| {
-                                                        let next_mode = if checks
-                                                            .first()
-                                                            .copied()
-                                                            .unwrap_or(false)
-                                                        {
-                                                            Some(FileViewMode::Code)
-                                                        } else if checks
-                                                            .get(1)
-                                                            .copied()
-                                                            .unwrap_or(false)
-                                                        {
-                                                            Some(FileViewMode::Preview)
-                                                        } else if maximized_code
-                                                            && checks
-                                                                .get(2)
-                                                                .copied()
-                                                                .unwrap_or(false)
-                                                        {
-                                                            Some(FileViewMode::Split)
-                                                        } else {
-                                                            None
-                                                        };
-                                                        if let Some(mode) = next_mode {
-                                                            this.set_active_view_mode(
-                                                                mode, window, cx,
-                                                            );
-                                                        }
-                                                    },
-                                                )),
-                                        ),
-                                    )
+                                    let view = entity.downgrade();
+                                    el.child(ViewModeSwitch::new(
+                                        active_view_mode,
+                                        self.model.maximized_code(),
+                                        move |mode, window, cx| {
+                                            let _updated = view.update(cx, |this, cx| {
+                                                this.set_active_view_mode(mode, window, cx);
+                                            });
+                                        },
+                                    ))
                                     .child(div().w(px(1.0)).h_3p5().bg(palette.border).mx_0p5())
                                 },
                             )
@@ -1281,33 +1204,25 @@ impl Render for CodeWorkbenchView {
                                     ),
                                 )
                             })
-                            .when(self.active_tab().is_some(), |el| {
-                                el.child(
-                                    Button::new("code-split-right-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(LucideIcon::Columns2)
-                                        .tooltip("Split editor right")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.split_active_tab_right(window, cx);
-                                        })),
-                                )
-                            })
                             .child(
                                 Button::new("code-maximize-toggle")
                                     .ghost()
-                                    .xsmall()
-                                    .selected(self.model.maximized_code())
+                                    .small()
+                                    .text_color(theme.muted_foreground)
                                     .icon(if self.model.maximized_code() {
-                                        IconName::Minimize
+                                        LucideIcon::Minimize2
                                     } else {
-                                        IconName::Maximize
+                                        LucideIcon::Maximize2
                                     })
-                                    .tooltip(if self.model.maximized_code() {
-                                        "Restore split"
-                                    } else {
-                                        "Maximize Code"
-                                    })
+                                    .tooltip_with_action(
+                                        if self.model.maximized_code() {
+                                            "Restore split"
+                                        } else {
+                                            "Maximize Code"
+                                        },
+                                        &ToggleMaximizeHalf,
+                                        None,
+                                    )
                                     .on_click(move |_, window, cx| {
                                         on_toggle_maximize(window, cx);
                                     }),
