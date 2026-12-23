@@ -265,13 +265,66 @@ fn gpui_window_class(
     AnyClass::get(c"GPUIWindow").filter(|class| window.isKindOfClass(class))
 }
 
+/// Gives `window` the empty toolbar that places the window buttons, except in full screen: there
+/// AppKit draws the toolbar in a window of its own, over Oxide's titlebar, and takes its clicks.
+fn sync_titlebar_toolbar(window: &objc2_app_kit::NSWindow, main: objc2::MainThreadMarker) {
+    use objc2::MainThreadOnly as _;
+    use objc2_app_kit::{
+        NSToolbar, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
+    };
+
+    if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        window.setToolbar(None);
+    } else if window.toolbar().is_none() {
+        let toolbar_id = NSString::from_str("oxide-main-toolbar");
+        let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(main), &toolbar_id);
+        window.setToolbar(Some(&toolbar));
+        window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    }
+}
+
+/// Keeps the toolbar of every GPUI main window in step with full screen, for the life of the
+/// process. It acts once a transition is over, so one that fails leaves the toolbar as it was.
+fn follow_full_screen() {
+    use objc2_app_kit::{
+        NSWindow, NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+
+    static FOLLOW_ONCE: Once = Once::new();
+    FOLLOW_ONCE.call_once(|| {
+        let sync = block2::RcBlock::new(|notification: std::ptr::NonNull<NSNotification>| {
+            // SAFETY: the notification center passes a live notification for the whole call.
+            let window = unsafe { notification.as_ref() }.object();
+            let window = window.and_then(|object| object.downcast::<NSWindow>().ok());
+            if let (Some(window), Some(main)) = (window, objc2::MainThreadMarker::new())
+                && gpui_window_class(&window).is_some()
+            {
+                sync_titlebar_toolbar(&window, main);
+            }
+        });
+        let center = NSNotificationCenter::defaultCenter();
+        // SAFETY: the names are AppKit's own constants, and the block captures nothing. The center
+        // keeps each observer until it is removed, which never happens.
+        unsafe {
+            for name in [
+                NSWindowDidEnterFullScreenNotification,
+                NSWindowDidExitFullScreenNotification,
+            ] {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &sync);
+            }
+        }
+    });
+}
+
 pub fn configure_hybrid_window() {
     use objc2::MainThreadMarker;
-    use objc2::MainThreadOnly as _;
     use objc2::rc::Retained;
     use objc2_app_kit::{
         NSApplication, NSFilePromiseReceiver, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
-        NSPasteboardTypeTIFF, NSToolbar, NSWindowTitleVisibility, NSWindowToolbarStyle,
+        NSPasteboardTypeTIFF,
     };
     use objc2_foundation::{NSArray, NSCopying as _, NSString};
 
@@ -287,15 +340,8 @@ pub fn configure_hybrid_window() {
             continue;
         };
 
-        if window.toolbar().is_none() {
-            let toolbar_id = NSString::from_str("oxide-main-toolbar");
-            let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(main), &toolbar_id);
-            window.setToolbar(Some(&toolbar));
-            window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
-            window.setTitlebarAppearsTransparent(true);
-            window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-        }
-
+        sync_titlebar_toolbar(&window, main);
+        follow_full_screen();
         install_drag_hooks(gpui_window);
 
         let mut types: Vec<Retained<NSString>> = Vec::new();
@@ -351,9 +397,9 @@ fn install_drag_hooks(cls: &'static objc2::runtime::AnyClass) {
     use objc2_app_kit::NSDragOperation;
 
     HOOK_ONCE.call_once(|| {
-        // SAFETY: We replace instance methods on `GPUIWindow` (the class the caller found) with
-        // wrappers having identical Objective-C ABI signatures and call through to the saved
-        // original IMPs.
+        // SAFETY: We replace instance methods on `GPUIWindow` (the class the caller found), which
+        // defines these four selectors itself, so no `NSWindow` method is replaced. The wrappers
+        // have identical Objective-C ABI signatures and call through to the saved original IMPs.
         unsafe {
             if let Some(m) = cls.instance_method(sel!(draggingEntered:)) {
                 let hook: DragEnteredFn = hooked_dragging_entered;
@@ -743,10 +789,6 @@ pub fn flash_menu_bar_title(title: &str) {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    reason = "unit tests: a failed expect is a test failure"
-)]
 mod tests {
     use super::*;
     use objc2::runtime::{AnyClass, ClassBuilder, NSObject};
