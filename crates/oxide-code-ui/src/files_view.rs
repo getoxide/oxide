@@ -1482,7 +1482,6 @@ impl Render for FilesView {
                     &entity_for_menu.downgrade(),
                     path.clone(),
                     |view| &mut view.menu_row,
-                    &menu,
                     window,
                     cx,
                 );
@@ -1828,7 +1827,6 @@ impl Render for FilesView {
                                                     &entity_ctx.downgrade(),
                                                     path_for_ctx.clone(),
                                                     |view| &mut view.menu_row,
-                                                    &menu,
                                                     window,
                                                     cx,
                                                 );

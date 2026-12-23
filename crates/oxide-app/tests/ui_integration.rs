@@ -7161,6 +7161,37 @@ fn files_view_marks_the_row_its_context_menu_is_open_for(cx: &mut TestAppContext
     cx.simulate_keystrokes(handle, "down shift-f10");
     cx.run_until_parked();
     assert!(is_filled_with(cx, handle, "file-row-a.rs", marked));
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+
+    // A file that appears above moves the row from under its menu, which is then no longer drawn.
+    right_click(cx, handle, "file-row-b.rs");
+    hover(cx, handle, "ctx-file-copy-b.rs");
+    assert!(is_filled_with(cx, handle, "file-row-b.rs", marked));
+    std::fs::write(repo_dir.join("0.rs"), "\n").expect("write file above");
+    cx.update_window(handle, |_, _, cx| {
+        let files = shell.read(cx).files_view().clone();
+        files.update(cx, |files, cx| files.refresh(cx));
+    })
+    .expect("refresh");
+    cx.run_until_parked();
+    for _ in 0..2 {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("draw");
+        cx.run_until_parked();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("file-row-0.rs").is_some());
+        assert!(window.try_find("popup-menu").is_none());
+    })
+    .expect("row moved");
+    assert!(
+        !is_filled_with(cx, handle, "file-row-b.rs", marked),
+        "a row whose menu is gone must not stay marked"
+    );
 }
 
 #[gpui_kit::test]

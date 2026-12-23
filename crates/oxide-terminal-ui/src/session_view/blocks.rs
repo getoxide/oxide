@@ -291,7 +291,6 @@ impl TerminalSessionView {
                                             &view_ctx.downgrade(),
                                             block_token.clone(),
                                             |view| &mut view.menu_block,
-                                            &menu,
                                             window,
                                             cx,
                                         );

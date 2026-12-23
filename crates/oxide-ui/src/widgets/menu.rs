@@ -4,9 +4,9 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClickEvent, Context, DismissEvent, ElementId, Focusable as _, InteractiveElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, WeakEntity, Window, div, rems,
+    App, ClickEvent, Context, DismissEvent, ElementId, InteractiveElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    WeakEntity, Window, div, rems,
 };
 
 use crate::assets::LucideIcon;
@@ -30,17 +30,15 @@ impl<K: PartialEq + 'static> OpenMenuRow<K> {
         self.0.as_ref().is_some_and(|(open, _)| open == key)
     }
 
-    /// Marks the row `key` of `view` while `menu`, the menu being built, is open. Call it from the
-    /// row's `context_menu` builder; `field` finds this state in the view.
+    /// Marks the row `key` of `view` while the menu being built is open. Call it from the row's
+    /// `context_menu` builder; `field` finds this state in the view.
     pub fn mark<V: 'static>(
         view: &WeakEntity<V>,
         key: K,
         field: fn(&mut V) -> &mut Self,
-        menu: &PopupMenu,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) {
-        let focus = menu.focus_handle(cx);
         let menu = cx.entity();
         let _updated = view.update(cx, |view, cx| {
             let dismissed = cx.subscribe(&menu, move |view, _, _: &DismissEvent, cx| {
@@ -52,14 +50,12 @@ impl<K: PartialEq + 'static> OpenMenuRow<K> {
                 field(view).0 = None;
                 cx.notify();
             });
-            // Nor is a menu whose row moves from under it: it is no longer drawn, though it still
-            // holds the focus. An inactive window reports the same for a menu that is drawn.
-            let hidden = cx.on_focus_out(&focus.clone(), window, {
+            // Nor is a menu whose row moves from under it: it is no longer drawn, so the focus it
+            // held is lost. The shell may have moved the focus on already.
+            let hidden = cx.on_focus_lost(window, {
                 let menu = menu.downgrade();
-                move |_, _, window, cx| {
-                    if window.is_window_active() && focus.is_focused(window) {
-                        let _closed = menu.update(cx, |_, cx| cx.emit(DismissEvent));
-                    }
+                move |_, _, cx| {
+                    let _closed = menu.update(cx, |_, cx| cx.emit(DismissEvent));
                 }
             });
             field(view).0 = Some((key, [dismissed, dropped, hidden]));
@@ -191,7 +187,6 @@ mod tests {
                             &view,
                             1,
                             |rows: &mut Rows| &mut rows.menu_row,
-                            &menu,
                             window,
                             cx,
                         );
@@ -211,8 +206,9 @@ mod tests {
         rows.read_with(window, |rows, _| rows.menu_row.is_open_for(&1))
     }
 
-    /// Opens the row's menu, changes the rows and tells whether the row is still marked.
-    fn marked_after(change: fn(&mut Rows), cx: &mut TestAppContext) -> bool {
+    /// Opens the row's menu, changes the rows, with the window in the background when `inactive`,
+    /// and tells whether the row is still marked.
+    fn marked_after(change: fn(&mut Rows), inactive: bool, cx: &mut TestAppContext) -> bool {
         cx.update(gpui_kit::init);
         cx.update(|cx| crate::theme::apply_theme(crate::theme::Appearance::default(), cx));
         let (rows, window) = cx.add_window_view(|_, _| Rows {
@@ -230,6 +226,10 @@ mod tests {
         draw(window);
         assert!(is_marked(&rows, window));
 
+        if inactive {
+            window.deactivate_window();
+            draw(window);
+        }
         rows.update(window, |rows, cx| {
             change(rows);
             cx.notify();
@@ -241,16 +241,26 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_row_drawn_again_in_place_stays_marked(cx: &mut TestAppContext) {
-        assert!(marked_after(|_| {}, cx));
+        assert!(marked_after(|_| {}, false, cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_row_stays_marked_while_the_window_is_inactive(cx: &mut TestAppContext) {
+        assert!(marked_after(|_| {}, true, cx));
     }
 
     #[gpui_kit::test]
     fn a_row_that_goes_away_with_its_menu_open_is_no_longer_marked(cx: &mut TestAppContext) {
-        assert!(!marked_after(|rows| rows.shown = false, cx));
+        assert!(!marked_after(|rows| rows.shown = false, false, cx));
     }
 
     #[gpui_kit::test]
     fn a_row_that_moves_from_under_its_menu_is_no_longer_marked(cx: &mut TestAppContext) {
-        assert!(!marked_after(|rows| rows.above = 100., cx));
+        assert!(!marked_after(|rows| rows.above = 100., false, cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_row_that_moves_while_the_window_is_inactive_is_no_longer_marked(cx: &mut TestAppContext) {
+        assert!(!marked_after(|rows| rows.above = 100., true, cx));
     }
 }

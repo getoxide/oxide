@@ -388,7 +388,6 @@ impl CodeWorkbenchView {
                                                 &ent_ctx.downgrade(),
                                                 (group_idx, p_ctx.clone()),
                                                 |view| &mut view.menu_tab,
-                                                &menu,
                                                 window,
                                                 cx,
                                             );
@@ -1066,7 +1065,6 @@ impl Render for CodeWorkbenchView {
                                             &ent_ctx.downgrade(),
                                             (active_group_idx, p_ctx.clone()),
                                             |view| &mut view.menu_tab,
-                                            &menu,
                                             window,
                                             cx,
                                         );

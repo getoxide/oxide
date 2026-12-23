@@ -1092,7 +1092,6 @@ impl WorkspaceShell {
                     &shell_weak,
                     SidebarFocusItem::Terminal(tab_id),
                     |shell| &mut shell.sidebar_menu_row,
-                    &menu,
                     window,
                     cx,
                 );
@@ -1750,7 +1749,6 @@ impl WorkspaceShell {
                                             &shell_ctx,
                                             SidebarFocusItem::ProjectGroup(pid),
                                             |shell| &mut shell.sidebar_menu_row,
-                                            &menu,
                                             window,
                                             cx,
                                         );
@@ -2161,7 +2159,6 @@ impl WorkspaceShell {
                                                 &shell_ctx_new,
                                                 SidebarFocusItem::SshGroup(host_key),
                                                 |shell| &mut shell.sidebar_menu_row,
-                                                &menu,
                                                 window,
                                                 cx,
                                             );
