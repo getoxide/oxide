@@ -200,6 +200,9 @@ pub struct FilesView {
     file_drag: Option<FileDrag>,
     /// How many drops are still being copied.
     importing: usize,
+    /// What a drop could not copy. Apart from `error`, which the next listing clears: it stays
+    /// until the user closes it or drops something else.
+    import_error: Option<String>,
     focus_handle: FocusHandle,
     on_open_file: OpenFileCallback,
     window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
@@ -276,6 +279,7 @@ impl FilesView {
             folder_missing: false,
             file_drag: None,
             importing: 0,
+            import_error: None,
             focus_handle: cx.focus_handle(),
             on_open_file,
             window_handle,
@@ -1579,9 +1583,19 @@ impl Render for FilesView {
                                 .items_center()
                                 .when(self.importing > 0, |actions| {
                                     actions.child(
-                                        MaterialSpinner::new("files-importing")
-                                            .xsmall()
-                                            .color(theme.muted_foreground),
+                                        div()
+                                            .id("files-importing-status")
+                                            .child(
+                                                MaterialSpinner::new("files-importing")
+                                                    .xsmall()
+                                                    .color(theme.muted_foreground),
+                                            )
+                                            .tooltip(|window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    "Copying the dropped files…",
+                                                )
+                                                .build(window, cx)
+                                            }),
                                     )
                                 })
                                 .child(
@@ -1611,6 +1625,32 @@ impl Render for FilesView {
                         )
                     }),
             )
+            .when_some(self.import_error.clone(), |this, err| {
+                this.child(
+                    h_flex()
+                        .id("files-import-error")
+                        .test_support()
+                        .items_start()
+                        .gap_1()
+                        .pl(px(10.0))
+                        .pr(px(6.0))
+                        .py(px(6.0))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(div().flex_1().min_w_0().child(err))
+                        .child(
+                            Button::new("files-import-error-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |this, err| {
                 this.child(
                     div()

@@ -365,17 +365,38 @@ fn sftp_imports_dropped_files_and_folders_without_replacing_anything() {
     std::fs::write(desktop.path().join("kit/a.txt"), "a").unwrap();
     let kit = desktop.path().join("kit");
 
-    let import =
-        |dir: &str, source: &std::path::Path| core.import_terminal_entry(tid, &root, dir, source);
-    assert_eq!(import("", &logo).unwrap(), "logo.png");
-    assert_eq!(import("docs", &logo).unwrap(), "docs/logo 2.png");
-    assert_eq!(import("docs", &kit).unwrap(), "docs/kit");
+    let script = kit.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh").unwrap();
+    oxide_platform::fs::make_executable(&script).unwrap();
+    std::fs::write(desktop.path().join("secret"), "private key").unwrap();
+    support::symlink(std::path::Path::new("a.txt"), &kit.join("inside"));
+    support::symlink(&desktop.path().join("secret"), &kit.join("outside"));
+
+    let import = |dir: &str, source: &std::path::Path| {
+        core.import_terminal_entries(tid, &root, dir, &[source.to_path_buf()])
+            .and_then(|mut results| results.remove(0))
+            .map(|entry| (entry.path, entry.skipped))
+    };
+    assert_eq!(import("", &logo).unwrap(), ("logo.png".into(), 0));
+    assert_eq!(
+        import("docs", &logo).unwrap(),
+        ("docs/logo 2.png".into(), 0)
+    );
+    // The link that leaves the dropped folder is left out, and said so.
+    assert_eq!(import("docs", &kit).unwrap(), ("docs/kit".into(), 1));
+    assert!(!server.remote_exists("/home/test/docs/kit/outside"));
 
     let remote = |path: &str| server.sftp_file_bytes(path);
     assert_eq!(remote("/home/test/logo.png").unwrap(), bytes);
     assert_eq!(remote("/home/test/docs/logo.png").unwrap(), b"theirs");
     assert_eq!(remote("/home/test/docs/logo 2.png").unwrap(), bytes);
     assert_eq!(remote("/home/test/docs/kit/a.txt").unwrap(), b"a");
+    assert_eq!(remote("/home/test/docs/kit/inside").unwrap(), b"a");
+    let mode = |path: &str| server.sftp_permissions(path).unwrap() & 0o777;
+    assert_eq!(mode("/home/test/docs/kit/a.txt"), 0o644);
+    // Windows has no execute bit to send.
+    let runnable = if cfg!(windows) { 0o644 } else { 0o755 };
+    assert_eq!(mode("/home/test/docs/kit/run.sh"), runnable);
     assert!(server.remote_exists("/home/test/docs/kit/empty"));
 
     for dir in ["..", "/etc", "escape"] {

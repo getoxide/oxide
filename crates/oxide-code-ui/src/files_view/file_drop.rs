@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::{Bounds, Context, DragMoveEvent, ExternalPaths, Pixels, Point, Task, Window, px};
+use oxide_core::{ImportedEntry, Result};
 use oxide_ui::bridge::run_core;
 
 use super::FilesView;
@@ -199,36 +200,29 @@ impl FilesView {
             return;
         };
         self.importing += 1;
-        self.error = None;
+        self.import_error = None;
         let place = (folder.clone(), dir.clone());
         run_core(
             cx,
             move |core| {
                 let (folder, dir) = place;
-                let mut first_copy = None;
-                let mut first_error = None;
-                for source in &sources {
-                    match core.import_terminal_entry(terminal_id, &folder, &dir, source) {
-                        Ok(path) => {
-                            first_copy.get_or_insert(path);
-                        }
-                        Err(err) => {
-                            first_error.get_or_insert(err);
-                        }
-                    }
-                }
-                (first_copy, first_error)
+                core.import_terminal_entries(terminal_id, &folder, &dir, &sources)
             },
-            move |this, (first_copy, first_error), cx| {
+            move |this, result, cx| {
                 this.importing -= 1;
                 cx.notify();
-                if this.terminal_id != Some(terminal_id)
-                    || this.folder.as_deref() != Some(folder.as_str())
-                {
-                    return;
+                // Said even when the Terminal shows another folder by now.
+                if let Some(problem) = import_problem(&result) {
+                    this.import_error = Some(problem);
                 }
-                this.error = first_error.map(|err| err.to_string());
-                if let Some(path) = first_copy {
+                let first_copy = result.ok().and_then(|results| {
+                    let copied = results.into_iter().flatten().next()?;
+                    Some(copied.path)
+                });
+                if this.terminal_id == Some(terminal_id)
+                    && this.folder.as_deref() == Some(folder.as_str())
+                    && let Some(path) = first_copy
+                {
                     this.selected_path = Some(path.clone());
                     this.pending_scroll_to = Some(path);
                     this.show_dir(&dir, cx);
@@ -248,6 +242,40 @@ impl FilesView {
         self.load_dir(dir.to_owned(), cx);
         cx.notify();
     }
+}
+
+/// What to tell the user about a drop that was not copied in full.
+fn import_problem(result: &Result<Vec<Result<ImportedEntry>>>) -> Option<String> {
+    let results = match result {
+        Ok(results) => results,
+        Err(err) => return Some(err.to_string()),
+    };
+    let failures: Vec<&oxide_core::Error> = results
+        .iter()
+        .filter_map(|entry| entry.as_ref().err())
+        .collect();
+    let skipped: usize = results.iter().flatten().map(|entry| entry.skipped).sum();
+    let mut problems = Vec::new();
+    match failures.as_slice() {
+        [] => {}
+        [only] => problems.push(only.to_string()),
+        [first, ..] => problems.push(format!(
+            "{} of {} items were not copied. {first}",
+            failures.len(),
+            results.len()
+        )),
+    }
+    if skipped > 0 {
+        problems.push(format!(
+            "Copied without {skipped} {} that cannot be copied here.",
+            if skipped == 1 {
+                "link or special file"
+            } else {
+                "links or special files"
+            }
+        ));
+    }
+    (!problems.is_empty()).then(|| problems.join(" "))
 }
 
 fn edge_scroll_step(position: Point<Pixels>, list: Bounds<Pixels>) -> Pixels {
@@ -418,7 +446,7 @@ mod tests {
             );
             f.view.read_with(cx, |fv, _| {
                 assert_eq!(fv.selected_path(), Some(lands), "the copy is selected");
-                assert!(fv.error.is_none());
+                assert_eq!(fv.import_error, None);
             });
             std::fs::remove_file(f.folder.join(lands)).expect("remove the copy");
             f.view.update(cx, |fv, cx| {
@@ -599,33 +627,83 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn several_entries_land_together_and_a_failure_says_why(
+    async fn several_entries_land_together_and_the_failures_stay_on_screen(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let f = DropFixture::new(cx);
         std::fs::create_dir(f.desktop.join("kit")).expect("create source");
         std::fs::write(f.desktop.join("kit/a.txt"), "a").expect("write source");
         std::fs::write(f.desktop.join("b.txt"), "b").expect("write source");
-        let position = f.bounds("file-row-assets", cx).center();
-        let paths = ["gone", "kit", "b.txt"].map(|name| f.desktop.join(name));
+        let paths = ["gone", "kit", "b.txt", "gone too"].map(|name| f.desktop.join(name));
 
-        f.send(
-            FileDropEvent::Entered {
-                position,
-                paths: ExternalPaths(paths.into_iter().collect()),
-            },
-            cx,
-        );
-        f.send(FileDropEvent::Submit { position }, cx);
-        cx.run_until_parked();
+        for (row, dir) in [("file-row-assets", "assets"), ("file-row-readme.md", "")] {
+            let position = f.bounds(row, cx).center();
+            f.send(
+                FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths(paths.iter().cloned().collect()),
+                },
+                cx,
+            );
+            f.send(FileDropEvent::Submit { position }, cx);
+            cx.run_until_parked();
+            // A listing that succeeds must not take the message away.
+            f.view.update(cx, |fv, cx| fv.refresh(cx));
+            cx.run_until_parked();
+            f.frame(cx);
 
-        assert!(f.folder.join("assets/kit/a.txt").is_file());
-        assert!(f.folder.join("assets/b.txt").is_file());
-        f.view.read_with(cx, |fv, _| {
-            assert!(fv.is_expanded("assets"), "the copies are shown");
-            assert_eq!(fv.importing, 0);
-            let error = fv.error.as_deref().expect("the missing entry is reported");
-            assert!(error.contains("gone"), "{error}");
+            assert!(f.folder.join(dir).join("kit/a.txt").is_file());
+            assert!(f.folder.join(dir).join("b.txt").is_file());
+            f.view.read_with(cx, |fv, _| {
+                assert!(
+                    dir.is_empty() || fv.is_expanded(dir),
+                    "the copies are shown"
+                );
+                assert_eq!(fv.importing, 0);
+                let error = fv.import_error.as_deref().expect("failures are reported");
+                assert!(
+                    error.starts_with("2 of 4 items were not copied."),
+                    "{error}"
+                );
+                assert!(error.contains("gone"), "{error}");
+            });
+            f.bounds("files-import-error", cx);
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_failure_is_told_when_the_view_moved_on_during_the_copy(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let f = DropFixture::new(cx);
+        f.view.update(cx, |fv, cx| {
+            fv.import_files(vec![f.desktop.join("gone")], String::new(), cx);
+            fv.set_terminal(None, None, None, false, cx);
         });
+        cx.run_until_parked();
+        f.view.read_with(cx, |fv, _| {
+            assert_eq!(fv.importing, 0);
+            assert!(fv.import_error.is_some());
+        });
+    }
+
+    #[test]
+    fn a_drop_that_was_not_copied_in_full_says_what_is_missing() {
+        let copied = |skipped| {
+            Ok(ImportedEntry {
+                path: "kit".into(),
+                skipped,
+            })
+        };
+        let failed = |why: &str| Err(oxide_core::Error::Editor(why.into()));
+        assert_eq!(import_problem(&Ok(vec![copied(0), copied(0)])), None);
+        assert_eq!(
+            import_problem(&Ok(vec![copied(1), copied(0)])).as_deref(),
+            Some("Copied without 1 link or special file that cannot be copied here.")
+        );
+        let one = import_problem(&Ok(vec![copied(0), failed("No.")])).expect("a problem");
+        assert!(one.contains("No.") && !one.contains("items"), "{one}");
+        let refused = Err(oxide_core::Error::Editor("Moved.".into()));
+        assert_eq!(import_problem(&refused).as_deref(), Some("Moved."));
     }
 }
