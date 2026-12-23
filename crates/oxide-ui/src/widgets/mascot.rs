@@ -1,5 +1,4 @@
-//! The Oxide mark as a mascot: its two bars are eyes, open, closed or squeezed shut. A still
-//! picture.
+//! The Oxide mark as a mascot: its two bars are eyes, closed or squeezed shut. A still picture.
 
 use gpui_kit::component::{StyledExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,8 +12,6 @@ use crate::theme::OxideTheme;
 /// How the mascot looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MascotMood {
-    /// Eyes open.
-    Awake,
     /// Eyes closed, with Zs over its head.
     Asleep,
     /// Eyes squeezed shut, with an exclamation mark over its head in the warning colour.
@@ -39,7 +36,6 @@ pub fn render_mascot(mood: MascotMood, cx: &App) -> AnyElement {
             .size(px(FACE_SIZE))
     };
     let (id, picture) = match mood {
-        MascotMood::Awake => ("mascot-awake", face("status-icons/oxide-mark.svg")),
         MascotMood::Asleep => (
             "mascot-asleep",
             picture("status-icons/oxide-mark-asleep.svg")

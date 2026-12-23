@@ -904,7 +904,7 @@ fn remote_repo_context_loads_cached_issues_and_unlinked_shows_empty_state(
 }
 
 #[gpui_kit::test]
-fn the_mascot_sleeps_over_an_empty_list_and_wakes_for_filters(cx: &mut gpui_kit::TestAppContext) {
+fn the_mascot_sleeps_over_an_empty_list_whatever_the_filter(cx: &mut gpui_kit::TestAppContext) {
     let (_temp, handle, surface) = setup_surface(cx);
     cx.update_window(handle, |_, window, cx| {
         surface.update(cx, |s, cx| {
@@ -919,13 +919,18 @@ fn the_mascot_sleeps_over_an_empty_list_and_wakes_for_filters(cx: &mut gpui_kit:
         assert!(window.try_find("issues-empty").is_some());
         assert!(window.try_find("mascot-asleep").is_some());
 
-        surface.update(cx, |s, cx| {
-            s.model.list.mine_filter = true;
-            cx.notify();
-        });
-        window.render_frame(cx);
-        assert!(window.try_find("mascot-awake").is_some());
-        assert!(window.try_find("mascot-asleep").is_none());
+        for (closed, mine) in [(false, true), (true, false), (true, true)] {
+            surface.update(cx, |s, cx| {
+                s.model.list.closed_filter = closed;
+                s.model.list.mine_filter = mine;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("mascot-asleep").is_some(),
+                "closed: {closed}, mine: {mine}"
+            );
+        }
 
         // A failed load says nothing about how many there are.
         surface.update(cx, |s, cx| {
