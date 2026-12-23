@@ -455,6 +455,9 @@ impl Writer {
                 recv(&ctl_rx) -> received => {
                     match received {
                         Ok(Control::Flush(ack)) => {
+                            while let Ok(record) = data_rx.try_recv() {
+                                write_record(&mut file, &mut size, &dir, &record);
+                            }
                             report_dropped(&mut file, &mut size, &dir, &dropped);
                             flush_file(&mut file);
                             diag::best_effort("answer the log flush", ack.send(()));
