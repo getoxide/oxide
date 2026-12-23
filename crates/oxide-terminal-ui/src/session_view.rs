@@ -876,7 +876,7 @@ impl TerminalSessionView {
             move |core| core.run_terminal_block(shell_id, &command, &token),
             |this, result, cx| {
                 if let Err(err) = result {
-                    this.model.command_failed_to_start(err.to_string());
+                    this.model.command_failed_to_start(&err);
                     this.apply_effects(cx);
                     cx.notify();
                 }

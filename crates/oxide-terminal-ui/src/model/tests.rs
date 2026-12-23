@@ -130,6 +130,37 @@ fn a_shell_that_exits_ends_its_block_without_an_exit_status() {
 }
 
 #[test]
+fn a_command_stopped_before_it_ran_frees_the_terminal_without_an_error() {
+    let mut model = model();
+    model.begin_block("make".into());
+
+    model.command_failed_to_start(&oxide_core::Error::CommandBlockStopped);
+
+    assert_eq!(model.error, None);
+    assert!(!model.running);
+    assert_eq!(model.active_token, None);
+    // It ended as a Ctrl+C ends one, so neither a shell exit nor a restore makes it a failure.
+    model.shell_exited();
+    assert!(model.blocks[0].ended);
+    assert_eq!(model.blocks[0].exit_code, Some(130));
+    let restored = TerminalModel::new(model.storage.clone(), 7, None, Some("/tmp"), None);
+    assert_eq!(restored.blocks[0].command, "make");
+    assert_eq!(restored.blocks[0].exit_code, Some(130));
+}
+
+#[test]
+fn a_command_the_shell_could_not_take_shows_why() {
+    let mut model = model();
+    model.begin_block("make".into());
+
+    model.command_failed_to_start(&oxide_core::Error::Terminal("broken pipe".into()));
+
+    assert_eq!(model.error.as_deref(), Some("terminal error: broken pipe"));
+    assert!(!model.running);
+    assert_eq!(model.active_token, None);
+}
+
+#[test]
 fn a_running_programs_terminal_query_is_answered() {
     let mut model = model();
     let token = model.begin_block("vim".into());

@@ -15,6 +15,10 @@ pub enum Error {
     InvalidPath(String),
     #[error("terminal error: {0}")]
     Terminal(String),
+    /// The user stopped a Command block that still waited for a prompt, so it never ran. The user
+    /// asked for it: the UI does not show it as an error.
+    #[error("the Command block was stopped before the shell read it")]
+    CommandBlockStopped,
     #[error("{0}")]
     Git(String),
     #[error("{0}")]

@@ -297,9 +297,7 @@ impl TerminalSession {
             // Drops a block that waits (and what waits behind it): it never ran, so it never ends.
             let cancel_waiting = |gate: &mut InputGate<Sender<std::io::Result<()>>>| {
                 for waiting in gate.cancel() {
-                    waiting.tell(Err(std::io::Error::other(
-                        "the Command block was stopped before the shell read it",
-                    )));
+                    waiting.tell(Err(std::io::Error::other(Error::CommandBlockStopped)));
                 }
                 *writer_token.lock_recover() = None;
             };
@@ -469,9 +467,7 @@ impl TerminalSession {
 
             let cancel_waiting = |gate: &mut InputGate<Sender<std::io::Result<()>>>| {
                 for waiting in gate.cancel() {
-                    waiting.tell(Err(std::io::Error::other(
-                        "the Command block was stopped before the shell read it",
-                    )));
+                    waiting.tell(Err(std::io::Error::other(Error::CommandBlockStopped)));
                 }
                 *writer_token.lock_recover() = None;
             };
@@ -832,7 +828,7 @@ impl TerminalSession {
         result
             .recv()
             .map_err(|_| Error::Terminal("terminal actor stopped".into()))?
-            .map_err(|e| Error::Terminal(format!("write terminal input: {e}")))
+            .map_err(input_error)
     }
 
     pub fn interrupt(&self) -> Result<()> {
@@ -894,6 +890,13 @@ impl TerminalSession {
         self.closed.store(true, Ordering::Release);
         true
     }
+}
+
+/// Why input was not written: the writer's own [`Error`] when it gave one, else the failed write.
+fn input_error(error: std::io::Error) -> Error {
+    error
+        .downcast::<Error>()
+        .unwrap_or_else(|error| Error::Terminal(format!("write terminal input: {error}")))
 }
 
 /// The shell to start: its command line, the name the header shows and its startup files.
@@ -1994,6 +1997,49 @@ mod tests {
         assert_eq!(gate.cancel(), [1, 2]);
         assert!(!gate.holds());
         assert!(written(gate.prompt()).is_empty());
+    }
+
+    /// Every line of the block waits for a prompt of its own, so the shell cannot have read it all
+    /// when the stop, next on the same channel, arrives.
+    #[test]
+    fn stopping_a_waiting_block_answers_that_it_was_stopped() {
+        for stop in [
+            TerminalSession::interrupt as fn(&TerminalSession) -> Result<()>,
+            |session| session.write(b"\x03"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let session = TerminalSession::start(
+                1,
+                home.path(),
+                home.path(),
+                Arc::new(ProcessRegistry::open(home.path().join("pids.json"))),
+                KnownProjects::default(),
+                ShellKind::Default,
+                false,
+            )
+            .unwrap();
+            let (reply, result) = bounded(1);
+            let block = SessionCommand::Block(b"\n".repeat(200), reply);
+            assert!(session.commands.send(block).is_ok());
+
+            stop(&session).unwrap();
+
+            let error = input_error(result.recv().unwrap().unwrap_err());
+            assert!(matches!(error, Error::CommandBlockStopped), "{error}");
+            session.close();
+        }
+    }
+
+    #[test]
+    fn a_stopped_block_is_told_apart_from_a_failed_write() {
+        assert!(matches!(
+            input_error(std::io::Error::other(Error::CommandBlockStopped)),
+            Error::CommandBlockStopped
+        ));
+        assert_eq!(
+            input_error(std::io::Error::other("broken pipe")).to_string(),
+            "terminal error: write terminal input: broken pipe"
+        );
     }
 
     #[test]
