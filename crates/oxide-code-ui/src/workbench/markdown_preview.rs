@@ -16,6 +16,44 @@ pub(super) fn scroll_line_to_top(
     window.refresh();
 }
 
+/// The narrowest a frame shrinks to fit a tall image, so that it stays easy to see and click.
+const LOCAL_IMAGE_MIN_WIDTH: f32 = 48.0;
+
+/// The box a local image is drawn in. Its height follows from `aspect`, so it hugs the image at
+/// every pane width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LocalImageFrame {
+    max_width: f32,
+    aspect: f32,
+}
+
+/// Sizes a local image's frame from its HTML size hints, then its natural size. `max_height`
+/// applies unless the height is explicit. `None` when the image's aspect ratio is unknown.
+fn local_image_frame(
+    hint_width: Option<u32>,
+    hint_height: Option<u32>,
+    natural_size: Option<(u32, u32)>,
+    max_height: f32,
+) -> Option<LocalImageFrame> {
+    let (width, height) = hint_width
+        .zip(hint_height)
+        .or(natural_size)
+        .filter(|(width, height)| *width > 0 && *height > 0)?;
+    let aspect = width as f32 / height as f32;
+    if let Some(height) = hint_height {
+        return Some(LocalImageFrame {
+            max_width: hint_width.map_or(height as f32 * aspect, |width| width as f32),
+            aspect,
+        });
+    }
+    let fitting_width = (max_height * aspect).max(LOCAL_IMAGE_MIN_WIDTH);
+    let max_width = (hint_width.unwrap_or(width) as f32).min(fitting_width);
+    Some(LocalImageFrame {
+        max_width,
+        aspect: aspect.max(max_width / max_height),
+    })
+}
+
 impl CodeWorkbenchView {
     pub(super) fn copy_markdown_code_block(
         &mut self,
@@ -905,24 +943,29 @@ impl CodeWorkbenchView {
                     || (hints.width.is_none()
                         && natural_size.is_some_and(|(w, h)| w <= 192 && h <= 192));
 
+                let max_height = f32::from(theme.font_size) * 28.0;
+                let hint_width = hints.width.filter(|width| *width > 0);
+                let hint_height = hints.height.filter(|height| *height > 0);
+                let frame = local_image_frame(hint_width, hint_height, natural_size, max_height);
+                let border_width = if is_compact { 0.0 } else { 2.0 };
                 let img_el = img(ImageSource::Image(image))
                     .id(format!("markdown-local-image-content:{url}:{occurrence}"))
-                    .max_w_full()
-                    .object_fit(ObjectFit::Contain)
-                    .map(|el| match (hints.width, hints.height) {
-                        (Some(w), Some(h)) => el.w(px(w as f32)).h(px(h as f32)),
-                        (Some(w), None) => el.w(px(w as f32)).max_h(rems(28.0)),
-                        (None, Some(h)) => el.h(px(h as f32)),
-                        (None, None) => {
-                            if let Some((nat_w, _)) = natural_size
-                                && nat_w <= 720
-                            {
-                                el.w(px(nat_w as f32)).max_h(rems(28.0))
-                            } else {
-                                el.w_full().max_h(rems(28.0))
-                            }
-                        }
-                    });
+                    .object_fit(ObjectFit::Contain);
+                let image_content = match frame {
+                    Some(frame) => div()
+                        .w_full()
+                        .aspect_ratio(frame.aspect)
+                        .child(img_el.size_full())
+                        .into_any_element(),
+                    None => img_el
+                        .max_w_full()
+                        .map(|el| match (hint_width, hint_height) {
+                            (Some(w), _) => el.w(px(w as f32)).max_h(px(max_height)),
+                            (None, Some(h)) => el.h(px(h as f32)),
+                            (None, None) => el.w_full().max_h(px(max_height)),
+                        })
+                        .into_any_element(),
+                };
 
                 let button = Button::new(SharedString::from(format!(
                     "markdown-local-image:{url}:{occurrence}"
@@ -933,7 +976,10 @@ impl CodeWorkbenchView {
                 .p_0()
                 .h_auto()
                 .relative()
-                .max_w_full()
+                .map(|btn| match frame {
+                    Some(frame) => btn.w_full().max_w(px(frame.max_width + border_width)),
+                    None => btn.max_w_full(),
+                })
                 .rounded(theme.radius_lg)
                 .overflow_hidden()
                 .when(!is_compact, |btn| {
@@ -951,7 +997,7 @@ impl CodeWorkbenchView {
                         cx,
                     );
                 })
-                .child(img_el)
+                .child(image_content)
                 .when(!is_compact, |btn| {
                     btn.child(
                         div()
@@ -1019,6 +1065,53 @@ impl CodeWorkbenchView {
                     cx,
                 )
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LocalImageFrame, local_image_frame};
+
+    #[test]
+    fn local_image_frame_follows_hints_then_natural_size() {
+        let frame = |max_width, aspect| Some(LocalImageFrame { max_width, aspect });
+        for (case, hint_width, hint_height, natural_size, expected) in [
+            ("natural", None, None, Some((240, 120)), frame(240.0, 2.0)),
+            ("wide", None, None, Some((1600, 400)), frame(1600.0, 4.0)),
+            ("tall", None, None, Some((400, 1600)), frame(100.0, 0.25)),
+            ("sliver", None, None, Some((100, 6400)), frame(48.0, 0.12)),
+            ("icon", None, None, Some((16, 16)), frame(16.0, 1.0)),
+            (
+                "width",
+                Some(300),
+                None,
+                Some((1600, 400)),
+                frame(300.0, 4.0),
+            ),
+            (
+                "tall width",
+                Some(300),
+                None,
+                Some((400, 1600)),
+                frame(100.0, 0.25),
+            ),
+            (
+                "height",
+                None,
+                Some(800),
+                Some((1600, 400)),
+                frame(3200.0, 4.0),
+            ),
+            ("both", Some(600), Some(800), None, frame(600.0, 0.75)),
+            ("no ratio", Some(600), None, None, None),
+            ("empty", None, None, Some((0, 100)), None),
+        ] {
+            assert_eq!(
+                local_image_frame(hint_width, hint_height, natural_size, 400.0),
+                expected,
+                "{case}"
+            );
         }
     }
 }
