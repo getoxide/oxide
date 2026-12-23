@@ -319,7 +319,7 @@ fn ssh_terminal_loads_issues_and_prs_via_remote_repo_target() {
     assert_eq!(issues[0].title, "Remote SSH issue");
 
     let prs = core
-        .list_pull_requests_for_target(&target, false, "")
+        .list_pull_requests_for_target(&target, oxide_core::PullRequestFilter::All, "")
         .unwrap();
     assert_eq!(prs.len(), 1);
     assert_eq!(prs[0].number, 99);

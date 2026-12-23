@@ -65,6 +65,7 @@ pub use branch::{BranchChoice, GitOperation, TerminalBranch};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use db::MIGRATIONS;
 pub use error::{Error, Result};
+pub use files::import::ImportedEntry;
 pub use files::{
     BinaryFileContent, BinaryFileRead, FileContent, FileEntry, FolderListing, FolderWatcher,
     MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget, list_dir,
@@ -79,11 +80,11 @@ pub use github::{
     IssueCloseReason, IssueDetail, IssueEdit, IssueStatus, IssueSummary, IssueTemplateFile,
     IssueTemplateSet, IssuesState, LinkedIssue, MergeMethod, MergeState, NewPullRequest,
     ParsedIssueTemplate, PullRequest, PullRequestCandidates, PullRequestCheck, PullRequestDetail,
-    PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel, PullRequestListStatus,
-    PullRequestPhase, PullRequestReadiness, PullRequestReviewer, PullRequestSetting,
-    ReactionContent, ReactionGroup, ReviewDecision, ReviewState, SignedImage, TimelineAction,
-    TimelineClosed, TimelineComment, TimelineCommit, TimelineForcePush, TimelineItem,
-    TimelineLabel, TimelineMerge, TimelinePerson, TimelineReference, TimelineRename,
+    PullRequestDraft, PullRequestEdit, PullRequestFilter, PullRequestInput, PullRequestLabel,
+    PullRequestListStatus, PullRequestPhase, PullRequestReadiness, PullRequestReviewer,
+    PullRequestSetting, ReactionContent, ReactionGroup, ReviewDecision, ReviewState, SignedImage,
+    TimelineAction, TimelineClosed, TimelineComment, TimelineCommit, TimelineForcePush,
+    TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson, TimelineReference, TimelineRename,
     TimelineReview, UnsetPullRequestSetting, initial_answers, missing_required,
     parse_issue_templates, pull_request_link, render_form_body,
 };

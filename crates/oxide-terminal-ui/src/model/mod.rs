@@ -287,7 +287,9 @@ pub(super) fn now_ms() -> i64 {
 }
 
 fn is_gh_pr_mutation(command: &str) -> bool {
-    const MUTATING_SUBCOMMANDS: &[&str] = &["create", "merge", "close", "reopen", "ready", "edit"];
+    const MUTATING_SUBCOMMANDS: &[&str] = &[
+        "create", "merge", "close", "reopen", "ready", "edit", "review",
+    ];
 
     command
         .split(['\n', ';', '|', '&'])

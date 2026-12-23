@@ -42,6 +42,25 @@ pub fn create_new_private_file(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Copies contents and attributes; a read-only copy can still be moved.
+pub fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to).map(drop)
+}
+
+/// Creates a symbolic link of the kind Windows needs for what it points at.
+pub fn create_symlink(target: &Path, link: &Path, to_dir: bool) -> io::Result<()> {
+    if to_dir {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+/// Windows has no execute mark.
+pub fn is_executable(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
 /// Opens `path` for reading. Windows has no FIFOs to hang on; the caller checks that it is a
 /// regular file.
 pub fn open_nonblocking(path: &Path) -> io::Result<fs::File> {

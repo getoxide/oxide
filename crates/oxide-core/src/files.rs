@@ -9,6 +9,8 @@ use std::sync::mpsc::{Receiver, channel};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use oxide_platform::diag::{self, SenderExt as _};
 
+pub(crate) mod import;
+
 /// Largest slice of a file Core hands to the editor; the rest is cut off.
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Largest complete binary file Core hands to a native media preview.
@@ -291,7 +293,7 @@ pub fn find_files(root: &Path, query: &str) -> Vec<String> {
     WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(|e| !import::is_hidden(e.file_name()))
         .build()
         .flatten()
         .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
@@ -318,7 +320,7 @@ pub fn list_files_bounded(root: &Path, limit: usize) -> (Vec<String>, bool) {
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(|e| !import::is_hidden(e.file_name()))
         .build();
     for entry in walker.flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -342,7 +344,8 @@ pub fn list_files_bounded(root: &Path, limit: usize) -> (Vec<String>, bool) {
     (paths, complete)
 }
 
-/// The children of one directory of the checkout, skipping only `.git`; directories first, then
+/// The children of one directory of the checkout, skipping only `.git` and an import
+/// still being copied; directories first, then
 /// by name. Entries that `.gitignore` excludes are listed too.
 pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<FileEntry>> {
     let dir = resolve(root, relative)?;
@@ -355,7 +358,7 @@ pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<FileEntry>> {
         source,
     })?;
     for entry in read.flatten() {
-        if entry.file_name() == ".git" {
+        if import::is_hidden(&entry.file_name()) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();

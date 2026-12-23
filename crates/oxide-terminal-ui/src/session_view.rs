@@ -41,6 +41,7 @@ use super::status::TerminalStatus;
 use super::tab::RunningProgram;
 use oxide_ui::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use oxide_ui::theme::OxideTheme;
+use oxide_ui::widgets::menu::OpenMenuRow;
 use oxide_ui::widgets::smooth_scroll::SmoothPixelEase;
 
 const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
@@ -130,6 +131,8 @@ pub struct TerminalSessionView {
     inline_scroll_tick_scheduled: bool,
     fullscreen_selection: Option<((u32, u16), (u32, u16))>,
     link_hint: Option<TerminalLinkHint>,
+    /// The Command block a context menu is open for, by its token.
+    menu_block: OpenMenuRow<String>,
     drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
     drag_mouse_pos: Rc<Cell<Option<gpui_kit::Point<gpui_kit::Pixels>>>>,
     drag_down_pos: Rc<Cell<Option<gpui_kit::Point<gpui_kit::Pixels>>>>,
@@ -296,6 +299,7 @@ impl TerminalSessionView {
             inline_scroll_tick_scheduled: false,
             fullscreen_selection: None,
             link_hint: None,
+            menu_block: OpenMenuRow::default(),
             drag_anchor: Rc::new(Cell::new(None)),
             drag_mouse_pos: Rc::new(Cell::new(None)),
             drag_down_pos: Rc::new(Cell::new(None)),

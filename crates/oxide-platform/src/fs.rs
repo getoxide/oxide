@@ -46,3 +46,23 @@ pub fn make_executable(path: &Path) -> io::Result<()> {
 pub fn open_nonblocking(path: &Path) -> io::Result<File> {
     imp::open_nonblocking(path)
 }
+
+/// Copies the file `from` to `to` with its permissions and, on macOS, its marks such as the
+/// quarantine of a downloaded file. The copy is never locked, even when Finder locked `from`: the
+/// caller must be able to move or delete it.
+pub fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    imp::copy_file(from, to)
+}
+
+/// Creates `link` pointing at `target`, as written. `to_dir` says that it points at a folder,
+/// which Windows has to know. Windows refuses this to a user without the right to create links
+/// (Developer Mode off): the caller handles the error.
+pub fn create_symlink(target: &Path, link: &Path, to_dir: bool) -> io::Result<()> {
+    imp::create_symlink(target, link, to_dir)
+}
+
+/// Whether the owner may run the file. Always `false` on Windows, which runs a file by its
+/// extension and has no such mark.
+pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    imp::is_executable(metadata)
+}

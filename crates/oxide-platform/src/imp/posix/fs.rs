@@ -78,6 +78,16 @@ pub fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Creates a symbolic link; Unix does not care what it points at.
+pub fn create_symlink(target: &Path, link: &Path, _to_dir: bool) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// The owner's execute bit.
+pub fn is_executable(metadata: &fs::Metadata) -> bool {
+    metadata.permissions().mode() & 0o100 != 0
+}
+
 /// Logs a failure on `path` unless the path is already gone.
 fn tolerate(path: &Path, result: io::Result<()>) {
     match result {

@@ -1,6 +1,18 @@
 //! Drawing the Code workspace.
 
+use super::view_mode_switch::ViewModeSwitch;
 use super::*;
+
+/// The space under the status bar's content: the component's own, plus the line macOS draws
+/// inside a window along its edge, over the bottom of the bar. A full-screen window has no edge.
+fn status_bar_bottom_padding(rem_size: Pixels, macos: bool, fullscreen: bool) -> Pixels {
+    let window_edge = if macos && !fullscreen {
+        px(1.0)
+    } else {
+        px(0.0)
+    };
+    rem_size * 0.25 + window_edge
+}
 
 fn documentation_text(doc: &Documentation) -> &str {
     match doc {
@@ -247,7 +259,6 @@ impl CodeWorkbenchView {
             self.model.tabs().iter().map(|t| t.path.clone()).collect();
         let disambiguated = model::disambiguate_tab_parents(&all_open_paths);
         let group_active = self.model.group_active_path(group_idx).map(str::to_string);
-        let active_for_split = group_active.clone();
         let strip_drop_view = entity.downgrade();
 
         h_flex()
@@ -290,6 +301,8 @@ impl CodeWorkbenchView {
                                 let p_select = path.clone();
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
+                                let is_menu_tab =
+                                    self.menu_tab.is_open_for(&(group_idx, path.clone()));
                                 let p_ctx = path.clone();
                                 let p_drag = path;
                                 let id_offset = group_idx * 1000 + idx;
@@ -313,7 +326,10 @@ impl CodeWorkbenchView {
                                         .border_color(theme.border)
                                         .cursor_pointer()
                                         .when(is_active, |el| el.bg(theme.tab_active))
-                                        .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
+                                        .when(!is_active, |el| {
+                                            el.when(is_menu_tab, |el| el.bg(theme.list_hover))
+                                                .hover(|h| h.bg(theme.list_hover))
+                                        })
                                         .active(|h| h.bg(palette.element_active))
                                         .on_drag(
                                             DragEditorTab {
@@ -367,7 +383,14 @@ impl CodeWorkbenchView {
                                                 );
                                             }),
                                         )
-                                        .context_menu(move |menu, _, _| {
+                                        .context_menu(move |menu, window, cx| {
+                                            OpenMenuRow::mark(
+                                                &ent_ctx.downgrade(),
+                                                (group_idx, p_ctx.clone()),
+                                                |view| &mut view.menu_tab,
+                                                window,
+                                                cx,
+                                            );
                                             build_tab_context_menu(
                                                 menu,
                                                 group_idx,
@@ -482,21 +505,6 @@ impl CodeWorkbenchView {
                             }),
                     ),
             )
-            .child(h_flex().px_1p5().gap_1().items_center().when_some(
-                active_for_split,
-                |el, split_path| {
-                    el.child(
-                        Button::new(("code-split-right-btn", group_idx))
-                            .ghost()
-                            .xsmall()
-                            .icon(LucideIcon::Columns2)
-                            .tooltip("Split editor right")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.split_tab_to_side(&split_path, true, window, cx);
-                            })),
-                    )
-                },
-            ))
             .into_any_element()
     }
 
@@ -897,6 +905,8 @@ impl Render for CodeWorkbenchView {
                                 let p_key_del = path.clone();
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
+                                let is_menu_tab =
+                                    self.menu_tab.is_open_for(&(active_group_idx, path.clone()));
                                 let p_ctx = path.clone();
                                 let p_drag = path;
                                 let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
@@ -934,7 +944,10 @@ impl Render for CodeWorkbenchView {
                                     })
                                     .cursor_pointer()
                                     .when(is_active, |el| el.bg(theme.tab_active))
-                                    .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
+                                    .when(!is_active, |el| {
+                                        el.when(is_menu_tab, |el| el.bg(theme.list_hover))
+                                            .hover(|h| h.bg(theme.list_hover))
+                                    })
                                     .active(|h| h.bg(palette.element_active))
                                     .on_drag(
                                         DragEditorTab {
@@ -1032,7 +1045,14 @@ impl Render for CodeWorkbenchView {
                                             );
                                         }),
                                     )
-                                    .context_menu(move |menu, _, _| {
+                                    .context_menu(move |menu, window, cx| {
+                                        OpenMenuRow::mark(
+                                            &ent_ctx.downgrade(),
+                                            (active_group_idx, p_ctx.clone()),
+                                            |view| &mut view.menu_tab,
+                                            window,
+                                            cx,
+                                        );
                                         build_tab_context_menu(
                                             menu,
                                             active_group_idx,
@@ -1158,78 +1178,16 @@ impl Render for CodeWorkbenchView {
                             .when(
                                 active_preview_capability.is_some_and(PreviewCapability::is_dual_mode),
                                 |el| {
-                                    let maximized_code = self.model.maximized_code();
-                                    el.child(
-                                        div().id("file-view-mode-toggle").test_support().child(
-                                            ToggleGroup::new("file-view-mode-toggle-group")
-                                                .outline()
-                                                .segmented()
-                                                .single()
-                                                .xsmall()
-                                                .accessibility_label("File view mode")
-                                                .accessibility_id("file-view-mode-toggle-group")
-                                                .child(
-                                                    Toggle::new("code-view-mode")
-                                                        .px_1p5()
-                                                        .checked(
-                                                            active_view_mode
-                                                                == Some(FileViewMode::Code),
-                                                        )
-                                                        .label("Code"),
-                                                )
-                                                .child(
-                                                    Toggle::new("preview-view-mode")
-                                                        .px_1p5()
-                                                        .checked(
-                                                            active_view_mode
-                                                                == Some(FileViewMode::Preview),
-                                                        )
-                                                        .label("Preview"),
-                                                )
-                                                .when(maximized_code, |modes| {
-                                                    modes.child(
-                                                        Toggle::new("split-view-mode")
-                                                            .px_1p5()
-                                                            .checked(
-                                                                active_view_mode
-                                                                    == Some(FileViewMode::Split),
-                                                            )
-                                                            .label("Split"),
-                                                    )
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, checks: &Vec<bool>, window, cx| {
-                                                        let next_mode = if checks
-                                                            .first()
-                                                            .copied()
-                                                            .unwrap_or(false)
-                                                        {
-                                                            Some(FileViewMode::Code)
-                                                        } else if checks
-                                                            .get(1)
-                                                            .copied()
-                                                            .unwrap_or(false)
-                                                        {
-                                                            Some(FileViewMode::Preview)
-                                                        } else if maximized_code
-                                                            && checks
-                                                                .get(2)
-                                                                .copied()
-                                                                .unwrap_or(false)
-                                                        {
-                                                            Some(FileViewMode::Split)
-                                                        } else {
-                                                            None
-                                                        };
-                                                        if let Some(mode) = next_mode {
-                                                            this.set_active_view_mode(
-                                                                mode, window, cx,
-                                                            );
-                                                        }
-                                                    },
-                                                )),
-                                        ),
-                                    )
+                                    let view = entity.downgrade();
+                                    el.child(ViewModeSwitch::new(
+                                        active_view_mode,
+                                        self.model.maximized_code(),
+                                        move |mode, window, cx| {
+                                            let _updated = view.update(cx, |this, cx| {
+                                                this.set_active_view_mode(mode, window, cx);
+                                            });
+                                        },
+                                    ))
                                     .child(div().w(px(1.0)).h_3p5().bg(palette.border).mx_0p5())
                                 },
                             )
@@ -1246,33 +1204,25 @@ impl Render for CodeWorkbenchView {
                                     ),
                                 )
                             })
-                            .when(self.active_tab().is_some(), |el| {
-                                el.child(
-                                    Button::new("code-split-right-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(LucideIcon::Columns2)
-                                        .tooltip("Split editor right")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.split_active_tab_right(window, cx);
-                                        })),
-                                )
-                            })
                             .child(
                                 Button::new("code-maximize-toggle")
                                     .ghost()
-                                    .xsmall()
-                                    .selected(self.model.maximized_code())
+                                    .small()
+                                    .text_color(theme.muted_foreground)
                                     .icon(if self.model.maximized_code() {
-                                        IconName::Minimize
+                                        LucideIcon::Minimize2
                                     } else {
-                                        IconName::Maximize
+                                        LucideIcon::Maximize2
                                     })
-                                    .tooltip(if self.model.maximized_code() {
-                                        "Restore split"
-                                    } else {
-                                        "Maximize Code"
-                                    })
+                                    .tooltip_with_action(
+                                        if self.model.maximized_code() {
+                                            "Restore split"
+                                        } else {
+                                            "Maximize Code"
+                                        },
+                                        &ToggleMaximizeHalf,
+                                        None,
+                                    )
                                     .on_click(move |_, window, cx| {
                                         on_toggle_maximize(window, cx);
                                     }),
@@ -2155,6 +2105,12 @@ impl Render for CodeWorkbenchView {
                 };
 
                 StatusBar::new()
+                    // Keeps the content centred in the part of the bar the window edge leaves visible.
+                    .pb(status_bar_bottom_padding(
+                        window.rem_size(),
+                        cfg!(target_os = "macos"),
+                        window.is_fullscreen(),
+                    ))
                     .left(
                         h_flex()
                             .flex_none()
@@ -3181,5 +3137,19 @@ impl Render for CodeWorkbenchView {
                     )
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_macos_window_with_an_edge_adds_it_to_the_status_bar_padding() {
+        let rem = px(16.0);
+        assert_eq!(status_bar_bottom_padding(rem, true, false), px(5.0));
+        assert_eq!(status_bar_bottom_padding(rem, true, true), px(4.0));
+        assert_eq!(status_bar_bottom_padding(rem, false, false), px(4.0));
+        assert_eq!(status_bar_bottom_padding(rem, false, true), px(4.0));
     }
 }

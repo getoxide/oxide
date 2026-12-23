@@ -38,7 +38,7 @@ use oxide_ui::assets::LucideIcon;
 use oxide_ui::paths::readable_path;
 use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use oxide_ui::theme::OxideTheme;
-use oxide_ui::widgets::menu::context_menu_item;
+use oxide_ui::widgets::menu::{OpenMenuRow, context_menu_item};
 use oxide_ui::widgets::resize_handle::{HandleEdge, resize_handle};
 
 /// Drag payload of the divider between the sidebar's Terminals and Files views.
@@ -894,6 +894,9 @@ impl WorkspaceShell {
             .filter(|s| s.is_alert())
             .map(|s| status_color(s, &palette));
         let is_hovered = self.hovered_terminal == Some(tab_id);
+        let is_menu_row = self
+            .sidebar_menu_row
+            .is_open_for(&SidebarFocusItem::Terminal(tab_id));
         let drag_item = if indented && let Some(pid) = project_id {
             SidebarDragItem::ProjectTerminal {
                 project_id: pid,
@@ -1027,10 +1030,18 @@ impl WorkspaceShell {
                 row.bg(palette.element).text_color(palette.text_bright)
             })
             .when(!is_selected, |row| match tint {
-                Some(color) => row
-                    .bg(color.opacity(0.10))
-                    .hover(move |s| s.bg(color.opacity(0.16))),
-                None => row.hover(|s| s.bg(palette.elevated)),
+                Some(color) => {
+                    let hover = color.opacity(0.16);
+                    row.bg(if is_menu_row {
+                        hover
+                    } else {
+                        color.opacity(0.10)
+                    })
+                    .hover(move |s| s.bg(hover))
+                }
+                None => row
+                    .when(is_menu_row, |row| row.bg(palette.elevated))
+                    .hover(|s| s.bg(palette.elevated)),
             })
             .active(|s| s.bg(palette.element_active))
             .when(is_being_dragged, |row| row.opacity(0.35))
@@ -1076,7 +1087,14 @@ impl WorkspaceShell {
                     });
                 })
             })
-            .context_menu(move |menu, _, cx| {
+            .context_menu(move |menu, window, cx| {
+                OpenMenuRow::mark(
+                    &shell_weak,
+                    SidebarFocusItem::Terminal(tab_id),
+                    |shell| &mut shell.sidebar_menu_row,
+                    window,
+                    cx,
+                );
                 let weak_rename = shell_weak.clone();
                 let m_new = model_ctx_new.clone();
                 let m_mode = model_ctx_new.clone();
@@ -1616,6 +1634,7 @@ impl WorkspaceShell {
                             let model_new = self.model.clone();
                             let model_ctx_new = self.model.clone();
                             let model_ctx_close_all = self.model.clone();
+                            let shell_ctx = cx.entity().downgrade();
                             let proj_path = project.path.clone();
                             let proj_missing = project.missing;
                             let child_count = tabs.len();
@@ -1652,6 +1671,8 @@ impl WorkspaceShell {
                             let group_focus_handle = self
                                 .sidebar_row_focus_handles
                                 .get(&SidebarFocusItem::ProjectGroup(pid));
+                            let is_menu_row =
+                                self.sidebar_menu_row.is_open_for(&SidebarFocusItem::ProjectGroup(pid));
                             let is_group_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                 && self.sidebar_keyboard_focus_visible
                                 && group_focus_handle.is_some_and(|fh| fh.is_focused(window));
@@ -1688,11 +1709,17 @@ impl WorkspaceShell {
                                         .rounded(px(6.0))
                                         .cursor_pointer()
                                         .when(is_active_project, |el| {
-                                            el.bg(palette.tint(palette.accent, 0.14))
-                                                .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
+                                            let hover = palette.tint(palette.accent, 0.20);
+                                            el.bg(if is_menu_row {
+                                                hover
+                                            } else {
+                                                palette.tint(palette.accent, 0.14)
+                                            })
+                                            .hover(move |s| s.bg(hover))
                                         })
                                         .when(!is_active_project, |el| {
-                                            el.hover(|s| s.bg(palette.elevated))
+                                            el.when(is_menu_row, |el| el.bg(palette.elevated))
+                                                .hover(|s| s.bg(palette.elevated))
                                         })
                                         .active(|s| s.bg(palette.element_active))
                                         .on_drag(group_payload, move |drag, _, _, cx| {
@@ -1717,7 +1744,14 @@ impl WorkspaceShell {
                                                 m.toggle_project_fold(pid, cx);
                                             });
                                         })
-                                    .context_menu(move |menu, _, _| {
+                                    .context_menu(move |menu, window, cx| {
+                                        OpenMenuRow::mark(
+                                            &shell_ctx,
+                                            SidebarFocusItem::ProjectGroup(pid),
+                                            |shell| &mut shell.sidebar_menu_row,
+                                            window,
+                                            cx,
+                                        );
                                         let m_new = model_ctx_new.clone();
                                         let m_close = model_ctx_close_all.clone();
                                         let p_copy = proj_path.clone();
@@ -2047,6 +2081,8 @@ impl WorkspaceShell {
                             let group_focus_handle = self
                                 .sidebar_row_focus_handles
                                 .get(&SidebarFocusItem::SshGroup(host_key));
+                            let is_menu_row =
+                                self.sidebar_menu_row.is_open_for(&SidebarFocusItem::SshGroup(host_key));
                             let is_group_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                 && self.sidebar_keyboard_focus_visible
                                 && group_focus_handle.is_some_and(|fh| fh.is_focused(window));
@@ -2083,11 +2119,17 @@ impl WorkspaceShell {
                                         .rounded(px(6.0))
                                         .cursor_pointer()
                                         .when(is_active_ssh, |el| {
-                                            el.bg(palette.tint(palette.accent, 0.14))
-                                                .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
+                                            let hover = palette.tint(palette.accent, 0.20);
+                                            el.bg(if is_menu_row {
+                                                hover
+                                            } else {
+                                                palette.tint(palette.accent, 0.14)
+                                            })
+                                            .hover(move |s| s.bg(hover))
                                         })
                                         .when(!is_active_ssh, |el| {
-                                            el.hover(|s| s.bg(palette.elevated))
+                                            el.when(is_menu_row, |el| el.bg(palette.elevated))
+                                                .hover(|s| s.bg(palette.elevated))
                                         })
                                         .active(|s| s.bg(palette.element_active))
                                         .on_drag(group_payload, move |drag, _, _, cx| {
@@ -2112,7 +2154,14 @@ impl WorkspaceShell {
                                                 m.toggle_ssh_host_fold(&key_fold, cx);
                                             });
                                         })
-                                        .context_menu(move |menu, _, cx| {
+                                        .context_menu(move |menu, window, cx| {
+                                            OpenMenuRow::mark(
+                                                &shell_ctx_new,
+                                                SidebarFocusItem::SshGroup(host_key),
+                                                |shell| &mut shell.sidebar_menu_row,
+                                                window,
+                                                cx,
+                                            );
                                             let s_new = shell_ctx_new.clone();
                                             let s_conn = shell_ctx_conn.clone();
                                             let s_install = shell_ctx_edit.clone();

@@ -346,3 +346,73 @@ fn ssh_terminal_tab_completion_lists_remote_dirs_and_files_over_sftp() {
     assert_eq!(file_completion.replacement_index, 4);
     assert_eq!(file_completion.replacement_length, 5);
 }
+
+#[test]
+fn sftp_imports_dropped_files_and_folders_without_replacing_anything() {
+    let server = TestSshServer::start(TestSshServerConfig::new("alice").with_password("pw"));
+    server.seed_dir("/home/test/docs");
+    server.seed_file("/home/test/docs/logo.png", b"theirs", None);
+    server.seed_symlink("/home/test/escape", "/etc");
+    let (_home, core, _conn_key, tid) = setup_connected_ssh_terminal(&server);
+    let root = core.list_terminal_dir(tid, "").unwrap().folder;
+
+    let desktop = tempdir().unwrap();
+    let logo = desktop.path().join("logo.png");
+    // Larger than one write, so the chunks have to arrive in order.
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&logo, &bytes).unwrap();
+    std::fs::create_dir_all(desktop.path().join("kit/empty")).unwrap();
+    std::fs::write(desktop.path().join("kit/a.txt"), "a").unwrap();
+    let kit = desktop.path().join("kit");
+
+    let script = kit.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh").unwrap();
+    oxide_platform::fs::make_executable(&script).unwrap();
+    std::fs::write(desktop.path().join("secret"), "private key").unwrap();
+    support::symlink(std::path::Path::new("a.txt"), &kit.join("inside"));
+    support::symlink(&desktop.path().join("secret"), &kit.join("outside"));
+
+    let import = |dir: &str, source: &std::path::Path| {
+        core.import_terminal_entries(tid, &root, dir, &[source.to_path_buf()])
+            .and_then(|mut results| results.remove(0))
+            .map(|entry| (entry.path, entry.skipped))
+    };
+    assert_eq!(import("", &logo).unwrap(), ("logo.png".into(), 0));
+    assert_eq!(
+        import("docs", &logo).unwrap(),
+        ("docs/logo 2.png".into(), 0)
+    );
+    // The link that leaves the dropped folder is left out, and said so.
+    assert_eq!(import("docs", &kit).unwrap(), ("docs/kit".into(), 1));
+    assert!(!server.remote_exists("/home/test/docs/kit/outside"));
+
+    let remote = |path: &str| server.sftp_file_bytes(path);
+    assert_eq!(remote("/home/test/logo.png").unwrap(), bytes);
+    assert_eq!(remote("/home/test/docs/logo.png").unwrap(), b"theirs");
+    assert_eq!(remote("/home/test/docs/logo 2.png").unwrap(), bytes);
+    assert_eq!(remote("/home/test/docs/kit/a.txt").unwrap(), b"a");
+    assert_eq!(remote("/home/test/docs/kit/inside").unwrap(), b"a");
+    let mode = |path: &str| server.sftp_permissions(path).unwrap() & 0o777;
+    assert_eq!(mode("/home/test/docs/kit/a.txt"), 0o644);
+    // Windows has no execute bit to send.
+    let runnable = if cfg!(windows) { 0o644 } else { 0o755 };
+    assert_eq!(mode("/home/test/docs/kit/run.sh"), runnable);
+    assert!(server.remote_exists("/home/test/docs/kit/empty"));
+
+    for dir in ["..", "/etc", "escape"] {
+        assert!(
+            matches!(import(dir, &logo), Err(Error::InvalidPath(_))),
+            "importing into {dir:?}"
+        );
+    }
+    assert!(import("docs", &desktop.path().join("gone")).is_err());
+
+    let listed: Vec<String> = core
+        .list_terminal_dir(tid, "docs")
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(listed, ["kit", "logo 2.png", "logo.png"]);
+}

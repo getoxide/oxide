@@ -3429,6 +3429,67 @@ async fn shift_bypass_mouse_reporting_and_fullscreen_context_menu_actions(
 }
 
 #[gpui_kit::test]
+async fn a_command_block_stays_marked_while_its_context_menu_is_open(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let (view, window, _) = view_reporting_running(cx);
+    for command in ["first", "second"] {
+        start_and_wait(&view, window, command);
+        end_block(&view, window, command, 0);
+    }
+    // The tops of the 2px rails painted with the hover colour.
+    let marked_rails = |window: &mut gpui_kit::VisualTestContext| {
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            let fill: gpui_kit::Background = OxideTheme::read(cx).palette.element_border.into();
+            let width = 2.0 * window.scale_factor();
+            window
+                .painted_quads()
+                .iter()
+                .filter(|quad| quad.background == fill && quad.bounds.size.width.0 == width)
+                .map(|quad| quad.bounds.origin.y.0)
+                .collect::<Vec<_>>()
+        })
+    };
+    let (block, scale) = window.update(|window, cx| {
+        window.render_frame(cx);
+        (
+            window.find(("terminal-block", 0usize)).bounds(),
+            window.scale_factor(),
+        )
+    });
+
+    window.simulate_mouse_down(block.center(), MouseButton::Right, Default::default());
+    window.simulate_mouse_up(block.center(), MouseButton::Right, Default::default());
+    window.run_until_parked();
+    let item = window.update(|window, cx| {
+        window.render_frame(cx);
+        window
+            .find(("ctx-blk-copy-output", 0usize))
+            .bounds()
+            .center()
+    });
+    window.simulate_mouse_move(item, None, Default::default());
+    let rails = marked_rails(window);
+    assert_eq!(rails.len(), 1, "only the menu's block is marked: {rails:?}");
+    let (top, bottom) = (
+        f32::from(block.top()) * scale,
+        f32::from(block.bottom()) * scale,
+    );
+    assert!((top..bottom).contains(&rails[0]));
+
+    window.simulate_keystrokes("escape");
+    window.run_until_parked();
+    window.simulate_mouse_move(point(px(0.), px(0.)), None, Default::default());
+    assert!(
+        marked_rails(window).is_empty(),
+        "closing the menu clears the mark"
+    );
+}
+
+#[gpui_kit::test]
 async fn paste_shortcuts_middle_click_bracketed_normalization_and_chunking(
     cx: &mut gpui_kit::TestAppContext,
 ) {
@@ -4918,9 +4979,11 @@ async fn oxide_remote_reattach_surfaces_offline_status_and_out_of_band_agent_wit
     ]))
     .unwrap();
 
+    // Held until the bridge is gone: a closed output channel makes its reader thread wake the
+    // task from outside the test scheduler, which panics.
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
     view.update(window, |v, cx| {
         v.model.is_persistent_ssh = true;
-        let (_out_tx, out_rx) = crossbeam_channel::unbounded();
         let (_place_tx, place_rx) = crossbeam_channel::unbounded();
         let (_branch_tx, branch_rx) = crossbeam_channel::unbounded();
         v.attach_shell_streams(42, out_rx, place_rx, branch_rx, Some(rx), cx);
@@ -4936,6 +4999,10 @@ async fn oxide_remote_reattach_surfaces_offline_status_and_out_of_band_agent_wit
         let running = v.model.running_program().expect("running agent");
         assert_eq!(running.agent.map(|a| a.id), Some("claude"));
     });
+
+    view.update(window, |v, cx| v.forget_shell(cx));
+    window.run_until_parked();
+    drop(out_tx);
 }
 
 #[gpui_kit::test]

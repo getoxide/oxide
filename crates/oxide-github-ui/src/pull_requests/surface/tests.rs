@@ -107,7 +107,7 @@ fn dragging_a_pull_request_row_carries_its_url_without_opening_it(
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (false, String::new()), vec![pr]);
+                cache.put_prs_list(1, (PullRequestFilter::All, String::new()), vec![pr]);
             });
         surface.update(cx, |s, cx| s.set_project(Some(1), cx));
 
@@ -165,7 +165,7 @@ fn switching_from_loaded_pr_to_uncached_clears_stale_detail_and_renders_summary_
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (false, String::new()), vec![p1, p2]);
+                cache.put_prs_list(1, (PullRequestFilter::All, String::new()), vec![p1, p2]);
                 cache.put_pr_detail(1, 10, d1);
             });
 
@@ -220,7 +220,7 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
                 );
                 cache.put_prs_list(
                     1,
-                    (false, String::new()),
+                    (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten"), sample_pr(11, "PR Eleven")],
                 );
             });
@@ -284,7 +284,7 @@ fn switching_to_cached_pr_renders_immediately_without_skeleton(cx: &mut gpui_kit
                 );
                 cache.put_prs_list(
                     1,
-                    (false, String::new()),
+                    (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten"), sample_pr(12, "PR Twelve")],
                 );
                 cache.put_pr_detail(1, 10, d1);
@@ -332,7 +332,11 @@ fn merge_split_button_shows_material_spinner_while_merging(cx: &mut gpui_kit::Te
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(pid, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                cache.put_prs_list(
+                    pid,
+                    (PullRequestFilter::All, String::new()),
+                    vec![sample_pr(10, "PR Ten")],
+                );
                 cache.put_pr_detail(pid, 10, d1);
             });
 
@@ -373,7 +377,11 @@ fn merged_pr_lingers_as_purple_card_with_progress_bar_then_disappears(
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(pid, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                cache.put_prs_list(
+                    pid,
+                    (PullRequestFilter::All, String::new()),
+                    vec![sample_pr(10, "PR Ten")],
+                );
                 cache.put_pr_detail(pid, 10, d1);
             });
 
@@ -458,7 +466,7 @@ fn merged_pr_lingers_for_configured_duration_and_respects_immediate_mode(
                 );
                 cache.put_prs_list(
                     1,
-                    (false, String::new()),
+                    (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten"), sample_pr(11, "PR Eleven")],
                 );
                 cache.put_pr_detail(1, 10, d1);
@@ -517,7 +525,7 @@ fn put_cached_list(prs: Vec<PullRequest>, cx: &mut App) {
                     guidance: None,
                 },
             );
-            cache.put_prs_list(1, (false, String::new()), prs);
+            cache.put_prs_list(1, (PullRequestFilter::All, String::new()), prs);
         });
 }
 
@@ -629,7 +637,11 @@ fn clicking_list_branch_pill_does_not_copy_and_opens_detail(cx: &mut gpui_kit::T
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (false, String::new()), vec![sample_pr(1, "PR One")]);
+                cache.put_prs_list(
+                    1,
+                    (PullRequestFilter::All, String::new()),
+                    vec![sample_pr(1, "PR One")],
+                );
                 cache.put_pr_detail(1, 1, detail);
             });
 
@@ -669,7 +681,11 @@ fn clicking_detail_branch_pill_copies_branch(cx: &mut gpui_kit::TestAppContext) 
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (false, String::new()), vec![sample_pr(1, "PR One")]);
+                cache.put_prs_list(
+                    1,
+                    (PullRequestFilter::All, String::new()),
+                    vec![sample_pr(1, "PR One")],
+                );
                 cache.put_pr_detail(1, 1, detail);
             });
 
@@ -720,7 +736,11 @@ fn insert_created_pr_updates_list_and_cache_immediately(cx: &mut gpui_kit::TestA
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (false, String::new()), vec![sample_pr(1, "PR One")]);
+                cache.put_prs_list(
+                    1,
+                    (PullRequestFilter::All, String::new()),
+                    vec![sample_pr(1, "PR One")],
+                );
             });
 
         surface.update(cx, |s, cx| {
@@ -739,7 +759,7 @@ fn insert_created_pr_updates_list_and_cache_immediately(cx: &mut gpui_kit::TestA
         let cache = GithubProjectCache::try_entity(cx).expect("cache global");
         let cached = cache
             .read(cx)
-            .get_prs_list(1, &(false, String::new()))
+            .get_prs_list(1, &(PullRequestFilter::All, String::new()))
             .expect("cached list")
             .0
             .clone();
@@ -778,7 +798,11 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                cache.put_prs_list(
+                    1,
+                    (PullRequestFilter::All, String::new()),
+                    vec![sample_pr(10, "PR Ten")],
+                );
                 cache.put_pr_detail(1, 10, d1.clone());
             });
 
@@ -851,7 +875,7 @@ fn updating_pr_list_pulses_only_when_entries_change(cx: &mut gpui_kit::TestAppCo
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (false, String::new()), vec![p1.clone()]);
+                cache.put_prs_list(1, (PullRequestFilter::All, String::new()), vec![p1.clone()]);
             });
 
         surface.update(cx, |s, cx| {
@@ -862,7 +886,7 @@ fn updating_pr_list_pulses_only_when_entries_change(cx: &mut gpui_kit::TestAppCo
 
         let key = (
             Some(oxide_core::GithubTarget::Project(1)),
-            false,
+            PullRequestFilter::All,
             String::new(),
         );
         surface.update(cx, |s, cx| {
@@ -922,7 +946,7 @@ fn collapsing_pr_comment_and_review_hides_body_and_resets_on_switch(
                 );
                 cache.put_prs_list(
                     1,
-                    (false, String::new()),
+                    (PullRequestFilter::All, String::new()),
                     vec![sample_pr(1, "PR One"), sample_pr(2, "PR Two")],
                 );
                 cache.put_pr_detail(1, 1, d1);
@@ -1231,7 +1255,11 @@ fn open_cached_detail(
                     guidance: None,
                 },
             );
-            cache.put_prs_list(1, (false, String::new()), vec![detail.pull_request.clone()]);
+            cache.put_prs_list(
+                1,
+                (PullRequestFilter::All, String::new()),
+                vec![detail.pull_request.clone()],
+            );
             cache.put_pr_detail(1, number, detail);
         });
     surface.update(cx, |s, cx| {
@@ -1261,12 +1289,12 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
                 }
                 cache.put_prs_list(
                     1,
-                    (false, String::new()),
+                    (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "Project 1 PR")],
                 );
                 cache.put_prs_list(
                     2,
-                    (false, String::new()),
+                    (PullRequestFilter::All, String::new()),
                     vec![sample_pr(20, "Project 2 PR")],
                 );
                 cache.put_pr_detail(1, 10, d1);
@@ -1435,7 +1463,7 @@ fn remote_repo_context_loads_cached_prs_and_unlinked_shows_empty_state(
                 );
                 cache.put_prs_list_for_target(
                     remote_target.clone(),
-                    (false, String::new()),
+                    (PullRequestFilter::All, String::new()),
                     vec![sample_pr(7, "Remote PR")],
                 );
             });
@@ -1513,7 +1541,7 @@ fn the_mascot_sleeps_over_an_empty_list_and_wakes_for_filters(cx: &mut gpui_kit:
         assert!(window.try_find("mascot-asleep").is_some());
 
         surface.update(cx, |s, cx| {
-            s.model.mine_filter = true;
+            s.model.filter = PullRequestFilter::Mine;
             cx.notify();
         });
         window.render_frame(cx);
@@ -1596,6 +1624,124 @@ fn merge_in_flight_keeps_convert_to_draft_and_assign_yourself_labels_unchanged(
             window.find("pr-detail-assign-self").label(),
             Some("assign yourself")
         );
+    })
+    .unwrap();
+}
+
+/// Fresh cached lists for Project 1, one per filter, so nothing is asked of GitHub.
+fn cache_filtered_lists(cx: &mut App) {
+    GithubProjectCache::try_entity(cx)
+        .expect("cache global")
+        .update(cx, |cache, _| {
+            cache.put_state(
+                1,
+                IssuesState {
+                    availability: GithubAvailability::Ready,
+                    guidance: None,
+                },
+            );
+            for (filter, prs) in [
+                (
+                    PullRequestFilter::All,
+                    vec![
+                        sample_pr(1, "PR One"),
+                        sample_pr(2, "PR Two"),
+                        sample_pr(3, "PR Three"),
+                    ],
+                ),
+                (PullRequestFilter::Mine, vec![sample_pr(1, "PR One")]),
+                (
+                    PullRequestFilter::ReviewRequested,
+                    vec![sample_pr(2, "PR Two")],
+                ),
+            ] {
+                cache.put_prs_list(1, (filter, String::new()), prs);
+            }
+        });
+}
+
+#[gpui_kit::test]
+fn the_filter_menu_narrows_the_list_to_mine_or_to_review(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, window, cx| {
+        cache_filtered_lists(cx);
+        surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("prs-filter-trigger").label(),
+            Some("Filter pull requests")
+        );
+
+        for (option, label, shown) in [
+            ("prs-filter-mine", "Filter: Mine", vec![1]),
+            ("prs-filter-review-requested", "Filter: To review", vec![2]),
+            ("prs-filter-all", "Filter pull requests", vec![1, 2, 3]),
+        ] {
+            window.click("prs-filter-trigger", cx);
+            window.render_frame(cx);
+            window.click(option, cx);
+            window.render_frame(cx);
+            for number in 1..=3 {
+                assert_eq!(
+                    window.try_find(format!("pr-row-{number}")).is_some(),
+                    shown.contains(&number),
+                    "{option}: #{number}"
+                );
+            }
+            assert!(
+                window.try_find(option).is_none(),
+                "{option} closes the menu"
+            );
+            assert_eq!(window.find("prs-filter-trigger").label(), Some(label));
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_created_pr_stays_out_of_the_ones_to_review(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, window, cx| {
+        cache_filtered_lists(cx);
+        surface.update(cx, |s, cx| {
+            s.model.filter = PullRequestFilter::ReviewRequested;
+            s.set_project(Some(1), cx);
+            s.insert_created_pr(
+                &oxide_core::GithubTarget::Project(1),
+                &sample_pr(9, "PR Nine"),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-2").is_some());
+        assert!(window.try_find("pr-row-9").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_poll_started_before_the_filter_changed_leaves_the_list_alone(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, handle, surface) = setup_surface(cx);
+    cx.update_window(handle, |_, window, cx| {
+        cache_filtered_lists(cx);
+        surface.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            s.set_filter(PullRequestFilter::ReviewRequested, cx);
+            s.show_polled_list(
+                vec![sample_pr(1, "PR One"), sample_pr(2, "PR Two")],
+                (
+                    Some(oxide_core::GithubTarget::Project(1)),
+                    PullRequestFilter::All,
+                    String::new(),
+                ),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-2").is_some());
+        assert!(window.try_find("pr-row-1").is_none());
     })
     .unwrap();
 }

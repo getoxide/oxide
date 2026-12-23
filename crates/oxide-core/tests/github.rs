@@ -382,11 +382,15 @@ fn reloading_the_surface_reuses_auth_status_and_default_branch() {
     install_gh(&f, &ok_state());
     git(&f.work, &["checkout", "-q", "-b", "feature"]);
     f.core.pull_request_draft(f.project.id, None).unwrap();
-    f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    f.core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .unwrap();
     let before = f.gh_calls().len();
 
     f.core.pull_request_draft(f.project.id, None).unwrap();
-    f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    f.core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .unwrap();
 
     let again: Vec<_> = f.gh_calls()[before..]
         .iter()
@@ -714,7 +718,10 @@ fn create_pushes_when_needed_and_calls_gh_with_the_chosen_title_base_and_draft()
         ]]
     );
     // The new PR is listed by the Surface.
-    let listed = f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    let listed = f
+        .core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .unwrap();
     assert_eq!(numbers(&listed), [7]);
 }
 
@@ -1220,7 +1227,9 @@ fn gh_is_only_called_when_asked_so_there_is_no_polling() {
     install_gh(&f, &ok_state());
     git(&f.work, &["checkout", "-q", "-b", "feature"]);
     assert!(f.gh_calls().is_empty());
-    f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    f.core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .unwrap();
     let after_one = f.gh_calls().len();
     assert!(after_one > 0);
     std::thread::sleep(Duration::from_millis(300));
@@ -1292,19 +1301,82 @@ fn list_shows_open_pull_requests_mine_or_all_and_searches_them() {
             merged,
         ]),
     );
-    let all = f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    let all = f
+        .core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .unwrap();
     assert_eq!(numbers(&all), [1, 2]);
     assert_eq!(all[1].author, "other");
     assert_eq!(all[0].head, "fix-login");
 
-    let mine = f.core.list_pull_requests(f.project.id, true, "").unwrap();
+    let mine = f
+        .core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::Mine, "")
+        .unwrap();
     assert_eq!(numbers(&mine), [1]);
 
     let found = f
         .core
-        .list_pull_requests(f.project.id, false, "search")
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "search")
         .unwrap();
     assert_eq!(numbers(&found), [2]);
+}
+
+#[test]
+fn list_keeps_the_pull_requests_waiting_for_the_users_review() {
+    let f = fixture();
+    let mut waiting = pr_json(2, "Add search", "add-search", "other");
+    waiting["reviewRequests"] = serde_json::json!([{"__typename": "User", "login": "me"}]);
+    let mut waiting_too = pr_json(4, "Fix scroll", "fix-scroll", "other");
+    waiting_too["reviewRequests"] = waiting["reviewRequests"].clone();
+    let mut for_someone_else = pr_json(3, "Add themes", "add-themes", "other");
+    for_someone_else["reviewRequests"] =
+        serde_json::json!([{"__typename": "User", "login": "reviewer"}]);
+    install_gh(
+        &f,
+        &state_with_prs(&[
+            pr_json(1, "Fix login", "fix-login", "me"),
+            waiting,
+            for_someone_else,
+            waiting_too,
+        ]),
+    );
+    let to_review = |search: &str| {
+        numbers(
+            &f.core
+                .list_pull_requests(
+                    f.project.id,
+                    oxide_core::PullRequestFilter::ReviewRequested,
+                    search,
+                )
+                .unwrap(),
+        )
+    };
+    assert_eq!(to_review(""), [2, 4]);
+    assert_eq!(to_review("scroll"), [4], "the search narrows the filter");
+
+    to_review("label:bug");
+    let calls = f.gh_calls();
+    let last = calls
+        .iter()
+        .rfind(|call| call.contains(&"--search".to_string()))
+        .unwrap();
+    assert!(
+        last.contains(&"review-requested:@me label:bug".to_string()),
+        "{last:?}"
+    );
+
+    // GitHub reads `OR` last: without parentheses the filter would hold for one side only.
+    to_review("fix OR feat in:title");
+    let calls = f.gh_calls();
+    let last = calls
+        .iter()
+        .rfind(|call| call.contains(&"--search".to_string()))
+        .unwrap();
+    assert!(
+        last.contains(&"review-requested:@me (fix OR feat in:title)".to_string()),
+        "{last:?}"
+    );
 }
 
 #[test]
@@ -1322,7 +1394,7 @@ fn list_search_matches_the_title_or_number_ignoring_case() {
     let found = |query: &str| {
         numbers(
             &f.core
-                .list_pull_requests(f.project.id, false, query)
+                .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, query)
                 .unwrap(),
         )
     };
@@ -1352,7 +1424,7 @@ fn list_search_sends_github_only_the_qualifiers() {
         "draft:false",
     ] {
         f.core
-            .list_pull_requests(f.project.id, false, query)
+            .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, query)
             .unwrap();
     }
     let sent: Vec<String> = f
@@ -1374,7 +1446,7 @@ fn list_without_gh_explains_how_to_get_it() {
     let f = fixture();
     let err = f
         .core
-        .list_pull_requests(f.project.id, false, "")
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
         .unwrap_err();
     assert!(err.to_string().contains("Install"), "{err}");
 }
@@ -1875,7 +1947,10 @@ fn listed_pull_requests_carry_their_readiness_and_whether_the_viewer_administers
     });
     let f = fixture();
     install_gh(&f, &state);
-    let listed = f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    let listed = f
+        .core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .unwrap();
     let status = listed[0].status.as_ref().expect("list status");
     assert!(!status.viewer_is_admin);
 
@@ -1884,7 +1959,7 @@ fn listed_pull_requests_carry_their_readiness_and_whether_the_viewer_administers
     install_gh(&f2, &state);
     let listed = f2
         .core
-        .list_pull_requests(f2.project.id, false, "")
+        .list_pull_requests(f2.project.id, oxide_core::PullRequestFilter::All, "")
         .unwrap();
     assert!(listed[0].status.as_ref().unwrap().viewer_is_admin);
 }
@@ -1953,7 +2028,10 @@ fn merge_uses_an_allowed_method_and_can_delete_the_branch() {
         .unwrap();
     assert_eq!(merge_calls()[1], ["pr", "merge", "5", "--squash", "--auto"]);
     // Merged pull requests leave the open list.
-    let open = f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    let open = f
+        .core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .unwrap();
     assert!(open.is_empty());
 }
 
@@ -1969,7 +2047,10 @@ fn closing_a_pull_request_leaves_the_open_list_without_merging() {
         .collect();
     assert_eq!(closes, [["pr", "close", "5"]]);
     assert!(f.gh_calls().iter().all(|c| c[..2] != ["pr", "merge"]));
-    let open = f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    let open = f
+        .core
+        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .unwrap();
     assert!(open.is_empty());
 }
 

@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, Focusable as _, Image as GpuiImage,
@@ -4003,6 +4004,47 @@ fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContex
         assert_eq!(s.value(), "  one\n    two\nthree");
         assert_eq!(s.selected_range(), 3..11);
     });
+}
+
+#[gpui_kit::test]
+fn code_workbench_status_bar_content_is_centred_above_the_window_edge(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("status-bar-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("notes.txt"), "a\n").expect("write notes");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("notes.txt".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // macOS draws a one-point line inside the window, over the bottom of the bar.
+        let window_edge = if cfg!(target_os = "macos") { 1.0 } else { 0.0 };
+        let padding = f32::from(window.rem_size()) * 0.25;
+        let problems = window.find("code-problems-toggle").bounds();
+        let language = window.find("code-language-btn").bounds();
+        assert_eq!(problems.center().y, language.center().y);
+        let below = 700.0 - f32::from(problems.bottom()) - window_edge;
+        assert!(
+            (below - padding).abs() < 0.01,
+            "expected {padding} below the content, got {below}"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -8574,6 +8616,19 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
     });
 }
 
+/// Whether the first file tab, inactive, is painted with the hover colour.
+fn tab_is_marked(window: &Window, cx: &gpui_kit::App) -> bool {
+    let bounds = window
+        .find(("code-tab", 0usize))
+        .bounds()
+        .scale(window.scale_factor());
+    let fill: gpui_kit::Background = cx.theme().list_hover.into();
+    window
+        .painted_quads()
+        .iter()
+        .any(|quad| quad.background == fill && quad.bounds == bounds)
+}
+
 #[gpui_kit::test]
 fn code_workspace_file_tab_navigation_pinning_closing_and_context_menu(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -8679,11 +8734,16 @@ fn code_workspace_file_tab_navigation_pinning_closing_and_context_menu(cx: &mut 
             win.try_find(("ctx-tab-close", 0usize)).is_some(),
             "Shift+F10 on focused file tab must open tab context menu"
         );
+        assert!(
+            tab_is_marked(win, cx),
+            "the tab the menu is open for must be marked"
+        );
     });
     window.simulate_keystrokes("escape");
     window.update(|win, cx| {
         win.render_frame(cx);
         assert!(win.try_find(("ctx-tab-close", 0usize)).is_none());
+        assert!(!tab_is_marked(win, cx));
     });
 }
 
@@ -9107,6 +9167,56 @@ fn code_workbench_view_mode_toggle_group_switches_modes_via_pointer_and_keyboard
         // Keyboard activation on the Code toggle switches back to Code.
         win.click("code-view-mode", cx);
         assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+    });
+}
+
+#[gpui_kit::test]
+fn view_mode_thumb_sits_under_the_active_mode(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("view-mode-thumb-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("README.md"), "# Heading\n").expect("write readme");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        // Without the slide, so each switch lands at once.
+        cx.set_reduce_motion(true);
+        wb.update(cx, |view, cx| {
+            view.set_maximized_code(true, cx);
+            view.open_file("README.md".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    for mode in ["split-view-mode", "code-view-mode", "preview-view-mode"] {
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            win.click(mode, cx);
+            win.render_frame(cx);
+            assert_eq!(
+                win.find("file-view-mode-thumb").bounds(),
+                win.find(mode).bounds(),
+                "{mode}"
+            );
+        });
+    }
+
+    // Restoring the split removes the Split mode; the thumb stays under Preview.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| view.set_maximized_code(false, cx));
+        win.render_frame(cx);
+        win.render_frame(cx);
+        assert!(win.try_find("split-view-mode").is_none());
+        assert_eq!(
+            win.find("file-view-mode-thumb").bounds(),
+            win.find("preview-view-mode").bounds()
+        );
     });
 }
 

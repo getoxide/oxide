@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::base::text::TextView;
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
-use gpui_kit::component::button::{
-    Button, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _,
-};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{
     Copy as InputCopy, Cut as InputCut, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
@@ -126,8 +124,8 @@ use oxide_ui::shortcuts::{
     SelectFileTab2, SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7,
     SelectFileTab8, SelectFileTab9, SelectLine, SelectNextOccurrence, ShowHover, ShrinkSelection,
     SortLinesAscending, SortLinesDescending, SplitEditorRight, ToggleBlockComment,
-    ToggleLineComment, TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions,
-    TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
+    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSplitFocus, ToggleSplitPreview,
+    TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols,
 };
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
@@ -144,7 +142,7 @@ use oxide_ui::widgets::markdown::{
     obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_release_badge,
     parse_shields_badge, render_markdown_image, render_shields_badge,
 };
-use oxide_ui::widgets::menu::context_menu_item;
+use oxide_ui::widgets::menu::{OpenMenuRow, context_menu_item};
 use oxide_ui::widgets::release_tags::ReleaseTags;
 use oxide_ui::widgets::resize_handle::resize_handle;
 
@@ -166,6 +164,7 @@ mod quick_open;
 mod render;
 mod search;
 mod tabs;
+mod view_mode_switch;
 
 /// What the view keeps for a tab's buffer.
 struct TabBuffer {
@@ -295,6 +294,8 @@ pub struct CodeWorkbenchView {
     trust_prompt_open: bool,
     lsp: LspManager,
     model: WorkbenchModel<TabBuffer, RenamePrompt>,
+    /// The file tab a context menu is open for: its editor group and path.
+    menu_tab: OpenMenuRow<(usize, String)>,
     problems_open: bool,
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
@@ -702,6 +703,7 @@ impl CodeWorkbenchView {
             trust_prompt_open: false,
             lsp,
             model: WorkbenchModel::default(),
+            menu_tab: OpenMenuRow::default(),
             problems_open: false,
             problems_severity_filter: ProblemsSeverityFilter::default(),
             problems_scope_filter: ProblemsScopeFilter::default(),
