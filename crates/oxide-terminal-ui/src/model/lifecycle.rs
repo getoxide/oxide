@@ -154,9 +154,12 @@ impl TerminalModel {
         }
     }
 
-    /// The shell did not take the command of the running block.
-    pub(crate) fn command_failed_to_start(&mut self, error: String) {
-        self.error = Some(error);
+    /// The shell did not take the command of the running block. A block the user stopped before it
+    /// ran is not a failure, so it shows no error.
+    pub(crate) fn command_failed_to_start(&mut self, error: &oxide_core::Error) {
+        if !matches!(error, oxide_core::Error::CommandBlockStopped) {
+            self.error = Some(error.to_string());
+        }
         self.set_running(false, String::new());
         self.active_token = None;
     }
