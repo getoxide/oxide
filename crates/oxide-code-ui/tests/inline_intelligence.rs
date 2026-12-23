@@ -10,9 +10,9 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gpui_kit::TestAppContext;
+use gpui_kit::{TestAppContext, VisualTestContext};
 use oxide_code::test_support::write_inline_intelligence_fixture_lsp;
 use oxide_code_ui::lsp::LanguageServerStatus;
 use oxide_code_ui::workbench::CodeWorkbenchView;
@@ -24,6 +24,27 @@ use oxide_ui::storage::{UiStorage, keys};
 fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut gpui_kit::App) {
     oxide_ui::init(core, storage, |_| false, cx);
     oxide_code_ui::init(cx);
+}
+
+/// Runs the app until `ready` holds. The fixture language server is another process, so its
+/// answers take real time, which the test scheduler's clock does not wait for.
+fn wait_until(
+    window: &mut VisualTestContext,
+    what: &str,
+    mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        window
+            .background_executor
+            .advance_clock(Duration::from_millis(15));
+        window.run_until_parked();
+        if ready(window) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 #[gpui_kit::test]
@@ -62,20 +83,11 @@ async fn lsp_inline_intelligence_inlay_hints_highlights_and_format_selection(
     workbench.update_in(window, |view, window, cx| {
         view.open_file("main.py".to_string(), true, window, cx);
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        window
-            .background_executor
-            .advance_clock(Duration::from_millis(15));
-        window.run_until_parked();
-        let ready = workbench.read_with(window, |view, _| {
+    wait_until(window, "the language server", |window| {
+        workbench.read_with(window, |view, _| {
             view.language_server_status("python") == LanguageServerStatus::Ready
-        });
-        if ready {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+        })
+    });
 
     // 1. Inlay hint provider is wired when Settings › Code › Inlay Hints is enabled (default true).
     workbench.read_with(window, |view, cx| {
@@ -107,14 +119,10 @@ async fn lsp_inline_intelligence_inlay_hints_highlights_and_format_selection(
             s.focus(window, cx);
         });
     });
-    window
-        .background_executor
-        .timer(Duration::from_millis(200))
-        .await;
-    window.run_until_parked();
-    workbench.read_with(window, |view, cx| {
-        let ranges = view.active_word_occurrence_ranges(cx);
-        assert_eq!(ranges.len(), 2);
+    wait_until(window, "both highlights of the symbol", |window| {
+        workbench.read_with(window, |view, cx| {
+            view.active_word_occurrence_ranges(cx).len() == 2
+        })
     });
 
     // 3. FormatSelection formats only the selected range in one atomic undo step.
@@ -126,20 +134,16 @@ async fn lsp_inline_intelligence_inlay_hints_highlights_and_format_selection(
         });
     });
     window.dispatch_action(FormatSelection);
-    window
-        .background_executor
-        .timer(Duration::from_millis(150))
-        .await;
-    window.run_until_parked();
-    workbench.read_with(window, |view, cx| {
-        let text = view
-            .active_editor_state()
-            .expect("active editor")
-            .read(cx)
-            .value()
-            .to_string();
-        assert_eq!(text, "alpha = 1 + 2\nprint(alpha)\n");
+    let text = |window: &mut VisualTestContext| {
+        workbench.read_with(window, |view, cx| {
+            let editor = view.active_editor_state().expect("active editor").read(cx);
+            editor.value().to_string()
+        })
+    };
+    wait_until(window, "the formatted selection", |window| {
+        text(window) != "alpha = 1+2\nprint(alpha)\n"
     });
+    assert_eq!(text(window), "alpha = 1 + 2\nprint(alpha)\n");
 }
 
 #[gpui_kit::test]

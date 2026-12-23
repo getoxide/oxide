@@ -883,6 +883,7 @@ fn detects_gh_pr_mutating_commands() {
         "GH_HOST=github.com /opt/homebrew/bin/gh pr merge 42 --squash"
     ));
     assert!(is_gh_pr_mutation("gh pr close 10"));
+    assert!(is_gh_pr_mutation("gh pr review 42 --approve"));
     assert!(!is_gh_pr_mutation("gh pr list"));
     assert!(!is_gh_pr_mutation("gh pr view 42"));
     assert!(!is_gh_pr_mutation("echo gh pr create"));

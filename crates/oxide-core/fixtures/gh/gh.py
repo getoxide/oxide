@@ -362,7 +362,10 @@ if args[:2] == ["pr", "list"]:
     prs.sort(key=lambda p: p["number"])
     if flag("--author") == "@me":
         prs = [p for p in prs if p.get("author", {}).get("login") == "me"]
-    query = flag("--search")
+    query = flag("--search") or ""
+    if "review-requested:@me" in query.split():
+        prs = [p for p in prs if any(r.get("login") == "me" for r in p.get("reviewRequests", []))]
+        query = " ".join(word for word in query.split() if word != "review-requested:@me")
     if query:
         prs = [p for p in prs if query.lower() in p["title"].lower()]
     print(json.dumps(prs))

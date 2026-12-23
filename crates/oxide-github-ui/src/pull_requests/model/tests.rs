@@ -604,7 +604,11 @@ fn a_created_pull_request_says_what_was_not_set_on_it() {
 }
 
 fn key() -> ListKey {
-    (Some(GithubTarget::Project(1)), false, String::new())
+    (
+        Some(GithubTarget::Project(1)),
+        PullRequestFilter::All,
+        String::new(),
+    )
 }
 
 fn model_with(prs: Vec<PullRequest>) -> PullRequestsModel {
@@ -703,7 +707,11 @@ fn a_list_of_another_filter_does_not_count_as_a_change() {
 
     model.replace_list(
         vec![pr(1)],
-        (Some(GithubTarget::Project(1)), true, String::new()),
+        (
+            Some(GithubTarget::Project(1)),
+            PullRequestFilter::Mine,
+            String::new(),
+        ),
         Instant::now(),
     );
 
