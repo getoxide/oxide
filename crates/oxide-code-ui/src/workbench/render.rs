@@ -301,7 +301,8 @@ impl CodeWorkbenchView {
                                 let p_select = path.clone();
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
-                                let is_menu_tab = self.menu_tab.is(&(group_idx, path.clone()));
+                                let is_menu_tab =
+                                    self.menu_tab.is_open_for(&(group_idx, path.clone()));
                                 let p_ctx = path.clone();
                                 let p_drag = path;
                                 let id_offset = group_idx * 1000 + idx;
@@ -919,7 +920,7 @@ impl Render for CodeWorkbenchView {
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
                                 let is_menu_tab =
-                                    self.menu_tab.is(&(active_group_idx, path.clone()));
+                                    self.menu_tab.is_open_for(&(active_group_idx, path.clone()));
                                 let p_ctx = path.clone();
                                 let p_drag = path;
                                 let tab_group: SharedString = format!("code-tab-grp-{idx}").into();

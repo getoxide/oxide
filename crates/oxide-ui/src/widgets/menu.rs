@@ -15,8 +15,8 @@ use crate::theme::OxideTheme;
 /// The row a context menu is open for, held by the view that draws the rows.
 ///
 /// An open menu takes the pointer and the focus, so the row loses its hover and focus styles. The
-/// view asks [`Self::is`] to keep that row marked until the menu closes.
-pub struct OpenMenuRow<K>(Option<(K, Subscription)>);
+/// view asks [`Self::is_open_for`] to keep that row marked until the menu closes.
+pub struct OpenMenuRow<K>(Option<(K, [Subscription; 2])>);
 
 impl<K> Default for OpenMenuRow<K> {
     fn default() -> Self {
@@ -26,7 +26,7 @@ impl<K> Default for OpenMenuRow<K> {
 
 impl<K: PartialEq + 'static> OpenMenuRow<K> {
     /// Whether the open menu belongs to the row `key`.
-    pub fn is(&self, key: &K) -> bool {
+    pub fn is_open_for(&self, key: &K) -> bool {
         self.0.as_ref().is_some_and(|(open, _)| open == key)
     }
 
@@ -44,7 +44,12 @@ impl<K: PartialEq + 'static> OpenMenuRow<K> {
                 field(view).0 = None;
                 cx.notify();
             });
-            field(view).0 = Some((key, closed));
+            // A menu dropped with its row, as when the tree changes folder, is never dismissed.
+            let dropped = cx.observe_release(&menu, move |view, _, cx| {
+                field(view).0 = None;
+                cx.notify();
+            });
+            field(view).0 = Some((key, [closed, dropped]));
             cx.notify();
         });
     }
@@ -145,4 +150,69 @@ pub fn context_menu_item_lucide(
         true,
         on_click,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::menu::ContextMenuExt as _;
+    use gpui_kit::{
+        IntoElement, MouseButton, Render, TestAppContext, VisualTestContext, point, px,
+    };
+
+    use super::*;
+
+    struct Rows {
+        shown: bool,
+        menu_row: OpenMenuRow<u32>,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = cx.weak_entity();
+            div().size_full().when(self.shown, |el| {
+                el.child(
+                    div()
+                        .id("row")
+                        .w_full()
+                        .h(px(40.))
+                        .context_menu(move |menu, _, cx| {
+                            OpenMenuRow::mark(&view, 1, |rows: &mut Rows| &mut rows.menu_row, cx);
+                            menu.item(context_menu_item("item", "Item", None, false, |_, _, _| {}))
+                        }),
+                )
+            })
+        }
+    }
+
+    fn draw(window: &mut VisualTestContext) {
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        window.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_row_that_goes_away_with_its_menu_open_is_no_longer_marked(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| crate::theme::apply_theme(crate::theme::Appearance::default(), cx));
+        let (rows, window) = cx.add_window_view(|_, _| Rows {
+            shown: true,
+            menu_row: OpenMenuRow::default(),
+        });
+        draw(window);
+        window.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Right,
+            Default::default(),
+        );
+        draw(window);
+        assert!(rows.read_with(window, |rows, _| rows.menu_row.is_open_for(&1)));
+
+        // The menu is dropped with its row and never says it was dismissed.
+        rows.update(window, |rows, cx| {
+            rows.shown = false;
+            cx.notify();
+        });
+        draw(window);
+        draw(window);
+        assert!(!rows.read_with(window, |rows, _| rows.menu_row.is_open_for(&1)));
+    }
 }

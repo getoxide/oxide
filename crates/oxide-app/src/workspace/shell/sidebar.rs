@@ -896,7 +896,7 @@ impl WorkspaceShell {
         let is_hovered = self.hovered_terminal == Some(tab_id);
         let is_menu_row = self
             .sidebar_menu_row
-            .is(&SidebarFocusItem::Terminal(tab_id));
+            .is_open_for(&SidebarFocusItem::Terminal(tab_id));
         let drag_item = if indented && let Some(pid) = project_id {
             SidebarDragItem::ProjectTerminal {
                 project_id: pid,
@@ -1030,9 +1030,15 @@ impl WorkspaceShell {
                 row.bg(palette.element).text_color(palette.text_bright)
             })
             .when(!is_selected, |row| match tint {
-                Some(color) => row
-                    .bg(color.opacity(if is_menu_row { 0.16 } else { 0.10 }))
-                    .hover(move |s| s.bg(color.opacity(0.16))),
+                Some(color) => {
+                    let hover = color.opacity(0.16);
+                    row.bg(if is_menu_row {
+                        hover
+                    } else {
+                        color.opacity(0.10)
+                    })
+                    .hover(move |s| s.bg(hover))
+                }
                 None => row
                     .when(is_menu_row, |row| row.bg(palette.elevated))
                     .hover(|s| s.bg(palette.elevated)),
@@ -1665,7 +1671,7 @@ impl WorkspaceShell {
                                 .sidebar_row_focus_handles
                                 .get(&SidebarFocusItem::ProjectGroup(pid));
                             let is_menu_row =
-                                self.sidebar_menu_row.is(&SidebarFocusItem::ProjectGroup(pid));
+                                self.sidebar_menu_row.is_open_for(&SidebarFocusItem::ProjectGroup(pid));
                             let is_group_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                 && self.sidebar_keyboard_focus_visible
                                 && group_focus_handle.is_some_and(|fh| fh.is_focused(window));
@@ -1702,9 +1708,13 @@ impl WorkspaceShell {
                                         .rounded(px(6.0))
                                         .cursor_pointer()
                                         .when(is_active_project, |el| {
-                                            let fill = if is_menu_row { 0.20 } else { 0.14 };
-                                            el.bg(palette.tint(palette.accent, fill))
-                                                .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
+                                            let hover = palette.tint(palette.accent, 0.20);
+                                            el.bg(if is_menu_row {
+                                                hover
+                                            } else {
+                                                palette.tint(palette.accent, 0.14)
+                                            })
+                                            .hover(move |s| s.bg(hover))
                                         })
                                         .when(!is_active_project, |el| {
                                             el.when(is_menu_row, |el| el.bg(palette.elevated))
@@ -2070,7 +2080,7 @@ impl WorkspaceShell {
                                 .sidebar_row_focus_handles
                                 .get(&SidebarFocusItem::SshGroup(host_key));
                             let is_menu_row =
-                                self.sidebar_menu_row.is(&SidebarFocusItem::SshGroup(host_key));
+                                self.sidebar_menu_row.is_open_for(&SidebarFocusItem::SshGroup(host_key));
                             let is_group_focused = oxide_ui::widgets::is_keyboard_focus_visible(cx)
                                 && self.sidebar_keyboard_focus_visible
                                 && group_focus_handle.is_some_and(|fh| fh.is_focused(window));
@@ -2107,9 +2117,13 @@ impl WorkspaceShell {
                                         .rounded(px(6.0))
                                         .cursor_pointer()
                                         .when(is_active_ssh, |el| {
-                                            let fill = if is_menu_row { 0.20 } else { 0.14 };
-                                            el.bg(palette.tint(palette.accent, fill))
-                                                .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
+                                            let hover = palette.tint(palette.accent, 0.20);
+                                            el.bg(if is_menu_row {
+                                                hover
+                                            } else {
+                                                palette.tint(palette.accent, 0.14)
+                                            })
+                                            .hover(move |s| s.bg(hover))
                                         })
                                         .when(!is_active_ssh, |el| {
                                             el.when(is_menu_row, |el| el.bg(palette.elevated))

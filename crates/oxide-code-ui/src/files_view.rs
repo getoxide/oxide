@@ -1751,7 +1751,7 @@ impl Render for FilesView {
                                         let is_selected =
                                             this.selected_path.as_deref() == Some(path.as_str());
                                         let is_row_highlighted = is_focused && is_selected;
-                                        let is_menu_row = this.menu_row.is(&path);
+                                        let is_menu_row = this.menu_row.is_open_for(&path);
                                         let is_copied =
                                             this.copied_path.as_deref() == Some(path.as_str());
                                         let indent = px(8.0 + (row.depth as f32) * 14.0);

@@ -8,7 +8,7 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollEvent, StatefulInteractiveElement as _, Styled as _, div, img,
+    ScrollEvent, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, img,
     prelude::FluentBuilder as _, px,
 };
 use oxide_core::diag;
@@ -24,7 +24,7 @@ use crate::model::ended_agent_banner;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::CoreGlobal;
 use oxide_ui::theme::{OxideTheme, mix_hsla};
-use oxide_ui::widgets::menu::context_menu_item;
+use oxide_ui::widgets::menu::{OpenMenuRow, context_menu_item};
 
 fn format_block_duration(ms: i64) -> String {
     if ms < 1000 {
@@ -207,6 +207,8 @@ impl TerminalSessionView {
                             palette.error
                         } else if is_running {
                             palette.text_accent
+                        } else if self.menu_block.is_open_for(&block.token) {
+                            line_strong
                         } else {
                             cx.theme().transparent
                         };
@@ -262,6 +264,7 @@ impl TerminalSessionView {
                             .child(
                                 v_flex()
                                     .id(("terminal-block", ix))
+                                    .test_support()
                                     .group("terminal-block")
                                     .relative()
                                     .w_full()
@@ -283,7 +286,13 @@ impl TerminalSessionView {
                                                 })
                                             }),
                                     )
-                                    .context_menu(move |menu, _, _| {
+                                    .context_menu(move |menu, _, cx| {
+                                        OpenMenuRow::mark(
+                                            &view_ctx.downgrade(),
+                                            block_token.clone(),
+                                            |view| &mut view.menu_block,
+                                            cx,
+                                        );
                                         let v_copy = view_ctx.clone();
                                         let v_copy_out = view_ctx.clone();
                                         let v_clear = view_ctx.clone();
