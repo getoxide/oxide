@@ -253,6 +253,18 @@ use crate::system::{drops_dir, emit_dropped_paths, write_dropped_image_bytes};
 
 static CUSTOM_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// GPUI's main window class when `window` is one of its instances, never for a panel, popup or alert.
+///
+/// Asks for the kind and not for the name of the object's class: while something observes the
+/// window (KVO), the system swaps that class for a subclass, `NSKVONotifying_GPUIWindow`.
+fn gpui_window_class(
+    window: &objc2::runtime::NSObject,
+) -> Option<&'static objc2::runtime::AnyClass> {
+    use objc2::runtime::{AnyClass, NSObjectProtocol as _};
+
+    AnyClass::get(c"GPUIWindow").filter(|class| window.isKindOfClass(class))
+}
+
 pub fn configure_hybrid_window() {
     use objc2::MainThreadMarker;
     use objc2::MainThreadOnly as _;
@@ -271,11 +283,9 @@ pub fn configure_hybrid_window() {
     let windows = app.windows();
     for i in 0..windows.count() {
         let window = windows.objectAtIndex(i);
-        // Only touch GPUI's main windows (`GPUIWindow`), never NSPanel/popups/alerts.
-        let cls_name = window.class().name().to_str().unwrap_or_default();
-        if cls_name != "GPUIWindow" {
+        let Some(gpui_window) = gpui_window_class(&window) else {
             continue;
-        }
+        };
 
         if window.toolbar().is_none() {
             let toolbar_id = NSString::from_str("oxide-main-toolbar");
@@ -286,7 +296,7 @@ pub fn configure_hybrid_window() {
             window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         }
 
-        install_drag_hooks(&window);
+        install_drag_hooks(gpui_window);
 
         let mut types: Vec<Retained<NSString>> = Vec::new();
         types.push(NSString::from_str("NSFilenamesPboardType"));
@@ -335,14 +345,13 @@ static ORIG_DRAGGING_UPDATED: OnceLock<DragUpdatedFn> = OnceLock::new();
 static ORIG_DRAGGING_EXITED: OnceLock<DragExitedFn> = OnceLock::new();
 static ORIG_PERFORM_DRAG: OnceLock<PerformDragFn> = OnceLock::new();
 
-fn install_drag_hooks(window: &objc2_app_kit::NSWindow) {
+fn install_drag_hooks(cls: &'static objc2::runtime::AnyClass) {
     use objc2::runtime::{AnyObject, Bool, Imp, Sel};
     use objc2::sel;
     use objc2_app_kit::NSDragOperation;
 
-    let cls = window.class();
     HOOK_ONCE.call_once(|| {
-        // SAFETY: We replace instance methods on `GPUIWindow` (which we verified above) with
+        // SAFETY: We replace instance methods on `GPUIWindow` (the class the caller found) with
         // wrappers having identical Objective-C ABI signatures and call through to the saved
         // original IMPs.
         unsafe {
@@ -731,4 +740,59 @@ pub fn flash_menu_bar_title(title: &str) {
         }
         submenu.removeItem(&dummy);
     });
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "unit tests: a failed expect is a test failure"
+)]
+mod tests {
+    use super::*;
+    use objc2::runtime::{AnyClass, ClassBuilder, NSObject};
+    use objc2::{ClassType as _, msg_send};
+    use objc2_foundation::NSOperation;
+
+    fn instance_of(class: &AnyClass) -> Retained<NSObject> {
+        // SAFETY: every class passed here descends from `NSObject` and adds nothing to `init`.
+        unsafe { msg_send![class, new] }
+    }
+
+    #[test]
+    fn a_gpui_window_is_recognized_while_the_system_observes_it() {
+        // Stand-ins that need no main thread; `NSOperation` has a `name` that can be observed.
+        let gpui_window = ClassBuilder::new(c"GPUIWindow", NSOperation::class())
+            .expect("GPUIWindow is not registered yet")
+            .register();
+        let gpui_panel = ClassBuilder::new(c"GPUIPanel", NSOperation::class())
+            .expect("GPUIPanel is not registered yet")
+            .register();
+
+        let window = instance_of(gpui_window);
+        assert_eq!(gpui_window_class(&window), Some(gpui_window));
+        assert_eq!(gpui_window_class(&instance_of(gpui_panel)), None);
+
+        let observer = NSObject::new();
+        let key = NSString::from_str("name");
+        // SAFETY: both objects outlive the observation, which is removed below, and `name` never
+        // changes, so the observer is never called.
+        unsafe {
+            let _: () = msg_send![
+                &*window,
+                addObserver: &*observer,
+                forKeyPath: &*key,
+                options: 0usize,
+                context: std::ptr::null_mut::<std::ffi::c_void>(),
+            ];
+        }
+        let observed_class = window.class();
+        let recognized = gpui_window_class(&window);
+        // SAFETY: removes the observation added above.
+        unsafe {
+            let _: () = msg_send![&*window, removeObserver: &*observer, forKeyPath: &*key];
+        }
+
+        assert_ne!(observed_class, gpui_window, "observing swaps the class");
+        assert_eq!(recognized, Some(gpui_window));
+    }
 }
