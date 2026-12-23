@@ -83,7 +83,7 @@ Each cell is the new state, then what else happens. "Nothing" means no change in
 
 | Event | Result |
 | --- | --- |
-| E1 | **Running.** The block's token is set at once and its script waits in Core's `InputGate`: each of its lines (a long command is typed in short lines) is typed at a `prompt` marker, the first one at the first prompt, so a slow start cannot drop input. After `PROMPT_WAIT` without a prompt the rest is typed anyway, until the shell marks a prompt again. Keys sent after a waiting block wait behind it, and stopping the block (`interrupt_terminal` or a Ctrl+C) drops what still waits: the block never ran, so `run_terminal_block` returns `Error::CommandBlockStopped` and the view goes back to the command line without showing an error. For the folder, the `prompt` markers that follow are E2/E3 in Running: ignored. |
+| E1 | **Running.** The block's token is set at once and its script waits in Core's `InputGate`: each of its lines (a long command is typed in short lines) is typed at a `prompt` marker, the first one at the first prompt, so a slow start cannot drop input. After `PROMPT_WAIT` without a prompt the rest is typed anyway, until the shell marks a prompt again. Keys sent after a waiting block wait behind it, and stopping the block (`interrupt_terminal`, or a Ctrl+C with no other key waiting before it: the view sends keys one write at a time) drops what still waits: `run_terminal_block` returns `Error::CommandBlockStopped`, and the view ends the block with exit status 130, as Ctrl+C ends a running one, and shows no error. For the folder, the `prompt` markers that follow are E2/E3 in Running: ignored. |
 | E2 | **At a prompt.** The folder moves; the place is worked out again (it can change the Project). |
 | E3 | **At a prompt.** The place is worked out again, and it is sent only if it changed. |
 | E4 | Nothing. No block runs, so Core's token (`None`) matches nothing. |
@@ -118,7 +118,7 @@ the error; no Core Terminal exists.
 
 | Event | Result |
 | --- | --- |
-| E1 | Nothing. `submit_command` returns while the view is running; the keys go to the running program as input (`write_terminal`), after any lines of the block still waiting in `InputGate`. A Ctrl+C is a key too: the shell ends the block by its own prompt hook, as E4, unless the block still waits in `InputGate`: then it is dropped, as E1 in Starting says. |
+| E1 | Nothing. `submit_command` returns while the view is running; the keys go to the running program as input (`write_terminal`), after any lines of the block still waiting in `InputGate`. A Ctrl+C is a key too: the shell ends the block by its own prompt hook, as E4, unless the block still waits in `InputGate`: then it is dropped, as in E1 of Starting. |
 | E2 | Nothing. `follow` returns while a token is set, so the folder and the place stay where they were, even if the program `cd`'d. |
 | E3 | Nothing (same reason). |
 | E4 | **At a prompt.** The token is cleared; the folder moves; the place is worked out again (the only moment a block can change the Terminal's folder); the branch is read again; the view shows the exit status, updates the history and saves the session. |

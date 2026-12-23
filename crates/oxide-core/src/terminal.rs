@@ -1999,6 +1999,37 @@ mod tests {
         assert!(written(gate.prompt()).is_empty());
     }
 
+    /// Every line of the block waits for a prompt of its own, so the shell cannot have read it all
+    /// when the stop, next on the same channel, arrives.
+    #[test]
+    fn stopping_a_waiting_block_answers_that_it_was_stopped() {
+        for stop in [
+            TerminalSession::interrupt as fn(&TerminalSession) -> Result<()>,
+            |session| session.write(b"\x03"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let session = TerminalSession::start(
+                1,
+                home.path(),
+                home.path(),
+                Arc::new(ProcessRegistry::open(home.path().join("pids.json"))),
+                KnownProjects::default(),
+                ShellKind::Default,
+                false,
+            )
+            .unwrap();
+            let (reply, result) = bounded(1);
+            let block = SessionCommand::Block(b"\n".repeat(200), reply);
+            assert!(session.commands.send(block).is_ok());
+
+            stop(&session).unwrap();
+
+            let error = input_error(result.recv().unwrap().unwrap_err());
+            assert!(matches!(error, Error::CommandBlockStopped), "{error}");
+            session.close();
+        }
+    }
+
     #[test]
     fn a_stopped_block_is_told_apart_from_a_failed_write() {
         assert!(matches!(

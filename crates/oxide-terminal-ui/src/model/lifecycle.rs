@@ -17,6 +17,9 @@ use oxide_ui::storage::keys;
 /// The most Command blocks a Terminal keeps.
 const BLOCK_LIMIT: usize = 24;
 
+/// The exit status of a command the user stopped with Ctrl+C.
+const CTRL_C_EXIT: i32 = 130;
+
 fn change_directory_line(cwd: &str, windows: bool) -> String {
     if windows {
         format!(" Set-Location -LiteralPath '{}'\r", cwd.replace('\'', "''"))
@@ -155,13 +158,25 @@ impl TerminalModel {
     }
 
     /// The shell did not take the command of the running block. A block the user stopped before it
-    /// ran is not a failure, so it shows no error.
+    /// ran is not a failure: it shows no error and ends as Ctrl+C ends a running one.
     pub(crate) fn command_failed_to_start(&mut self, error: &oxide_core::Error) {
+        self.set_running(false, String::new());
+        let token = self.active_token.take();
         if !matches!(error, oxide_core::Error::CommandBlockStopped) {
             self.error = Some(error.to_string());
+            return;
         }
-        self.set_running(false, String::new());
-        self.active_token = None;
+        if let Some(block) = self
+            .blocks
+            .iter_mut()
+            .find(|block| Some(&block.token) == token.as_ref())
+        {
+            block.ended = true;
+            block.exit_code = Some(CTRL_C_EXIT);
+            block.completed_at_ms = now_ms();
+            compact_finished_block(block, self.pty_rows, self.pty_cols);
+        }
+        self.persist_terminal_state();
     }
 
     pub(crate) fn persist_terminal_state(&self) {

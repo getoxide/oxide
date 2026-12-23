@@ -139,6 +139,13 @@ fn a_command_stopped_before_it_ran_frees_the_terminal_without_an_error() {
     assert_eq!(model.error, None);
     assert!(!model.running);
     assert_eq!(model.active_token, None);
+    // It ended as a Ctrl+C ends one, so neither a shell exit nor a restore makes it a failure.
+    model.shell_exited();
+    assert!(model.blocks[0].ended);
+    assert_eq!(model.blocks[0].exit_code, Some(130));
+    let restored = TerminalModel::new(model.storage.clone(), 7, None, Some("/tmp"), None);
+    assert_eq!(restored.blocks[0].command, "make");
+    assert_eq!(restored.blocks[0].exit_code, Some(130));
 }
 
 #[test]
