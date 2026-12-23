@@ -4,7 +4,8 @@
 //! or `.ok();`. That throws the failure away without a trace. Use these instead:
 //!
 //! - [`best_effort`]: the step may fail without stopping the caller (reaping a child, an event to
-//!   a window that closed, a cleanup). The failure is written to stderr with its call site.
+//!   a window that closed, a cleanup). The failure is written to stderr with its call site, and
+//!   forwarded to the file log ([`crate::log::warn`]) so a shared log carries it too.
 //! - [`SenderExt::tell`]: a message to an actor or reader that may already be gone. A closed
 //!   channel is the normal end of a terminal or a window, so nothing is logged.
 //!
@@ -18,15 +19,19 @@
 use std::fmt::Display;
 
 /// Runs nothing; reports `result`'s error, if any, as `warning: <what> failed at <file:line>: <error>`.
+/// The warning also goes to the file log (target `diag`), which redacts it before it is written.
 #[track_caller]
 pub fn best_effort<T, E: Display>(what: &str, result: Result<T, E>) {
     if let Err(error) = result {
         let site = std::panic::Location::caller();
-        eprintln!("warning: {what} failed at {site}: {error}");
+        let message = format!("{what} failed at {site}: {error}");
+        eprintln!("warning: {message}");
+        crate::log::warn("diag", &message);
     }
 }
 
-/// Like [`best_effort`] for `JoinHandle::join`: reports that the thread panicked.
+/// Like [`best_effort`] for `JoinHandle::join`: reports that the thread panicked, on stderr and
+/// in the file log.
 #[track_caller]
 pub fn joined<T>(what: &str, result: std::thread::Result<T>) {
     if let Err(payload) = result {
@@ -36,7 +41,9 @@ pub fn joined<T>(what: &str, result: std::thread::Result<T>) {
             .map(|m| (*m).to_owned())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "non-string panic payload".to_owned());
-        eprintln!("warning: thread {what} panicked ({message}), noticed at {site}");
+        let warning = format!("thread {what} panicked ({message}), noticed at {site}");
+        eprintln!("warning: {warning}");
+        crate::log::warn("diag", &warning);
     }
 }
 
@@ -71,6 +78,7 @@ mod tests {
 
     #[test]
     fn best_effort_accepts_ok_and_err() {
+        // With no logger initialized, `crate::log::warn` is a no-op; the stderr line is the report.
         best_effort("ok", Ok::<(), String>(()));
         best_effort("err", Err::<(), _>("boom"));
     }
