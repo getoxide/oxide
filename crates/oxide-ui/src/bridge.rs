@@ -462,7 +462,7 @@ fn spawn_byte_bridge_reader(
 pub fn bridge_byte_channel_until_end<V, F, E>(
     rx: Receiver<Vec<u8>>,
     cx: &mut Context<V>,
-    on_chunk: F,
+    mut on_chunk: F,
     on_end: E,
 ) -> Task<()>
 where
@@ -470,20 +470,61 @@ where
     F: FnMut(&mut V, &[u8], &mut Context<V>) + 'static,
     E: FnOnce(&mut V, &mut Context<V>) + 'static,
 {
-    let queue = Arc::new(ByteQueue {
-        state: Mutex::new(ByteQueueState {
-            chunks: VecDeque::new(),
-            queued_bytes: 0,
-            closed: false,
-            cancelled: false,
-            waker: None,
-        }),
-    });
-    diag::best_effort(
-        "spawn byte bridge reader",
-        spawn_byte_bridge_reader(rx, Arc::clone(&queue)),
-    );
-    deliver_byte_batches(queue, cx, on_chunk, on_end)
+    let main_thread = std::thread::current().id();
+    cx.spawn(async move |this, cx: &mut AsyncApp| {
+        let bg_thread = cx
+            .background_executor()
+            .spawn(async { std::thread::current().id() })
+            .await;
+        if bg_thread == main_thread {
+            // Running under GPUI's single-threaded TestScheduler: poll on the test thread so no
+            // external OS thread wakes a TestScheduler waker.
+            loop {
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                while batch.len() < BYTE_BRIDGE_MAX_TURN_BYTES {
+                    match rx.try_recv() {
+                        Ok(item) => batch.extend_from_slice(&item),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if !batch.is_empty()
+                    && this
+                        .update(cx, |view, cx| on_chunk(view, &batch, cx))
+                        .is_err()
+                {
+                    break;
+                }
+                if disconnected {
+                    let _ended = this.update(cx, |view, cx| on_end(view, cx));
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+            return;
+        }
+
+        let queue = Arc::new(ByteQueue {
+            state: Mutex::new(ByteQueueState {
+                chunks: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+                cancelled: false,
+                waker: None,
+            }),
+        });
+        diag::best_effort(
+            "spawn byte bridge reader",
+            spawn_byte_bridge_reader(rx, Arc::clone(&queue)),
+        );
+        run_deliver_byte_batches(queue, this, cx, on_chunk, on_end).await;
+    })
 }
 
 /// Delivers chunks that are already queued, as [`bridge_byte_channel`] would once its reader thread
@@ -512,10 +553,11 @@ where
     deliver_byte_batches(queue, cx, on_chunk, on_end)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn deliver_byte_batches<V, F, E>(
     queue: Arc<ByteQueue>,
     cx: &mut Context<V>,
-    mut on_chunk: F,
+    on_chunk: F,
     on_end: E,
 ) -> Task<()>
 where
@@ -524,37 +566,51 @@ where
     E: FnOnce(&mut V, &mut Context<V>) + 'static,
 {
     cx.spawn(async move |this, cx: &mut AsyncApp| {
-        let _cancel = ByteCancelOnDrop {
-            queue: Arc::clone(&queue),
-        };
-        loop {
-            let (chunk, has_more, closed_and_empty) = NextByteBatchFuture {
-                queue: Arc::clone(&queue),
-            }
-            .await;
-
-            if !chunk.is_empty()
-                && this
-                    .update(cx, |view, cx| {
-                        on_chunk(view, &chunk, cx);
-                    })
-                    .is_err()
-            {
-                break;
-            }
-            if closed_and_empty {
-                let _ended = this.update(cx, |view, cx| on_end(view, cx));
-                break;
-            }
-            if has_more {
-                // Yield briefly to the OS runloop so keyboard interrupts (e.g. Ctrl+C) and frame
-                // draws are never starved by an infinite output flood like `yes`.
-                cx.background_executor()
-                    .timer(Duration::from_millis(2))
-                    .await;
-            }
-        }
+        run_deliver_byte_batches(queue, this, cx, on_chunk, on_end).await;
     })
+}
+
+async fn run_deliver_byte_batches<V, F, E>(
+    queue: Arc<ByteQueue>,
+    this: gpui_kit::WeakEntity<V>,
+    cx: &mut AsyncApp,
+    mut on_chunk: F,
+    on_end: E,
+) where
+    V: 'static,
+    F: FnMut(&mut V, &[u8], &mut Context<V>) + 'static,
+    E: FnOnce(&mut V, &mut Context<V>) + 'static,
+{
+    let _cancel = ByteCancelOnDrop {
+        queue: Arc::clone(&queue),
+    };
+    loop {
+        let (chunk, has_more, closed_and_empty) = NextByteBatchFuture {
+            queue: Arc::clone(&queue),
+        }
+        .await;
+
+        if !chunk.is_empty()
+            && this
+                .update(cx, |view, cx| {
+                    on_chunk(view, &chunk, cx);
+                })
+                .is_err()
+        {
+            break;
+        }
+        if closed_and_empty {
+            let _ended = this.update(cx, |view, cx| on_end(view, cx));
+            break;
+        }
+        if has_more {
+            // Yield briefly to the OS runloop so keyboard interrupts (e.g. Ctrl+C) and frame
+            // draws are never starved by an infinite output flood like `yes`.
+            cx.background_executor()
+                .timer(Duration::from_millis(2))
+                .await;
+        }
+    }
 }
 
 #[cfg(test)]

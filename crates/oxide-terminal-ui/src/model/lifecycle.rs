@@ -135,6 +135,7 @@ impl TerminalModel {
 
     /// The shell is gone: its unfinished blocks end with no exit status.
     pub(crate) fn shell_exited(&mut self) {
+        self.pty_write_queue = None;
         self.reset_shell_state();
         self.closed = true;
         self.leave_fullscreen();

@@ -497,9 +497,6 @@ impl WorkspaceShell {
             _subscriptions,
         };
         shell.sync_children(window, cx);
-        if auto_start_terminals {
-            shell.restore_ssh_sessions(window, cx);
-        }
         shell
     }
 

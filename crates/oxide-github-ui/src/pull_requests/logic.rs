@@ -243,6 +243,8 @@ pub struct MergeRow {
     pub detail: Option<String>,
     /// The branch is behind its base: the row offers "Update branch".
     pub behind: bool,
+    /// Work is still running for this row (including CI with both failed and pending checks).
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,9 +284,11 @@ fn ci_row(checks: &[PullRequestCheck]) -> MergeRow {
             title: "CI".to_string(),
             detail: Some("No checks reported".to_string()),
             behind: false,
+            running: false,
         };
     }
     let deciding = count_deciding_checks(checks);
+    let all = count_checks(checks);
     let (state, detail) = if deciding.failing > 0 {
         (
             RowState::Failed,
@@ -298,9 +302,10 @@ fn ci_row(checks: &[PullRequestCheck]) -> MergeRow {
     MergeRow {
         kind: MergeRowKind::Ci,
         state,
-        title: format!("CI · {}", describe_checks(count_checks(checks), " · ")),
+        title: format!("CI · {}", describe_checks(all, " · ")),
         detail: Some(detail),
         behind: false,
+        running: state == RowState::Progress || (state == RowState::Failed && all.pending > 0),
     }
 }
 
@@ -337,6 +342,7 @@ fn conflicts_row(merge_state: MergeState) -> MergeRow {
         title: title.to_string(),
         detail: detail.map(str::to_string),
         behind,
+        running: state == RowState::Progress,
     }
 }
 
@@ -367,6 +373,7 @@ fn review_row(review_decision: Option<ReviewDecision>, viewer_is_admin: bool) ->
         title: title.to_string(),
         detail: detail.map(str::to_string),
         behind: false,
+        running: state == RowState::Progress,
     }
 }
 
@@ -876,6 +883,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn failed_ci_with_pending_checks_keeps_failed_state_and_marks_running() {
+        let checks = [
+            chk("macos", CheckState::Failure, true),
+            chk("windows", CheckState::Pending, true),
+        ];
+        let mb = merge_box(
+            PullRequestPhase::Open,
+            &checks,
+            MergeState::Clean,
+            Some(ReviewDecision::Approved),
+        );
+        let ci = &mb.rows[0];
+        assert_eq!(ci.kind, MergeRowKind::Ci);
+        assert_eq!(ci.state, RowState::Failed);
+        assert!(ci.running);
+
+        let done_checks = [
+            chk("macos", CheckState::Failure, true),
+            chk("windows", CheckState::Success, true),
+        ];
+        let mb_done = merge_box(
+            PullRequestPhase::Open,
+            &done_checks,
+            MergeState::Clean,
+            Some(ReviewDecision::Approved),
+        );
+        assert_eq!(mb_done.rows[0].state, RowState::Failed);
+        assert!(!mb_done.rows[0].running);
     }
 
     #[test]

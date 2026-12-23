@@ -595,3 +595,116 @@ async fn pure_sshv2_fallback_shows_subtle_indicator_and_disconnect_keeps_remote_
         })
         .unwrap();
 }
+
+#[gpui_kit::test]
+async fn reopening_oxide_does_not_auto_connect_restored_ssh_hosts(cx: &mut TestAppContext) {
+    let storage = UiStorage::in_memory();
+    let key = "oxide:prod-ssh";
+    write_session(
+        &storage,
+        &SessionSnapshot {
+            terminals: PersistedTerminals {
+                tabs: vec![PersistedTerminalTab {
+                    id: 1,
+                    project_id: None,
+                    ssh: Some(PersistedSshHost {
+                        connection_key: key.into(),
+                        alias: "prod-ssh".into(),
+                        endpoint: "alice@127.0.0.1".into(),
+                    }),
+                    remote_session_id: Some("oxide-pty-1".into()),
+                    name: "Remote shell".into(),
+                    custom_name: false,
+                }],
+                selected_id: Some(1),
+                next_id: 2,
+            },
+            code: vec![],
+            last_half: BTreeMap::new(),
+            folded: vec![],
+            folded_ssh: vec![],
+        },
+    );
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let user_home = tempfile::tempdir().expect("tempdir");
+    let ssh_dir = user_home.path().join(".ssh");
+    std::fs::create_dir(&ssh_dir).unwrap();
+    let client_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let key_path = ssh_dir.join("id_test");
+    client_key
+        .write_openssh_file(&key_path, LineEnding::LF)
+        .unwrap();
+    let server = TestSshServer::start(
+        TestSshServerConfig::new("alice").with_pubkey(client_key.public_key().clone()),
+    );
+    let core =
+        Arc::new(Core::open_with_user_home(home.path(), user_home.path()).expect("open core"));
+    core.save_ssh_host(
+        None,
+        &SshHostDraft {
+            alias: "prod-ssh".into(),
+            address: "127.0.0.1".into(),
+            user: "alice".into(),
+            port: server.port().to_string(),
+            auth_mode: SshAuthMode::KeyFile,
+            key_file: key_path.to_string_lossy().into_owned(),
+            ..SshHostDraft::default()
+        },
+    )
+    .unwrap();
+    let outcome = core
+        .connect_ssh_host(
+            &SshHostTarget::Oxide("prod-ssh".into()),
+            oxide_core::SshConnectOptions::default(),
+        )
+        .unwrap();
+    if let oxide_core::SshConnectOutcome::HostKeyUnknown {
+        host,
+        port,
+        algorithm,
+        key_base64,
+        ..
+    } = outcome
+    {
+        core.trust_ssh_host_key(&host, port, &algorithm, &key_base64)
+            .unwrap();
+        core.disconnect_ssh_host("oxide:prod-ssh").unwrap();
+    }
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let task = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1280.), px(800.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| WorkspaceShell::new(window, cx)),
+        )
+    });
+    cx.run_until_parked();
+    let mut task = std::pin::pin!(task);
+    let (_handle, shell) = match Future::poll(
+        task.as_mut(),
+        &mut std::task::Context::from_waker(std::task::Waker::noop()),
+    ) {
+        std::task::Poll::Ready(result) => result.expect("open test window"),
+        std::task::Poll::Pending => panic!("open_window task did not finish"),
+    };
+    cx.run_until_parked();
+
+    shell.read_with(cx, |s, cx| {
+        let m = s.model().read(cx);
+        assert_eq!(m.ssh_host_state(key), SshConnectionState::Disconnected);
+        assert_eq!(m.tabs.len(), 1);
+        assert!(m.tabs[0].ssh.is_some());
+        assert_eq!(m.tabs[0].shell_id, None);
+    });
+    assert!(core.connected_ssh_hosts().is_empty());
+    core.shutdown();
+    drop(server);
+}
