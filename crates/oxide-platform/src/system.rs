@@ -112,8 +112,9 @@ pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
 /// Applies platform-native window chrome and drag-and-drop integrations to open Oxide windows.
 ///
 /// - macOS: attaches an empty unified-compact `NSToolbar` (`titlebarAppearsTransparent`,
-///   hidden title) so AppKit keeps native Liquid Glass traffic lights, and registers image /
-///   file-promise / file-URL drop handling for screenshots and dragged images.
+///   hidden title) so AppKit keeps native Liquid Glass traffic lights, takes it off in full
+///   screen, where it would cover Oxide's titlebar, and registers image / file-promise /
+///   file-URL drop handling for screenshots and dragged images.
 /// - Linux & Windows: no-op.
 pub fn configure_hybrid_window() {
     imp::configure_hybrid_window();

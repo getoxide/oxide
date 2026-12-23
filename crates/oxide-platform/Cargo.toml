@@ -45,11 +45,13 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSData",
     "NSDictionary",
     "NSError",
+    "NSNotification",
     "NSObject",
     "NSOperation",
     "NSString",
     "NSURL",
     "NSValue",
+    "block2",
 ] }
 security-framework = "3.7.0"
 
