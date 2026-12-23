@@ -188,7 +188,11 @@ impl Core {
             .lock_recover()
             .iter()
             .filter(|(_, session)| !session.output_ended())
-            .map(|(&id, session)| (id, session.summary.pid))
+            // A Terminal with no local shell (e.g. an SSH session) reports pid 0, which must not
+            // match session 0 processes or enter `terminal_of`.
+            .filter_map(|(&id, session)| {
+                (session.summary.pid > 0).then_some((id, session.summary.pid))
+            })
             .collect()
     }
 
