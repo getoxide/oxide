@@ -121,7 +121,6 @@ pub(crate) struct HostForm {
     auth_mode: Entity<SelectState<Vec<AuthChoice>>>,
     key_file: Entity<SelectState<SearchableVec<KeyChoice>>>,
     password: Entity<InputState>,
-    has_saved_password: bool,
     jump_host: Entity<InputState>,
     default_remote_folder: Entity<InputState>,
     persistent_session: bool,
@@ -266,7 +265,6 @@ impl HostForm {
                     select.set_items(key_choices(files, &current_key), window, cx);
                     select.set_selected_value(&chosen, window, cx);
                 });
-                this.has_saved_password = has_pw;
                 if has_pw {
                     this.password.update(cx, |input, cx| {
                         input.set_placeholder("Leave blank to keep saved password", window, cx);
@@ -286,7 +284,6 @@ impl HostForm {
             auth_mode,
             key_file,
             password,
-            has_saved_password: false,
             jump_host,
             default_remote_folder,
             persistent_session: draft.persistent_session,
@@ -730,6 +727,14 @@ mod tests {
         cx.update(|cx| {
             oxide_ui::init(&core, UiStorage::in_memory(), |_| true, cx);
         });
+        let (handle, form) = open_form(cx, None);
+        (dir, core, handle, form)
+    }
+
+    fn open_form(
+        cx: &mut TestAppContext,
+        host: Option<SshHost>,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<HostForm>) {
         let task = cx.update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
@@ -740,20 +745,21 @@ mod tests {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| HostForm::new(None, Rc::new(|_, _, _| {}), window, cx)),
+                move |window, cx| {
+                    cx.new(|cx| HostForm::new(host.as_ref(), Rc::new(|_, _, _| {}), window, cx))
+                },
             )
         });
         cx.run_until_parked();
         use std::future::Future as _;
         let mut task = std::pin::pin!(task);
-        let (handle, form) = match task
+        match task
             .as_mut()
             .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
         {
             std::task::Poll::Ready(res) => res.expect("open window"),
             std::task::Poll::Pending => panic!("window did not open"),
-        };
-        (dir, core, handle, form)
+        }
     }
 
     #[gpui_kit::test]
@@ -824,6 +830,23 @@ mod tests {
             core.load_ssh_password(&hosts[0].id).expect("load"),
             Some("my-secret".to_owned())
         );
+
+        // Editing the host keeps its password unless a new one is typed, and the field says so.
+        let placeholder = |cx: &mut TestAppContext| {
+            let (_, form) = open_form(cx, Some(hosts[0].clone()));
+            cx.run_until_parked();
+            form.read_with(cx, |form, cx| {
+                form.password
+                    .read(cx)
+                    .presentation()
+                    .placeholder()
+                    .to_string()
+            })
+        };
+        assert_eq!(placeholder(cx), "Leave blank to keep saved password");
+
+        core.delete_ssh_password(&hosts[0].id).expect("delete");
+        assert_eq!(placeholder(cx), "Enter password");
     }
 
     #[gpui_kit::test]

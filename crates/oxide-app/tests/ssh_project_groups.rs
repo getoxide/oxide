@@ -26,7 +26,7 @@ use oxide_app_lib::workspace::session::{
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_core::{Core, SshAuthMode, SshHostDraft, SshHostTarget};
 use oxide_terminal_ui::picker_search::{
-    PickerRow, PickerSshHost, initial_highlight_with_ssh, picker_rows_with_ssh,
+    PickerRow, PickerSshHost, initial_highlight_with_ssh, picker_rows_with_remote,
 };
 use oxide_terminal_ui::saved_session::{TerminalSession, TerminalSessionBlock};
 use oxide_terminal_ui::sidebar_entries::{
@@ -383,14 +383,14 @@ async fn new_terminal_picker_highlights_and_filters_ssh_hosts(_cx: &mut TestAppC
         detail: "alice@127.0.0.1".into(),
         connected: true,
     }];
-    let rows = picker_rows_with_ssh(&[], &ssh_hosts, "");
+    let rows = picker_rows_with_remote(&[], &[], &ssh_hosts, "");
     assert_eq!(rows.len(), 2);
     assert!(matches!(rows[1], PickerRow::SshHost(_)));
     assert_eq!(
         initial_highlight_with_ssh(&rows, None, Some("oxide:prod-ssh")),
         1
     );
-    let filtered = picker_rows_with_ssh(&[], &ssh_hosts, "prod");
+    let filtered = picker_rows_with_remote(&[], &[], &ssh_hosts, "prod");
     assert_eq!(filtered, vec![rows[1].clone()]);
 }
 

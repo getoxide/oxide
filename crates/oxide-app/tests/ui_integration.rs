@@ -1018,7 +1018,7 @@ fn a_maximized_code_half_with_no_open_file_does_not_keep_focus_off_a_new_termina
     let model = window.read_entity(&shell, |s, _| s.model().clone());
     let folder = temp.path().to_string_lossy().into_owned();
     model.update(window, |m, cx| {
-        m.open_terminal_at_folder(folder.clone(), cx)
+        m.open_terminal_with_folder(None, Some(folder.clone()), cx)
     });
     window.run_until_parked();
 
@@ -1031,7 +1031,7 @@ fn a_maximized_code_half_with_no_open_file_does_not_keep_focus_off_a_new_termina
         assert_eq!(m.layout_for_target(&target).maximized, Some(Half::Code));
     });
     model.update(window, |m, cx| {
-        m.open_terminal_at_folder(folder.clone(), cx)
+        m.open_terminal_with_folder(None, Some(folder.clone()), cx)
     });
     window.run_until_parked();
 
@@ -6547,7 +6547,7 @@ fn files_view_tree_traversal_and_scroll_into_view(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, _, cx| {
         let model = shell.read(cx).model().clone();
         model.update(cx, |m, cx| {
-            m.open_terminal_at_folder(term.cwd.clone(), cx);
+            m.open_terminal_with_folder(None, Some(term.cwd.clone()), cx);
             let tab_id = m.selected_tab().expect("tab").id;
             m.set_terminal_shell_id(tab_id, term.id, cx);
         });
@@ -7110,7 +7110,7 @@ fn files_view_marks_the_row_its_context_menu_is_open_for(cx: &mut TestAppContext
     cx.update_window(handle, |_, _, cx| {
         let model = shell.read(cx).model().clone();
         model.update(cx, |m, cx| {
-            m.open_terminal_at_folder(term.cwd.clone(), cx);
+            m.open_terminal_with_folder(None, Some(term.cwd.clone()), cx);
             let tab_id = m.selected_tab().expect("tab").id;
             m.set_terminal_shell_id(tab_id, term.id, cx);
         });

@@ -183,19 +183,6 @@ impl CommandPalette {
         self.input.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    pub fn selected_index(&self) -> usize {
-        self.selected
-    }
-
-    pub fn filtered_len(&self) -> usize {
-        self.filtered.len()
-    }
-
-    pub fn selected_entry_id(&self) -> Option<&str> {
-        let entry_idx = *self.filtered.get(self.selected)?;
-        self.entries.get(entry_idx).map(|e| e.id.as_str())
-    }
-
     fn refresh(&mut self, query: &str, cx: &mut Context<Self>) {
         self.filtered = filter_commands(&self.entries, query);
         self.selected = 0;
