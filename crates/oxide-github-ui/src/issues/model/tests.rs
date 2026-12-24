@@ -120,7 +120,6 @@ fn detail(number: u32, body: &str, comments: &[&str]) -> IssueDetail {
         assignees: vec![],
         viewer: "me".to_string(),
         node_id: format!("I_{number}"),
-        participants: vec![],
         timeline: comments
             .iter()
             .map(|id| {

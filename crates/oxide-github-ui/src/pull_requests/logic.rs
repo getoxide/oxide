@@ -5,8 +5,7 @@ use std::collections::HashMap;
 
 use oxide_core::{
     CheckState, MergeMethod, MergeState, PullRequest, PullRequestCheck, PullRequestFilter,
-    PullRequestPhase, PullRequestReviewer, PullRequestSetting, ReviewDecision, ReviewState,
-    UnsetPullRequestSetting,
+    PullRequestPhase, PullRequestSetting, ReviewDecision, UnsetPullRequestSetting,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,16 +422,6 @@ pub fn restore_conflicts(prs: &mut [PullRequest], before: &HashMap<u32, MergeSta
     }
 }
 
-/// Builds the merge box for a live (open or draft) pull request, for a viewer without admin rights.
-pub fn merge_box(
-    phase: PullRequestPhase,
-    checks: &[PullRequestCheck],
-    merge_state: MergeState,
-    review_decision: Option<ReviewDecision>,
-) -> MergeBox {
-    merge_box_as(phase, checks, merge_state, review_decision, false)
-}
-
 /// Builds the merge box for a live (open or draft) pull request. A repository admin does not
 /// wait for a pending review, so that row is done for them.
 pub fn merge_box_as(
@@ -491,31 +480,6 @@ pub fn merge_action_label(verdict: Verdict, method: MergeMethod) -> &'static str
     }
 }
 
-pub fn review_summary(
-    decision: Option<ReviewDecision>,
-    reviewers: &[PullRequestReviewer],
-) -> &'static str {
-    match decision {
-        Some(ReviewDecision::Approved) => "Approved",
-        Some(ReviewDecision::ChangesRequested) => "Changes requested",
-        Some(ReviewDecision::ReviewRequired) => "Review required",
-        None => {
-            if reviewers
-                .iter()
-                .any(|r| r.state == ReviewState::ChangesRequested)
-            {
-                "Changes requested"
-            } else if reviewers.iter().any(|r| r.state == ReviewState::Approved) {
-                "Approved"
-            } else if reviewers.iter().any(|r| r.state == ReviewState::Requested) {
-                "Review requested"
-            } else {
-                "No reviews"
-            }
-        }
-    }
-}
-
 /// Says what a pull request just created is missing, and why.
 pub fn describe_not_set(not_set: &[UnsetPullRequestSetting]) -> String {
     let name = |setting: PullRequestSetting| match setting {
@@ -571,6 +535,16 @@ mod tests {
             timed_out: true,
             ..job(name, CheckState::Failure, run_id)
         }
+    }
+
+    /// The merge box for a viewer without admin rights.
+    fn merge_box(
+        phase: PullRequestPhase,
+        checks: &[PullRequestCheck],
+        merge_state: MergeState,
+        review_decision: Option<ReviewDecision>,
+    ) -> MergeBox {
+        merge_box_as(phase, checks, merge_state, review_decision, false)
     }
 
     #[test]
@@ -917,11 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_reviews_and_formats_create_errors() {
-        assert_eq!(
-            review_summary(Some(ReviewDecision::Approved), &[]),
-            "Approved"
-        );
+    fn formats_create_errors() {
         assert_eq!(
             format_create_pr_error("a pull request already exists for branch"),
             "A pull request already exists for this branch."

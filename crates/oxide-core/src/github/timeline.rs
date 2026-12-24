@@ -179,7 +179,6 @@ pub enum TimelineItem {
 pub(super) struct Timeline {
     /// The GraphQL node id of the issue or pull request.
     pub node_id: String,
-    pub participants: Vec<String>,
     /// The reactions on the description.
     pub reactions: Vec<ReactionGroup>,
     pub items: Vec<TimelineItem>,
@@ -371,7 +370,7 @@ fn run_timeline_page(
         } else {
             String::new()
         };
-        format!("id url bodyHTML {REACTION_FIELDS} participants(first:50){{nodes{{login}}}} {rel}")
+        format!("id url bodyHTML {REACTION_FIELDS} {rel}")
     } else {
         String::new()
     };
@@ -414,7 +413,7 @@ fn next_cursor(info: &serde_json::Value) -> Option<&str> {
         .filter(|c| info["hasNextPage"].as_bool() == Some(true) && !c.is_empty())
 }
 
-/// The timeline, node id and participants of issue or pull request `number`, up to
+/// The timeline and node id of issue or pull request `number`, up to
 /// [`MAX_PAGES`] pages of entries. A `poll` reads only the first page and reuses the later
 /// ones of a full read made in the last few minutes ([`LaterPages`]). Best effort: `None` when
 /// GitHub refuses the query, so the detail view still shows what `gh` gave.
@@ -575,11 +574,6 @@ fn timeline_from(node: &serde_json::Value) -> Timeline {
     let (sub_issues_total, sub_issues_completed, blocked_by_count) = relationship_counts(node);
     Timeline {
         node_id: text(&node["id"]),
-        participants: list(&node["participants"]["nodes"])
-            .iter()
-            .map(|p| text(&p["login"]))
-            .filter(|login| !login.is_empty())
-            .collect(),
         reactions: reactions_from(node),
         items: items
             .iter()

@@ -603,7 +603,6 @@ prs = [
         "isDraft": False,
         "baseRefName": "main",
         "headRefName": "feat/first",
-        "headRefOid": "1111111",
         "author": {"login": "alice"},
         "createdAt": "2026-01-01T00:00:00Z",
         "additions": 10,
@@ -627,7 +626,6 @@ prs = [
         "isDraft": True,
         "baseRefName": "main",
         "headRefName": "feat/second",
-        "headRefOid": "2222222",
         "author": {"login": "bob"},
         "createdAt": "2026-01-02T00:00:00Z",
         "additions": 4,
@@ -3360,7 +3358,7 @@ impl GhProject {
             .iter()
             .map(|(number, author, created_at, head)| {
                 format!(
-                    r#"{{"number":{number},"title":"PR {number}","url":"https://github.com/fake/repo/pull/{number}","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"{head}","headRefOid":"1","author":{{"login":"{author}"}},"createdAt":"{created_at}","body":"","comments":[],"reviews":[],"reviewRequests":[],"assignees":[],"labels":[],"statusCheckRollup":[],"mergeStateStatus":"CLEAN"}}"#
+                    r#"{{"number":{number},"title":"PR {number}","url":"https://github.com/fake/repo/pull/{number}","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"{head}","author":{{"login":"{author}"}},"createdAt":"{created_at}","body":"","comments":[],"reviews":[],"reviewRequests":[],"assignees":[],"labels":[],"statusCheckRollup":[],"mergeStateStatus":"CLEAN"}}"#
                 )
             })
             .collect();
@@ -8677,7 +8675,6 @@ prs = [
         "isDraft": False,
         "baseRefName": "main",
         "headRefName": f"feat/branch-{i}",
-        "headRefOid": f"{100 + i}abcdef",
         "author": {"login": "alice" if i % 2 == 1 else "bob"},
         "createdAt": "2026-01-01T00:00:00Z",
         "additions": 10 + i,
@@ -8730,7 +8727,6 @@ if args[:2] == ["api", "graphql"]:
             "url": "https://github.com/fake/repo/pull/101",
             "bodyHTML": "",
             "reactionGroups": [],
-            "participants": {"nodes": []},
             "timelineItems": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
         }))
     elif "viewerDefaultMergeMethod" in jq:

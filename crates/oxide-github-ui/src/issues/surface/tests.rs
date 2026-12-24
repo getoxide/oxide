@@ -1,10 +1,11 @@
 use super::*;
+use crate::GithubContext;
 use crate::issues::model::detail::IssueDetailTab;
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::widgets::github_link_drag::test_support::drag_onto_probe;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
-use oxide_core::{Core, IssueDetail, IssueSummary, IssuesState};
+use oxide_core::{Core, GithubTarget, IssueDetail, IssueSummary, IssuesState};
 use oxide_ui::drag::DraggedGithubLink;
 
 fn sample_summary(number: u32, title: &str) -> IssueSummary {
@@ -47,7 +48,6 @@ fn sample_detail(number: u32, title: &str, body: &str) -> IssueDetail {
         assignees: vec![],
         viewer: "me".to_string(),
         node_id: format!("I_node_{number}"),
-        participants: vec![],
         timeline: vec![],
         timeline_truncated: false,
         reactions: vec![],
@@ -108,20 +108,22 @@ fn dragging_an_issue_row_carries_its_url_without_opening_it(cx: &mut gpui_kit::T
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![sample_summary(7, "Issue Seven")],
                 );
             });
-        surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+        surface.update(cx, |s, cx| {
+            s.set_github_context(None, &GithubContext::Project(1), cx)
+        });
 
         let dropped = drag_onto_probe(surface.clone(), "issue-row-7", window, cx);
 
@@ -151,19 +153,23 @@ fn switching_from_loaded_issue_to_uncached_clears_stale_detail_and_renders_summa
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_issues_list(1, (false, false, String::new()), vec![s1, s2]);
-                cache.put_issue_detail(1, 1, d1);
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(1),
+                    (false, false, String::new()),
+                    vec![s1, s2],
+                );
+                cache.put_issue_detail_for_target(GithubTarget::Project(1), 1, d1);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(1, cx);
         });
         window.render_frame(cx);
@@ -209,15 +215,15 @@ fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issu
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![
                         sample_summary(1, "Issue One"),
@@ -227,7 +233,7 @@ fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issu
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(1, cx);
         });
         let req_1 = surface.read(cx).model.open.request_id;
@@ -239,7 +245,7 @@ fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issu
         assert_ne!(req_1, req_2);
 
         // Simulate a late response for Issue 1 arriving while Issue 2 is selected.
-        let p1 = oxide_core::GithubTarget::Project(1);
+        let p1 = GithubTarget::Project(1);
         surface.update(cx, |s, cx| {
             s.apply_detail_result(req_1, &p1, 1, Ok((d1, None)), cx);
         });
@@ -279,27 +285,27 @@ fn switching_to_cached_issue_renders_immediately_without_skeleton(
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![
                         sample_summary(1, "Issue One"),
                         sample_summary(3, "Issue Three"),
                     ],
                 );
-                cache.put_issue_detail(1, 1, d1);
-                cache.put_issue_detail(1, 3, d3);
+                cache.put_issue_detail_for_target(GithubTarget::Project(1), 1, d1);
+                cache.put_issue_detail_for_target(GithubTarget::Project(1), 3, d3);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(1, cx);
         });
         window.render_frame(cx);
@@ -343,17 +349,17 @@ fn open_cached_detail(
     GithubProjectCache::try_entity(cx)
         .expect("cache global")
         .update(cx, |cache, _| {
-            cache.put_state(
-                1,
+            cache.put_state_for_target(
+                GithubTarget::Project(1),
                 IssuesState {
                     availability: GithubAvailability::Ready,
                     guidance: None,
                 },
             );
-            cache.put_issue_detail(1, number, detail);
+            cache.put_issue_detail_for_target(GithubTarget::Project(1), number, detail);
         });
     surface.update(cx, |s, cx| {
-        s.set_project(Some(1), cx);
+        s.set_github_context(None, &GithubContext::Project(1), cx);
         s.open_detail(number, cx);
     });
 }
@@ -490,32 +496,36 @@ fn issue_and_pull_request_cards_are_the_same_height(cx: &mut gpui_kit::TestAppCo
             GithubProjectCache::try_entity(cx)
                 .expect("cache global")
                 .update(cx, |cache, _| {
-                    cache.put_state(
-                        1,
+                    cache.put_state_for_target(
+                        GithubTarget::Project(1),
                         IssuesState {
                             availability: GithubAvailability::Ready,
                             guidance: None,
                         },
                     );
-                    cache.put_issues_list(
-                        1,
+                    cache.put_issues_list_for_target(
+                        GithubTarget::Project(1),
                         (false, false, String::new()),
                         vec![sample_summary(1, "Title")],
                     );
-                    cache.put_prs_list(
-                        1,
+                    cache.put_prs_list_for_target(
+                        GithubTarget::Project(1),
                         (oxide_core::PullRequestFilter::All, String::new()),
                         vec![sample_pr(1, "Title")],
                     );
                 });
-            issues.update(cx, |s, cx| s.set_project(Some(1), cx));
+            issues.update(cx, |s, cx| {
+                s.set_github_context(None, &GithubContext::Project(1), cx)
+            });
             window.render_frame(cx);
             window.find("issue-row-1").bounds().size.height
         })
         .unwrap();
     let pr_height = cx
         .update_window(prs_window, |_, window, cx| {
-            prs.update(cx, |s, cx| s.set_project(Some(1), cx));
+            prs.update(cx, |s, cx| {
+                s.set_github_context(None, &GithubContext::Project(1), cx)
+            });
             window.render_frame(cx);
             window.find("pr-row-1").bounds().size.height
         })
@@ -532,20 +542,22 @@ fn list_card_keeps_three_rows_with_and_without_labels(cx: &mut gpui_kit::TestApp
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![sample_summary(1, "Issue One"), bare],
                 );
             });
-        surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+        surface.update(cx, |s, cx| {
+            s.set_github_context(None, &GithubContext::Project(1), cx)
+        });
         window.render_frame(cx);
 
         let labelled = window.find("issue-row-1").bounds();
@@ -580,27 +592,27 @@ fn collapsing_comment_hides_body_and_persists_across_refresh_but_resets_on_switc
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![
                         sample_summary(1, "Issue One"),
                         sample_summary(2, "Issue Two"),
                     ],
                 );
-                cache.put_issue_detail(1, 1, d1);
-                cache.put_issue_detail(1, 2, d2);
+                cache.put_issue_detail_for_target(GithubTarget::Project(1), 1, d1);
+                cache.put_issue_detail_for_target(GithubTarget::Project(1), 2, d2);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(1, cx);
             s.set_detail_tab(IssueDetailTab::Conversation, cx);
         });
@@ -626,7 +638,7 @@ fn collapsing_comment_hides_body_and_persists_across_refresh_but_resets_on_switc
             s.fetch_detail(1, cx);
         });
         let req_id = surface.read(cx).model.open.request_id;
-        let p1 = oxide_core::GithubTarget::Project(1);
+        let p1 = GithubTarget::Project(1);
         surface.update(cx, |s, cx| {
             s.apply_detail_result(req_id, &p1, 1, Ok((d1_refreshed, None)), cx);
         });
@@ -682,35 +694,35 @@ fn switching_projects_preserves_open_issue_and_stack_per_project(
             .expect("cache global")
             .update(cx, |cache, _| {
                 for pid in [1, 2] {
-                    cache.put_state(
-                        pid,
+                    cache.put_state_for_target(
+                        GithubTarget::Project(pid),
                         IssuesState {
                             availability: GithubAvailability::Ready,
                             guidance: None,
                         },
                     );
                 }
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![
                         sample_summary(1, "Project 1 Issue 1"),
                         sample_summary(2, "Project 1 Issue 2"),
                     ],
                 );
-                cache.put_issues_list(
-                    2,
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(2),
                     (false, false, String::new()),
                     vec![sample_summary(20, "Project 2 Issue 20")],
                 );
-                cache.put_issue_detail(1, 1, d1);
-                cache.put_issue_detail(1, 2, d2);
-                cache.put_issue_detail(2, 20, d20);
+                cache.put_issue_detail_for_target(GithubTarget::Project(1), 1, d1);
+                cache.put_issue_detail_for_target(GithubTarget::Project(1), 2, d2);
+                cache.put_issue_detail_for_target(GithubTarget::Project(2), 20, d20);
             });
 
         // Open issue #1 then #2 in project 1 (stack = [1, 2]).
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(1, cx);
             s.open_detail(2, cx);
         });
@@ -720,7 +732,7 @@ fn switching_projects_preserves_open_issue_and_stack_per_project(
 
         // Switch to project 2 (starts on list) and open issue #20.
         surface.update(cx, |s, cx| {
-            s.set_project(Some(2), cx);
+            s.set_github_context(None, &GithubContext::Project(2), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, IssuesMode::List);
@@ -733,7 +745,7 @@ fn switching_projects_preserves_open_issue_and_stack_per_project(
 
         // Switch back to project 1: issue #2 and its stack [1, 2] are restored.
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, IssuesMode::Detail(2));
@@ -760,13 +772,13 @@ fn switching_projects_preserves_open_issue_and_stack_per_project(
         // and project 2 still has #20 open.
         surface.update(cx, |s, cx| {
             s.reset_to_list(cx);
-            s.set_project(Some(2), cx);
+            s.set_github_context(None, &GithubContext::Project(2), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, IssuesMode::Detail(20));
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, IssuesMode::List);
@@ -783,16 +795,16 @@ fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppCont
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![sample_summary(1, "Issue One")],
                 );
-                cache.put_issue_detail(1, 1, d1);
+                cache.put_issue_detail_for_target(GithubTarget::Project(1), 1, d1);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(1, cx);
         });
         window.render_frame(cx);
@@ -859,7 +871,7 @@ fn remote_repo_context_loads_cached_issues_and_unlinked_shows_empty_state(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let (_temp, handle, surface) = setup_surface(cx);
-    let remote_target = oxide_core::GithubTarget::RemoteRepo("octo/remote-app".to_string());
+    let remote_target = GithubTarget::RemoteRepo("octo/remote-app".to_string());
 
     cx.update_window(handle, |_, window, cx| {
         GithubProjectCache::try_entity(cx)
@@ -882,7 +894,7 @@ fn remote_repo_context_loads_cached_issues_and_unlinked_shows_empty_state(
         surface.update(cx, |s, cx| {
             s.set_github_context(
                 Some(7),
-                &crate::GithubContext::RemoteRepo("octo/remote-app".to_string()),
+                &GithubContext::RemoteRepo("octo/remote-app".to_string()),
                 cx,
             );
         });
@@ -892,7 +904,7 @@ fn remote_repo_context_loads_cached_issues_and_unlinked_shows_empty_state(
         assert!(!surface.read(cx).model.remote_unlinked);
 
         surface.update(cx, |s, cx| {
-            s.set_github_context(Some(7), &crate::GithubContext::RemoteUnlinked, cx);
+            s.set_github_context(Some(7), &GithubContext::RemoteUnlinked, cx);
         });
         window.render_frame(cx);
 
@@ -908,7 +920,7 @@ fn the_mascot_sleeps_over_an_empty_list_whatever_the_filter(cx: &mut gpui_kit::T
     let (_temp, handle, surface) = setup_surface(cx);
     cx.update_window(handle, |_, window, cx| {
         surface.update(cx, |s, cx| {
-            s.model.target = Some(oxide_core::GithubTarget::Project(1));
+            s.model.target = Some(GithubTarget::Project(1));
             s.model.list.state = Some(IssuesState {
                 availability: GithubAvailability::Ready,
                 guidance: None,
@@ -948,9 +960,9 @@ fn a_failed_prefetch_shows_its_error_instead_of_an_empty_list(cx: &mut gpui_kit:
     let (_temp, handle, surface) = setup_surface(cx);
     cx.update_window(handle, |_, _, cx| {
         // Core knows no Project 1, so everything it is asked about it fails.
-        GithubProjectCache::prefetch(1, cx);
+        GithubProjectCache::prefetch_for_target(GithubTarget::Project(1), cx);
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             assert!(s.model.list.awaiting_prefetch);
         });
     })

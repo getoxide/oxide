@@ -899,7 +899,7 @@ fn timeline_cards_contain_text_selection(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton};
     use oxide_core::{TimelineComment, TimelineItem};
     use oxide_github_ui::widgets::timeline::{
-        TimelineCallbacks, TimelineRenderProps, render_timeline,
+        TimelineCallbacks, TimelineItemProps, render_timeline_item,
     };
     use oxide_ui::widgets::markdown::MarkdownViewCache;
     use std::collections::HashSet;
@@ -918,28 +918,31 @@ fn timeline_cards_contain_text_selection(cx: &mut TestAppContext) {
 
     impl Render for TimelineHost {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let props = TimelineItemProps {
+                id_prefix: "test-tl",
+                target: None,
+                repo_slug: None,
+                root_author: "alice",
+                viewer: "bob",
+                signed_images: &[],
+                text_views: Some(Rc::clone(&self.text_views)),
+                editing_comment: None,
+                collapsed_comments: &self.collapsed,
+                submitting: false,
+                callbacks: &self.callbacks,
+            };
+            let total = self.items.len();
+            let rows: Vec<_> = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| render_timeline_item(idx, total, item, &props, cx))
+                .collect();
             div()
                 .size_full()
                 .p_4()
                 .child(TextSelectionLayer)
-                .child(render_timeline(
-                    &TimelineRenderProps {
-                        id_prefix: "test-tl",
-                        target: None,
-                        root_author: "alice",
-                        viewer: "bob",
-                        items: &self.items,
-                        truncated: false,
-                        root_url: "",
-                        signed_images: &[],
-                        text_views: Some(Rc::clone(&self.text_views)),
-                        editing_comment: None,
-                        collapsed_comments: &self.collapsed,
-                        submitting: false,
-                        callbacks: &self.callbacks,
-                    },
-                    cx,
-                ))
+                .children(rows)
         }
     }
 

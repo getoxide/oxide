@@ -10,7 +10,7 @@
 mod fake_gh;
 mod support;
 
-use oxide_core::{Core, ProjectSummary, ProjectTrustState};
+use oxide_core::{Core, GithubTarget, ProjectSummary, ProjectTrustState};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -164,7 +164,7 @@ fn looking_at_an_untrusted_project_runs_nothing() {
     h.core.set_gh_search_path(Some(vec![gh_dir]));
     let draft = h
         .core
-        .pull_request_draft(project.id, Some("feature"))
+        .pull_request_draft_for_target(&GithubTarget::Project(project.id), Some("feature"))
         .unwrap();
     assert_eq!(draft.title, "feature commit");
 

@@ -31,7 +31,7 @@ use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::loading::ButtonLoadingExt as _;
 use oxide_ui::widgets::markdown::{
     MarkdownContext, MarkdownLinkHandler, MarkdownViewCache, format_relative_iso,
-    github_repo_slug_from_url, parse_github_issue_or_pr_url, render_label_badge, render_markdown,
+    parse_github_issue_or_pr_url, render_label_badge, render_markdown,
 };
 
 /// Builds a Markdown link handler that navigates same-repo issue/PR references in-app
@@ -73,22 +73,6 @@ pub struct TimelineCallbacks {
     pub on_toggle_comment_collapse: CommentToggleCollapseCallback,
     pub on_toggle_reaction: ReactionToggleCallback,
     pub on_open_reference: ReferenceCallback,
-}
-
-pub struct TimelineRenderProps<'a> {
-    pub id_prefix: &'a str,
-    pub target: Option<GithubTarget>,
-    pub items: &'a [TimelineItem],
-    pub truncated: bool,
-    pub root_url: &'a str,
-    pub root_author: &'a str,
-    pub viewer: &'a str,
-    pub signed_images: &'a [SignedImage],
-    pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
-    pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
-    pub collapsed_comments: &'a HashSet<String>,
-    pub submitting: bool,
-    pub callbacks: &'a TimelineCallbacks,
 }
 
 fn review_action_label(state: ReviewState) -> &'static str {
@@ -1043,46 +1027,6 @@ pub fn render_timeline_truncated_row(
         cx,
     );
     timeline_rail_row(idx, total_rows, row, cx)
-}
-
-/// Renders the complete Conversation timeline with a continuous vertical rail connecting
-/// comment/review cards and compact activity rows.
-pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElement {
-    let has_truncated = props.truncated && !props.root_url.is_empty();
-    let total_rows = props.items.len() + usize::from(has_truncated);
-    if total_rows == 0 {
-        return div().into_any_element();
-    }
-    let item_props = TimelineItemProps {
-        id_prefix: props.id_prefix,
-        target: props.target.clone(),
-        repo_slug: github_repo_slug_from_url(props.root_url),
-        root_author: props.root_author,
-        viewer: props.viewer,
-        signed_images: props.signed_images,
-        text_views: props.text_views.clone(),
-        editing_comment: props.editing_comment,
-        collapsed_comments: props.collapsed_comments,
-        submitting: props.submitting,
-        callbacks: props.callbacks,
-    };
-    let mut rows: Vec<AnyElement> = props
-        .items
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| render_timeline_item(idx, total_rows, item, &item_props, cx))
-        .collect();
-    if has_truncated {
-        rows.push(render_timeline_truncated_row(
-            props.id_prefix,
-            props.items.len(),
-            total_rows,
-            props.root_url,
-            cx,
-        ));
-    }
-
-    v_flex().w_full().children(rows).into_any_element()
 }
 
 pub fn author_pill(cx: &App) -> AnyElement {

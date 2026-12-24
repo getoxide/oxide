@@ -77,22 +77,6 @@ def branch():
     return out.stdout.strip()
 
 
-def head_oid(pr):
-    """The commit GitHub would report for the pull request's head, as the remote has it."""
-    head = pr.get("headRefName")
-    if head:
-        out = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/%s" % head],
-            capture_output=True, text=True, encoding="utf-8",
-        )
-        if out.returncode == 0 and out.stdout.strip():
-            return out.stdout.strip()
-    out = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
-        capture_output=True, text=True, encoding="utf-8",
-    )
-    return out.stdout.strip() if out.returncode == 0 else ""
-
 
 if args[:2] == ["auth", "status"]:
     # "auth_delay" seconds stand for a gh that hangs while checking.
@@ -186,7 +170,7 @@ if args[:2] == ["api", "graphql"]:
         print("{}")
         sys.exit(0)
     if any("timelineItems" in a for a in args):
-        # An issue's or pull request's node, timeline and participants, printed through --jq.
+        # An issue's or pull request's node and timeline, printed through --jq.
         # `state["timelines"]` maps numbers to that node; absent, GitHub refuses the query.
         number = next(a[len("number="):] for a in args if a.startswith("number="))
         node = state.get("timelines", {}).get(number)
@@ -437,8 +421,6 @@ if args[:2] == ["pr", "view"]:
         sys.stderr.write('no pull requests found for branch "%s"\n' % branch())
         sys.exit(1)
     pr = dict(pr)
-    if "headRefOid" not in pr:
-        pr["headRefOid"] = head_oid(pr)
     print(json.dumps(pr))
     sys.exit(0)
 

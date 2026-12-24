@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::{App, AsyncWindowContext, Context, EventEmitter, PromptLevel, Task, Window};
-use oxide_core::{ProjectSummary, TerminalPlace};
+use oxide_core::{GithubTarget, ProjectSummary, TerminalPlace};
 
 use super::session::{
     PersistedSshHost, PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session,
@@ -273,7 +273,7 @@ impl WorkspaceModel {
                     let mut prefetched = Vec::new();
                     if let Some(pid) = this.selected_project().map(|p| p.id) {
                         prefetched.push(pid);
-                        GithubProjectCache::prefetch(pid, cx);
+                        GithubProjectCache::prefetch_for_target(GithubTarget::Project(pid), cx);
                     }
                     for tab in &this.tabs {
                         if prefetched.len() >= 3 {
@@ -284,7 +284,7 @@ impl WorkspaceModel {
                             && this.projects.iter().any(|p| p.id == pid && !p.hidden)
                         {
                             prefetched.push(pid);
-                            GithubProjectCache::prefetch(pid, cx);
+                            GithubProjectCache::prefetch_for_target(GithubTarget::Project(pid), cx);
                         }
                     }
                     cx.notify();
@@ -638,7 +638,7 @@ impl WorkspaceModel {
         self.show_settings = false;
         if let Some(pid) = project_id {
             self.folded_projects.remove(&pid);
-            GithubProjectCache::prefetch(pid, cx);
+            GithubProjectCache::prefetch_for_target(GithubTarget::Project(pid), cx);
         }
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
@@ -1135,7 +1135,7 @@ impl WorkspaceModel {
             tab.project_id = place.project_id;
             tab.repository = place.repository;
             if changed_pid && let Some(pid) = place.project_id {
-                GithubProjectCache::prefetch(pid, cx);
+                GithubProjectCache::prefetch_for_target(GithubTarget::Project(pid), cx);
             }
             if let Some(repo) = discover_repo
                 && cx.has_global::<CoreGlobal>()
