@@ -504,6 +504,7 @@ impl TerminalSessionView {
                                             self.on_open_file.clone(),
                                             |grid, on_open_file| {
                                                 let view_open = view_entity.clone();
+                                                let opens = self.local_path_check();
                                                 grid.on_open_file(move |raw, window, cx| {
                                                     let resolved =
                                                         view_open.update(cx, |this, cx| {
@@ -516,6 +517,7 @@ impl TerminalSessionView {
                                                         on_open_file(path, window, cx);
                                                     }
                                                 })
+                                                .local_path_check(opens)
                                             },
                                         );
                                         if is_running {

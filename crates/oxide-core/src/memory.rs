@@ -70,8 +70,16 @@ pub(crate) fn owner(
 /// rest of the table counts for nothing.
 pub(crate) fn attribute(table: &[ProcessRow], own: u32, shells: &[(u32, u32)]) -> MemoryUsage {
     let rows: HashMap<u32, &ProcessRow> = table.iter().map(|row| (row.pid, row)).collect();
-    let terminal_of: HashMap<u32, u32> = shells.iter().map(|&(id, pid)| (pid, id)).collect();
-    let mut bytes: HashMap<u32, u64> = shells.iter().map(|&(id, _)| (id, 0)).collect();
+    let mut terminal_of: HashMap<u32, u32> = HashMap::new();
+    let mut bytes: HashMap<u32, u64> = HashMap::new();
+    for &(id, pid) in shells {
+        // Shell pid 0 is no shell: it would claim every process of session 0.
+        if pid == 0 {
+            continue;
+        }
+        terminal_of.insert(pid, id);
+        bytes.insert(id, 0);
+    }
     let mut oxide = 0_u64;
 
     for row in table {
@@ -214,6 +222,17 @@ mod tests {
     fn parents_that_loop_are_followed_once() {
         let usage = usage(&[process(500, 501, 500, 9), process(501, 500, 500, 9)]);
 
+        assert_eq!(usage.total(), 130);
+    }
+
+    #[test]
+    fn shell_pid_zero_never_claims_session_zero_processes() {
+        let rows = table(&[process(700, 1, 0, 999_999)]);
+        let usage = attribute(&rows, OXIDE, &[(1, 200), (2, 300), (3, 0)]);
+
+        assert_eq!(of(&usage, 3), 0);
+        assert_eq!(usage.terminals.len(), 2);
+        assert_eq!(usage.oxide, 100);
         assert_eq!(usage.total(), 130);
     }
 }

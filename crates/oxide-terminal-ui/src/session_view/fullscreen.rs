@@ -170,6 +170,7 @@ impl TerminalSessionView {
                             .flatten(),
                         |grid, on_open_file| {
                             let view_open = view_entity.clone();
+                            let opens = self.local_path_check();
                             grid.on_open_file(move |raw, window, cx| {
                                 let resolved = view_open.update(cx, |this, cx| {
                                     if this.link_hint.take().is_some() {
@@ -181,6 +182,7 @@ impl TerminalSessionView {
                                     on_open_file(path, window, cx);
                                 }
                             })
+                            .local_path_check(opens)
                         },
                     ),
             )
