@@ -23,17 +23,6 @@ pub fn spawn_in_own_group(command: &mut Command) -> &mut Command {
     command
 }
 
-/// Print mode has no input channel, so interrupting ends the whole contained process tree.
-pub fn interrupt_group(pgid: i32) -> io::Result<()> {
-    terminate_group(pgid, Duration::ZERO, || {});
-    Ok(())
-}
-
-/// Ends the job of `pgid` at once without waiting for it; used when its stdout turned hostile.
-pub fn kill_group(pgid: i32) {
-    terminate_group(pgid, Duration::ZERO, || {});
-}
-
 /// Whether any process of the job of `pgid` still exists.
 pub fn group_alive(pgid: i32) -> bool {
     job::group_alive(pgid)

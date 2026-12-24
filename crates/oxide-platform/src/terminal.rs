@@ -276,12 +276,6 @@ pub fn close_session(group: Option<i32>, grace: Duration, shell: &mut dyn ShellP
     imp::close_session(group, grace, shell);
 }
 
-/// Ends what is left of a shell's session once the shell ended: on Unix, anything that moved to
-/// its own process group but stayed in the session. Nothing outlives a Windows Job Object.
-pub fn clean_up_session(group: Option<i32>) {
-    imp::clean_up_session(group);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

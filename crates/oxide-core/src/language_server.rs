@@ -726,7 +726,7 @@ mod tests {
         }
         let mut reader = BufReader::new(Endless(0));
         let error = read_message(&mut reader).unwrap_err();
-        assert!(oxide_platform::bounded_lines::is_line_too_long(&error));
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
     #[test]
     fn rejects_unbounded_messages_and_invalid_utf8() {

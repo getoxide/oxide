@@ -199,9 +199,6 @@ pub fn close_session(group: Option<i32>, grace: Duration, shell: &mut dyn ShellP
     }
 }
 
-/// Nothing outlives a Job Object.
-pub fn clean_up_session(_group: Option<i32>) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

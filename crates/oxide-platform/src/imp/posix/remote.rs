@@ -43,7 +43,8 @@ impl RemoteListener {
     }
 }
 
-pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+/// Creates `path` (and missing parents) and lets only its owner in (`0700`).
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
@@ -100,7 +101,7 @@ pub fn spawn_detached_daemon(exe: &Path, socket_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn signal_winch_pgid(pgid: i32) -> io::Result<()> {
+fn signal_winch_pgid(pgid: i32) -> io::Result<()> {
     if pgid <= 0 {
         return Ok(());
     }

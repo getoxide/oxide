@@ -30,11 +30,6 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     imp::create_private_file(path)
 }
 
-/// Creates `path` for writing and fails if it exists; the new file is private.
-pub fn create_new_private_file(path: &Path) -> io::Result<File> {
-    imp::create_new_private_file(path)
-}
-
 /// Lets the owner run the file `path` (`0755` on Unix). Windows runs a file by its extension, so
 /// there is nothing to change.
 pub fn make_executable(path: &Path) -> io::Result<()> {

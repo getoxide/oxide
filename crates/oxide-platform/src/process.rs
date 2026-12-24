@@ -72,12 +72,6 @@ pub fn spawn_in_own_group(command: &mut Command) -> &mut Command {
     imp::spawn_in_own_group(command)
 }
 
-/// Asks every process of group `pgid` to stop what it is doing: SIGINT on Unix. A Windows group
-/// has no input channel to interrupt, so the whole tree ends.
-pub fn interrupt_group(pgid: i32) -> io::Result<()> {
-    imp::interrupt_group(pgid)
-}
-
 /// What Ctrl+C does to the program `pid`, in process group `group`, of the shell `shell_pid`
 /// (ADR-0034): SIGINT to its group on Unix, which also reaches a background job, or to it alone
 /// when it shares the shell's group, so the shell is never signalled. Windows has no such signal
@@ -85,11 +79,6 @@ pub fn interrupt_group(pgid: i32) -> io::Result<()> {
 /// not an error.
 pub fn interrupt_program(pid: u32, group: Option<u32>, shell_pid: u32) -> io::Result<()> {
     imp::interrupt_program(pid, group, shell_pid)
-}
-
-/// Ends group `pgid` at once without waiting for it; used when its stdout turned hostile.
-pub fn kill_group(pgid: i32) {
-    imp::kill_group(pgid);
 }
 
 /// Whether any process of group `pgid` still exists (a Unix zombie included).

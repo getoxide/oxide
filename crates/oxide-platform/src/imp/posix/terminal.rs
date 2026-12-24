@@ -598,13 +598,12 @@ pub fn close_session(group: Option<i32>, grace: Duration, shell: &mut dyn ShellP
         ignore_gone(signal_group(group, libc::SIGHUP)),
     );
     terminate_group(group, grace, || shell.reap());
-    clean_up_session(Some(group));
+    clean_up_session(group);
 }
 
 /// Ends what is left of a shell's session: anything that moved to its own process group but
 /// stayed in the session.
-pub fn clean_up_session(group: Option<i32>) {
-    let Some(session_id) = group else { return };
+fn clean_up_session(session_id: i32) {
     if let Ok(output) = crate::command::os_command("ps")
         .args(["-A", "-o", "pid="])
         .output()

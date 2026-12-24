@@ -46,10 +46,6 @@ impl RemoteListener {
     }
 }
 
-pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(path)
-}
-
 pub fn bind_socket(_path: &Path) -> io::Result<RemoteListener> {
     Err(unsupported())
 }
@@ -59,10 +55,6 @@ pub fn connect_socket(_path: &Path) -> io::Result<RemoteStream> {
 }
 
 pub fn spawn_detached_daemon(_exe: &Path, _socket_path: &Path) -> io::Result<()> {
-    Err(unsupported())
-}
-
-pub fn signal_winch_pgid(_pgid: i32) -> io::Result<()> {
     Err(unsupported())
 }
 
