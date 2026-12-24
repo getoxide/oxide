@@ -138,7 +138,7 @@ impl Core {
         github::issue_detail(&self.gh, loc.as_loc(), number, false)
     }
 
-    /// [`Core::issue_detail`] for a background poll: it reads only the first page of the
+    /// [`Core::issue_detail_for_target`] for a background poll: it reads only the first page of the
     /// Activity Timeline, reusing the rest from a full read made in the last few minutes.
     pub fn poll_issue_detail_for_target(
         &self,
@@ -271,7 +271,7 @@ impl Core {
         Ok(())
     }
 
-    /// An image embedded in an issue or pull request of the Project's repository, as a
+    /// An image embedded in an issue or pull request of the `target` repository, as a
     /// `data:` URL. Network access: see [`github::fetch_github_image`]; it reads only GitHub's
     /// image hosts, refuses everything else before connecting and returns raster images only.
     pub fn fetch_github_image_for_target(
@@ -307,7 +307,7 @@ impl Core {
         Ok(())
     }
 
-    /// Open pull requests of the Project's repository that `filter` keeps, matching the
+    /// Open pull requests of the `target` repository that `filter` keeps, matching the
     /// search, if not empty: titles and numbers, or GitHub qualifiers such as `label:bug`.
     pub fn list_pull_requests_for_target(
         &self,
@@ -330,7 +330,7 @@ impl Core {
         github::pull_request_detail(&self.gh, loc.as_loc(), number, false)
     }
 
-    /// [`Core::pull_request_detail`] for a background poll: it reads only the first page of the
+    /// [`Core::pull_request_detail_for_target`] for a background poll: it reads only the first page of the
     /// Activity Timeline, reusing the rest from a full read made in the last few minutes.
     pub fn poll_pull_request_detail_for_target(
         &self,
