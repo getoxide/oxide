@@ -387,6 +387,105 @@ fn code_workbench_open_edit_and_save_file(cx: &mut TestAppContext) {
     assert_eq!(on_disk, "updated content\n");
 }
 
+/// Opens two files with `auto_save` on and types in the first; returns the window, the view and the
+/// path of the edited file.
+fn edit_with_auto_save(
+    cx: &mut TestAppContext,
+    root: &std::path::Path,
+    auto_save: oxide_ui::preferences::AutoSaveOption,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    Entity<CodeWorkbenchView>,
+    std::path::PathBuf,
+) {
+    let core = Arc::new(Core::open(root).expect("open core"));
+    let repo_dir = root.join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("edited.txt"), "before\n").expect("write file");
+    std::fs::write(repo_dir.join("other.txt"), "other\n").expect("write file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    oxide_ui::preferences::set_code_editor(
+        &storage,
+        &oxide_ui::preferences::CodeEditorSettings {
+            auto_save,
+            auto_save_delay_ms: 1000,
+            ..oxide_ui::preferences::CodeEditorSettings::default()
+        },
+    );
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(project.id, project.path, Rc::new(|_, _| {}), cx))
+    });
+    for path in ["other.txt", "edited.txt"] {
+        cx.update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.open_file(path.to_string(), true, window, cx);
+            });
+        })
+        .expect("update window");
+        cx.run_until_parked();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range(0..0, cx);
+        });
+    })
+    .expect("update window");
+    cx.simulate_keystrokes(handle, "x");
+    cx.run_until_parked();
+    (handle, wb, repo_dir.join("edited.txt"))
+}
+
+#[gpui_kit::test]
+fn auto_save_after_a_delay_writes_the_file_once_the_delay_has_passed(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (_handle, wb, edited) = edit_with_auto_save(
+        cx,
+        temp.path(),
+        oxide_ui::preferences::AutoSaveOption::AfterDelay,
+    );
+    let on_disk = || std::fs::read_to_string(&edited).expect("read file");
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(900));
+    cx.run_until_parked();
+    assert_eq!(on_disk(), "before\n", "the delay has not passed yet");
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(on_disk(), "xbefore\n");
+    assert_eq!(wb.read_with(cx, |view, _| view.dirty_count()), 0);
+}
+
+#[gpui_kit::test]
+fn auto_save_on_focus_change_writes_the_file_when_another_tab_opens(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (handle, wb, edited) = edit_with_auto_save(
+        cx,
+        temp.path(),
+        oxide_ui::preferences::AutoSaveOption::OnFocusChange,
+    );
+    let on_disk = || std::fs::read_to_string(&edited).expect("read file");
+    assert_eq!(on_disk(), "before\n", "typing alone does not save");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("other.txt".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(on_disk(), "xbefore\n");
+    assert_eq!(wb.read_with(cx, |view, _| view.dirty_count()), 0);
+}
+
 #[gpui_kit::test]
 fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut TestAppContext) {
     use base64::Engine as _;

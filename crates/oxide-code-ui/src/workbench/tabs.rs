@@ -528,19 +528,17 @@ impl CodeWorkbenchView {
         let window_handle = self.window_handle.clone();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let weak = this.clone();
-            let _updated = this.update(cx, |this, cx| {
-                this.autosave_tasks.remove(&path_for_task);
-                if this.settings.auto_save != AutoSaveOption::AfterDelay {
-                    return;
-                }
-                if let Some(handle) = window_handle.get() {
-                    let _updated = handle.update(cx, |_, window, cx| {
-                        let _updated = weak.update(cx, |this, cx| {
-                            this.auto_save_path(&path_for_task, window, cx);
-                        });
-                    });
-                }
+            // Through the window first: updating it from inside the view would update the view twice.
+            let Some(handle) = window_handle.get() else {
+                return;
+            };
+            let _updated = handle.update(cx, |_, window, cx| {
+                let _updated = this.update(cx, |this, cx| {
+                    this.autosave_tasks.remove(&path_for_task);
+                    if this.settings.auto_save == AutoSaveOption::AfterDelay {
+                        this.auto_save_path(&path_for_task, window, cx);
+                    }
+                });
             });
         });
         self.autosave_tasks.insert(path_owned, task);
