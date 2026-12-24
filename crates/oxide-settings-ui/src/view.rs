@@ -1,4 +1,4 @@
-//! Retained [`SettingsView`]: the Settings page and its seven sections.
+//! Retained [`SettingsView`]: the Settings page and its sections.
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;

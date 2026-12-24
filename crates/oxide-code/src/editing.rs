@@ -865,14 +865,6 @@ impl SelectionHistory {
     pub fn pop(&mut self) -> Option<Vec<(Range<usize>, bool)>> {
         self.entries.pop()
     }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 /// Result of copying or cutting full lines for empty-selection cursors.
@@ -1098,32 +1090,6 @@ pub fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
     (start < end).then_some(start..end)
 }
 
-/// Find the next occurrence of `needle` starting at `from_offset`, wrapping around to `0..from_offset`.
-pub fn next_occurrence(
-    text: &str,
-    needle: &str,
-    from_offset: usize,
-    exclude: Range<usize>,
-) -> Option<Range<usize>> {
-    if needle.is_empty() || from_offset > text.len() {
-        return None;
-    }
-    if let Some(rel) = text[from_offset..].find(needle) {
-        let start = from_offset + rel;
-        let range = start..start + needle.len();
-        if range != exclude {
-            return Some(range);
-        }
-    }
-    if let Some(start) = text[..from_offset].find(needle) {
-        let range = start..start + needle.len();
-        if range != exclude {
-            return Some(range);
-        }
-    }
-    None
-}
-
 /// Find all non-overlapping occurrences of `needle` in `text`.
 pub fn all_occurrences(text: &str, needle: &str) -> Vec<Range<usize>> {
     if needle.is_empty() {
@@ -1178,27 +1144,6 @@ pub fn smart_home_target(text: &str, cursor: usize, visual_line_start: Option<us
     }
 }
 
-/// Compute the target byte offset for Smart End on the line containing `cursor`.
-///
-/// - When soft wrap is active and `visual_line_end` is before `line_end`, the first press stops
-///   at `visual_line_end`, and a second press already there moves to the logical line end
-///   (excluding `\r\n` or `\n`).
-/// - Never jumps to the end of the document from another line.
-pub fn smart_end_target(text: &str, cursor: usize, visual_line_end: Option<usize>) -> usize {
-    let cursor = cursor.min(text.len());
-    let (line_start, line_end) = logical_line_at(text, cursor);
-
-    if let Some(ve) = visual_line_end
-        && ve >= line_start
-        && ve < line_end
-        && cursor != ve
-    {
-        return ve;
-    }
-
-    line_end
-}
-
 fn apply_nav_target(
     selection: &(Range<usize>, bool),
     target: usize,
@@ -1238,28 +1183,6 @@ pub fn compute_smart_home_selections(
             let cursor = if sel.1 { sel.0.start } else { sel.0.end };
             let visual_start = visual_line_starts.get(i).copied().flatten();
             let target = smart_home_target(text, cursor, visual_start);
-            apply_nav_target(sel, target, extend)
-        })
-        .collect()
-}
-
-/// Apply Smart End to one or more `(range, is_reversed)` selections.
-///
-/// `visual_line_ends` supplies an optional soft-wrapped visual line end per selection
-/// (entries past the end default to `None`).
-pub fn compute_smart_end_selections(
-    text: &str,
-    selections: &[(Range<usize>, bool)],
-    extend: bool,
-    visual_line_ends: &[Option<usize>],
-) -> Vec<(Range<usize>, bool)> {
-    selections
-        .iter()
-        .enumerate()
-        .map(|(i, sel)| {
-            let cursor = if sel.1 { sel.0.start } else { sel.0.end };
-            let visual_end = visual_line_ends.get(i).copied().flatten();
-            let target = smart_end_target(text, cursor, visual_end);
             apply_nav_target(sel, target, extend)
         })
         .collect()
@@ -1396,8 +1319,6 @@ mod tests {
     fn word_and_occurrence_helpers() {
         let src = "let foo = foo + bar(foo);";
         assert_eq!(word_range_at(src, 5), Some(4..7));
-        assert_eq!(next_occurrence(src, "foo", 7, 4..7), Some(10..13));
-        assert_eq!(next_occurrence(src, "foo", 23, 20..23), Some(4..7));
         assert_eq!(all_occurrences(src, "foo"), vec![4..7, 10..13, 20..23]);
     }
 
@@ -1628,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn smart_home_and_end_respect_soft_wrap_visual_boundaries_first() {
+    fn smart_home_respects_soft_wrap_visual_boundaries_first() {
         let src = "a\n    hello world wrapped line\nz";
         // Logical line 1: start=2, first_non_ws=6, end=30.
         // Suppose it wraps into [2..16) and [16..30).
@@ -1637,20 +1558,10 @@ mod tests {
         assert_eq!(smart_home_target(src, 16, Some(16)), 6);
         assert_eq!(smart_home_target(src, 6, Some(2)), 2);
         assert_eq!(smart_home_target(src, 2, Some(2)), 6);
-
-        // End on row 0 stops at visual end (16) first, then logical end (30), never doc end (32).
-        assert_eq!(smart_end_target(src, 8, Some(16)), 16);
-        assert_eq!(smart_end_target(src, 16, Some(16)), 30);
-        assert_eq!(smart_end_target(src, 30, Some(30)), 30);
-
-        // End without soft wrap goes straight to logical line end (excluding CRLF).
-        let crlf = "one\r\ntwo\r\nthree";
-        assert_eq!(smart_end_target(crlf, 5, None), 8);
-        assert_eq!(smart_end_target(crlf, 8, None), 8);
     }
 
     #[test]
-    fn smart_home_and_end_extend_shrink_and_support_multiple_cursors() {
+    fn smart_home_extends_shrinks_and_supports_multiple_cursors() {
         let src = "  alpha\n    beta\n";
         // Single cursor Shift+Home from end of line 0 (7) with empty selection:
         // selects from first non-ws (2) to anchor (7), reversed.
@@ -1673,11 +1584,6 @@ mod tests {
         let multi =
             compute_smart_home_selections(src, &[(7..7, false), (16..16, false)], true, &[None]);
         assert_eq!(multi, vec![(2..7, true), (12..16, true)]);
-
-        // Shift+End from inside line 0 (4) and inside line 1 (13).
-        let multi_end =
-            compute_smart_end_selections(src, &[(4..4, false), (13..13, false)], true, &[None]);
-        assert_eq!(multi_end, vec![(4..7, false), (13..16, false)]);
 
         // Non-extending Home collapses selection to target.
         let collapsed = compute_smart_home_selections(src, &[(3..7, false)], false, &[None]);
@@ -1840,7 +1746,6 @@ mod tests {
     #[test]
     fn selection_history_pushes_pops_and_bounds() {
         let mut h = SelectionHistory::new(2);
-        assert!(h.is_empty());
         h.push(vec![(0..0, false)]);
         h.push(vec![(0..0, false)]); // dedup adjacent
         h.push(vec![(1..2, false)]);
@@ -1848,6 +1753,5 @@ mod tests {
         assert_eq!(h.pop(), Some(vec![(3..4, false)]));
         assert_eq!(h.pop(), Some(vec![(1..2, false)]));
         assert_eq!(h.pop(), None);
-        assert!(h.is_empty());
     }
 }

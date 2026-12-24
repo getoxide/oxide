@@ -114,7 +114,6 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
         assignees: vec![],
         viewer: "me".to_string(),
         node_id: "I_node_1".to_string(),
-        participants: vec![],
         timeline: timeline.clone(),
         timeline_truncated: false,
         reactions: vec![],
@@ -145,7 +144,6 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
         },
         phase: PullRequestPhase::Open,
         body: "Root PR description".to_string(),
-        head_sha: "deadbeef".to_string(),
         checks: vec![],
         merge_state: MergeState::Clean,
         review_decision: None,
@@ -162,7 +160,6 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
         viewer_is_admin: false,
         changed_files: 1,
         node_id: "PR_node_1".to_string(),
-        participants: vec![],
         timeline,
         timeline_truncated: false,
         reactions: vec![],
@@ -173,15 +170,15 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    oxide_core::GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    oxide_core::GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![IssueSummary {
                         number: 1,
@@ -201,13 +198,13 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
                         status: None,
                     }],
                 );
-                cache.put_issue_detail(1, 1, issue_detail);
-                cache.put_prs_list(1, (oxide_core::PullRequestFilter::All, String::new()), vec![pr_detail.pull_request.clone()]);
-                cache.put_pr_detail(1, 1, pr_detail);
+                cache.put_issue_detail_for_target(oxide_core::GithubTarget::Project(1), 1, issue_detail);
+                cache.put_prs_list_for_target(oxide_core::GithubTarget::Project(1), (oxide_core::PullRequestFilter::All, String::new()), vec![pr_detail.pull_request.clone()]);
+                cache.put_pr_detail_for_target(oxide_core::GithubTarget::Project(1), 1, pr_detail);
             });
 
         issues.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &oxide_github_ui::GithubContext::Project(1), cx);
             s.open_detail(1, cx);
         });
         window.render_frame(cx);
@@ -236,7 +233,7 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
 
         // Now benchmark PullRequestsSurface in a second window.
         prs.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &oxide_github_ui::GithubContext::Project(1), cx);
             s.open_detail(1, cx);
         });
     })
@@ -404,7 +401,6 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
         assignees: vec![],
         node_id: "I_kwDO724".to_string(),
         viewer: "viewer".to_string(),
-        participants: vec![],
         reactions: vec![],
         signed_images: vec![],
         parent: None,
@@ -434,13 +430,11 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
         },
         phase: PullRequestPhase::Open,
         body: heavy_body,
-        head_sha: "deadbeef".to_string(),
         labels: vec![],
         assignees: vec![],
         reviewers: vec![],
         node_id: "PR_kwDO724".to_string(),
         viewer: "viewer".to_string(),
-        participants: vec![],
         reactions: vec![],
         timeline,
         timeline_truncated: false,
@@ -462,15 +456,15 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
         GithubProjectCache::try_entity(cx)
             .expect("github cache")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    oxide_core::GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_issues_list(
-                    1,
+                cache.put_issues_list_for_target(
+                    oxide_core::GithubTarget::Project(1),
                     (false, false, String::new()),
                     vec![IssueSummary {
                         number: 724,
@@ -490,13 +484,13 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
                         status: None,
                     }],
                 );
-                cache.put_issue_detail(1, 724, issue_detail);
-                cache.put_prs_list(1, (oxide_core::PullRequestFilter::All, String::new()), vec![pr_detail.pull_request.clone()]);
-                cache.put_pr_detail(1, 724, pr_detail);
+                cache.put_issue_detail_for_target(oxide_core::GithubTarget::Project(1), 724, issue_detail);
+                cache.put_prs_list_for_target(oxide_core::GithubTarget::Project(1), (oxide_core::PullRequestFilter::All, String::new()), vec![pr_detail.pull_request.clone()]);
+                cache.put_pr_detail_for_target(oxide_core::GithubTarget::Project(1), 724, pr_detail);
             });
 
         issues.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &oxide_github_ui::GithubContext::Project(1), cx);
             s.open_detail(724, cx);
         });
         window.render_frame(cx);
@@ -537,7 +531,7 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
         );
 
         prs.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &oxide_github_ui::GithubContext::Project(1), cx);
             s.open_detail(724, cx);
         });
     })

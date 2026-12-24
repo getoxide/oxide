@@ -226,7 +226,6 @@ impl CodeWorkbenchView {
             diag_gutter_icons,
             diag_gutter_ranges: RefCell::new(Vec::new()),
             _syntax_diag_task: None,
-            last_edited_line: None,
             snippets: SnippetRegistry::default(),
             snippet_session: None,
             cursor_history: SelectionHistory::new(64),
@@ -495,31 +494,13 @@ impl CodeWorkbenchView {
         }
     }
 
-    pub fn auto_save_dirty_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.auto_save == AutoSaveOption::Off {
-            return;
-        }
-        for path in self.model.autosave_paths() {
-            self.save_file(&path, false, window, cx);
-        }
-    }
-
     pub(super) fn auto_save_path(
         &mut self,
         rel_path: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let safe = self.model.tab(rel_path).is_some_and(|tab| {
-            tab.dirty
-                && !tab.loading
-                && !tab.binary
-                && !tab.truncated
-                && !tab.externally_modified
-                && !tab.deleted_on_disk
-                && tab.has_text_buffer()
-        });
-        if safe {
+        if self.model.can_auto_save(rel_path) {
             self.save_file(rel_path, false, window, cx);
         }
     }
@@ -547,19 +528,17 @@ impl CodeWorkbenchView {
         let window_handle = self.window_handle.clone();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let weak = this.clone();
-            let _updated = this.update(cx, |this, cx| {
-                this.autosave_tasks.remove(&path_for_task);
-                if this.settings.auto_save != AutoSaveOption::AfterDelay {
-                    return;
-                }
-                if let Some(handle) = window_handle.get() {
-                    let _updated = handle.update(cx, |_, window, cx| {
-                        let _updated = weak.update(cx, |this, cx| {
-                            this.auto_save_path(&path_for_task, window, cx);
-                        });
-                    });
-                }
+            // Through the window first: updating it from inside the view would update the view twice.
+            let Some(handle) = window_handle.get() else {
+                return;
+            };
+            let _updated = handle.update(cx, |_, window, cx| {
+                let _updated = this.update(cx, |this, cx| {
+                    this.autosave_tasks.remove(&path_for_task);
+                    if this.settings.auto_save == AutoSaveOption::AfterDelay {
+                        this.auto_save_path(&path_for_task, window, cx);
+                    }
+                });
             });
         });
         self.autosave_tasks.insert(path_owned, task);
@@ -1091,7 +1070,6 @@ impl CodeWorkbenchView {
         tab.loading = false;
         tab.syntax_diagnostics.clear();
         tab.buffer._syntax_diag_task = None;
-        tab.buffer.last_edited_line = None;
         tab.load(&fc);
         tab.set_preview_content(fc.content.clone());
         tab.symbols_dirty = true;
@@ -1148,7 +1126,6 @@ impl CodeWorkbenchView {
         tab.deleted_on_disk = false;
         tab.syntax_diagnostics.clear();
         tab.buffer._syntax_diag_task = None;
-        tab.buffer.last_edited_line = None;
         self.save_error = None;
         self.lsp.clear_diagnostics_for_path(rel_path);
         self.dismiss_diagnostic_hover(cx);

@@ -84,20 +84,6 @@ fn by_recency(a: &ProjectSummary, b: &ProjectSummary) -> Ordering {
     }
 }
 
-/// Returns picker rows for `query`: Home first, then MRU visible/present Projects, then never-used alphabetically.
-pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
-    picker_rows_with_ssh(projects, &[], query)
-}
-
-/// Returns picker rows for `query`: Home first, then MRU Projects, then SSH hosts (connected first).
-pub fn picker_rows_with_ssh(
-    projects: &[ProjectSummary],
-    ssh_hosts: &[PickerSshHost],
-    query: &str,
-) -> Vec<PickerRow> {
-    picker_rows_with_remote(projects, &[], ssh_hosts, query)
-}
-
 /// Returns picker rows including discovered remote SSH projects. When `remote_projects` is
 /// non-empty, they appear right after Home (before local Projects and SSH hosts).
 pub fn picker_rows_with_remote(
@@ -203,12 +189,6 @@ pub fn empty_state_projects(
     (has_recent, visible.into_iter().cloned().collect())
 }
 
-/// The row highlighted when the picker opens: the Project of the selected Terminal, so a new
-/// Terminal there is one Enter away, else the first row (Home).
-pub fn initial_highlight(rows: &[PickerRow], current_project: Option<u32>) -> usize {
-    initial_highlight_with_ssh(rows, current_project, None)
-}
-
 /// The row highlighted when the picker opens: the Project or SSH host of the selected Terminal,
 /// else the first row (Home).
 pub fn initial_highlight_with_ssh(
@@ -275,7 +255,7 @@ mod tests {
             project(3, "beta", Some("2026-11-30T10:00:00Z")),
             project(4, "gamma", Some("2026-11-30T12:00:00Z")),
         ];
-        let rows = picker_rows(&projects, "");
+        let rows = picker_rows_with_remote(&projects, &[], &[], "");
         assert_eq!(rows[0], PickerRow::Home);
         assert_eq!(rows[1], PickerRow::Project(projects[3].clone()));
         assert_eq!(rows[2], PickerRow::Project(projects[2].clone()));
@@ -289,18 +269,18 @@ mod tests {
             project(1, "alpha", Some("2026-11-30T12:00:00Z")),
             project(2, "oxide", Some("2026-11-30T10:00:00Z")),
         ];
-        let rows = picker_rows(&projects, "");
+        let rows = picker_rows_with_remote(&projects, &[], &[], "");
         // Home, then alpha (used last), then oxide.
         assert_eq!(rows[2], PickerRow::Project(projects[1].clone()));
-        assert_eq!(initial_highlight(&rows, Some(2)), 2);
-        assert_eq!(initial_highlight(&rows, None), 0);
-        assert_eq!(initial_highlight(&rows, Some(99)), 0);
+        assert_eq!(initial_highlight_with_ssh(&rows, Some(2), None), 2);
+        assert_eq!(initial_highlight_with_ssh(&rows, None, None), 0);
+        assert_eq!(initial_highlight_with_ssh(&rows, Some(99), None), 0);
     }
 
     #[test]
     fn filters_by_name_before_path() {
         let projects = vec![project(1, "other", None), project(2, "oxide", None)];
-        let rows = picker_rows(&projects, "ox");
+        let rows = picker_rows_with_remote(&projects, &[], &[], "ox");
         assert_eq!(rows, vec![PickerRow::Project(projects[1].clone())]);
     }
 
@@ -355,7 +335,7 @@ mod tests {
             ssh_host("zeta-box", "alice@10.0.0.2", false),
             ssh_host("prod-api", "ubuntu@10.0.0.1", true),
         ];
-        let rows = picker_rows_with_ssh(&projects, &ssh_hosts, "");
+        let rows = picker_rows_with_remote(&projects, &[], &ssh_hosts, "");
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0], PickerRow::Home);
         assert_eq!(rows[1], PickerRow::Project(projects[0].clone()));
@@ -370,9 +350,9 @@ mod tests {
         );
 
         // Filter matches SSH host by alias or detail
-        let filtered = picker_rows_with_ssh(&projects, &ssh_hosts, "prod");
+        let filtered = picker_rows_with_remote(&projects, &[], &ssh_hosts, "prod");
         assert_eq!(filtered, vec![PickerRow::SshHost(ssh_hosts[1].clone())]);
-        let filtered_detail = picker_rows_with_ssh(&projects, &ssh_hosts, "10.0.0.2");
+        let filtered_detail = picker_rows_with_remote(&projects, &[], &ssh_hosts, "10.0.0.2");
         assert_eq!(
             filtered_detail,
             vec![PickerRow::SshHost(ssh_hosts[0].clone())]

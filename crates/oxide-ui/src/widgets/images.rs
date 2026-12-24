@@ -114,21 +114,6 @@ impl GithubImageCache {
         self.entries.get(key)
     }
 
-    pub fn retry(
-        &mut self,
-        project_id: u32,
-        cache_key: String,
-        fetch_url: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.retry_for_target(
-            oxide_core::GithubTarget::Project(project_id),
-            cache_key,
-            fetch_url,
-            cx,
-        );
-    }
-
     pub fn retry_for_target(
         &mut self,
         target: oxide_core::GithubTarget,
@@ -145,21 +130,6 @@ impl GithubImageCache {
         self.request_for_target(target, cache_key, fetch_url, cx);
     }
 
-    pub fn request(
-        &mut self,
-        project_id: u32,
-        cache_key: String,
-        fetch_url: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.request_for_target(
-            oxide_core::GithubTarget::Project(project_id),
-            cache_key,
-            fetch_url,
-            cx,
-        );
-    }
-
     pub fn request_for_target(
         &mut self,
         target: oxide_core::GithubTarget,
@@ -168,23 +138,6 @@ impl GithubImageCache {
         cx: &mut Context<Self>,
     ) {
         self.enqueue(target, cache_key, FetchSource::ImageUrl(fetch_url), cx);
-    }
-
-    pub fn request_avatar(
-        &mut self,
-        project_id: u32,
-        cache_key: String,
-        login: String,
-        size_px: u32,
-        cx: &mut Context<Self>,
-    ) {
-        self.request_avatar_for_target(
-            oxide_core::GithubTarget::Project(project_id),
-            cache_key,
-            login,
-            size_px,
-            cx,
-        );
     }
 
     pub fn request_avatar_for_target(
@@ -348,16 +301,6 @@ impl Default for GithubImageCache {
     }
 }
 
-/// Requests an image into the global [`GithubImageCache`] without calling `cx.notify()` synchronously.
-pub fn request_cached_image(project_id: u32, cache_key: String, fetch_url: String, cx: &mut App) {
-    request_cached_image_for_target(
-        oxide_core::GithubTarget::Project(project_id),
-        cache_key,
-        fetch_url,
-        cx,
-    );
-}
-
 /// Requests an image for `target` into the global [`GithubImageCache`].
 pub fn request_cached_image_for_target(
     target: oxide_core::GithubTarget,
@@ -370,16 +313,6 @@ pub fn request_cached_image_for_target(
             c.request_for_target(target, cache_key, fetch_url, cx)
         });
     }
-}
-
-/// Retries a failed image load in the global [`GithubImageCache`].
-pub fn retry_cached_image(project_id: u32, cache_key: String, fetch_url: String, cx: &mut App) {
-    retry_cached_image_for_target(
-        oxide_core::GithubTarget::Project(project_id),
-        cache_key,
-        fetch_url,
-        cx,
-    );
 }
 
 /// Retries a failed image load for `target` in the global [`GithubImageCache`].
@@ -422,23 +355,6 @@ pub fn avatar_cache_key(login: &str, size_px: u32) -> Option<(String, String)> {
         .unwrap_or_else(|| "?".to_string());
     let key = format!("avatar:{kind}:{clean}:{}", size_px.max(16));
     Some((key, initial))
-}
-
-/// Requests a GitHub user or bot avatar into [`GithubImageCache`] via `Core::fetch_github_avatar`.
-pub fn request_cached_avatar(
-    project_id: u32,
-    cache_key: String,
-    login: String,
-    size_px: u32,
-    cx: &mut App,
-) {
-    request_cached_avatar_for_target(
-        oxide_core::GithubTarget::Project(project_id),
-        cache_key,
-        login,
-        size_px,
-        cx,
-    );
 }
 
 /// Requests a GitHub user or bot avatar for `target` into [`GithubImageCache`].
@@ -746,11 +662,6 @@ pub fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32,
         ImageFormat::Tiff => parse_tiff_dimensions(bytes),
         _ => None,
     }
-}
-
-/// Decodes a `data:image/<fmt>;base64,<payload>` URL into a GPUI [`Image`].
-pub fn decode_data_url_image(data_url: &str) -> Option<Arc<Image>> {
-    decode_data_url_image_with_meta(data_url).map(|(img, _, _)| img)
 }
 
 type DecodedImageMeta = (Arc<Image>, usize, Option<(u32, u32)>);
@@ -1098,7 +1009,7 @@ mod tests {
             Some(("avatar:user:dependabot:20".into(), "D".into()))
         );
         assert!(avatar_cache_key("bad/login", 20).is_none());
-        let decoded = decode_data_url_image("data:image/gif;base64,R0lGODlh");
+        let decoded = decode_data_url_image_with_meta("data:image/gif;base64,R0lGODlh");
         assert!(decoded.is_some());
     }
 

@@ -61,7 +61,7 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 /// Creates `path` for writing and fails if it exists; the new file is `0600`.
-pub fn create_new_private_file(path: &Path) -> io::Result<fs::File> {
+pub(super) fn create_new_private_file(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)

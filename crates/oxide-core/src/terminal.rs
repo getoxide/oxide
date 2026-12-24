@@ -95,7 +95,6 @@ enum SessionCommand {
     Block(Vec<u8>, Sender<std::io::Result<()>>),
     /// The shell printed a marker at a prompt.
     Prompt,
-    Interrupt(Sender<std::io::Result<()>>),
     Resize(PtySize, Sender<std::result::Result<(), String>>),
     Detach(Sender<()>),
     Close(Sender<()>),
@@ -321,7 +320,7 @@ impl TerminalSession {
                 };
                 let wrote = match command {
                     SessionCommand::Write(input, reply) => {
-                        // Ctrl+C typed while a block waits stops it, as `Interrupt` does.
+                        // Ctrl+C typed while a block waits stops it.
                         if gate.holds() && input.contains(&0x03) {
                             cancel_waiting(&mut gate);
                         }
@@ -329,14 +328,6 @@ impl TerminalSession {
                     }
                     SessionCommand::Block(input, reply) => write(gate.admit(input, true, reply)),
                     SessionCommand::Prompt => write(gate.prompt()),
-                    SessionCommand::Interrupt(reply) => {
-                        if gate.holds() {
-                            cancel_waiting(&mut gate);
-                        }
-                        let result = os::force_interrupt_foreground(pid, master.as_ref());
-                        reply.tell(result);
-                        false
-                    }
                     SessionCommand::Resize(size, reply) => {
                         let result = master.resize(size).map_err(|error| error.to_string());
                         reply.tell(result);
@@ -507,17 +498,6 @@ impl TerminalSession {
                             SessionCommand::Prompt => {
                                 flush_pending(gate.prompt(), &mut channel).await
                             }
-                            SessionCommand::Interrupt(reply) => {
-                                if gate.holds() {
-                                    cancel_waiting(&mut gate);
-                                }
-                                let res = channel
-                                    .data(&[0x03][..])
-                                    .await
-                                    .map_err(|err| std::io::Error::other(err.to_string()));
-                                reply.tell(res);
-                                false
-                            }
                             SessionCommand::Resize(size, reply) => {
                                 let res = channel
                                     .window_change(u32::from(size.cols), u32::from(size.rows), 0, 0)
@@ -667,12 +647,6 @@ impl TerminalSession {
                                 reply.tell(res);
                             }
                             SessionCommand::Prompt => {}
-                            SessionCommand::Interrupt(reply) => {
-                                let res = remote_client
-                                    .send_input(&session_id, vec![0x03])
-                                    .map_err(|err| std::io::Error::other(err.to_string()));
-                                reply.tell(res);
-                            }
                             SessionCommand::Resize(size, reply) => {
                                 let res = remote_client
                                     .send_resize(&session_id, size.cols, size.rows)
@@ -829,17 +803,6 @@ impl TerminalSession {
             .recv()
             .map_err(|_| Error::Terminal("terminal actor stopped".into()))?
             .map_err(input_error)
-    }
-
-    pub fn interrupt(&self) -> Result<()> {
-        let (reply, result) = bounded(1);
-        self.commands
-            .send(SessionCommand::Interrupt(reply))
-            .map_err(|_| Error::Terminal("terminal actor stopped".into()))?;
-        result
-            .recv()
-            .map_err(|_| Error::Terminal("terminal actor stopped".into()))?
-            .map_err(|e| Error::Terminal(format!("interrupt terminal: {e}")))
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -1394,12 +1357,6 @@ impl Default for TerminalSettings {
 }
 
 impl Core {
-    /// Ends every terminal of every Project and returns once their shells are gone. Each
-    /// terminal's output stream ends with it.
-    pub fn close_all_terminals(&self) {
-        close_sessions(&self.take_all_terminals());
-    }
-
     /// Detaches persistent `oxide-remote` SSH terminals (leaving their remote PTYs running) and
     /// closes every other terminal, returning once local shells are gone.
     pub(crate) fn detach_persistent_and_close_local_terminals(&self) {
@@ -1418,22 +1375,6 @@ impl Core {
                 });
             }
         });
-    }
-
-    /// Takes every terminal out of Core at once, so none can be written to or listed, and ends
-    /// their shells on a background thread: a shell that ignores the hangup takes up to its
-    /// grace period to end, and the caller may be the UI thread. For when nothing shows the
-    /// terminals anymore, such as a window whose page reloaded: they would otherwise run on
-    /// unseen. A terminal started afterwards is not affected. Shutdown waits for the closes.
-    pub fn close_all_terminals_in_background(&self) {
-        let sessions = self.take_all_terminals();
-        if sessions.is_empty() {
-            return;
-        }
-        let handle = std::thread::spawn(move || close_sessions(&sessions));
-        let mut closing = self.closing_terminals.lock_recover();
-        closing.retain(|handle| !handle.is_finished());
-        closing.push(handle);
     }
 
     fn take_all_terminals(&self) -> Vec<Arc<TerminalSession>> {
@@ -1715,10 +1656,6 @@ impl Core {
         session.write(bytes)
     }
 
-    pub fn interrupt_terminal(&self, terminal_id: u32) -> Result<()> {
-        self.terminal(terminal_id)?.interrupt()
-    }
-
     pub fn run_terminal_block(&self, terminal_id: u32, command: &str, token: &str) -> Result<()> {
         let session = self.terminal(terminal_id)?;
         self.mark_terminal_project_acted_upon(terminal_id)?;
@@ -1780,15 +1717,6 @@ impl Core {
             .cloned()
             .ok_or_else(|| Error::Terminal(format!("unknown terminal {id}")))
     }
-}
-
-/// Ends the shells together, so their grace periods overlap instead of adding up.
-fn close_sessions(sessions: &[Arc<TerminalSession>]) {
-    std::thread::scope(|scope| {
-        for session in sessions {
-            scope.spawn(|| session.close());
-        }
-    });
 }
 
 #[cfg(test)]
@@ -2003,31 +1931,26 @@ mod tests {
     /// when the stop, next on the same channel, arrives.
     #[test]
     fn stopping_a_waiting_block_answers_that_it_was_stopped() {
-        for stop in [
-            TerminalSession::interrupt as fn(&TerminalSession) -> Result<()>,
-            |session| session.write(b"\x03"),
-        ] {
-            let home = tempfile::tempdir().unwrap();
-            let session = TerminalSession::start(
-                1,
-                home.path(),
-                home.path(),
-                Arc::new(ProcessRegistry::open(home.path().join("pids.json"))),
-                KnownProjects::default(),
-                ShellKind::Default,
-                false,
-            )
-            .unwrap();
-            let (reply, result) = bounded(1);
-            let block = SessionCommand::Block(b"\n".repeat(200), reply);
-            assert!(session.commands.send(block).is_ok());
+        let home = tempfile::tempdir().unwrap();
+        let session = TerminalSession::start(
+            1,
+            home.path(),
+            home.path(),
+            Arc::new(ProcessRegistry::open(home.path().join("pids.json"))),
+            KnownProjects::default(),
+            ShellKind::Default,
+            false,
+        )
+        .unwrap();
+        let (reply, result) = bounded(1);
+        let block = SessionCommand::Block(b"\n".repeat(200), reply);
+        assert!(session.commands.send(block).is_ok());
 
-            stop(&session).unwrap();
+        session.write(b"\x03").unwrap();
 
-            let error = input_error(result.recv().unwrap().unwrap_err());
-            assert!(matches!(error, Error::CommandBlockStopped), "{error}");
-            session.close();
-        }
+        let error = input_error(result.recv().unwrap().unwrap_err());
+        assert!(matches!(error, Error::CommandBlockStopped), "{error}");
+        session.close();
     }
 
     #[test]

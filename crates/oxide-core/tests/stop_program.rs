@@ -11,7 +11,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use oxide_core::{Core, ShellKind, TerminalSettings, TerminalSummary};
+use oxide_core::{Core, LocalServers, ShellKind, TerminalSettings, TerminalSummary};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -60,7 +60,7 @@ struct Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        self.core.close_all_terminals();
+        self.core.shutdown();
     }
 }
 
@@ -111,9 +111,15 @@ impl Shell {
             .unwrap();
     }
 
+    /// The local servers of one Footer reading.
+    fn servers(&self) -> LocalServers {
+        let (_, servers) = self.core.footer_reading().unwrap();
+        servers.expect("the listening ports are readable")
+    }
+
     /// The pids of the programs named `name` in the Terminal.
     fn programs(&self, name: &str) -> Vec<u32> {
-        let servers = self.core.local_servers().unwrap();
+        let servers = self.servers();
         servers
             .terminals
             .iter()
@@ -161,7 +167,7 @@ fn stopping_a_foreground_server_returns_the_shell_to_its_prompt() {
         shell.wait_for("Listening");
         let mut server = Vec::new();
         shell.wait_until("the server never listened", |shell| {
-            let servers = shell.core.local_servers().unwrap();
+            let servers = shell.servers();
             server = servers
                 .terminals
                 .iter()

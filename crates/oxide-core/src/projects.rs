@@ -311,34 +311,9 @@ impl Core {
         self.project(project_id)
     }
 
-    /// The Project the version that kept Terminals per Project last had selected, if it still
-    /// exists; read once, when that version's saved session is converted. Only the Project of
-    /// the stored pair is read; a value Oxide never wrote reads as none.
-    pub fn previous_selection(&self) -> Result<Option<u32>> {
-        use rusqlite::OptionalExtension as _;
-        let db = self.db.lock_recover();
-        let stored: Option<String> = db
-            .query_row(
-                "SELECT value FROM app_state WHERE key = 'selection'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some((project_id, _)) =
-            stored.and_then(|value| serde_json::from_str::<(u32, Option<u32>)>(&value).ok())
-        else {
-            return Ok(None);
-        };
-        let known: Option<u32> = db
-            .query_row("SELECT id FROM projects WHERE id = ?1", [project_id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(known)
-    }
-
-    /// Records that the user did something in the Project (a prompt, a terminal command, Pull or
-    /// Push), which lets Oxide fetch its remote on its own from then on.
+    /// Records that the user did something in the Project (a Terminal command, a branch switch, or
+    /// Oxide creating or cloning the folder), which lets Oxide fetch its remote on its own from
+    /// then on.
     pub fn mark_project_acted_upon(&self, project_id: u32) -> Result<()> {
         let db = self.db.lock_recover();
         db.execute(

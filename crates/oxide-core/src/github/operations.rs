@@ -95,11 +95,6 @@ impl Core {
         self.gh.set_search_path(dirs);
     }
 
-    /// Branches on GitHub that can be selected as a pull request's base.
-    pub fn pull_request_base_branches(&self, project_id: u32) -> Result<Vec<String>> {
-        self.pull_request_base_branches_for_target(&GithubTarget::Project(project_id))
-    }
-
     /// Branches on GitHub that can be selected as a pull request's base for `target`.
     pub fn pull_request_base_branches_for_target(
         &self,
@@ -110,11 +105,6 @@ impl Core {
     }
 
     /// Availability of GitHub CLI for issues, and guidance if missing/logged out.
-    pub fn issues_state(&self, project_id: u32) -> Result<IssuesState> {
-        self.issues_state_for_target(&GithubTarget::Project(project_id))
-    }
-
-    /// Availability of GitHub CLI for issues/PRs for `target`.
     pub fn issues_state_for_target(&self, target: &GithubTarget) -> Result<IssuesState> {
         let loc = self.resolve_github_location(target)?;
         Ok(github::issues_state(&self.gh, loc.as_loc().cwd()))
@@ -127,17 +117,6 @@ impl Core {
 
     /// Open or closed issues of the repository, optionally only the user's own and
     /// narrowed by a search of titles and numbers, or by GitHub qualifiers such as `label:bug`.
-    pub fn list_issues(
-        &self,
-        project_id: u32,
-        closed: bool,
-        mine: bool,
-        search: &str,
-    ) -> Result<Vec<IssueSummary>> {
-        self.list_issues_for_target(&GithubTarget::Project(project_id), closed, mine, search)
-    }
-
-    /// Open or closed issues of `target`.
     pub fn list_issues_for_target(
         &self,
         target: &GithubTarget,
@@ -150,11 +129,6 @@ impl Core {
     }
 
     /// Detailed issue with its description, status and comments.
-    pub fn issue_detail(&self, project_id: u32, number: u32) -> Result<IssueDetail> {
-        self.issue_detail_for_target(&GithubTarget::Project(project_id), number)
-    }
-
-    /// Detailed issue for `target`.
     pub fn issue_detail_for_target(
         &self,
         target: &GithubTarget,
@@ -164,13 +138,8 @@ impl Core {
         github::issue_detail(&self.gh, loc.as_loc(), number, false)
     }
 
-    /// [`Core::issue_detail`] for a background poll: it reads only the first page of the
-    /// Activity Timeline, reusing the rest from a full read made in the last few minutes.
-    pub fn poll_issue_detail(&self, project_id: u32, number: u32) -> Result<IssueDetail> {
-        self.poll_issue_detail_for_target(&GithubTarget::Project(project_id), number)
-    }
-
-    /// [`Core::issue_detail_for_target`] for a background poll.
+    /// [`Core::issue_detail_for_target`] for a background poll: it reads only the first page
+    /// of the Activity Timeline, reusing the rest from a full read made in the last few minutes.
     pub fn poll_issue_detail_for_target(
         &self,
         target: &GithubTarget,
@@ -180,11 +149,6 @@ impl Core {
         github::issue_detail(&self.gh, loc.as_loc(), number, true)
     }
 
-    /// The files of the repository's issue templates directory on GitHub.
-    pub fn issue_templates(&self, project_id: u32) -> Result<Vec<IssueTemplateFile>> {
-        self.issue_templates_for_target(&GithubTarget::Project(project_id))
-    }
-
     /// The files of the `target` repository's issue templates directory on GitHub.
     pub fn issue_templates_for_target(
         &self,
@@ -192,24 +156,6 @@ impl Core {
     ) -> Result<Vec<IssueTemplateFile>> {
         let loc = self.resolve_github_location(target)?;
         github::issue_templates(&self.gh, loc.as_loc())
-    }
-
-    /// Creates an issue with title, body, assignees and labels.
-    pub fn create_issue(
-        &self,
-        project_id: u32,
-        title: &str,
-        body: &str,
-        assignees: &[String],
-        labels: &[String],
-    ) -> Result<IssueSummary> {
-        self.create_issue_for_target(
-            &GithubTarget::Project(project_id),
-            title,
-            body,
-            assignees,
-            labels,
-        )
     }
 
     /// Creates an issue on `target` with title, body, assignees and labels.
@@ -225,11 +171,6 @@ impl Core {
         github::create_issue(&self.gh, loc.as_loc(), title, body, assignees, labels)
     }
 
-    /// Rewrites a comment of a pull request or an issue.
-    pub fn edit_comment(&self, project_id: u32, id: &str, body: &str) -> Result<()> {
-        self.edit_comment_for_target(&GithubTarget::Project(project_id), id, body)
-    }
-
     /// Rewrites a comment of a pull request or an issue for `target`.
     pub fn edit_comment_for_target(
         &self,
@@ -241,11 +182,6 @@ impl Core {
         github::edit_comment(&self.gh, loc.as_loc().cwd(), id, body)
     }
 
-    /// Deletes a comment of a pull request or an issue.
-    pub fn delete_comment(&self, project_id: u32, id: &str) -> Result<()> {
-        self.delete_comment_for_target(&GithubTarget::Project(project_id), id)
-    }
-
     /// Deletes a comment of a pull request or an issue for `target`.
     pub fn delete_comment_for_target(&self, target: &GithubTarget, id: &str) -> Result<()> {
         let loc = self.resolve_github_location(target)?;
@@ -254,22 +190,6 @@ impl Core {
 
     /// Adds or removes the signed-in user's reaction on an issue, a pull request, a comment
     /// or a review, by its GraphQL node id.
-    pub fn toggle_reaction(
-        &self,
-        project_id: u32,
-        subject_id: &str,
-        content: ReactionContent,
-        add: bool,
-    ) -> Result<()> {
-        self.toggle_reaction_for_target(
-            &GithubTarget::Project(project_id),
-            subject_id,
-            content,
-            add,
-        )
-    }
-
-    /// Adds or removes the signed-in user's reaction for `target`.
     pub fn toggle_reaction_for_target(
         &self,
         target: &GithubTarget,
@@ -279,11 +199,6 @@ impl Core {
     ) -> Result<()> {
         let loc = self.resolve_github_location(target)?;
         github::toggle_reaction(&self.gh, loc.as_loc().cwd(), subject_id, content, add)
-    }
-
-    /// Adds a comment to an issue.
-    pub fn comment_issue(&self, project_id: u32, number: u32, body: &str) -> Result<()> {
-        self.comment_issue_for_target(&GithubTarget::Project(project_id), number, body)
     }
 
     /// Adds a comment to an issue on `target`.
@@ -298,17 +213,6 @@ impl Core {
     }
 
     /// Closes an issue with a reason, and a comment when given.
-    pub fn close_issue(
-        &self,
-        project_id: u32,
-        number: u32,
-        reason: IssueCloseReason,
-        comment: &str,
-    ) -> Result<()> {
-        self.close_issue_for_target(&GithubTarget::Project(project_id), number, reason, comment)
-    }
-
-    /// Closes an issue on `target`.
     pub fn close_issue_for_target(
         &self,
         target: &GithubTarget,
@@ -320,11 +224,6 @@ impl Core {
         github::close_issue(&self.gh, loc.as_loc(), number, reason, comment)
     }
 
-    /// Reopens a closed issue.
-    pub fn reopen_issue(&self, project_id: u32, number: u32) -> Result<()> {
-        self.reopen_issue_for_target(&GithubTarget::Project(project_id), number)
-    }
-
     /// Reopens a closed issue on `target`.
     pub fn reopen_issue_for_target(&self, target: &GithubTarget, number: u32) -> Result<()> {
         let loc = self.resolve_github_location(target)?;
@@ -333,22 +232,6 @@ impl Core {
 
     /// Sets an issue's status; a closing status closes it. `duplicate_of` names the issue a
     /// duplicate repeats.
-    pub fn set_issue_status(
-        &self,
-        project_id: u32,
-        number: u32,
-        status_id: &str,
-        duplicate_of: Option<u32>,
-    ) -> Result<()> {
-        self.set_issue_status_for_target(
-            &GithubTarget::Project(project_id),
-            number,
-            status_id,
-            duplicate_of,
-        )
-    }
-
-    /// Sets an issue's status on `target`.
     pub fn set_issue_status_for_target(
         &self,
         target: &GithubTarget,
@@ -360,11 +243,6 @@ impl Core {
         github::set_issue_status(&self.gh, loc.as_loc(), number, status_id, duplicate_of)
     }
 
-    /// Changes an issue's title, description, assignees and labels.
-    pub fn edit_issue(&self, project_id: u32, number: u32, edit: &IssueEdit) -> Result<()> {
-        self.edit_issue_for_target(&GithubTarget::Project(project_id), number, edit)
-    }
-
     /// Changes an issue's title, description, assignees and labels on `target`.
     pub fn edit_issue_for_target(
         &self,
@@ -374,11 +252,6 @@ impl Core {
     ) -> Result<()> {
         let loc = self.resolve_github_location(target)?;
         github::edit_issue(&self.gh, loc.as_loc(), number, edit)
-    }
-
-    /// Updates a pull request's description body.
-    pub fn edit_pull_request_body(&self, project_id: u32, number: u32, body: &str) -> Result<()> {
-        self.edit_pull_request_body_for_target(&GithubTarget::Project(project_id), number, body)
     }
 
     /// Updates a pull request's description body on `target`.
@@ -398,14 +271,9 @@ impl Core {
         Ok(())
     }
 
-    /// An image embedded in an issue or pull request of the Project's repository, as a
+    /// An image embedded in an issue or pull request of the `target` repository, as a
     /// `data:` URL. Network access: see [`github::fetch_github_image`]; it reads only GitHub's
     /// image hosts, refuses everything else before connecting and returns raster images only.
-    pub fn fetch_github_image(&self, project_id: u32, url: &str) -> Result<String> {
-        self.fetch_github_image_for_target(&GithubTarget::Project(project_id), url)
-    }
-
-    /// An image embedded in an issue or pull request of `target`.
     pub fn fetch_github_image_for_target(
         &self,
         target: &GithubTarget,
@@ -417,16 +285,6 @@ impl Core {
 
     /// Resolves and fetches the avatar for a GitHub user or GitHub App bot (`app/<slug>` or
     /// `<slug>[bot]`) as a `data:` URL.
-    pub fn fetch_github_avatar(
-        &self,
-        project_id: u32,
-        login: &str,
-        size_px: u32,
-    ) -> Result<String> {
-        self.fetch_github_avatar_for_target(&GithubTarget::Project(project_id), login, size_px)
-    }
-
-    /// Resolves and fetches the avatar for a GitHub user or GitHub App bot for `target`.
     pub fn fetch_github_avatar_for_target(
         &self,
         target: &GithubTarget,
@@ -449,18 +307,8 @@ impl Core {
         Ok(())
     }
 
-    /// Open pull requests of the Project's repository that `filter` keeps, matching the
+    /// Open pull requests of the `target` repository that `filter` keeps, matching the
     /// search, if not empty: titles and numbers, or GitHub qualifiers such as `label:bug`.
-    pub fn list_pull_requests(
-        &self,
-        project_id: u32,
-        filter: PullRequestFilter,
-        search: &str,
-    ) -> Result<Vec<PullRequest>> {
-        self.list_pull_requests_for_target(&GithubTarget::Project(project_id), filter, search)
-    }
-
-    /// Open pull requests of `target`.
     pub fn list_pull_requests_for_target(
         &self,
         target: &GithubTarget,
@@ -473,11 +321,6 @@ impl Core {
 
     /// A pull request's description, checks, conversation, allowed merge
     /// methods and changed files.
-    pub fn pull_request_detail(&self, project_id: u32, number: u32) -> Result<PullRequestDetail> {
-        self.pull_request_detail_for_target(&GithubTarget::Project(project_id), number)
-    }
-
-    /// A pull request's detail for `target`.
     pub fn pull_request_detail_for_target(
         &self,
         target: &GithubTarget,
@@ -487,17 +330,8 @@ impl Core {
         github::pull_request_detail(&self.gh, loc.as_loc(), number, false)
     }
 
-    /// [`Core::pull_request_detail`] for a background poll: it reads only the first page of the
-    /// Activity Timeline, reusing the rest from a full read made in the last few minutes.
-    pub fn poll_pull_request_detail(
-        &self,
-        project_id: u32,
-        number: u32,
-    ) -> Result<PullRequestDetail> {
-        self.poll_pull_request_detail_for_target(&GithubTarget::Project(project_id), number)
-    }
-
-    /// [`Core::pull_request_detail_for_target`] for a background poll.
+    /// [`Core::pull_request_detail_for_target`] for a background poll: it reads only the first page
+    /// of the Activity Timeline, reusing the rest from a full read made in the last few minutes.
     pub fn poll_pull_request_detail_for_target(
         &self,
         target: &GithubTarget,
@@ -536,15 +370,6 @@ impl Core {
     /// the form starts with when `None`, plus the local branches it can be opened from.
     /// `head` is validated as an existing local branch that is not a main one. Starts `git`, and
     /// `gh` for the pull request already open.
-    pub fn pull_request_draft(
-        &self,
-        project_id: u32,
-        head: Option<&str>,
-    ) -> Result<PullRequestDraft> {
-        self.pull_request_draft_for_target(&GithubTarget::Project(project_id), head)
-    }
-
-    /// Title, body and base prefilled for a new pull request on `target`.
     pub fn pull_request_draft_for_target(
         &self,
         target: &GithubTarget,
@@ -563,16 +388,6 @@ impl Core {
 
     /// What opening a pull request of the Project's local branch `head` into `base` would do.
     /// Both are validated as branch names and `head` must exist locally. Starts `git` and `gh`.
-    pub fn pull_request_readiness(
-        &self,
-        project_id: u32,
-        head: &str,
-        base: &str,
-    ) -> Result<PullRequestReadiness> {
-        self.pull_request_readiness_for_target(&GithubTarget::Project(project_id), head, base)
-    }
-
-    /// What opening a pull request of `head` into `base` would do on `target`.
     pub fn pull_request_readiness_for_target(
         &self,
         target: &GithubTarget,
@@ -591,15 +406,6 @@ impl Core {
     /// Pushes the chosen head branch of the Project's folder if needed, without checking it
     /// out, then opens a pull request for it with its reviewers, assignees and labels. A
     /// setting GitHub refuses is reported in the result: the pull request exists by then.
-    pub fn create_pull_request(
-        &self,
-        project_id: u32,
-        input: &PullRequestInput,
-    ) -> Result<CreatedPullRequest> {
-        self.create_pull_request_for_target(&GithubTarget::Project(project_id), input)
-    }
-
-    /// Opens a pull request for `target`.
     pub fn create_pull_request_for_target(
         &self,
         target: &GithubTarget,
@@ -631,24 +437,6 @@ impl Core {
     /// Merges a pull request with one of the methods its repository allows,
     /// optionally deleting the branch. With `auto`, GitHub merges it later,
     /// once the checks pass.
-    pub fn merge_pull_request(
-        &self,
-        project_id: u32,
-        number: u32,
-        method: MergeMethod,
-        delete_branch: bool,
-        auto: bool,
-    ) -> Result<()> {
-        self.merge_pull_request_for_target(
-            &GithubTarget::Project(project_id),
-            number,
-            method,
-            delete_branch,
-            auto,
-        )
-    }
-
-    /// Merges a pull request on `target`.
     pub fn merge_pull_request_for_target(
         &self,
         target: &GithubTarget,
@@ -680,11 +468,6 @@ impl Core {
         }
     }
 
-    /// Disables auto-merge on a pull request.
-    pub fn disable_pull_request_auto_merge(&self, project_id: u32, number: u32) -> Result<()> {
-        self.disable_pull_request_auto_merge_for_target(&GithubTarget::Project(project_id), number)
-    }
-
     /// Disables auto-merge on a pull request on `target`.
     pub fn disable_pull_request_auto_merge_for_target(
         &self,
@@ -693,11 +476,6 @@ impl Core {
     ) -> Result<()> {
         let loc = self.resolve_github_location(target)?;
         github::disable_auto_merge(&self.gh, loc.as_loc(), number)
-    }
-
-    /// Adds a conversation comment to a pull request.
-    pub fn comment_pull_request(&self, project_id: u32, number: u32, body: &str) -> Result<()> {
-        self.comment_pull_request_for_target(&GithubTarget::Project(project_id), number, body)
     }
 
     /// Adds a conversation comment to a pull request on `target`.
@@ -711,11 +489,6 @@ impl Core {
         github::comment_pull_request(&self.gh, loc.as_loc(), number, body)
     }
 
-    /// Moves a pull request out of draft (`draft` false), or back into it.
-    pub fn set_pull_request_draft(&self, project_id: u32, number: u32, draft: bool) -> Result<()> {
-        self.set_pull_request_draft_for_target(&GithubTarget::Project(project_id), number, draft)
-    }
-
     /// Moves a pull request out of draft, or back into it, on `target`.
     pub fn set_pull_request_draft_for_target(
         &self,
@@ -725,11 +498,6 @@ impl Core {
     ) -> Result<()> {
         let loc = self.resolve_github_location(target)?;
         github::set_pull_request_draft(&self.gh, loc.as_loc(), number, draft)
-    }
-
-    /// Brings a pull request's branch up to date with its base.
-    pub fn update_pull_request_branch(&self, project_id: u32, number: u32) -> Result<()> {
-        self.update_pull_request_branch_for_target(&GithubTarget::Project(project_id), number)
     }
 
     /// Brings a pull request's branch up to date with its base on `target`.
@@ -753,11 +521,6 @@ impl Core {
         github::rerun_failed_jobs(&self.gh, loc.as_loc(), run_ids)
     }
 
-    /// The people and labels a pull request's settings can pick from.
-    pub fn pull_request_candidates(&self, project_id: u32) -> Result<PullRequestCandidates> {
-        self.pull_request_candidates_for_target(&GithubTarget::Project(project_id))
-    }
-
     /// The people and labels a pull request's settings can pick from for `target`.
     pub fn pull_request_candidates_for_target(
         &self,
@@ -765,16 +528,6 @@ impl Core {
     ) -> Result<PullRequestCandidates> {
         let loc = self.resolve_github_location(target)?;
         github::pull_request_candidates(&self.gh, loc.as_loc())
-    }
-
-    /// Changes a pull request's reviewers, assignees and labels.
-    pub fn edit_pull_request(
-        &self,
-        project_id: u32,
-        number: u32,
-        edit: &PullRequestEdit,
-    ) -> Result<()> {
-        self.edit_pull_request_for_target(&GithubTarget::Project(project_id), number, edit)
     }
 
     /// Changes a pull request's reviewers, assignees and labels on `target`.
@@ -786,11 +539,6 @@ impl Core {
     ) -> Result<()> {
         let loc = self.resolve_github_location(target)?;
         github::edit_pull_request(&self.gh, loc.as_loc(), number, edit)
-    }
-
-    /// Closes a pull request on GitHub without merging it.
-    pub fn close_pull_request(&self, project_id: u32, number: u32) -> Result<()> {
-        self.close_pull_request_for_target(&GithubTarget::Project(project_id), number)
     }
 
     /// Closes a pull request on `target` without merging it.

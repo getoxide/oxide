@@ -47,11 +47,6 @@ pub(crate) fn spawn_after_exit(
     command.spawn().map(drop)
 }
 
-/// Asks every process of group `pgid` to stop what it is doing (SIGINT).
-pub fn interrupt_group(pgid: i32) -> io::Result<()> {
-    signal_group(pgid, libc::SIGINT)
-}
-
 /// SIGINT to the group of the program `pid`, or to it alone when that group is the shell's.
 pub fn interrupt_program(pid: u32, group: Option<u32>, shell_pid: u32) -> io::Result<()> {
     let target =
@@ -60,14 +55,6 @@ pub fn interrupt_program(pid: u32, group: Option<u32>, shell_pid: u32) -> io::Re
         Some(group) if group != shell_pid => signal_group(target(group)?, libc::SIGINT),
         _ => signal_process(target(pid)?, libc::SIGINT),
     })
-}
-
-/// Ends group `pgid` at once without waiting for it; used when its stdout turned hostile.
-pub fn kill_group(pgid: i32) {
-    diag::best_effort(
-        "signal_group",
-        ignore_gone(signal_group(pgid, libc::SIGKILL)),
-    );
 }
 
 /// Whether any process of group `pgid` still exists (zombies included).

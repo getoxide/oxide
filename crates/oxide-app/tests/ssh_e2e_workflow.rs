@@ -256,7 +256,7 @@ async fn full_ssh_workflow_connect_group_agent_paste_files_code_branch_disconnec
         (ssh_tabs[0].id, ssh_tabs[1].id)
     });
     // `new_without_pty` skips PTY auto-start, so open a real multiplexed SSH terminal session in Core.
-    let second_summary = h.core.open_ssh_terminal(key, 80, 24).unwrap();
+    let second_summary = h.core.open_ssh_terminal_in_cwd(key, 80, 24, None).unwrap();
     let second_shell_id = second_summary.id;
     h.handle
         .update(cx, |_, _window, cx| {
@@ -476,7 +476,6 @@ async fn full_ssh_workflow_connect_group_agent_paste_files_code_branch_disconnec
                 selected_id: Some(1),
                 next_id: 3,
             },
-            code: vec![],
             last_half: BTreeMap::new(),
             folded: vec![],
             folded_ssh: vec![],
@@ -490,7 +489,7 @@ async fn full_ssh_workflow_connect_group_agent_paste_files_code_branch_disconnec
     handle2
         .update(cx, |_, window, cx| {
             shell2.update(cx, |shell, cx| {
-                shell.restore_ssh_sessions(window, cx);
+                shell.reconnect_ssh_host(key, window, cx);
             });
         })
         .unwrap();
@@ -503,7 +502,7 @@ async fn full_ssh_workflow_connect_group_agent_paste_files_code_branch_disconnec
                 })
         })
         .await,
-        "expected Session restore to reconnect and restore both SSH tabs"
+        "expected reconnecting after Session restore to bring back both SSH tabs"
     );
     handle2
         .update(cx, |_, window, cx| {

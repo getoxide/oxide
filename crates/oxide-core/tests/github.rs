@@ -6,8 +6,8 @@
     reason = "integration tests: a failed unwrap or panic is a test failure; fixtures start their own repositories and share state through plain mutexes"
 )]
 use oxide_core::{
-    Core, GithubAvailability, IssueCloseReason, IssueEdit, ProjectSummary, PullRequestInput,
-    PullRequestSetting, System, pull_request_link,
+    Core, GithubAvailability, GithubTarget, IssueCloseReason, IssueEdit, ProjectSummary,
+    PullRequestInput, PullRequestSetting, System, pull_request_link,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,6 +66,10 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn target(&self) -> GithubTarget {
+        GithubTarget::Project(self.project.id)
+    }
+
     fn set_gh(&self, state: &serde_json::Value) {
         std::fs::write(self.gh_dir.join("state.json"), state.to_string()).unwrap();
     }
@@ -234,7 +238,9 @@ fn pr_base_branches_come_from_github_and_request_all_pages() {
     state["branches"] = serde_json::json!(["release/next", "main", "develop", "main"]);
     install_gh(&f, &state);
     assert_eq!(
-        f.core.pull_request_base_branches(f.project.id).unwrap(),
+        f.core
+            .pull_request_base_branches_for_target(&f.target())
+            .unwrap(),
         vec!["develop", "main", "release/next"]
     );
     assert!(f.gh_calls().iter().any(|call| call
@@ -251,7 +257,9 @@ fn pr_base_branches_come_from_github_and_request_all_pages() {
 fn gh_runs_with_the_git_hardening_in_its_environment() {
     let f = fixture();
     install_gh(&f, &ok_state());
-    f.core.pull_request_base_branches(f.project.id).unwrap();
+    f.core
+        .pull_request_base_branches_for_target(&f.target())
+        .unwrap();
 
     let calls = f.gh_git_config();
     assert!(!calls.is_empty());
@@ -276,7 +284,7 @@ fn pr_base_branch_errors_are_not_reported_as_an_empty_list() {
     install_gh(&f, &state);
     assert!(
         f.core
-            .pull_request_base_branches(f.project.id)
+            .pull_request_base_branches_for_target(&f.target())
             .unwrap_err()
             .to_string()
             .contains("403")
@@ -292,7 +300,7 @@ fn gh_errors_do_not_show_credentials_embedded_in_a_url() {
     install_gh(&f, &state);
     let message = f
         .core
-        .pull_request_base_branches(f.project.id)
+        .pull_request_base_branches_for_target(&f.target())
         .unwrap_err()
         .to_string();
     assert!(message.contains("https://host/r.git"), "{message}");
@@ -302,7 +310,7 @@ fn gh_errors_do_not_show_credentials_embedded_in_a_url() {
 #[test]
 fn missing_gh_is_reported_with_install_guidance_and_git_still_works() {
     let f = fixture(); // nothing on the PATH
-    let state = f.core.issues_state(f.project.id).unwrap();
+    let state = f.core.issues_state_for_target(&f.target()).unwrap();
     assert_eq!(state.availability, GithubAvailability::Missing);
     assert!(state.guidance.unwrap().contains("Install"));
     assert_eq!(
@@ -315,7 +323,7 @@ fn missing_gh_is_reported_with_install_guidance_and_git_still_works() {
 fn logged_out_gh_is_reported_with_login_guidance_and_git_still_works() {
     let f = fixture();
     install_gh(&f, &serde_json::json!({"auth": "logged_out"}));
-    let state = f.core.issues_state(f.project.id).unwrap();
+    let state = f.core.issues_state_for_target(&f.target()).unwrap();
     assert_eq!(state.availability, GithubAvailability::LoggedOut);
     assert!(state.guidance.unwrap().contains("gh auth login"));
     git(&f.work, &["checkout", "-q", "-b", "feature"]);
@@ -333,10 +341,13 @@ fn gh_is_available_through_a_bat_shim() {
     let f = fixture();
     install_gh(&f, &ok_state());
     std::fs::rename(f.gh_dir.join("gh.cmd"), f.gh_dir.join("gh.bat")).unwrap();
-    let state = f.core.issues_state(f.project.id).unwrap();
+    let state = f.core.issues_state_for_target(&f.target()).unwrap();
     assert_eq!(state.availability, GithubAvailability::Ready);
     assert_eq!(
-        f.core.pull_request_draft(f.project.id, None).unwrap().base,
+        f.core
+            .pull_request_draft_for_target(&f.target(), None)
+            .unwrap()
+            .base,
         "main"
     );
 }
@@ -371,7 +382,10 @@ fn gh_uses_pathext_order_when_multiple_shims_are_installed() {
     )
     .unwrap();
     assert_eq!(
-        f.core.issues_state(f.project.id).unwrap().availability,
+        f.core
+            .issues_state_for_target(&f.target())
+            .unwrap()
+            .availability,
         GithubAvailability::LoggedOut
     );
 }
@@ -381,15 +395,19 @@ fn reloading_the_surface_reuses_auth_status_and_default_branch() {
     let f = fixture();
     install_gh(&f, &ok_state());
     git(&f.work, &["checkout", "-q", "-b", "feature"]);
-    f.core.pull_request_draft(f.project.id, None).unwrap();
     f.core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .pull_request_draft_for_target(&f.target(), None)
+        .unwrap();
+    f.core
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap();
     let before = f.gh_calls().len();
 
-    f.core.pull_request_draft(f.project.id, None).unwrap();
     f.core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .pull_request_draft_for_target(&f.target(), None)
+        .unwrap();
+    f.core
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap();
 
     let again: Vec<_> = f.gh_calls()[before..]
@@ -419,7 +437,10 @@ fn issues_state_at_once(f: &Fixture) -> Vec<GithubAvailability> {
             .map(|_| {
                 scope.spawn(|| {
                     barrier.wait();
-                    f.core.issues_state(f.project.id).unwrap().availability
+                    f.core
+                        .issues_state_for_target(&f.target())
+                        .unwrap()
+                        .availability
                 })
             })
             .collect();
@@ -451,7 +472,10 @@ fn concurrent_checks_of_a_logged_out_gh_share_one_call_but_a_later_ask_checks_ag
     // Logging in afterwards is noticed: a failed check is never cached.
     f.set_gh(&ok_state());
     assert_eq!(
-        f.core.issues_state(f.project.id).unwrap().availability,
+        f.core
+            .issues_state_for_target(&f.target())
+            .unwrap()
+            .availability,
         GithubAvailability::Ready
     );
     assert_eq!(auth_checks(&f), 2);
@@ -468,7 +492,12 @@ fn a_hung_auth_check_does_not_hold_up_changing_where_gh_is_found() {
     state["auth_delay"] = hang.as_secs().into();
     install_gh(&f, &state);
     std::thread::scope(|scope| {
-        let slow = scope.spawn(|| f.core.issues_state(f.project.id).unwrap().availability);
+        let slow = scope.spawn(|| {
+            f.core
+                .issues_state_for_target(&f.target())
+                .unwrap()
+                .availability
+        });
         while auth_checks(&f) == 0 {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -479,7 +508,10 @@ fn a_hung_auth_check_does_not_hold_up_changing_where_gh_is_found() {
         assert!(started.elapsed() < bound, "{:?}", started.elapsed());
         // A check asked after the change runs on its own instead of queueing behind the old one.
         assert_eq!(
-            f.core.issues_state(f.project.id).unwrap().availability,
+            f.core
+                .issues_state_for_target(&f.target())
+                .unwrap()
+                .availability,
             GithubAvailability::Ready
         );
         assert!(started.elapsed() < bound, "{:?}", started.elapsed());
@@ -491,10 +523,15 @@ fn a_hung_auth_check_does_not_hold_up_changing_where_gh_is_found() {
 fn reloading_a_pull_request_reuses_the_repository_and_viewer_metadata() {
     let f = fixture();
     install_gh(&f, &state_with_prs(&[detailed_pr()]));
-    f.core.pull_request_detail(f.project.id, 5).unwrap();
+    f.core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     let before = f.gh_calls().len();
 
-    let again = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let again = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
 
     assert_eq!(again.viewer, "me");
     let calls = &f.gh_calls()[before..];
@@ -538,7 +575,10 @@ fn each_project_reads_its_own_viewer_login() {
     let mut state = state_with_prs(&[detailed_pr()]);
     install_gh(&f, &state);
     assert_eq!(
-        f.core.pull_request_detail(f.project.id, 5).unwrap().viewer,
+        f.core
+            .pull_request_detail_for_target(&f.target(), 5)
+            .unwrap()
+            .viewer,
         "me"
     );
 
@@ -546,7 +586,10 @@ fn each_project_reads_its_own_viewer_login() {
     state["viewer"] = "someone".into();
     f.set_gh(&state);
     assert_eq!(
-        f.core.pull_request_detail(other.id, 5).unwrap().viewer,
+        f.core
+            .pull_request_detail_for_target(&GithubTarget::Project(other.id), 5)
+            .unwrap()
+            .viewer,
         "someone"
     );
 }
@@ -557,13 +600,19 @@ fn draft_is_prefilled_from_the_commits_against_the_default_branch() {
     install_gh(&f, &ok_state());
     git(&f.work, &["checkout", "-q", "-b", "add-things"]);
     commit_file(&f.work, "b.txt", "b\n", "Add b");
-    let one = f.core.pull_request_draft(f.project.id, None).unwrap();
+    let one = f
+        .core
+        .pull_request_draft_for_target(&f.target(), None)
+        .unwrap();
     assert_eq!(one.title, "Add b");
     assert_eq!(one.base, "main");
     assert_eq!(one.head, "add-things");
 
     commit_file(&f.work, "c.txt", "c\n", "Add c");
-    let two = f.core.pull_request_draft(f.project.id, None).unwrap();
+    let two = f
+        .core
+        .pull_request_draft_for_target(&f.target(), None)
+        .unwrap();
     assert_eq!(two.title, "Add things");
     assert_eq!(two.body, "- Add b\n- Add c");
 }
@@ -573,7 +622,10 @@ fn draft_counts_the_commits_beyond_the_default_branch() {
     let f = fixture();
     install_gh(&f, &ok_state());
     git(&f.work, &["checkout", "-q", "-b", "feature"]);
-    let empty = f.core.pull_request_draft(f.project.id, None).unwrap();
+    let empty = f
+        .core
+        .pull_request_draft_for_target(&f.target(), None)
+        .unwrap();
     assert_eq!(empty.readiness.commits_beyond, Some(0));
     assert!(!empty.protected);
 
@@ -581,7 +633,7 @@ fn draft_counts_the_commits_beyond_the_default_branch() {
     commit_file(&f.work, "c.txt", "c\n", "Add c");
     assert_eq!(
         f.core
-            .pull_request_draft(f.project.id, None)
+            .pull_request_draft_for_target(&f.target(), None)
             .unwrap()
             .readiness
             .commits_beyond,
@@ -600,28 +652,28 @@ fn commits_beyond_any_base_are_counted_even_when_github_cannot_answer() {
 
     assert_eq!(
         f.core
-            .pull_request_readiness(f.project.id, "feature", "main")
+            .pull_request_readiness_for_target(&f.target(), "feature", "main")
             .unwrap()
             .commits_beyond,
         Some(2)
     );
     assert_eq!(
         f.core
-            .pull_request_readiness(f.project.id, "feature", "develop")
+            .pull_request_readiness_for_target(&f.target(), "feature", "develop")
             .unwrap()
             .commits_beyond,
         Some(1)
     );
     assert_eq!(
         f.core
-            .pull_request_readiness(f.project.id, "feature", "feature")
+            .pull_request_readiness_for_target(&f.target(), "feature", "feature")
             .unwrap()
             .commits_beyond,
         Some(0)
     );
     assert_eq!(
         f.core
-            .pull_request_readiness(f.project.id, "feature", "release/unknown")
+            .pull_request_readiness_for_target(&f.target(), "feature", "release/unknown")
             .unwrap()
             .commits_beyond,
         None
@@ -656,7 +708,7 @@ fn commits_beyond_refuses_a_base_that_is_not_a_branch_name() {
     ] {
         let err = f
             .core
-            .pull_request_readiness(f.project.id, "feature", base)
+            .pull_request_readiness_for_target(&f.target(), "feature", base)
             .unwrap_err();
         assert!(err.to_string().contains("branch name"), "{base:?}: {err}");
     }
@@ -669,7 +721,7 @@ fn commits_beyond_refuses_an_unknown_project() {
     install_gh(&f, &ok_state());
     assert!(
         f.core
-            .pull_request_readiness(9999, "feature", "main")
+            .pull_request_readiness_for_target(&GithubTarget::Project(9999), "feature", "main")
             .is_err()
     );
 }
@@ -678,7 +730,10 @@ fn commits_beyond_refuses_an_unknown_project() {
 fn draft_on_the_main_branch_reports_it_is_protected() {
     let f = fixture();
     install_gh(&f, &ok_state());
-    let draft = f.core.pull_request_draft(f.project.id, None).unwrap();
+    let draft = f
+        .core
+        .pull_request_draft_for_target(&f.target(), None)
+        .unwrap();
     assert_eq!(draft.head, "main");
     assert!(draft.protected);
     assert_eq!(draft.readiness.commits_beyond, Some(0));
@@ -698,7 +753,7 @@ fn create_pushes_when_needed_and_calls_gh_with_the_chosen_title_base_and_draft()
 
     let pr = f
         .core
-        .create_pull_request(f.project.id, &input("My PR", "main", true))
+        .create_pull_request_for_target(&f.target(), &input("My PR", "main", true))
         .unwrap()
         .pull_request;
 
@@ -720,7 +775,7 @@ fn create_pushes_when_needed_and_calls_gh_with_the_chosen_title_base_and_draft()
     // The new PR is listed by the Surface.
     let listed = f
         .core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap();
     assert_eq!(numbers(&listed), [7]);
 }
@@ -733,7 +788,7 @@ fn create_is_refused_when_the_branch_has_no_commits_beyond_the_base() {
 
     let err = f
         .core
-        .create_pull_request(f.project.id, &input("Empty", "main", false))
+        .create_pull_request_for_target(&f.target(), &input("Empty", "main", false))
         .unwrap_err();
 
     assert!(
@@ -765,7 +820,7 @@ fn create_refuses_a_base_that_is_not_a_branch_name() {
     ] {
         let err = f
             .core
-            .create_pull_request(f.project.id, &input("T", base, false))
+            .create_pull_request_for_target(&f.target(), &input("T", base, false))
             .unwrap_err();
         assert!(err.to_string().contains("branch name"), "{base:?}: {err}");
     }
@@ -788,7 +843,7 @@ fn create_without_draft_omits_the_flag_and_skips_the_push_when_published() {
 
     let pr = f
         .core
-        .create_pull_request(f.project.id, &input("Ready", "develop", false))
+        .create_pull_request_for_target(&f.target(), &input("Ready", "develop", false))
         .unwrap()
         .pull_request;
 
@@ -818,7 +873,7 @@ fn create_from_a_head_already_on_origin_opens_the_pull_request_without_pushing()
 
     let pr = f
         .core
-        .create_pull_request(f.project.id, &input("Published", "main", false))
+        .create_pull_request_for_target(&f.target(), &input("Published", "main", false))
         .unwrap()
         .pull_request;
 
@@ -855,7 +910,7 @@ fn create_from_a_head_diverged_from_origin_is_refused_before_gh() {
 
     let err = f
         .core
-        .create_pull_request(f.project.id, &input("Diverged", "main", false))
+        .create_pull_request_for_target(&f.target(), &input("Diverged", "main", false))
         .unwrap_err();
 
     assert!(err.to_string().contains("behind and ahead"), "{err}");
@@ -868,14 +923,14 @@ fn create_is_refused_from_the_protected_branch_and_without_gh() {
     let f = fixture();
     let err = f
         .core
-        .create_pull_request(f.project.id, &input("T", "main", false))
+        .create_pull_request_for_target(&f.target(), &input("T", "main", false))
         .unwrap_err();
     assert!(err.to_string().contains("Install"), "{err}");
 
     install_gh(&f, &ok_state());
     let err = f
         .core
-        .create_pull_request(f.project.id, &input_from("main", "T", "develop", false))
+        .create_pull_request_for_target(&f.target(), &input_from("main", "T", "develop", false))
         .unwrap_err();
     assert!(err.to_string().contains("main"), "{err}");
     assert!(f.create_calls().is_empty());
@@ -883,7 +938,7 @@ fn create_is_refused_from_the_protected_branch_and_without_gh() {
     git(&f.work, &["checkout", "-q", "-b", "feature"]);
     let err = f
         .core
-        .create_pull_request(f.project.id, &input("  ", "main", false))
+        .create_pull_request_for_target(&f.target(), &input("  ", "main", false))
         .unwrap_err();
     assert!(err.to_string().contains("title"), "{err}");
 }
@@ -896,7 +951,10 @@ fn draft_while_on_main_offers_local_feature_branches_most_recent_first() {
     commit_on(&f.work, "newer", "n.txt", "Add newer", 1_800_000_000);
     git(&f.work, &["branch", "master"]);
 
-    let draft = f.core.pull_request_draft(f.project.id, None).unwrap();
+    let draft = f
+        .core
+        .pull_request_draft_for_target(&f.target(), None)
+        .unwrap();
 
     assert_eq!(
         draft.heads,
@@ -919,12 +977,15 @@ fn draft_prefers_the_checked_out_feature_branch_and_follows_a_chosen_head() {
     git(&f.work, &["checkout", "-q", "older"]);
 
     assert_eq!(
-        f.core.pull_request_draft(f.project.id, None).unwrap().head,
+        f.core
+            .pull_request_draft_for_target(&f.target(), None)
+            .unwrap()
+            .head,
         "older"
     );
     let chosen = f
         .core
-        .pull_request_draft(f.project.id, Some("newer"))
+        .pull_request_draft_for_target(&f.target(), Some("newer"))
         .unwrap();
     assert_eq!(chosen.head, "newer");
     assert_eq!(chosen.title, "Add newer");
@@ -945,7 +1006,9 @@ fn draft_refuses_a_head_that_is_invalid_unknown_or_protected() {
         "main",
     ] {
         assert!(
-            f.core.pull_request_draft(f.project.id, Some(head)).is_err(),
+            f.core
+                .pull_request_draft_for_target(&f.target(), Some(head))
+                .is_err(),
             "{head:?}"
         );
     }
@@ -955,7 +1018,10 @@ fn draft_refuses_a_head_that_is_invalid_unknown_or_protected() {
 fn draft_on_main_without_feature_branches_reports_it_is_protected() {
     let f = fixture();
     install_gh(&f, &ok_state());
-    let draft = f.core.pull_request_draft(f.project.id, None).unwrap();
+    let draft = f
+        .core
+        .pull_request_draft_for_target(&f.target(), None)
+        .unwrap();
     assert!(draft.heads.is_empty());
     assert!(draft.protected);
 }
@@ -969,7 +1035,7 @@ fn create_from_a_branch_not_checked_out_pushes_it_and_opens_its_pull_request() {
 
     let pr = f
         .core
-        .create_pull_request(f.project.id, &input("From main", "main", false))
+        .create_pull_request_for_target(&f.target(), &input("From main", "main", false))
         .unwrap()
         .pull_request;
 
@@ -1015,7 +1081,7 @@ fn create_refuses_a_head_that_is_invalid_unknown_protected_or_the_base() {
     ] {
         let err = f
             .core
-            .create_pull_request(f.project.id, &input_from(head, "T", base, false))
+            .create_pull_request_for_target(&f.target(), &input_from(head, "T", base, false))
             .unwrap_err();
         assert!(err.to_string().contains(says), "{head:?}: {err}");
     }
@@ -1034,14 +1100,14 @@ fn commits_beyond_counts_the_chosen_head_and_refuses_a_bad_one() {
     commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
     assert_eq!(
         f.core
-            .pull_request_readiness(f.project.id, "feature", "main")
+            .pull_request_readiness_for_target(&f.target(), "feature", "main")
             .unwrap()
             .commits_beyond,
         Some(1)
     );
     assert_eq!(
         f.core
-            .pull_request_readiness(f.project.id, "main", "feature")
+            .pull_request_readiness_for_target(&f.target(), "main", "feature")
             .unwrap()
             .commits_beyond,
         Some(0)
@@ -1057,13 +1123,13 @@ fn commits_beyond_counts_the_chosen_head_and_refuses_a_bad_one() {
     ] {
         let err = f
             .core
-            .pull_request_readiness(f.project.id, head, "main")
+            .pull_request_readiness_for_target(&f.target(), head, "main")
             .unwrap_err();
         assert!(err.to_string().contains("branch name"), "{head:?}: {err}");
     }
     let err = f
         .core
-        .pull_request_readiness(f.project.id, "nope", "main")
+        .pull_request_readiness_for_target(&f.target(), "nope", "main")
         .unwrap_err();
     assert!(err.to_string().contains("no local branch"), "{err}");
 }
@@ -1075,7 +1141,7 @@ fn readiness_says_whether_the_head_must_be_pushed_first() {
     commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
     let needs_push = || {
         f.core
-            .pull_request_readiness(f.project.id, "feature", "main")
+            .pull_request_readiness_for_target(&f.target(), "feature", "main")
             .unwrap()
             .needs_push
     };
@@ -1107,7 +1173,7 @@ fn readiness_finds_the_open_pull_request_of_the_same_two_branches() {
     install_gh(&f, &state);
     let open = |base: &str| {
         f.core
-            .pull_request_readiness(f.project.id, "feature", base)
+            .pull_request_readiness_for_target(&f.target(), "feature", base)
             .unwrap()
             .open_pull_request
             .map(|pr| pr.number)
@@ -1125,8 +1191,8 @@ fn a_new_pull_request_gets_its_reviewers_assignees_and_labels() {
     commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
     let created = f
         .core
-        .create_pull_request(
-            f.project.id,
+        .create_pull_request_for_target(
+            &f.target(),
             &PullRequestInput {
                 reviewers: vec!["ana".into()],
                 assignees: vec!["me".into()],
@@ -1138,7 +1204,7 @@ fn a_new_pull_request_gets_its_reviewers_assignees_and_labels() {
     assert!(created.not_set.is_empty());
     let detail = f
         .core
-        .pull_request_detail(f.project.id, created.pull_request.number)
+        .pull_request_detail_for_target(&f.target(), created.pull_request.number)
         .unwrap();
     assert_eq!(detail.assignees, ["me"]);
     assert_eq!(detail.labels[0].name, "bug");
@@ -1154,8 +1220,8 @@ fn a_setting_github_refuses_is_named_while_the_pull_request_and_the_others_stay(
     commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
     let created = f
         .core
-        .create_pull_request(
-            f.project.id,
+        .create_pull_request_for_target(
+            &f.target(),
             &PullRequestInput {
                 reviewers: vec!["ana".into()],
                 assignees: vec!["me".into()],
@@ -1175,7 +1241,7 @@ fn a_setting_github_refuses_is_named_while_the_pull_request_and_the_others_stay(
     );
     let detail = f
         .core
-        .pull_request_detail(f.project.id, created.pull_request.number)
+        .pull_request_detail_for_target(&f.target(), created.pull_request.number)
         .unwrap();
     assert_eq!(detail.assignees, ["me"]);
     assert_eq!(detail.labels[0].name, "bug");
@@ -1191,7 +1257,7 @@ fn a_created_item_that_cannot_be_read_back_is_still_reported_as_created() {
     commit_on(&f.work, "feature", "b.txt", "Add b", 1_800_000_000);
     let pr = f
         .core
-        .create_pull_request(f.project.id, &input("Mine", "main", true))
+        .create_pull_request_for_target(&f.target(), &input("Mine", "main", true))
         .unwrap()
         .pull_request;
     assert_eq!((pr.number, pr.title.as_str(), pr.draft), (7, "Mine", true));
@@ -1199,8 +1265,8 @@ fn a_created_item_that_cannot_be_read_back_is_still_reported_as_created() {
 
     let issue = f
         .core
-        .create_issue(
-            f.project.id,
+        .create_issue_for_target(
+            &f.target(),
             "Broken",
             "Body",
             &["me".into()],
@@ -1216,7 +1282,10 @@ fn a_created_item_that_cannot_be_read_back_is_still_reported_as_created() {
 fn candidates_name_the_repository_and_the_signed_in_user() {
     let f = fixture();
     install_gh(&f, &ok_state());
-    let candidates = f.core.pull_request_candidates(f.project.id).unwrap();
+    let candidates = f
+        .core
+        .pull_request_candidates_for_target(&f.target())
+        .unwrap();
     assert_eq!(candidates.repository, "fake/repo");
     assert_eq!(candidates.viewer, "me");
 }
@@ -1228,7 +1297,7 @@ fn gh_is_only_called_when_asked_so_there_is_no_polling() {
     git(&f.work, &["checkout", "-q", "-b", "feature"]);
     assert!(f.gh_calls().is_empty());
     f.core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap();
     let after_one = f.gh_calls().len();
     assert!(after_one > 0);
@@ -1303,7 +1372,7 @@ fn list_shows_open_pull_requests_mine_or_all_and_searches_them() {
     );
     let all = f
         .core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap();
     assert_eq!(numbers(&all), [1, 2]);
     assert_eq!(all[1].author, "other");
@@ -1311,13 +1380,13 @@ fn list_shows_open_pull_requests_mine_or_all_and_searches_them() {
 
     let mine = f
         .core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::Mine, "")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::Mine, "")
         .unwrap();
     assert_eq!(numbers(&mine), [1]);
 
     let found = f
         .core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "search")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "search")
         .unwrap();
     assert_eq!(numbers(&found), [2]);
 }
@@ -1344,8 +1413,8 @@ fn list_keeps_the_pull_requests_waiting_for_the_users_review() {
     let to_review = |search: &str| {
         numbers(
             &f.core
-                .list_pull_requests(
-                    f.project.id,
+                .list_pull_requests_for_target(
+                    &f.target(),
                     oxide_core::PullRequestFilter::ReviewRequested,
                     search,
                 )
@@ -1394,7 +1463,11 @@ fn list_search_matches_the_title_or_number_ignoring_case() {
     let found = |query: &str| {
         numbers(
             &f.core
-                .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, query)
+                .list_pull_requests_for_target(
+                    &f.target(),
+                    oxide_core::PullRequestFilter::All,
+                    query,
+                )
                 .unwrap(),
         )
     };
@@ -1424,7 +1497,7 @@ fn list_search_sends_github_only_the_qualifiers() {
         "draft:false",
     ] {
         f.core
-            .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, query)
+            .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, query)
             .unwrap();
     }
     let sent: Vec<String> = f
@@ -1446,31 +1519,35 @@ fn list_without_gh_explains_how_to_get_it() {
     let f = fixture();
     let err = f
         .core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap_err();
     assert!(err.to_string().contains("Install"), "{err}");
 }
 
 #[test]
 fn detail_has_description_checks_comments_and_changed_files() {
+    use oxide_core::CheckState;
     let f = fixture();
     install_gh(&f, &state_with_prs(&[detailed_pr()]));
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
 
     assert_eq!(detail.pull_request.title, "Add b");
     assert_eq!(detail.body, "Adds b.");
-    let checks: Vec<(&str, &str)> = detail
+    let checks: Vec<(&str, CheckState)> = detail
         .checks
         .iter()
-        .map(|c| (c.name.as_str(), c.state.as_str()))
+        .map(|c| (c.name.as_str(), c.state))
         .collect();
     assert_eq!(
         checks,
         [
-            ("rust", "success"),
-            ("web", "failure"),
-            ("e2e", "pending"),
-            ("ci/legacy", "success")
+            ("rust", CheckState::Success),
+            ("web", CheckState::Failure),
+            ("e2e", CheckState::Pending),
+            ("ci/legacy", CheckState::Success)
         ]
     );
     assert_eq!(
@@ -1514,7 +1591,6 @@ fn pull_request_detail_interleaves_commits_force_pushes_reviews_and_events() {
     state["timelines"] = serde_json::json!({"5": {
         "id": "PR_kwDO5",
         "url": "https://github.com/fake/repo/pull/5",
-        "participants": {"nodes": [{"login": "other"}, {"login": "reviewer"}]},
         "timelineItems": {"nodes": [
             {"__typename": "PullRequestCommit", "commit": {
                 "oid": "1111111aaaaaaa", "abbreviatedOid": "1111111", "messageHeadline": "Add b",
@@ -1545,9 +1621,11 @@ fn pull_request_detail_interleaves_commits_force_pushes_reviews_and_events() {
     }});
     install_gh(&f, &state);
 
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(detail.node_id, "PR_kwDO5");
-    assert_eq!(detail.participants, ["other", "reviewer"]);
     let action = |actor: &str, at: &str| TimelineAction {
         actor: actor.into(),
         created_at: at.into(),
@@ -1626,7 +1704,10 @@ fn pull_request_detail_falls_back_to_comments_and_reviews_when_the_timeline_quer
         {"id": "PRR_1", "author": {"login": "bob"}, "body": "Ship it", "state": "APPROVED", "submittedAt": "2026-05-01T09:00:00Z"}
     ]);
     install_gh(&f, &state_with_prs(&[pr]));
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(detail.node_id, "");
     assert_eq!(
         detail.timeline,
@@ -1690,7 +1771,7 @@ fn issue_detail_pages_through_a_timeline_longer_than_one_page() {
         serde_json::json!({"42": {"id": "I_kwDO42", "timelineItems": {"nodes": nodes}}});
     install_gh(&f, &state);
 
-    let detail = f.core.issue_detail(f.project.id, 42).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 42).unwrap();
     assert_eq!(detail.timeline.len(), 150);
     assert!(!detail.timeline_truncated);
     assert!(matches!(&detail.timeline[149], TimelineItem::Comment(c) if c.id == "IC_149"));
@@ -1738,11 +1819,17 @@ fn a_polled_issue_detail_reads_only_the_first_timeline_page_and_reuses_the_rest(
     };
 
     // A poll with nothing read before reads the whole timeline.
-    let first = f.core.poll_issue_detail(f.project.id, 42).unwrap();
+    let first = f
+        .core
+        .poll_issue_detail_for_target(&f.target(), 42)
+        .unwrap();
     assert_eq!(first.timeline.len(), 250);
     assert_eq!(timeline_reads(), 3);
 
-    let polled = f.core.poll_issue_detail(f.project.id, 42).unwrap();
+    let polled = f
+        .core
+        .poll_issue_detail_for_target(&f.target(), 42)
+        .unwrap();
     assert_eq!(timeline_reads(), 4, "a poll reads only the first page");
     assert_eq!(
         polled.timeline.len(),
@@ -1754,7 +1841,7 @@ fn a_polled_issue_detail_reads_only_the_first_timeline_page_and_reuses_the_rest(
         matches!(&polled.timeline[249], TimelineItem::Reopened(e) if e.created_at == at_second(249))
     );
 
-    f.core.issue_detail(f.project.id, 42).unwrap();
+    f.core.issue_detail_for_target(&f.target(), 42).unwrap();
     assert_eq!(
         timeline_reads(),
         7,
@@ -1787,9 +1874,14 @@ fn a_polled_pull_request_detail_reads_only_the_first_timeline_page() {
             .count()
     };
 
-    f.core.pull_request_detail(f.project.id, 5).unwrap();
+    f.core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(timeline_reads(), 2);
-    let polled = f.core.poll_pull_request_detail(f.project.id, 5).unwrap();
+    let polled = f
+        .core
+        .poll_pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(timeline_reads(), 3);
     assert_eq!(polled.timeline.len(), 150);
 }
@@ -1820,7 +1912,10 @@ fn a_comment_missing_from_the_timeline_lands_by_time_after_an_older_commit_pushe
     ]}}});
     install_gh(&f, &state);
 
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     let order: Vec<String> = detail
         .timeline
         .iter()
@@ -1872,7 +1967,10 @@ fn a_timeline_beyond_the_page_cap_is_flagged_and_keeps_every_comment_and_review(
         serde_json::json!({"5": {"id": "PR_5", "timelineItems": {"nodes": nodes}}});
     install_gh(&f, &state);
 
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert!(detail.timeline_truncated, "more than the pages read");
     let ids: Vec<String> = detail
         .timeline
@@ -1910,7 +2008,10 @@ fn detail_offers_only_the_merge_methods_the_repository_allows() {
         "rebaseMergeAllowed": false, "deleteBranchOnMerge": true,
     });
     install_gh(&f, &state);
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(detail.merge_methods, [oxide_core::MergeMethod::Squash]);
     assert!(detail.delete_branch_on_merge);
 }
@@ -1925,13 +2026,19 @@ fn detail_respects_viewer_permission_for_merging() {
         "viewerPermission": "READ",
     });
     install_gh(&f, &state);
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert!(!detail.viewer_can_merge);
 
     let f2 = fixture();
     state["repo"]["viewerPermission"] = serde_json::json!("WRITE");
     install_gh(&f2, &state);
-    let detail = f2.core.pull_request_detail(f2.project.id, 5).unwrap();
+    let detail = f2
+        .core
+        .pull_request_detail_for_target(&GithubTarget::Project(f2.project.id), 5)
+        .unwrap();
     assert!(detail.viewer_can_merge);
 }
 
@@ -1949,7 +2056,7 @@ fn listed_pull_requests_carry_their_readiness_and_whether_the_viewer_administers
     install_gh(&f, &state);
     let listed = f
         .core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap();
     let status = listed[0].status.as_ref().expect("list status");
     assert!(!status.viewer_is_admin);
@@ -1959,7 +2066,11 @@ fn listed_pull_requests_carry_their_readiness_and_whether_the_viewer_administers
     install_gh(&f2, &state);
     let listed = f2
         .core
-        .list_pull_requests(f2.project.id, oxide_core::PullRequestFilter::All, "")
+        .list_pull_requests_for_target(
+            &GithubTarget::Project(f2.project.id),
+            oxide_core::PullRequestFilter::All,
+            "",
+        )
         .unwrap();
     assert!(listed[0].status.as_ref().unwrap().viewer_is_admin);
 }
@@ -1969,7 +2080,7 @@ fn comment_sends_the_body_and_shows_up_on_the_next_view() {
     let f = fixture();
     install_gh(&f, &state_with_prs(&[detailed_pr()]));
     f.core
-        .comment_pull_request(f.project.id, 5, "  Thanks!  ")
+        .comment_pull_request_for_target(&f.target(), 5, "  Thanks!  ")
         .unwrap();
     assert!(
         f.gh_calls().contains(
@@ -1978,11 +2089,18 @@ fn comment_sends_the_body_and_shows_up_on_the_next_view() {
                 .to_vec()
         )
     );
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(conversation(&detail.timeline).last().unwrap().1, "Thanks!");
 
     let before = f.gh_calls().len();
-    assert!(f.core.comment_pull_request(f.project.id, 5, "  ").is_err());
+    assert!(
+        f.core
+            .comment_pull_request_for_target(&f.target(), 5, "  ")
+            .is_err()
+    );
     assert_eq!(f.gh_calls().len(), before);
 }
 
@@ -2002,7 +2120,7 @@ fn merge_uses_an_allowed_method_and_can_delete_the_branch() {
 
     let err = f
         .core
-        .merge_pull_request(f.project.id, 5, MergeMethod::Rebase, false, false)
+        .merge_pull_request_for_target(&f.target(), 5, MergeMethod::Rebase, false, false)
         .unwrap_err();
     assert!(err.to_string().contains("rebase"), "{err}");
     assert!(merge_calls().is_empty());
@@ -2017,20 +2135,20 @@ fn merge_uses_an_allowed_method_and_can_delete_the_branch() {
     assert_eq!(settings_reads, 1);
 
     f.core
-        .merge_pull_request(f.project.id, 5, MergeMethod::Squash, true, false)
+        .merge_pull_request_for_target(&f.target(), 5, MergeMethod::Squash, true, false)
         .unwrap();
     assert_eq!(
         merge_calls(),
         [["pr", "merge", "5", "--squash", "--delete-branch"]]
     );
     f.core
-        .merge_pull_request(f.project.id, 5, MergeMethod::Squash, true, true)
+        .merge_pull_request_for_target(&f.target(), 5, MergeMethod::Squash, true, true)
         .unwrap();
     assert_eq!(merge_calls()[1], ["pr", "merge", "5", "--squash", "--auto"]);
     // Merged pull requests leave the open list.
     let open = f
         .core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap();
     assert!(open.is_empty());
 }
@@ -2039,7 +2157,9 @@ fn merge_uses_an_allowed_method_and_can_delete_the_branch() {
 fn closing_a_pull_request_leaves_the_open_list_without_merging() {
     let f = fixture();
     install_gh(&f, &state_with_prs(&[detailed_pr()]));
-    f.core.close_pull_request(f.project.id, 5).unwrap();
+    f.core
+        .close_pull_request_for_target(&f.target(), 5)
+        .unwrap();
     let closes: Vec<_> = f
         .gh_calls()
         .into_iter()
@@ -2049,7 +2169,7 @@ fn closing_a_pull_request_leaves_the_open_list_without_merging() {
     assert!(f.gh_calls().iter().all(|c| c[..2] != ["pr", "merge"]));
     let open = f
         .core
-        .list_pull_requests(f.project.id, oxide_core::PullRequestFilter::All, "")
+        .list_pull_requests_for_target(&f.target(), oxide_core::PullRequestFilter::All, "")
         .unwrap();
     assert!(open.is_empty());
 }
@@ -2084,7 +2204,10 @@ fn detail_reports_who_reviews_who_is_assigned_and_whether_it_can_merge() {
     state["viewer"] = "lorenzo".into();
     state["default_merge"] = "SQUASH".into();
     install_gh(&f, &state);
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
 
     assert_eq!(detail.pull_request.created_at, "2026-05-01T09:00:00Z");
     assert_eq!(detail.merge_state, MergeState::Conflicting);
@@ -2141,7 +2264,10 @@ fn checks_carry_the_link_to_their_run() {
          "targetUrl": "javascript:alert(1)"},
     ]);
     install_gh(&f, &state_with_prs(&[pr]));
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     let urls: Vec<Option<&str>> = detail.checks.iter().map(|c| c.url.as_deref()).collect();
     assert_eq!(
         urls,
@@ -2182,7 +2308,10 @@ fn a_failed_check_says_whether_time_ran_out() {
         {"url": url(8), "messages": ["The action has timed out."]},
     ]);
     install_gh(&f, &state);
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     let timed_out: Vec<&str> = detail
         .checks
         .iter()
@@ -2213,7 +2342,10 @@ fn a_pull_request_opens_when_github_does_not_say_why_checks_failed() {
          "detailsUrl": "https://github.com/fake/repo/actions/runs/1/job/2"},
     ]);
     install_gh(&f, &state_with_prs(&[pr]));
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert!(!detail.checks[0].timed_out);
 }
 
@@ -2226,7 +2358,7 @@ fn read_state(f: &Fixture) -> serde_json::Value {
 fn rerunning_failed_jobs_asks_github_for_each_run() {
     let f = fixture();
     install_gh(&f, &ok_state());
-    let project = oxide_core::GithubTarget::Project(f.project.id);
+    let project = f.target();
     f.core
         .rerun_failed_jobs_for_target(&project, &[77, 78])
         .unwrap();
@@ -2288,7 +2420,10 @@ fn checks_keep_github_s_exact_conclusion() {
         status("status error", "ERROR"),
     ]);
     install_gh(&f, &state_with_prs(&[pr]));
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     let states: Vec<(&str, CheckState)> = detail
         .checks
         .iter()
@@ -2324,7 +2459,10 @@ fn the_default_merge_method_is_github_s_pick_only_when_the_repository_allows_it(
     state["default_merge"] = "SQUASH".into();
     state["repo"] = serde_json::json!({"squashMergeAllowed": false});
     install_gh(&f, &state);
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(detail.default_merge_method, None);
     assert!(detail.merge_methods.contains(&MergeMethod::Merge));
 }
@@ -2336,14 +2474,20 @@ fn after_a_merge_the_next_pull_request_preselects_the_method_just_used() {
     let mut state = state_with_prs(&[detailed_pr(), pr_json(6, "Add c", "add-c", "other")]);
     state["default_merge"] = "MERGE".into();
     install_gh(&f, &state);
-    let detail = f.core.pull_request_detail(f.project.id, 6).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 6)
+        .unwrap();
     assert_eq!(detail.default_merge_method, Some(MergeMethod::Merge));
 
     f.core
-        .merge_pull_request(f.project.id, 5, MergeMethod::Squash, false, false)
+        .merge_pull_request_for_target(&f.target(), 5, MergeMethod::Squash, false, false)
         .unwrap();
 
-    let detail = f.core.pull_request_detail(f.project.id, 6).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 6)
+        .unwrap();
     assert_eq!(detail.default_merge_method, Some(MergeMethod::Squash));
 }
 
@@ -2354,13 +2498,15 @@ fn merge_rereads_the_repository_settings_before_refusing_a_method() {
     let mut state = state_with_prs(&[detailed_pr()]);
     state["repo"] = serde_json::json!({"rebaseMergeAllowed": false});
     install_gh(&f, &state);
-    f.core.pull_request_detail(f.project.id, 5).unwrap();
+    f.core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
 
     // The repository allows rebase merges since the detail was read.
     state["repo"] = serde_json::json!({"rebaseMergeAllowed": true});
     f.set_gh(&state);
     f.core
-        .merge_pull_request(f.project.id, 5, MergeMethod::Rebase, false, false)
+        .merge_pull_request_for_target(&f.target(), 5, MergeMethod::Rebase, false, false)
         .unwrap();
     assert!(
         f.gh_calls()
@@ -2376,14 +2522,20 @@ fn a_draft_is_marked_ready_and_back_through_gh() {
     pr["isDraft"] = true.into();
     install_gh(&f, &state_with_prs(&[pr]));
     f.core
-        .set_pull_request_draft(f.project.id, 5, false)
+        .set_pull_request_draft_for_target(&f.target(), 5, false)
         .unwrap();
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(detail.phase, oxide_core::PullRequestPhase::Open);
     f.core
-        .set_pull_request_draft(f.project.id, 5, true)
+        .set_pull_request_draft_for_target(&f.target(), 5, true)
         .unwrap();
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(detail.phase, oxide_core::PullRequestPhase::Draft);
     let ready: Vec<Vec<String>> = f
         .gh_calls()
@@ -2406,13 +2558,16 @@ fn settings_edit_reviewers_assignees_and_labels_in_one_call() {
         "labels": [{"name": "bug", "color": "d73a4a"}],
     });
     install_gh(&f, &state);
-    let candidates = f.core.pull_request_candidates(f.project.id).unwrap();
+    let candidates = f
+        .core
+        .pull_request_candidates_for_target(&f.target())
+        .unwrap();
     assert_eq!(candidates.users, ["ana", "Zed"]);
     assert_eq!(candidates.labels[0].name, "bug");
 
     f.core
-        .edit_pull_request(
-            f.project.id,
+        .edit_pull_request_for_target(
+            &f.target(),
             5,
             &PullRequestEdit {
                 add_reviewers: vec!["ana".into(), "bob".into()],
@@ -2441,13 +2596,16 @@ fn settings_edit_reviewers_assignees_and_labels_in_one_call() {
             "bug"
         ]]
     );
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(detail.assignees, ["ana"]);
 
     // Nothing to change, nothing to ask GitHub.
     let before = f.gh_calls().len();
     f.core
-        .edit_pull_request(f.project.id, 5, &PullRequestEdit::default())
+        .edit_pull_request_for_target(&f.target(), 5, &PullRequestEdit::default())
         .unwrap();
     assert_eq!(f.gh_calls().len(), before);
 }
@@ -2516,7 +2674,10 @@ fn list_and_search_issues_against_fake_gh() {
         }),
     );
 
-    let all = f.core.list_issues(f.project.id, false, false, "").unwrap();
+    let all = f
+        .core
+        .list_issues_for_target(&f.target(), false, false, "")
+        .unwrap();
     assert_eq!(all.len(), 2);
     assert_eq!(all[0].number, 1);
     assert_eq!(all[0].title, "First issue");
@@ -2526,7 +2687,7 @@ fn list_and_search_issues_against_fake_gh() {
 
     let searched = f
         .core
-        .list_issues(f.project.id, false, false, "parser")
+        .list_issues_for_target(&f.target(), false, false, "parser")
         .unwrap();
     assert_eq!(searched.len(), 1);
     assert_eq!(searched[0].number, 2);
@@ -2552,12 +2713,12 @@ fn a_search_finds_issues_past_the_listed_ones() {
 
     let found = f
         .core
-        .list_issues(f.project.id, false, false, "parser")
+        .list_issues_for_target(&f.target(), false, false, "parser")
         .unwrap();
 
     assert_eq!(found.iter().map(|i| i.number).collect::<Vec<_>>(), [101]);
     f.core
-        .list_issues(f.project.id, false, false, "#101")
+        .list_issues_for_target(&f.target(), false, false, "#101")
         .unwrap();
     assert!(
         f.gh_calls()
@@ -2580,7 +2741,10 @@ fn a_host_without_statuses_still_lists_sub_issue_counts() {
         }),
     );
 
-    let listed = f.core.list_issues(f.project.id, false, false, "").unwrap();
+    let listed = f
+        .core
+        .list_issues_for_target(&f.target(), false, false, "")
+        .unwrap();
 
     assert!(listed[0].status.is_none());
     assert_eq!(listed[0].sub_issues_total, 2);
@@ -2601,10 +2765,13 @@ fn issue_statuses_are_listed_offered_and_set() {
         }),
     );
 
-    let listed = f.core.list_issues(f.project.id, false, false, "").unwrap();
+    let listed = f
+        .core
+        .list_issues_for_target(&f.target(), false, false, "")
+        .unwrap();
     assert_eq!(listed[0].status.as_ref().unwrap().name, "In review");
 
-    let detail = f.core.issue_detail(f.project.id, 7).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 7).unwrap();
     assert_eq!(detail.status.unwrap().id, "IS_review");
     assert_eq!(
         detail.statuses.iter().map(|s| &s.name).collect::<Vec<_>>(),
@@ -2612,7 +2779,7 @@ fn issue_statuses_are_listed_offered_and_set() {
     );
 
     f.core
-        .set_issue_status(f.project.id, 7, "IS_duplicate", Some(3))
+        .set_issue_status_for_target(&f.target(), 7, "IS_duplicate", Some(3))
         .unwrap();
     let change = f
         .gh_calls()
@@ -2654,7 +2821,7 @@ fn view_issue_detail_with_comments() {
         }),
     );
 
-    let detail = f.core.issue_detail(f.project.id, 42).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 42).unwrap();
     assert_eq!(detail.number, 42);
     assert_eq!(detail.title, "Bug in lexer");
     assert_eq!(detail.body, "It crashes on null byte");
@@ -2693,7 +2860,6 @@ fn issue_detail_interleaves_activity_with_comments_from_graphql() {
     state["issues"] = serde_json::json!([issue_42()]);
     state["timelines"] = serde_json::json!({"42": {
         "id": "I_kwDO42",
-        "participants": {"nodes": [{"login": "charlie"}, {"login": "dave"}]},
         "timelineItems": {"nodes": [
             {"__typename": "LabeledEvent", "actor": {"login": "charlie"}, "createdAt": "2026-01-03T10:01:00Z",
              "label": {"name": "bug", "color": "d73a4a"}},
@@ -2719,9 +2885,8 @@ fn issue_detail_interleaves_activity_with_comments_from_graphql() {
     }});
     install_gh(&f, &state);
 
-    let detail = f.core.issue_detail(f.project.id, 42).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 42).unwrap();
     assert_eq!(detail.node_id, "I_kwDO42");
-    assert_eq!(detail.participants, ["charlie", "dave"]);
     let person = |actor: &str, at: &str, login: &str| TimelinePerson {
         actor: actor.into(),
         created_at: at.into(),
@@ -2797,7 +2962,7 @@ fn issue_detail_falls_back_to_its_comments_when_the_timeline_query_fails() {
     let mut state = ok_state();
     state["issues"] = serde_json::json!([issue_42()]);
     install_gh(&f, &state);
-    let detail = f.core.issue_detail(f.project.id, 42).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 42).unwrap();
     assert_eq!(detail.node_id, "");
     assert_eq!(
         detail.timeline,
@@ -2827,8 +2992,8 @@ fn create_comment_and_close_issue_calling_gh() {
     // Create, with an assignee and a label
     let created = f
         .core
-        .create_issue(
-            f.project.id,
+        .create_issue_for_target(
+            &f.target(),
             "New Feature",
             "Feature description",
             &["alice".to_string()],
@@ -2842,22 +3007,25 @@ fn create_comment_and_close_issue_calling_gh() {
     assert_eq!(created.labels[0].name, "bug");
 
     // List after create shows it
-    let list = f.core.list_issues(f.project.id, false, false, "").unwrap();
+    let list = f
+        .core
+        .list_issues_for_target(&f.target(), false, false, "")
+        .unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].number, 10);
 
     // Comment
     f.core
-        .comment_issue(f.project.id, 10, "First thought")
+        .comment_issue_for_target(&f.target(), 10, "First thought")
         .unwrap();
-    let detail = f.core.issue_detail(f.project.id, 10).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 10).unwrap();
     assert_eq!(conversation(&detail.timeline).len(), 1);
     assert_eq!(conversation(&detail.timeline)[0].1, "First thought");
 
     // Close: it leaves the open list and shows in the closed one, with its reason
     f.core
-        .close_issue(
-            f.project.id,
+        .close_issue_for_target(
+            &f.target(),
             10,
             IssueCloseReason::NotPlanned,
             "Out of scope",
@@ -2865,13 +3033,13 @@ fn create_comment_and_close_issue_calling_gh() {
         .unwrap();
     assert!(
         f.core
-            .list_issues(f.project.id, false, false, "")
+            .list_issues_for_target(&f.target(), false, false, "")
             .unwrap()
             .is_empty()
     );
     let closed = f
         .core
-        .list_issues(f.project.id, true, false, "Feature")
+        .list_issues_for_target(&f.target(), true, false, "Feature")
         .unwrap();
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].state, "CLOSED");
@@ -2879,10 +3047,10 @@ fn create_comment_and_close_issue_calling_gh() {
     assert_eq!(closed[0].comments_count, 2);
 
     // Reopen
-    f.core.reopen_issue(f.project.id, 10).unwrap();
+    f.core.reopen_issue_for_target(&f.target(), 10).unwrap();
     assert_eq!(
         f.core
-            .list_issues(f.project.id, false, false, "")
+            .list_issues_for_target(&f.target(), false, false, "")
             .unwrap()
             .len(),
         1
@@ -2927,8 +3095,8 @@ fn edit_issue_changes_text_assignees_and_labels() {
     );
 
     f.core
-        .edit_issue(
-            f.project.id,
+        .edit_issue_for_target(
+            &f.target(),
             3,
             &IssueEdit {
                 title: Some("New title".into()),
@@ -2940,7 +3108,7 @@ fn edit_issue_changes_text_assignees_and_labels() {
             },
         )
         .unwrap();
-    let detail = f.core.issue_detail(f.project.id, 3).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 3).unwrap();
     assert_eq!(detail.title, "New title");
     assert_eq!(detail.body, "New body");
     assert_eq!(detail.assignees, ["alice"]);
@@ -2951,8 +3119,8 @@ fn edit_issue_changes_text_assignees_and_labels() {
     // A blank title is refused before `gh` is asked
     let err = f
         .core
-        .edit_issue(
-            f.project.id,
+        .edit_issue_for_target(
+            &f.target(),
             3,
             &IssueEdit {
                 title: Some("  ".into()),
@@ -2963,7 +3131,10 @@ fn edit_issue_changes_text_assignees_and_labels() {
     assert!(err.to_string().contains("title"), "{err}");
 
     // "Mine" lists only what the signed-in user opened
-    let mine = f.core.list_issues(f.project.id, false, true, "").unwrap();
+    let mine = f
+        .core
+        .list_issues_for_target(&f.target(), false, true, "")
+        .unwrap();
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].number, 3);
 }
@@ -2971,12 +3142,12 @@ fn edit_issue_changes_text_assignees_and_labels() {
 #[test]
 fn issues_state_reports_guidance_when_missing_or_logged_out() {
     let f = fixture();
-    let missing = f.core.issues_state(f.project.id).unwrap();
+    let missing = f.core.issues_state_for_target(&f.target()).unwrap();
     assert_eq!(missing.availability, GithubAvailability::Missing);
     assert!(missing.guidance.as_ref().unwrap().contains("Install"));
 
     install_gh(&f, &serde_json::json!({"auth": "logged_out"}));
-    let logged_out = f.core.issues_state(f.project.id).unwrap();
+    let logged_out = f.core.issues_state_for_target(&f.target()).unwrap();
     assert_eq!(logged_out.availability, GithubAvailability::LoggedOut);
     assert!(
         logged_out
@@ -2987,7 +3158,7 @@ fn issues_state_reports_guidance_when_missing_or_logged_out() {
     );
 
     f.set_gh(&serde_json::json!({"auth": "ok", "issues": []}));
-    let ready = f.core.issues_state(f.project.id).unwrap();
+    let ready = f.core.issues_state_for_target(&f.target()).unwrap();
     assert_eq!(ready.availability, GithubAvailability::Ready);
     assert!(ready.guidance.is_none());
 }
@@ -2996,7 +3167,12 @@ fn issues_state_reports_guidance_when_missing_or_logged_out() {
 fn issue_templates_are_read_from_github_and_a_missing_directory_means_none() {
     let f = fixture();
     install_gh(&f, &ok_state());
-    assert!(f.core.issue_templates(f.project.id).unwrap().is_empty());
+    assert!(
+        f.core
+            .issue_templates_for_target(&f.target())
+            .unwrap()
+            .is_empty()
+    );
 
     let mut state = ok_state();
     state["issue_templates"] = serde_json::json!({
@@ -3005,7 +3181,7 @@ fn issue_templates_are_read_from_github_and_a_missing_directory_means_none() {
         "notes.txt": "not a template",
     });
     install_gh(&f, &state);
-    let files = f.core.issue_templates(f.project.id).unwrap();
+    let files = f.core.issue_templates_for_target(&f.target()).unwrap();
     let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
     assert_eq!(names, ["bug_report.yml", "config.yml"]);
     // The fake `gh` prints through Python, which ends lines with CRLF on Windows.
@@ -3018,7 +3194,10 @@ fn checks_know_whether_branch_protection_requires_them() {
     let mut state = state_with_prs(&[detailed_pr()]);
     state["required_checks"] = serde_json::json!(["rust", "web"]);
     install_gh(&f, &state);
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     let required: Vec<(&str, bool)> = detail
         .checks
         .iter()
@@ -3049,7 +3228,6 @@ fn issue_detail_reads_the_reactions_on_the_issue_and_its_comments() {
             {"content": "ROCKET", "viewerHasReacted": false, "reactors": {"totalCount": 1}},
             {"content": "SOMETHING_NEW", "viewerHasReacted": false, "reactors": {"totalCount": 3}}
         ],
-        "participants": {"nodes": []},
         "timelineItems": {"nodes": [
             {"__typename": "IssueComment", "id": "IC_1", "author": {"login": "dave"}, "body": "Can confirm",
              "createdAt": "2026-01-03T10:30:00Z",
@@ -3058,7 +3236,7 @@ fn issue_detail_reads_the_reactions_on_the_issue_and_its_comments() {
     }});
     install_gh(&f, &state);
 
-    let detail = f.core.issue_detail(f.project.id, 42).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 42).unwrap();
     // Empty groups and kinds GitHub may add later are left out.
     assert_eq!(
         detail.reactions,
@@ -3106,7 +3284,6 @@ fn pull_request_detail_reads_the_reactions_on_the_description_and_reviews() {
         "id": "PR_kwDO5",
         "url": "https://github.com/fake/repo/pull/5",
         "reactionGroups": [{"content": "HOORAY", "viewerHasReacted": false, "reactors": {"totalCount": 4}}],
-        "participants": {"nodes": []},
         "timelineItems": {"nodes": [
             {"__typename": "PullRequestReview", "id": "PRR_2", "author": {"login": "reviewer"}, "body": "Rename it",
              "state": "CHANGES_REQUESTED", "createdAt": "2026-05-01T09:29:00Z", "submittedAt": "2026-05-01T09:30:00Z",
@@ -3115,7 +3292,10 @@ fn pull_request_detail_reads_the_reactions_on_the_description_and_reviews() {
     }});
     install_gh(&f, &state);
 
-    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    let detail = f
+        .core
+        .pull_request_detail_for_target(&f.target(), 5)
+        .unwrap();
     assert_eq!(
         detail.reactions,
         vec![ReactionGroup {
@@ -3152,10 +3332,10 @@ fn toggle_reaction_adds_and_removes_through_typed_graphql_fields() {
     install_gh(&f, &ok_state());
 
     f.core
-        .toggle_reaction(f.project.id, "IC_kwDO1", ReactionContent::Rocket, true)
+        .toggle_reaction_for_target(&f.target(), "IC_kwDO1", ReactionContent::Rocket, true)
         .unwrap();
     f.core
-        .toggle_reaction(f.project.id, "PRR_kwDO2", ReactionContent::ThumbsUp, false)
+        .toggle_reaction_for_target(&f.target(), "PRR_kwDO2", ReactionContent::ThumbsUp, false)
         .unwrap();
 
     let calls = reaction_calls(&f);
@@ -3199,7 +3379,7 @@ fn toggle_reaction_refuses_a_subject_that_is_not_a_node_id_without_calling_gh() 
     ] {
         assert!(
             f.core
-                .toggle_reaction(f.project.id, id, ReactionContent::Heart, true)
+                .toggle_reaction_for_target(&f.target(), id, ReactionContent::Heart, true)
                 .is_err(),
             "{id:?}"
         );
@@ -3217,7 +3397,7 @@ fn toggle_reaction_reports_what_github_refused() {
     install_gh(&f, &state);
     let message = f
         .core
-        .toggle_reaction(f.project.id, "IC_gone", ReactionContent::Laugh, true)
+        .toggle_reaction_for_target(&f.target(), "IC_gone", ReactionContent::Laugh, true)
         .unwrap_err()
         .to_string();
     assert!(message.contains("Could not resolve"), "{message}");
@@ -3243,7 +3423,6 @@ fn issue_detail_resolves_private_user_attachments_from_body_html() {
              <img src=\"https://private-user-images.githubusercontent.com/7/no-id.png?jwt=1\"></p>",
             signed(a)
         ),
-        "participants": {"nodes": []},
         "timelineItems": {"nodes": [
             {"__typename": "IssueComment", "id": "IC_1", "author": {"login": "dave"},
              // A private repository's asset: GitHub signs it the same way, by its uuid.
@@ -3254,7 +3433,7 @@ fn issue_detail_resolves_private_user_attachments_from_body_html() {
     }});
     install_gh(&f, &state);
 
-    let detail = f.core.issue_detail(f.project.id, 42).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 42).unwrap();
     assert_eq!(
         detail.signed_images,
         vec![
@@ -3284,7 +3463,7 @@ fn fetch_github_image_refuses_unknown_projects_and_non_github_urls_without_a_req
     let asset = "https://github.com/user-attachments/assets/84ccda0a-5c4a-4fe4-b897-ed3f90e852b2";
     assert!(
         f.core
-            .fetch_github_image(f.project.id + 100, asset)
+            .fetch_github_image_for_target(&GithubTarget::Project(f.project.id + 100), asset)
             .is_err()
     );
     for url in [
@@ -3298,7 +3477,10 @@ fn fetch_github_image_refuses_unknown_projects_and_non_github_urls_without_a_req
         "data:image/svg+xml,<svg/>",
         "",
     ] {
-        let error = f.core.fetch_github_image(f.project.id, url).unwrap_err();
+        let error = f
+            .core
+            .fetch_github_image_for_target(&f.target(), url)
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -3333,7 +3515,6 @@ fn issue_detail_reads_parent_subissues_and_dependencies() {
                 "10": {
                     "id": "I_10",
                     "url": "https://github.com/fake/repo/issues/10",
-                    "participants": {"nodes": []},
                     "reactionGroups": [],
                     "timelineItems": {"nodes": []},
                     "parent": {
@@ -3406,7 +3587,7 @@ fn issue_detail_reads_parent_subissues_and_dependencies() {
         }),
     );
 
-    let detail = f.core.issue_detail(f.project.id, 10).unwrap();
+    let detail = f.core.issue_detail_for_target(&f.target(), 10).unwrap();
     assert_eq!(detail.parent.as_ref().map(|p| p.number), Some(1));
     assert_eq!(
         detail.parent.as_ref().map(|p| p.cross_repository),
@@ -3497,7 +3678,10 @@ fn list_issues_enriches_parent_subissues_and_open_blockers() {
         }),
     );
 
-    let list = f.core.list_issues(f.project.id, false, false, "").unwrap();
+    let list = f
+        .core
+        .list_issues_for_target(&f.target(), false, false, "")
+        .unwrap();
     assert_eq!(list.len(), 3);
     assert_eq!(list[0].parent, None);
     assert_eq!(list[0].sub_issues_total, 4);
@@ -3534,7 +3718,10 @@ fn list_issues_degrades_cleanly_when_relationships_query_fails() {
         }),
     );
 
-    let list = f.core.list_issues(f.project.id, false, false, "").unwrap();
+    let list = f
+        .core
+        .list_issues_for_target(&f.target(), false, false, "")
+        .unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].parent, None);
     assert_eq!(list[0].sub_issues_total, 0);

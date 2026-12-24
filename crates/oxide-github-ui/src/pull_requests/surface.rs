@@ -434,24 +434,6 @@ impl PullRequestsSurface {
         }
     }
 
-    pub fn set_project(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
-        self.set_context(self.model.terminal_id, project_id, cx);
-    }
-
-    /// Shows what `terminal_id`'s dock had open in `project_id`.
-    pub fn set_context(
-        &mut self,
-        terminal_id: Option<u32>,
-        project_id: Option<u32>,
-        cx: &mut Context<Self>,
-    ) {
-        let context = match project_id {
-            Some(pid) => crate::GithubContext::Project(pid),
-            None => crate::GithubContext::None,
-        };
-        self.set_github_context(terminal_id, &context, cx);
-    }
-
     /// Shows what `terminal_id`'s dock had open in `context` (local Project, remote GitHub
     /// repository, or unlinked remote folder).
     pub fn set_github_context(

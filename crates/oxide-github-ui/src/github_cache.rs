@@ -53,7 +53,7 @@ pub struct GithubProjectCache {
     issue_detail_order: VecDeque<(GithubTarget, u32)>,
     pr_detail_order: VecDeque<(GithubTarget, u32)>,
     in_flight_prefetch: HashSet<GithubTarget>,
-    last_updated_project: Option<GithubTarget>,
+    last_updated_target: Option<GithubTarget>,
 }
 
 impl GithubProjectCache {
@@ -72,13 +72,8 @@ impl GithubProjectCache {
             issue_detail_order: VecDeque::new(),
             pr_detail_order: VecDeque::new(),
             in_flight_prefetch: HashSet::new(),
-            last_updated_project: None,
+            last_updated_target: None,
         }
-    }
-
-    /// Convenience helper to trigger background GitHub prefetch for `project_id`.
-    pub fn prefetch(project_id: u32, cx: &mut App) {
-        Self::prefetch_for_target(GithubTarget::Project(project_id), cx);
     }
 
     /// Convenience helper to trigger background GitHub prefetch for `target`.
@@ -92,39 +87,16 @@ impl GithubProjectCache {
         fetched_at.elapsed() < FRESH_TTL
     }
 
-    pub fn is_prefetching(&self, project_id: u32) -> bool {
-        self.is_prefetching_target(&GithubTarget::Project(project_id))
-    }
-
     pub fn is_prefetching_target(&self, target: &GithubTarget) -> bool {
         self.in_flight_prefetch.contains(target)
     }
 
-    pub fn last_updated_project(&self) -> Option<u32> {
-        match &self.last_updated_project {
-            Some(GithubTarget::Project(id)) => Some(*id),
-            _ => None,
-        }
-    }
-
     pub fn last_updated_target(&self) -> Option<&GithubTarget> {
-        self.last_updated_project.as_ref()
-    }
-
-    pub fn get_state(&self, project_id: u32) -> Option<&(IssuesState, Instant)> {
-        self.get_state_for_target(&GithubTarget::Project(project_id))
+        self.last_updated_target.as_ref()
     }
 
     pub fn get_state_for_target(&self, target: &GithubTarget) -> Option<&(IssuesState, Instant)> {
         self.projects.get(target)?.state.as_ref()
-    }
-
-    pub fn get_issues_list(
-        &self,
-        project_id: u32,
-        key: &IssueListKey,
-    ) -> Option<&(Vec<IssueSummary>, Instant)> {
-        self.get_issues_list_for_target(&GithubTarget::Project(project_id), key)
     }
 
     pub fn get_issues_list_for_target(
@@ -135,14 +107,6 @@ impl GithubProjectCache {
         self.projects.get(target)?.issues_lists.get(key)
     }
 
-    pub fn get_issue_detail(
-        &self,
-        project_id: u32,
-        number: u32,
-    ) -> Option<&(IssueDetail, Instant)> {
-        self.get_issue_detail_for_target(&GithubTarget::Project(project_id), number)
-    }
-
     pub fn get_issue_detail_for_target(
         &self,
         target: &GithubTarget,
@@ -151,23 +115,11 @@ impl GithubProjectCache {
         self.projects.get(target)?.issue_details.get(&number)
     }
 
-    pub fn get_issue_templates(&self, project_id: u32) -> Option<&(IssueTemplateSet, Instant)> {
-        self.get_issue_templates_for_target(&GithubTarget::Project(project_id))
-    }
-
     pub fn get_issue_templates_for_target(
         &self,
         target: &GithubTarget,
     ) -> Option<&(IssueTemplateSet, Instant)> {
         self.projects.get(target)?.issue_templates.as_ref()
-    }
-
-    pub fn get_prs_list(
-        &self,
-        project_id: u32,
-        key: &PrListKey,
-    ) -> Option<&(Vec<PullRequest>, Instant)> {
-        self.get_prs_list_for_target(&GithubTarget::Project(project_id), key)
     }
 
     pub fn get_prs_list_for_target(
@@ -178,24 +130,12 @@ impl GithubProjectCache {
         self.projects.get(target)?.prs_lists.get(key)
     }
 
-    pub fn get_pr_detail(
-        &self,
-        project_id: u32,
-        number: u32,
-    ) -> Option<&(PullRequestDetail, Instant)> {
-        self.get_pr_detail_for_target(&GithubTarget::Project(project_id), number)
-    }
-
     pub fn get_pr_detail_for_target(
         &self,
         target: &GithubTarget,
         number: u32,
     ) -> Option<&(PullRequestDetail, Instant)> {
         self.projects.get(target)?.pr_details.get(&number)
-    }
-
-    pub fn get_candidates(&self, project_id: u32) -> Option<&(PullRequestCandidates, Instant)> {
-        self.get_candidates_for_target(&GithubTarget::Project(project_id))
     }
 
     pub fn get_candidates_for_target(
@@ -205,16 +145,8 @@ impl GithubProjectCache {
         self.projects.get(target)?.candidates.as_ref()
     }
 
-    pub fn put_state(&mut self, project_id: u32, state: IssuesState) {
-        self.put_state_for_target(GithubTarget::Project(project_id), state);
-    }
-
     pub fn put_state_for_target(&mut self, target: GithubTarget, state: IssuesState) {
         self.projects.entry(target).or_default().state = Some((state, Instant::now()));
-    }
-
-    pub fn put_issues_list(&mut self, project_id: u32, key: IssueListKey, list: Vec<IssueSummary>) {
-        self.put_issues_list_for_target(GithubTarget::Project(project_id), key, list);
     }
 
     pub fn put_issues_list_for_target(
@@ -233,10 +165,6 @@ impl GithubProjectCache {
             };
             data.issues_lists.remove(&oldest);
         }
-    }
-
-    pub fn put_issue_detail(&mut self, project_id: u32, number: u32, detail: IssueDetail) {
-        self.put_issue_detail_for_target(GithubTarget::Project(project_id), number, detail);
     }
 
     pub fn put_issue_detail_for_target(
@@ -261,10 +189,6 @@ impl GithubProjectCache {
         }
     }
 
-    pub fn put_issue_templates(&mut self, project_id: u32, templates: IssueTemplateSet) {
-        self.put_issue_templates_for_target(GithubTarget::Project(project_id), templates);
-    }
-
     pub fn put_issue_templates_for_target(
         &mut self,
         target: GithubTarget,
@@ -272,10 +196,6 @@ impl GithubProjectCache {
     ) {
         self.projects.entry(target).or_default().issue_templates =
             Some((templates, Instant::now()));
-    }
-
-    pub fn put_prs_list(&mut self, project_id: u32, key: PrListKey, list: Vec<PullRequest>) {
-        self.put_prs_list_for_target(GithubTarget::Project(project_id), key, list);
     }
 
     pub fn put_prs_list_for_target(
@@ -293,10 +213,6 @@ impl GithubProjectCache {
             };
             data.prs_lists.remove(&oldest);
         }
-    }
-
-    pub fn put_pr_detail(&mut self, project_id: u32, number: u32, detail: PullRequestDetail) {
-        self.put_pr_detail_for_target(GithubTarget::Project(project_id), number, detail);
     }
 
     pub fn put_pr_detail_for_target(
@@ -321,10 +237,6 @@ impl GithubProjectCache {
         }
     }
 
-    pub fn put_candidates(&mut self, project_id: u32, candidates: PullRequestCandidates) {
-        self.put_candidates_for_target(GithubTarget::Project(project_id), candidates);
-    }
-
     pub fn put_candidates_for_target(
         &mut self,
         target: GithubTarget,
@@ -333,19 +245,11 @@ impl GithubProjectCache {
         self.projects.entry(target).or_default().candidates = Some((candidates, Instant::now()));
     }
 
-    pub fn invalidate_issues_lists(&mut self, project_id: u32) {
-        self.invalidate_issues_lists_for_target(&GithubTarget::Project(project_id));
-    }
-
     pub fn invalidate_issues_lists_for_target(&mut self, target: &GithubTarget) {
         if let Some(data) = self.projects.get_mut(target) {
             data.issues_lists.clear();
             data.issues_lists_order.clear();
         }
-    }
-
-    pub fn invalidate_prs_lists(&mut self, project_id: u32) {
-        self.invalidate_prs_lists_for_target(&GithubTarget::Project(project_id));
     }
 
     pub fn invalidate_prs_lists_for_target(&mut self, target: &GithubTarget) {
@@ -377,12 +281,6 @@ impl GithubProjectCache {
             .get(&(PullRequestFilter::All, String::new()))
             .is_some_and(|(_, at)| Self::is_fresh(*at));
         issues_ok && prs_ok
-    }
-
-    /// Background-fetches `IssuesState`, default open issues, and default open PRs for `project_id`
-    /// unless already in-flight or fresh.
-    pub fn prefetch_project(&mut self, project_id: u32, cx: &mut Context<Self>) {
-        self.prefetch_target(GithubTarget::Project(project_id), cx);
     }
 
     /// Background-fetches `IssuesState`, default open issues, and default open PRs for `target`
@@ -453,7 +351,7 @@ impl GithubProjectCache {
                         prs,
                     );
                 }
-                this.last_updated_project = Some(target);
+                this.last_updated_target = Some(target);
                 cx.notify();
             });
         })
@@ -482,38 +380,46 @@ mod tests {
     fn stores_retrieves_and_invalidates_project_entries() {
         let mut cache = GithubProjectCache::new();
         let p1 = GithubTarget::Project(1);
-        assert!(cache.get_state(1).is_none());
+        assert!(cache.get_state_for_target(&p1).is_none());
         assert!(!cache.has_fresh_defaults(&p1));
 
-        cache.put_state(1, ready_state());
-        cache.put_issues_list(1, (false, false, String::new()), Vec::new());
-        cache.put_prs_list(1, (PullRequestFilter::All, String::new()), Vec::new());
+        cache.put_state_for_target(GithubTarget::Project(1), ready_state());
+        cache.put_issues_list_for_target(
+            GithubTarget::Project(1),
+            (false, false, String::new()),
+            Vec::new(),
+        );
+        cache.put_prs_list_for_target(
+            GithubTarget::Project(1),
+            (PullRequestFilter::All, String::new()),
+            Vec::new(),
+        );
         assert!(cache.has_fresh_defaults(&p1));
         assert_eq!(
-            cache.get_state(1).map(|(s, _)| s.availability),
+            cache.get_state_for_target(&p1).map(|(s, _)| s.availability),
             Some(GithubAvailability::Ready)
         );
         assert!(
             cache
-                .get_issues_list(1, &(false, false, String::new()))
+                .get_issues_list_for_target(&p1, &(false, false, String::new()))
                 .is_some()
         );
         assert!(
             cache
-                .get_prs_list(1, &(PullRequestFilter::All, String::new()))
+                .get_prs_list_for_target(&p1, &(PullRequestFilter::All, String::new()))
                 .is_some()
         );
 
-        cache.invalidate_issues_lists(1);
+        cache.invalidate_issues_lists_for_target(&p1);
         assert!(
             cache
-                .get_issues_list(1, &(false, false, String::new()))
+                .get_issues_list_for_target(&p1, &(false, false, String::new()))
                 .is_none()
         );
         assert!(!cache.has_fresh_defaults(&p1));
         assert!(
             cache
-                .get_prs_list(1, &(PullRequestFilter::All, String::new()))
+                .get_prs_list_for_target(&p1, &(PullRequestFilter::All, String::new()))
                 .is_some()
         );
     }
@@ -530,11 +436,11 @@ mod tests {
     fn tracks_in_flight_prefetch_deduplication() {
         let mut cache = GithubProjectCache::new();
         let p42 = GithubTarget::Project(42);
-        assert!(!cache.is_prefetching(42));
+        assert!(!cache.is_prefetching_target(&p42));
         cache.in_flight_prefetch.insert(p42.clone());
-        assert!(cache.is_prefetching(42));
+        assert!(cache.is_prefetching_target(&p42));
         cache.in_flight_prefetch.remove(&p42);
-        assert!(!cache.is_prefetching(42));
+        assert!(!cache.is_prefetching_target(&p42));
     }
 
     #[test]
@@ -543,8 +449,8 @@ mod tests {
         let mut cache = GithubProjectCache::new();
         for idx in 0..200u32 {
             let pid = (idx % 20) + 1;
-            cache.put_issue_detail(
-                pid,
+            cache.put_issue_detail_for_target(
+                GithubTarget::Project(pid),
                 idx,
                 IssueDetail {
                     number: idx,
@@ -559,7 +465,6 @@ mod tests {
                     assignees: vec![],
                     viewer: "me".to_string(),
                     node_id: String::new(),
-                    participants: vec![],
                     timeline: vec![],
                     timeline_truncated: false,
                     reactions: vec![],
@@ -575,8 +480,8 @@ mod tests {
                     statuses: vec![],
                 },
             );
-            cache.put_pr_detail(
-                pid,
+            cache.put_pr_detail_for_target(
+                GithubTarget::Project(pid),
                 idx,
                 PullRequestDetail {
                     pull_request: PullRequest {
@@ -593,7 +498,6 @@ mod tests {
                     },
                     phase: PullRequestPhase::Open,
                     body: String::new(),
-                    head_sha: String::new(),
                     checks: vec![],
                     merge_state: MergeState::Clean,
                     review_decision: None,
@@ -610,15 +514,22 @@ mod tests {
                     viewer_is_admin: false,
                     changed_files: 0,
                     node_id: String::new(),
-                    participants: vec![],
                     timeline: vec![],
                     timeline_truncated: false,
                     reactions: vec![],
                     signed_images: vec![],
                 },
             );
-            cache.put_issues_list(1, (false, false, format!("q-{idx}")), Vec::new());
-            cache.put_prs_list(1, (PullRequestFilter::All, format!("q-{idx}")), Vec::new());
+            cache.put_issues_list_for_target(
+                GithubTarget::Project(1),
+                (false, false, format!("q-{idx}")),
+                Vec::new(),
+            );
+            cache.put_prs_list_for_target(
+                GithubTarget::Project(1),
+                (PullRequestFilter::All, format!("q-{idx}")),
+                Vec::new(),
+            );
         }
 
         let total_issue_details: usize =
@@ -631,18 +542,26 @@ mod tests {
         assert!(cache.projects[&p1].prs_lists.len() <= MAX_CACHED_LIST_KEYS_PER_PROJECT);
 
         // Oldest entries were evicted; newest entries remain.
-        assert!(cache.get_issue_detail(1, 0).is_none());
-        assert!(cache.get_issue_detail(20, 199).is_some());
-        assert!(cache.get_pr_detail(1, 0).is_none());
-        assert!(cache.get_pr_detail(20, 199).is_some());
+        assert!(cache.get_issue_detail_for_target(&p1, 0).is_none());
         assert!(
             cache
-                .get_issues_list(1, &(false, false, "q-0".to_string()))
+                .get_issue_detail_for_target(&GithubTarget::Project(20), 199)
+                .is_some()
+        );
+        assert!(cache.get_pr_detail_for_target(&p1, 0).is_none());
+        assert!(
+            cache
+                .get_pr_detail_for_target(&GithubTarget::Project(20), 199)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_issues_list_for_target(&p1, &(false, false, "q-0".to_string()))
                 .is_none()
         );
         assert!(
             cache
-                .get_issues_list(1, &(false, false, "q-199".to_string()))
+                .get_issues_list_for_target(&p1, &(false, false, "q-199".to_string()))
                 .is_some()
         );
     }

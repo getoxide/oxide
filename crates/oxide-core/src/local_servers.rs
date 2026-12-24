@@ -30,19 +30,6 @@ pub struct LocalServers {
     pub others: Vec<LocalProgram>,
 }
 
-impl LocalServers {
-    /// The distinct ports listened on across both sections.
-    pub fn port_count(&self) -> usize {
-        self.terminals
-            .iter()
-            .flat_map(|terminal| &terminal.programs)
-            .chain(&self.others)
-            .flat_map(|program| &program.ports)
-            .collect::<HashSet<_>>()
-            .len()
-    }
-}
-
 /// The address a local server's port is reached at.
 pub fn local_server_url(port: u16) -> String {
     format!("http://localhost:{port}")
@@ -201,7 +188,6 @@ mod tests {
             ]
         );
         assert!(found.others.is_empty());
-        assert_eq!(found.port_count(), 3);
     }
 
     #[test]
@@ -222,7 +208,6 @@ mod tests {
                 programs: vec![program(210, "sleep", &[]), program(211, "cargo", &[])],
             }]
         );
-        assert_eq!(found.port_count(), 0);
     }
 
     #[test]
@@ -262,7 +247,6 @@ mod tests {
                 program(500, "docker", &[8080])
             ]
         );
-        assert_eq!(found.port_count(), 2);
     }
 
     #[test]
@@ -276,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn a_port_is_counted_once_whoever_shares_it() {
+    fn workers_that_share_a_port_are_one_entry() {
         // Forked workers of one server, and a server of the same port number on another address.
         let found = servers(
             &[
@@ -287,8 +271,6 @@ mod tests {
             &[(201, 8080), (400, 8080), (401, 8080), (401, 8081)],
         );
 
-        assert_eq!(found.port_count(), 2);
-        // The workers are one entry.
         assert_eq!(
             found.others,
             vec![

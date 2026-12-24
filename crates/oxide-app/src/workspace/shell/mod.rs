@@ -859,7 +859,7 @@ impl WorkspaceShell {
                 oxide_core::diag::best_effort(
                     "restart ssh shell from terminal",
                     shell_for_ssh_restart.update(cx, |shell, cx| {
-                        shell.reconnect_ssh_host(&connection_key, true, window, cx);
+                        shell.reconnect_ssh_host(&connection_key, window, cx);
                     }),
                 );
             });

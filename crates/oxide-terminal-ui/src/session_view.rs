@@ -594,9 +594,6 @@ impl TerminalSessionView {
         if let Some(line) = self.model.take_return_line() {
             self.write_bytes(line.into_bytes(), cx);
         }
-        if let Some((command, token)) = self.model.first_command.take() {
-            self.send_block(shell_id, command, token, cx);
-        }
     }
 
     /// Lets go of the current shell before a new one starts, and returns its id.
@@ -849,14 +846,6 @@ impl TerminalSessionView {
         self.send_block(shell_id, command, token, cx);
     }
 
-    /// Runs `command` as the first Command block of a Terminal whose shell is still starting: the
-    /// block shows at once and is sent when the shell has started (ADR-0034, the `ssh` of an SSH
-    /// host). Call it right after the view is created.
-    pub fn run_first_command(&mut self, command: String, cx: &mut Context<Self>) {
-        let token = self.begin_block(command.clone(), cx);
-        self.model.first_command = Some((command, token));
-    }
-
     /// Enters `command` as a new block, at the bottom of the output. Returns the block's token.
     fn begin_block(&mut self, command: String, cx: &mut Context<Self>) -> String {
         self.completion = None;
@@ -887,13 +876,6 @@ impl TerminalSessionView {
             },
         )
         .detach();
-    }
-
-    pub fn interrupt(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.model.shell_id else {
-            return;
-        };
-        run_core(cx, move |core| core.interrupt_terminal(id), |_, _, _| {}).detach();
     }
 
     /// Runs `command` as far as the view is concerned and shows `output` from it.

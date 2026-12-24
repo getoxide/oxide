@@ -121,14 +121,8 @@ fn host_key_trust_mismatch_and_password_auth() {
     assert_eq!(info.alias, "box-pw");
     assert_eq!(server.auth_count(), 1);
 
-    // 3. Disconnect and connect to a different server with a different host key on the same port?
-    // Or update the host's port to a second server? Wait: known_hosts keys by (host, port).
-    // If we stop server 1 and start server 2 on a new port? No, if we want mismatch on the same
-    // (host, port), we can overwrite the host's key in Oxide's known_hosts or test check_ssh_host_key.
+    // 3. A key other than the trusted one is a mismatch.
     core.disconnect_ssh_host(&info.connection_key).unwrap();
-    core.trust_ssh_host_key("127.0.0.1", server.port(), "ssh-ed25519", "AAAAwrongkey==")
-        .unwrap();
-    // Remove the first entry by writing only the wrong key to known_hosts to simulate a key change.
     std::fs::write(
         home.path().join("known_hosts"),
         format!("[127.0.0.1]:{} ssh-ed25519 AAAAwrongkey==\n", server.port()),
@@ -273,10 +267,10 @@ fn multiplexed_terminals_raw_sequences_and_sftp_share_one_connection() {
 
     // Open two multiplexed Terminals on the same host.
     let t1 = core
-        .open_ssh_terminal(&info.connection_key, 80, 24)
+        .open_ssh_terminal_in_cwd(&info.connection_key, 80, 24, None)
         .unwrap();
     let t2 = core
-        .open_ssh_terminal(&info.connection_key, 100, 30)
+        .open_ssh_terminal_in_cwd(&info.connection_key, 100, 30, None)
         .unwrap();
     assert_eq!(t1.ssh.as_ref().unwrap().alias, "mux-host");
     assert_eq!(t2.ssh.as_ref().unwrap().alias, "mux-host");

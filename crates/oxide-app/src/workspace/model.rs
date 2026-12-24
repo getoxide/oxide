@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::{App, AsyncWindowContext, Context, EventEmitter, PromptLevel, Task, Window};
-use oxide_core::{ProjectSummary, TerminalPlace};
+use oxide_core::{GithubTarget, ProjectSummary, TerminalPlace};
 
 use super::session::{
     PersistedSshHost, PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session,
@@ -273,7 +273,7 @@ impl WorkspaceModel {
                     let mut prefetched = Vec::new();
                     if let Some(pid) = this.selected_project().map(|p| p.id) {
                         prefetched.push(pid);
-                        GithubProjectCache::prefetch(pid, cx);
+                        GithubProjectCache::prefetch_for_target(GithubTarget::Project(pid), cx);
                     }
                     for tab in &this.tabs {
                         if prefetched.len() >= 3 {
@@ -284,7 +284,7 @@ impl WorkspaceModel {
                             && this.projects.iter().any(|p| p.id == pid && !p.hidden)
                         {
                             prefetched.push(pid);
-                            GithubProjectCache::prefetch(pid, cx);
+                            GithubProjectCache::prefetch_for_target(GithubTarget::Project(pid), cx);
                         }
                     }
                     cx.notify();
@@ -576,10 +576,6 @@ impl WorkspaceModel {
         self.open_terminal_with_folder(project_id, None, cx);
     }
 
-    pub fn open_terminal_at_folder(&mut self, folder: String, cx: &mut Context<Self>) {
-        self.open_terminal_with_folder(None, Some(folder), cx);
-    }
-
     pub fn open_terminal_for_project(&mut self, project_id: u32, cx: &mut Context<Self>) {
         self.open_terminal(Some(project_id), cx);
         run_core(
@@ -599,20 +595,7 @@ impl WorkspaceModel {
         .detach();
     }
 
-    /// Opens a Terminal outside every Project that keeps `name`, whatever runs in it.
-    pub fn open_named_terminal(
-        &mut self,
-        folder: Option<String>,
-        name: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_terminal_with_folder(None, folder, cx);
-        if let Some(tab_id) = self.selected_tab_id {
-            self.rename_terminal(tab_id, name, cx);
-        }
-    }
-
-    fn open_terminal_with_folder(
+    pub fn open_terminal_with_folder(
         &mut self,
         project_id: Option<u32>,
         folder: Option<String>,
@@ -638,7 +621,7 @@ impl WorkspaceModel {
         self.show_settings = false;
         if let Some(pid) = project_id {
             self.folded_projects.remove(&pid);
-            GithubProjectCache::prefetch(pid, cx);
+            GithubProjectCache::prefetch_for_target(GithubTarget::Project(pid), cx);
         }
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
@@ -1021,11 +1004,6 @@ impl WorkspaceModel {
         .detach();
     }
 
-    pub fn step_terminal(&mut self, direction: isize, cx: &mut Context<Self>) {
-        let order: Vec<u32> = self.tabs.iter().map(|t| t.id).collect();
-        self.step_terminal_in_order(&order, direction, cx);
-    }
-
     pub fn step_terminal_in_order(
         &mut self,
         order: &[u32],
@@ -1135,7 +1113,7 @@ impl WorkspaceModel {
             tab.project_id = place.project_id;
             tab.repository = place.repository;
             if changed_pid && let Some(pid) = place.project_id {
-                GithubProjectCache::prefetch(pid, cx);
+                GithubProjectCache::prefetch_for_target(GithubTarget::Project(pid), cx);
             }
             if let Some(repo) = discover_repo
                 && cx.has_global::<CoreGlobal>()
@@ -1302,15 +1280,6 @@ impl WorkspaceModel {
                 .copied()
                 .unwrap_or(Half::Terminal),
         }
-    }
-
-    pub fn set_split_divider(
-        &mut self,
-        project_id: u32,
-        divider: Option<f32>,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_target_split_divider(&CodeTarget::Project(project_id), divider, cx);
     }
 
     pub fn set_target_split_divider(
@@ -1583,7 +1552,6 @@ impl WorkspaceModel {
                 selected_id: self.selected_tab_id,
                 next_id: self.next_tab_id,
             },
-            code: Vec::new(),
             last_half: self.last_half.clone(),
             folded: self.folded_projects.iter().copied().collect(),
             folded_ssh: self.folded_ssh_hosts.iter().cloned().collect(),

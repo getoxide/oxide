@@ -1,10 +1,11 @@
 use super::list_view::merged_countdown_remaining;
 use super::*;
+use crate::GithubContext;
 use crate::widgets::github_link_drag::test_support::drag_onto_probe;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
-use oxide_core::Core;
 use oxide_core::IssuesState;
+use oxide_core::{Core, GithubTarget};
 use oxide_ui::drag::DraggedGithubLink;
 
 fn sample_pr(number: u32, title: &str) -> PullRequest {
@@ -27,7 +28,6 @@ fn sample_pr_detail(number: u32, title: &str, body: &str) -> PullRequestDetail {
         pull_request: sample_pr(number, title),
         phase: PullRequestPhase::Open,
         body: body.to_string(),
-        head_sha: format!("deadbeef{number}"),
         checks: vec![],
         merge_state: MergeState::Clean,
         review_decision: None,
@@ -44,7 +44,6 @@ fn sample_pr_detail(number: u32, title: &str, body: &str) -> PullRequestDetail {
         viewer_is_admin: false,
         changed_files: 1,
         node_id: format!("PR_node_{number}"),
-        participants: vec![],
         timeline: vec![],
         timeline_truncated: false,
         reactions: vec![],
@@ -100,16 +99,22 @@ fn dragging_a_pull_request_row_carries_its_url_without_opening_it(
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (PullRequestFilter::All, String::new()), vec![pr]);
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
+                    (PullRequestFilter::All, String::new()),
+                    vec![pr],
+                );
             });
-        surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+        surface.update(cx, |s, cx| {
+            s.set_github_context(None, &GithubContext::Project(1), cx)
+        });
 
         let dropped = drag_onto_probe(surface.clone(), "pr-row-10", window, cx);
 
@@ -131,12 +136,12 @@ fn a_late_merge_or_change_leaves_the_pull_request_opened_since(cx: &mut gpui_kit
     let (_temp, handle, surface) = setup_surface(cx);
     cx.update_window(handle, |_, _, cx| {
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(10, cx);
             s.open_detail(12, cx);
             s.finish_pr_merge(10, cx);
             assert_eq!(s.open_number(), Some(12));
-            s.refetch_if_open(&oxide_core::GithubTarget::Project(1), 10, cx);
+            s.refetch_if_open(&GithubTarget::Project(1), 10, cx);
             assert_eq!(s.open_number(), Some(12));
             s.finish_pr_merge(12, cx);
             assert_eq!(s.open_number(), None);
@@ -158,19 +163,23 @@ fn switching_from_loaded_pr_to_uncached_clears_stale_detail_and_renders_summary_
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (PullRequestFilter::All, String::new()), vec![p1, p2]);
-                cache.put_pr_detail(1, 10, d1);
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
+                    (PullRequestFilter::All, String::new()),
+                    vec![p1, p2],
+                );
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 10, d1);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
@@ -211,22 +220,22 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten"), sample_pr(11, "PR Eleven")],
                 );
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(10, cx);
         });
         let req_1 = surface.read(cx).model.detail_request_id;
@@ -236,7 +245,7 @@ fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
         });
         let req_2 = surface.read(cx).model.detail_request_id;
 
-        let p1 = oxide_core::GithubTarget::Project(1);
+        let p1 = GithubTarget::Project(1);
         surface.update(cx, |s, cx| {
             s.apply_detail_result(req_1, &p1, 10, Ok((d1, None)), cx);
         });
@@ -275,24 +284,24 @@ fn switching_to_cached_pr_renders_immediately_without_skeleton(cx: &mut gpui_kit
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten"), sample_pr(12, "PR Twelve")],
                 );
-                cache.put_pr_detail(1, 10, d1);
-                cache.put_pr_detail(1, 12, d3);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 10, d1);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 12, d3);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
@@ -325,23 +334,23 @@ fn merge_split_button_shows_material_spinner_while_merging(cx: &mut gpui_kit::Te
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    pid,
+                cache.put_state_for_target(
+                    GithubTarget::Project(pid),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    pid,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(pid),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten")],
                 );
-                cache.put_pr_detail(pid, 10, d1);
+                cache.put_pr_detail_for_target(GithubTarget::Project(pid), 10, d1);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(pid), cx);
+            s.set_github_context(None, &GithubContext::Project(pid), cx);
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
@@ -370,23 +379,23 @@ fn merged_pr_lingers_as_purple_card_with_progress_bar_then_disappears(
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    pid,
+                cache.put_state_for_target(
+                    GithubTarget::Project(pid),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    pid,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(pid),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten")],
                 );
-                cache.put_pr_detail(pid, 10, d1);
+                cache.put_pr_detail_for_target(GithubTarget::Project(pid), 10, d1);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(pid), cx);
+            s.set_github_context(None, &GithubContext::Project(pid), cx);
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
@@ -457,24 +466,24 @@ fn merged_pr_lingers_for_configured_duration_and_respects_immediate_mode(
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten"), sample_pr(11, "PR Eleven")],
                 );
-                cache.put_pr_detail(1, 10, d1);
-                cache.put_pr_detail(1, 11, d2);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 10, d1);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 11, d2);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(10, cx);
             s.finish_pr_merge(10, cx);
         });
@@ -518,14 +527,18 @@ fn put_cached_list(prs: Vec<PullRequest>, cx: &mut App) {
     GithubProjectCache::try_entity(cx)
         .expect("cache global")
         .update(cx, |cache, _| {
-            cache.put_state(
-                1,
+            cache.put_state_for_target(
+                GithubTarget::Project(1),
                 IssuesState {
                     availability: GithubAvailability::Ready,
                     guidance: None,
                 },
             );
-            cache.put_prs_list(1, (PullRequestFilter::All, String::new()), prs);
+            cache.put_prs_list_for_target(
+                GithubTarget::Project(1),
+                (PullRequestFilter::All, String::new()),
+                prs,
+            );
         });
 }
 
@@ -537,7 +550,9 @@ fn list_card_puts_state_and_number_above_the_title(cx: &mut gpui_kit::TestAppCon
 
     cx.update_window(handle, |_, window, cx| {
         put_cached_list(vec![pr], cx);
-        surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+        surface.update(cx, |s, cx| {
+            s.set_github_context(None, &GithubContext::Project(1), cx)
+        });
         window.render_frame(cx);
 
         let card = window.find("pr-row-1").bounds();
@@ -573,7 +588,9 @@ fn list_skeleton_shares_the_cards_inset(cx: &mut gpui_kit::TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         put_cached_list(vec![sample_pr(1, "PR One")], cx);
-        surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+        surface.update(cx, |s, cx| {
+            s.set_github_context(None, &GithubContext::Project(1), cx)
+        });
         window.render_frame(cx);
         let card_left = window.find("pr-row-1").bounds().left();
 
@@ -601,7 +618,9 @@ fn scrolling_over_list_branches_scrolls_the_list(cx: &mut gpui_kit::TestAppConte
 
     cx.update_window(handle, |_, window, cx| {
         put_cached_list(prs, cx);
-        surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+        surface.update(cx, |s, cx| {
+            s.set_github_context(None, &GithubContext::Project(1), cx)
+        });
         window.render_frame(cx);
 
         let top = window.find("pr-row-1").bounds().top();
@@ -630,23 +649,23 @@ fn clicking_list_branch_pill_does_not_copy_and_opens_detail(cx: &mut gpui_kit::T
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(1, "PR One")],
                 );
-                cache.put_pr_detail(1, 1, detail);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 1, detail);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
         });
         window.render_frame(cx);
         assert!(window.try_find("pr-row-1-head").is_some());
@@ -674,23 +693,23 @@ fn clicking_detail_branch_pill_copies_branch(cx: &mut gpui_kit::TestAppContext) 
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(1, "PR One")],
                 );
-                cache.put_pr_detail(1, 1, detail);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 1, detail);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(1, cx);
         });
         window.render_frame(cx);
@@ -729,27 +748,23 @@ fn insert_created_pr_updates_list_and_cache_immediately(cx: &mut gpui_kit::TestA
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(1, "PR One")],
                 );
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
-            s.insert_created_pr(
-                &oxide_core::GithubTarget::Project(1),
-                &sample_pr(2, "PR Two"),
-                cx,
-            );
+            s.set_github_context(None, &GithubContext::Project(1), cx);
+            s.insert_created_pr(&GithubTarget::Project(1), &sample_pr(2, "PR Two"), cx);
         });
         window.render_frame(cx);
 
@@ -759,7 +774,10 @@ fn insert_created_pr_updates_list_and_cache_immediately(cx: &mut gpui_kit::TestA
         let cache = GithubProjectCache::try_entity(cx).expect("cache global");
         let cached = cache
             .read(cx)
-            .get_prs_list(1, &(PullRequestFilter::All, String::new()))
+            .get_prs_list_for_target(
+                &GithubTarget::Project(1),
+                &(PullRequestFilter::All, String::new()),
+            )
             .expect("cached list")
             .0
             .clone();
@@ -791,23 +809,23 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "PR Ten")],
                 );
-                cache.put_pr_detail(1, 10, d1.clone());
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 10, d1.clone());
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
@@ -824,7 +842,7 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
         surface.update(cx, |s, cx| {
             s.apply_detail_result(
                 req_id,
-                &oxide_core::GithubTarget::Project(1),
+                &GithubTarget::Project(1),
                 10,
                 Ok((d1.clone(), None)),
                 cx,
@@ -868,24 +886,28 @@ fn updating_pr_list_pulses_only_when_entries_change(cx: &mut gpui_kit::TestAppCo
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(1, (PullRequestFilter::All, String::new()), vec![p1.clone()]);
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
+                    (PullRequestFilter::All, String::new()),
+                    vec![p1.clone()],
+                );
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.list_refresh_pulse_gen, 0);
 
         let key = (
-            Some(oxide_core::GithubTarget::Project(1)),
+            Some(GithubTarget::Project(1)),
             PullRequestFilter::All,
             String::new(),
         );
@@ -937,24 +959,24 @@ fn collapsing_pr_comment_and_review_hides_body_and_resets_on_switch(
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_state(
-                    1,
+                cache.put_state_for_target(
+                    GithubTarget::Project(1),
                     IssuesState {
                         availability: GithubAvailability::Ready,
                         guidance: None,
                     },
                 );
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(1, "PR One"), sample_pr(2, "PR Two")],
                 );
-                cache.put_pr_detail(1, 1, d1);
-                cache.put_pr_detail(1, 2, d2);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 1, d1);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 2, d2);
             });
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(1, cx);
         });
         window.render_frame(cx);
@@ -1213,7 +1235,7 @@ fn rerun_takes_the_place_of_merge_while_a_timeout_holds_the_pull_request(
 
         // GitHub took it: the jobs run again, so the merge button is back.
         surface.update(cx, |s, cx| {
-            s.finish_rerun(&oxide_core::GithubTarget::Project(1), 10, &[7], Ok(()), cx);
+            s.finish_rerun(&GithubTarget::Project(1), 10, &[7], Ok(()), cx);
         });
         window.render_frame(cx);
         assert!(window.try_find("pr-rerun-failed").is_none());
@@ -1248,22 +1270,22 @@ fn open_cached_detail(
     GithubProjectCache::try_entity(cx)
         .expect("cache global")
         .update(cx, |cache, _| {
-            cache.put_state(
-                1,
+            cache.put_state_for_target(
+                GithubTarget::Project(1),
                 IssuesState {
                     availability: GithubAvailability::Ready,
                     guidance: None,
                 },
             );
-            cache.put_prs_list(
-                1,
+            cache.put_prs_list_for_target(
+                GithubTarget::Project(1),
                 (PullRequestFilter::All, String::new()),
                 vec![detail.pull_request.clone()],
             );
-            cache.put_pr_detail(1, number, detail);
+            cache.put_pr_detail_for_target(GithubTarget::Project(1), number, detail);
         });
     surface.update(cx, |s, cx| {
-        s.set_project(Some(1), cx);
+        s.set_github_context(None, &GithubContext::Project(1), cx);
         s.open_detail(number, cx);
     });
 }
@@ -1279,31 +1301,31 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
             .expect("cache global")
             .update(cx, |cache, _| {
                 for pid in [1, 2] {
-                    cache.put_state(
-                        pid,
+                    cache.put_state_for_target(
+                        GithubTarget::Project(pid),
                         IssuesState {
                             availability: GithubAvailability::Ready,
                             guidance: None,
                         },
                     );
                 }
-                cache.put_prs_list(
-                    1,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(10, "Project 1 PR")],
                 );
-                cache.put_prs_list(
-                    2,
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(2),
                     (PullRequestFilter::All, String::new()),
                     vec![sample_pr(20, "Project 2 PR")],
                 );
-                cache.put_pr_detail(1, 10, d1);
-                cache.put_pr_detail(2, 20, d2);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 10, d1);
+                cache.put_pr_detail_for_target(GithubTarget::Project(2), 20, d2);
             });
 
         // Open PR #10 in project 1.
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
@@ -1311,7 +1333,7 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
 
         // Switch to project 2 (starts on list) and open PR #20.
         surface.update(cx, |s, cx| {
-            s.set_project(Some(2), cx);
+            s.set_github_context(None, &GithubContext::Project(2), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, PrMode::List);
@@ -1324,7 +1346,7 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
 
         // Switch back to project 1: PR #10 is still open.
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, PrMode::Detail(10));
@@ -1340,7 +1362,7 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
 
         // Switch back to project 2: PR #20 is still open.
         surface.update(cx, |s, cx| {
-            s.set_project(Some(2), cx);
+            s.set_github_context(None, &GithubContext::Project(2), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, PrMode::Detail(20));
@@ -1348,8 +1370,8 @@ fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppCo
         // Go back to list on project 2, switch to project 1 and back: project 2 stays on list.
         surface.update(cx, |s, cx| {
             s.reset_to_list(cx);
-            s.set_project(Some(1), cx);
-            s.set_project(Some(2), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
+            s.set_github_context(None, &GithubContext::Project(2), cx);
         });
         window.render_frame(cx);
         assert_eq!(surface.read(cx).model.mode, PrMode::List);
@@ -1366,12 +1388,12 @@ fn trackpad_back_swipe_navigates_back_from_detail(cx: &mut gpui_kit::TestAppCont
         GithubProjectCache::try_entity(cx)
             .expect("cache global")
             .update(cx, |cache, _| {
-                cache.put_pr_detail(1, 10, detail);
+                cache.put_pr_detail_for_target(GithubTarget::Project(1), 10, detail);
             });
         put_cached_list(vec![sample_pr(10, "PR Ten")], cx);
 
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.open_detail(10, cx);
         });
         window.render_frame(cx);
@@ -1448,7 +1470,7 @@ fn remote_repo_context_loads_cached_prs_and_unlinked_shows_empty_state(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let (_temp, handle, surface) = setup_surface(cx);
-    let remote_target = oxide_core::GithubTarget::RemoteRepo("octo/remote-app".to_string());
+    let remote_target = GithubTarget::RemoteRepo("octo/remote-app".to_string());
 
     cx.update_window(handle, |_, window, cx| {
         GithubProjectCache::try_entity(cx)
@@ -1471,7 +1493,7 @@ fn remote_repo_context_loads_cached_prs_and_unlinked_shows_empty_state(
         surface.update(cx, |s, cx| {
             s.set_github_context(
                 Some(7),
-                &crate::GithubContext::RemoteRepo("octo/remote-app".to_string()),
+                &GithubContext::RemoteRepo("octo/remote-app".to_string()),
                 cx,
             );
         });
@@ -1481,7 +1503,7 @@ fn remote_repo_context_loads_cached_prs_and_unlinked_shows_empty_state(
         assert!(!surface.read(cx).model.remote_unlinked);
 
         surface.update(cx, |s, cx| {
-            s.set_github_context(Some(7), &crate::GithubContext::RemoteUnlinked, cx);
+            s.set_github_context(Some(7), &GithubContext::RemoteUnlinked, cx);
         });
         window.render_frame(cx);
 
@@ -1500,7 +1522,7 @@ fn pr_description_edit_button_opens_editor_and_cancel_restores_description(
     let d = sample_pr_detail(10, "PR Ten", "Original PR description");
     cx.update_window(handle, |_, window, cx| {
         surface.update(cx, |s, cx| {
-            s.model.target = Some(oxide_core::GithubTarget::Project(1));
+            s.model.target = Some(GithubTarget::Project(1));
             s.model.mode = PrMode::Detail(10);
             s.model.set_detail(d);
             s.model.detail_tab = PrDetailTab::Description;
@@ -1529,7 +1551,7 @@ fn the_mascot_sleeps_over_an_empty_list_whatever_the_filter(cx: &mut gpui_kit::T
     let (_temp, handle, surface) = setup_surface(cx);
     cx.update_window(handle, |_, window, cx| {
         surface.update(cx, |s, cx| {
-            s.model.target = Some(oxide_core::GithubTarget::Project(1));
+            s.model.target = Some(GithubTarget::Project(1));
             s.model.state = Some(IssuesState {
                 availability: GithubAvailability::Ready,
                 guidance: None,
@@ -1565,9 +1587,9 @@ fn a_failed_prefetch_shows_its_error_instead_of_an_empty_list(cx: &mut gpui_kit:
     let (_temp, handle, surface) = setup_surface(cx);
     cx.update_window(handle, |_, _, cx| {
         // Core knows no Project 1, so everything it is asked about it fails.
-        GithubProjectCache::prefetch(1, cx);
+        GithubProjectCache::prefetch_for_target(GithubTarget::Project(1), cx);
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             assert!(s.model.awaiting_prefetch);
         });
     })
@@ -1634,8 +1656,8 @@ fn cache_filtered_lists(cx: &mut App) {
     GithubProjectCache::try_entity(cx)
         .expect("cache global")
         .update(cx, |cache, _| {
-            cache.put_state(
-                1,
+            cache.put_state_for_target(
+                GithubTarget::Project(1),
                 IssuesState {
                     availability: GithubAvailability::Ready,
                     guidance: None,
@@ -1656,7 +1678,11 @@ fn cache_filtered_lists(cx: &mut App) {
                     vec![sample_pr(2, "PR Two")],
                 ),
             ] {
-                cache.put_prs_list(1, (filter, String::new()), prs);
+                cache.put_prs_list_for_target(
+                    GithubTarget::Project(1),
+                    (filter, String::new()),
+                    prs,
+                );
             }
         });
 }
@@ -1666,7 +1692,9 @@ fn the_filter_menu_narrows_the_list_to_mine_or_to_review(cx: &mut gpui_kit::Test
     let (_temp, handle, surface) = setup_surface(cx);
     cx.update_window(handle, |_, window, cx| {
         cache_filtered_lists(cx);
-        surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+        surface.update(cx, |s, cx| {
+            s.set_github_context(None, &GithubContext::Project(1), cx)
+        });
         window.render_frame(cx);
         assert_eq!(
             window.find("prs-filter-trigger").label(),
@@ -1706,12 +1734,8 @@ fn a_created_pr_stays_out_of_the_ones_to_review(cx: &mut gpui_kit::TestAppContex
         cache_filtered_lists(cx);
         surface.update(cx, |s, cx| {
             s.model.filter = PullRequestFilter::ReviewRequested;
-            s.set_project(Some(1), cx);
-            s.insert_created_pr(
-                &oxide_core::GithubTarget::Project(1),
-                &sample_pr(9, "PR Nine"),
-                cx,
-            );
+            s.set_github_context(None, &GithubContext::Project(1), cx);
+            s.insert_created_pr(&GithubTarget::Project(1), &sample_pr(9, "PR Nine"), cx);
         });
         window.render_frame(cx);
         assert!(window.try_find("pr-row-2").is_some());
@@ -1728,12 +1752,12 @@ fn a_poll_started_before_the_filter_changed_leaves_the_list_alone(
     cx.update_window(handle, |_, window, cx| {
         cache_filtered_lists(cx);
         surface.update(cx, |s, cx| {
-            s.set_project(Some(1), cx);
+            s.set_github_context(None, &GithubContext::Project(1), cx);
             s.set_filter(PullRequestFilter::ReviewRequested, cx);
             s.show_polled_list(
                 vec![sample_pr(1, "PR One"), sample_pr(2, "PR Two")],
                 (
-                    Some(oxide_core::GithubTarget::Project(1)),
+                    Some(GithubTarget::Project(1)),
                     PullRequestFilter::All,
                     String::new(),
                 ),

@@ -108,7 +108,6 @@ impl TerminalModel {
     /// What a view keeps only for the shell it reads: the running block and the
     /// output modes the shell left on.
     fn reset_shell_state(&mut self) {
-        self.first_command = None;
         self.active_token = None;
         self.remote_foreground_active = false;
         self.replay_bytes_remaining = 0;
@@ -152,10 +151,6 @@ impl TerminalModel {
     /// The shell did not start.
     pub(crate) fn shell_failed_to_start(&mut self, error: String) {
         self.error = Some(error);
-        if self.first_command.take().is_some() {
-            self.set_running(false, String::new());
-            self.active_token = None;
-        }
     }
 
     /// The shell did not take the command of the running block. A block the user stopped before it

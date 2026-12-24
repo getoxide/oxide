@@ -180,24 +180,12 @@ impl LspManager {
         self.client.supports_type_definition(server_lang)
     }
 
-    pub fn supports_workspace_symbols(&self, server_lang: &str) -> bool {
-        self.client.supports_workspace_symbols(server_lang)
-    }
-
-    pub fn root_path(&self) -> &str {
-        self.client.root_path()
-    }
-
     pub fn supports_formatting(&self, server_lang: &str) -> bool {
         self.client.supports_formatting(server_lang)
     }
 
     pub fn supports_range_formatting(&self, server_lang: &str) -> bool {
         self.client.supports_range_formatting(server_lang)
-    }
-
-    pub fn supports_inlay_hints(&self, server_lang: &str) -> bool {
-        self.client.supports_inlay_hints(server_lang)
     }
 
     pub fn supports_document_highlights(&self, server_lang: &str) -> bool {

@@ -316,14 +316,6 @@ pub enum SidebarFocusItem {
     SshGroup(u64),
 }
 
-/// Returns all currently visible group headers and Terminal rows in sidebar display order.
-pub fn visible_sidebar_items(
-    entries: &[SidebarEntry],
-    folded_projects: &BTreeSet<u32>,
-) -> Vec<SidebarFocusItem> {
-    visible_sidebar_items_with_ssh(entries, folded_projects, &BTreeSet::new())
-}
-
 /// Returns all currently visible Project/SSH group headers and Terminal rows in sidebar display order.
 pub fn visible_sidebar_items_with_ssh(
     entries: &[SidebarEntry],
@@ -359,16 +351,6 @@ pub fn visible_sidebar_items_with_ssh(
     items
 }
 
-/// Returns the parent Project group ID if `tab_id` is a child inside a multi-Terminal group.
-pub fn sidebar_parent_group(entries: &[SidebarEntry], tab_id: u32) -> Option<u32> {
-    entries.iter().find_map(|entry| match entry {
-        SidebarEntry::Group { project, tabs } if tabs.iter().any(|t| t.id == tab_id) => {
-            Some(project.id)
-        }
-        _ => None,
-    })
-}
-
 /// Returns the parent group focus item (Project or SSH host) if `tab_id` is inside a multi-Terminal group.
 pub fn sidebar_parent_focus_item(
     entries: &[SidebarEntry],
@@ -383,11 +365,6 @@ pub fn sidebar_parent_focus_item(
         ),
         _ => None,
     })
-}
-
-/// Returns the first child Terminal ID of a Project group, if `project_id` is a multi-Terminal group.
-pub fn sidebar_group_first_child(entries: &[SidebarEntry], project_id: u32) -> Option<u32> {
-    sidebar_group_first_child_for_item(entries, SidebarFocusItem::ProjectGroup(project_id))
 }
 
 /// Returns the first child Terminal ID of a Project or SSH group.
@@ -680,7 +657,7 @@ mod tests {
 
         let mut folded = BTreeSet::new();
         assert_eq!(
-            visible_sidebar_items(&entries, &folded),
+            visible_sidebar_items_with_ssh(&entries, &folded, &BTreeSet::new()),
             vec![
                 SidebarFocusItem::Terminal(1),
                 SidebarFocusItem::ProjectGroup(10),
@@ -689,16 +666,20 @@ mod tests {
                 SidebarFocusItem::Terminal(4),
             ]
         );
-        assert_eq!(sidebar_parent_group(&entries, 1), None);
-        assert_eq!(sidebar_parent_group(&entries, 2), Some(10));
-        assert_eq!(sidebar_parent_group(&entries, 3), Some(10));
-        assert_eq!(sidebar_parent_group(&entries, 4), None);
-        assert_eq!(sidebar_group_first_child(&entries, 10), Some(2));
-        assert_eq!(sidebar_group_first_child(&entries, 20), None);
+        let alpha = SidebarFocusItem::ProjectGroup(10);
+        assert_eq!(sidebar_parent_focus_item(&entries, 1), None);
+        assert_eq!(sidebar_parent_focus_item(&entries, 2), Some(alpha));
+        assert_eq!(sidebar_parent_focus_item(&entries, 3), Some(alpha));
+        assert_eq!(sidebar_parent_focus_item(&entries, 4), None);
+        assert_eq!(sidebar_group_first_child_for_item(&entries, alpha), Some(2));
+        assert_eq!(
+            sidebar_group_first_child_for_item(&entries, SidebarFocusItem::ProjectGroup(20)),
+            None
+        );
 
         folded.insert(10);
         assert_eq!(
-            visible_sidebar_items(&entries, &folded),
+            visible_sidebar_items_with_ssh(&entries, &folded, &BTreeSet::new()),
             vec![
                 SidebarFocusItem::Terminal(1),
                 SidebarFocusItem::ProjectGroup(10),

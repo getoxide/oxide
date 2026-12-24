@@ -180,7 +180,7 @@ fn remote_files_view_and_retained_ssh_code_workspace_work_end_to_end(cx: &mut Te
         let ssh = tab.ssh.as_ref().expect("SSH host on tab").clone();
         let summary = h
             .core
-            .open_ssh_terminal(&ssh.connection_key, 80, 24)
+            .open_ssh_terminal_in_cwd(&ssh.connection_key, 80, 24, None)
             .unwrap();
         let tab_id = tab.id;
         let conn_key = ssh.connection_key;

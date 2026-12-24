@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oxide_platform::terminal::ShellKind;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 
@@ -480,18 +479,6 @@ impl Core {
             .ok_or_else(|| invalid("Key file must be a file in ~/.ssh."))
     }
 
-    /// The command line that connects to the host `alias` added in Oxide. Oxide types it into a
-    /// new Terminal itself (ADR-0016), so what was checked on saving is checked again.
-    pub fn oxide_ssh_command(&self, alias: &str) -> Result<String> {
-        let host = self
-            .oxide_ssh_hosts()?
-            .into_iter()
-            .find(|host| host.alias == alias)
-            .ok_or_else(|| invalid(format!("{alias:?} no longer exists.")))?;
-        let host = self.checked_host(host.id.clone(), &SshHostDraft::from(&host))?;
-        command_line(&host, self.terminal_settings()?.shell)
-    }
-
     /// The non-wildcard `Host` entries of `~/.ssh/config` and the files it includes, with their
     /// read-only connection details.
     pub fn ssh_config_hosts(&self) -> Vec<SshConfigHost> {
@@ -502,19 +489,6 @@ impl Core {
     /// they are written. Read-only and bounded; reads files, so call it off the UI thread.
     pub fn ssh_hosts(&self) -> Vec<String> {
         crate::ssh_config::parse_hosts(&self.user_home)
-    }
-
-    /// The command line that connects to the `~/.ssh/config` host `alias`, the alias quoted for the
-    /// Terminal's shell. Oxide types it into a new Terminal itself (ADR-0016), so anything that is
-    /// not one of [`Core::ssh_hosts`] is refused.
-    pub fn ssh_command(&self, alias: &str) -> Result<String> {
-        if !self.ssh_hosts().iter().any(|host| host == alias) {
-            return Err(Error::Terminal(format!(
-                "{alias:?} is not a host of ~/.ssh/config."
-            )));
-        }
-        let alias = quote_argument(alias, self.terminal_settings()?.shell)?;
-        Ok(format!("ssh -- {alias}"))
     }
 }
 
@@ -606,27 +580,7 @@ fn is_remote_folder(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_REMOTE_FOLDER && !value.chars().any(char::is_control)
 }
 
-/// `ssh -p <port> [-l <user>] [-i <key>] [-J <jump_host>] -- <address>`, each value one literal
-/// word of `shell`.
-fn command_line(host: &SshHost, shell: ShellKind) -> Result<String> {
-    let mut words = vec!["ssh".to_owned(), "-p".to_owned(), host.port.to_string()];
-    for (flag, value) in [
-        ("-l", &host.user),
-        ("-i", &host.key_file),
-        ("-J", &host.jump_host),
-    ] {
-        if let Some(value) = value {
-            words.push(flag.to_owned());
-            words.push(quote_argument(value, shell)?);
-        }
-    }
-    words.push("--".to_owned());
-    words.push(quote_argument(&host.address, shell)?);
-    Ok(words.join(" "))
-}
-
-/// `canonical` as it is stored and typed: Windows' `ssh` does not read the `\\?\` form
-/// canonicalising gives there.
+/// `canonical` as it is stored: without the `\\?\` prefix canonicalising adds on Windows.
 fn stored_path(canonical: &Path) -> Option<String> {
     dunce::simplified(canonical).to_str().map(str::to_owned)
 }
@@ -700,104 +654,9 @@ fn store_hosts(db: &Connection, hosts: &[SshHost]) -> Result<()> {
     Ok(())
 }
 
-/// `argument` as one literal word of `shell`.
-fn quote_argument(argument: &str, shell: ShellKind) -> Result<String> {
-    // Typed into the shell, a control character acts as a key, whatever quotes are around it.
-    if argument.chars().any(char::is_control) {
-        return Err(Error::Terminal(format!(
-            "{argument:?} holds a control character."
-        )));
-    }
-    let powershell = match shell {
-        ShellKind::PowerShell | ShellKind::Pwsh => true,
-        ShellKind::Zsh | ShellKind::Bash => false,
-        ShellKind::Default => cfg!(windows),
-    };
-    if !powershell {
-        return Ok(format!("'{}'", argument.replace('\'', r"'\''")));
-    }
-    // Windows PowerShell passes a double quote to a program unescaped, which can split the argument.
-    if argument.contains('"') {
-        return Err(Error::Terminal(format!(
-            "{argument:?} holds a double quote, which PowerShell cannot pass on."
-        )));
-    }
-    let mut quoted = String::from("'");
-    for character in argument.chars() {
-        // PowerShell reads the typographic single quotes as quotes too.
-        if matches!(
-            character,
-            '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}'
-        ) {
-            quoted.push(character);
-        }
-        quoted.push(character);
-    }
-    quoted.push('\'');
-    Ok(quoted)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn each_shell_reads_the_argument_back_as_one_literal_word() {
-        let alias = "a b;$(x)`y`'z’";
-        for shell in [ShellKind::Zsh, ShellKind::Bash] {
-            assert_eq!(
-                quote_argument(alias, shell).unwrap(),
-                r"'a b;$(x)`y`'\''z’'"
-            );
-        }
-        for shell in [ShellKind::PowerShell, ShellKind::Pwsh] {
-            assert_eq!(quote_argument(alias, shell).unwrap(), "'a b;$(x)`y`''z’’'");
-        }
-    }
-
-    #[test]
-    fn an_added_host_is_typed_as_a_list_of_quoted_arguments() {
-        let mut host = SshHost {
-            id: "box-1".into(),
-            alias: "box".into(),
-            address: "example.com".into(),
-            user: Some("deploy".into()),
-            port: 2222,
-            auth_mode: SshAuthMode::KeyFile,
-            key_file: Some("/h/.ssh/my key's".into()),
-            jump_host: None,
-            default_remote_folder: None,
-            persistent_session: true,
-        };
-        for shell in [ShellKind::Zsh, ShellKind::Bash] {
-            assert_eq!(
-                command_line(&host, shell).unwrap(),
-                r"ssh -p 2222 -l 'deploy' -i '/h/.ssh/my key'\''s' -- 'example.com'"
-            );
-        }
-        for shell in [ShellKind::PowerShell, ShellKind::Pwsh] {
-            assert_eq!(
-                command_line(&host, shell).unwrap(),
-                "ssh -p 2222 -l 'deploy' -i '/h/.ssh/my key''s' -- 'example.com'"
-            );
-        }
-        host.user = None;
-        host.key_file = None;
-        assert_eq!(
-            command_line(&host, ShellKind::Bash).unwrap(),
-            "ssh -p 2222 -- 'example.com'"
-        );
-    }
-
-    #[test]
-    fn what_no_quoting_keeps_together_is_refused() {
-        for shell in [ShellKind::Zsh, ShellKind::Bash, ShellKind::PowerShell] {
-            assert!(quote_argument("a\nb", shell).is_err());
-            assert!(quote_argument("a\u{1b}b", shell).is_err());
-        }
-        assert!(quote_argument("a\" -x\"", ShellKind::PowerShell).is_err());
-        assert_eq!(quote_argument("a\"b", ShellKind::Bash).unwrap(), "'a\"b'");
-    }
 
     #[test]
     fn validates_alias_address_and_port_with_user_facing_errors() {

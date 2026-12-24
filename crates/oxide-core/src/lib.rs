@@ -17,7 +17,6 @@
 //! their types and holds `Core`'s construction and shutdown.
 
 mod branch;
-mod clock;
 mod db;
 pub mod desktop_tools;
 mod discovery;
@@ -62,7 +61,6 @@ pub use oxide_platform::sync::{LockExt, RwLockExt};
 pub use terminal_completion::{TerminalCompletion, TerminalMatch};
 
 pub use branch::{BranchChoice, GitOperation, TerminalBranch};
-pub use clock::{Clock, ManualClock, SystemClock};
 pub use db::MIGRATIONS;
 pub use error::{Error, Result};
 pub use files::import::ImportedEntry;
@@ -71,8 +69,8 @@ pub use files::{
     MAX_FILE_BYTES, MAX_MEDIA_BYTES, TerminalFileTarget, list_dir,
 };
 pub use git::{
-    FETCH_INTERVAL, GitDiffHunk, GitDiffHunkKind, GitFileStatus, git_diff_hunks_at,
-    git_file_statuses_at, git_head_content_at, parse_porcelain_z_status, parse_unified_diff_hunks,
+    FETCH_INTERVAL, GitFileStatus, git_file_statuses_at, git_head_content_at,
+    parse_porcelain_z_status,
 };
 pub use github::{
     CheckState, CheckboxOption, ContactLink, CreatedPullRequest, FormAnswer, FormAnswers,
@@ -97,9 +95,7 @@ pub use oxide_platform::{ListeningPort, ProcessRow};
 pub use oxide_remote::protocol::{RemoteSessionInfo, RemoteTerminalStatus};
 pub use place::TerminalPlace;
 pub use projects::{ProjectSummary, ProjectTrustState};
-pub use remote_daemon::{
-    RemoteTarget, SshTransportMode, verify_remote_binary, verify_remote_binary_with_key,
-};
+pub use remote_daemon::{RemoteTarget, SshTransportMode, verify_remote_binary_with_key};
 pub use search::{
     DEFAULT_MAX_MATCHES_PER_FILE, DEFAULT_MAX_SEARCH_FILE_BYTES, DEFAULT_MAX_SEARCH_RESULTS,
     FileReplaceOutcome, FileSearchResults, MAX_SEARCH_LINE_CHARS, ReplaceResult, SearchCancel,
@@ -111,7 +107,6 @@ pub use ssh_hosts::{
     SSH_SECRET_SERVICE, SshAuthMode, SshHost, SshHostDraft, SshHostValidation, SshKeyFile,
     parse_ssh_host_port, validate_ssh_host_address, validate_ssh_host_alias,
 };
-pub use ssh_known_hosts::HostKeyVerification;
 pub use ssh_transport::{
     RemoteDaemonInstallPolicy, RemoteProject, SshConnectOptions, SshConnectOutcome,
     SshConnectionInfo, SshHostTarget, SshTrustedHostKey,
@@ -158,9 +153,6 @@ pub struct Core {
     /// Each Terminal and the Project it was in when that Project was marked acted upon, so a
     /// keystroke does not write the database again.
     acted_terminals: Mutex<HashSet<(u32, u32)>>,
-    /// Background closes of terminals already taken out of Core, joined at shutdown so no
-    /// shell outlives it.
-    closing_terminals: Mutex<Vec<std::thread::JoinHandle<()>>>,
     language_servers: language_server::LanguageServers,
     dirty_editors: Mutex<HashSet<String>>,
     git: git::GitState,
@@ -239,7 +231,6 @@ impl Core {
             next_terminal_id: AtomicU32::new(1),
             known_projects,
             acted_terminals: Mutex::new(HashSet::new()),
-            closing_terminals: Mutex::new(Vec::new()),
             language_servers: language_server::LanguageServers::default(),
             dirty_editors: Mutex::new(HashSet::new()),
             git: git::GitState::default(),
@@ -259,22 +250,11 @@ impl Core {
         self.language_servers.shutdown();
         self.detach_persistent_and_close_local_terminals();
         self.disconnect_all_ssh_hosts();
-        let closing: Vec<_> = self.closing_terminals.lock_recover().drain(..).collect();
-        for handle in closing {
-            diag::best_effort(
-                "join terminal close",
-                handle.join().map_err(|_| "the closing thread panicked"),
-            );
-        }
     }
 
     /// Ends every shell, then returns.
     pub fn quit(&self) {
         self.shutdown();
-    }
-
-    pub fn home(&self) -> &Path {
-        &self.home
     }
 
     pub fn user_home(&self) -> &Path {

@@ -147,7 +147,7 @@ fn a_path_that_leaves_the_terminal_folder_is_refused() {
         );
         assert!(
             f.core
-                .terminal_file_in_project(terminal, &folder, path)
+                .terminal_file_target(terminal, &folder, path)
                 .is_err(),
             "mapping {path:?}"
         );
@@ -313,33 +313,23 @@ fn a_file_maps_to_the_innermost_project_holding_it() {
     let home = f.folder(terminal);
     assert_eq!(
         f.core
-            .terminal_file_in_project(terminal, &home, "loose.txt")
+            .terminal_file_target(terminal, &home, "project/src/main.rs")
             .unwrap(),
-        None
-    );
-    assert_eq!(
-        f.core
-            .terminal_file_in_project(terminal, &home, "project/src/main.rs")
-            .unwrap(),
-        Some((project, "src/main.rs".to_string()))
+        oxide_core::TerminalFileTarget::Project {
+            project_id: project,
+            path: "src/main.rs".to_string(),
+        }
     );
 
     f.run(terminal, &output, &cd(&project_folder.join("src")), "src");
     let src = f.folder(terminal);
-    assert_eq!(
-        f.core
-            .terminal_file_in_project(terminal, &src, "main.rs")
-            .unwrap(),
-        Some((project, "src/main.rs".to_string()))
-    );
     assert!(
         f.core
-            .terminal_file_in_project(terminal, &home, "main.rs")
+            .terminal_file_target(terminal, &home, "main.rs")
             .is_err(),
         "a folder the shell left is refused"
     );
 
-    // `terminal_file_target` falls back to the Terminal's folder outside every Project.
     assert_eq!(
         f.core
             .terminal_file_target(terminal, &src, "main.rs")
@@ -349,6 +339,7 @@ fn a_file_maps_to_the_innermost_project_holding_it() {
             path: "src/main.rs".to_string(),
         }
     );
+    // Outside every Project the file opens in the Terminal's own folder.
     f.run(terminal, &output, &cd(&f.home), "home");
     let home_again = f.folder(terminal);
     assert_eq!(

@@ -10,10 +10,9 @@
 mod fake_gh;
 mod support;
 
-use oxide_core::{Core, ProjectSummary, ProjectTrustState};
+use oxide_core::{Core, GithubTarget, ProjectSummary, ProjectTrustState};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 use tempfile::TempDir;
 
 fn git(dir: &Path, args: &[&str]) {
@@ -147,12 +146,12 @@ fn looking_at_an_untrusted_project_runs_nothing() {
     h.core.list_dir(project.id, "").unwrap();
     h.core.read_file(project.id, "a.txt").unwrap();
     h.core.find_files(project.id, "a").unwrap();
-    // The automatic fetch must not reach the remote before the user acts.
-    assert!(!h.core.fetch_project_at(project.id, Instant::now()).unwrap());
 
     // Opening a terminal runs read-only git status/branch tracking on the untrusted repo.
     let term = h.core.start_block_terminal(Some(project.id)).unwrap();
     let _branch = h.core.terminal_branches(term.id);
+    // The periodic remote check must not reach the remote before the user acts.
+    assert!(!h.core.check_terminal_branch_remote(term.id).unwrap());
     h.core.close_terminal(term.id).unwrap();
 
     // Reading PR draft runs read-only git log on the signed commit.
@@ -165,7 +164,7 @@ fn looking_at_an_untrusted_project_runs_nothing() {
     h.core.set_gh_search_path(Some(vec![gh_dir]));
     let draft = h
         .core
-        .pull_request_draft(project.id, Some("feature"))
+        .pull_request_draft_for_target(&GithubTarget::Project(project.id), Some("feature"))
         .unwrap();
     assert_eq!(draft.title, "feature commit");
 

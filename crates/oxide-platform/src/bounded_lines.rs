@@ -7,11 +7,6 @@ use std::io::{self, BufRead, ErrorKind};
 /// Cap for a log-like line: stderr, language server headers, service output.
 pub const LOG_LINE_CAP: usize = 64 * 1024;
 
-/// Whether `error` came from [`read_bounded_line`] hitting its cap.
-pub fn is_line_too_long(error: &io::Error) -> bool {
-    error.kind() == ErrorKind::InvalidData && error.to_string().starts_with("line exceeds")
-}
-
 /// Reads one line into `buf` (cleared first), without its trailing `\n` or `\r\n`. Returns
 /// `Ok(false)` at end of input. A line longer than `cap` bytes fails with `InvalidData`; at most
 /// `cap` bytes are ever held, and the caller should stop reading since the stream is mid-line.
@@ -114,7 +109,7 @@ mod tests {
         let mut lines = BoundedLines::new(Cursor::new("ok\nxxxxxxxxxx\nafter\n"), 5);
         assert_eq!(lines.next().unwrap().unwrap(), "ok");
         let error = lines.next().unwrap().unwrap_err();
-        assert!(is_line_too_long(&error));
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert!(lines.next().is_none());
     }
 
@@ -140,6 +135,9 @@ mod tests {
             }
         }
         let mut lines = BoundedLines::new(BufReader::new(Endless(0)), LOG_LINE_CAP);
-        assert!(is_line_too_long(&lines.next().unwrap().unwrap_err()));
+        assert_eq!(
+            lines.next().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
     }
 }

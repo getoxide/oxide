@@ -178,7 +178,6 @@ struct TabBuffer {
     diag_gutter_icons: LineDecorationCollection,
     diag_gutter_ranges: RefCell<Vec<Range<usize>>>,
     _syntax_diag_task: Option<Task<()>>,
-    last_edited_line: Option<u32>,
     snippets: SnippetRegistry,
     snippet_session: Option<SnippetSession>,
     cursor_history: SelectionHistory,
@@ -568,15 +567,6 @@ impl CodeWorkbenchView {
         self.active_tab().is_some_and(|t| !t.loading)
     }
 
-    pub fn saved_ssh_tabs(
-        storage: &oxide_ui::storage::UiStorage,
-        connection_key: &str,
-    ) -> Vec<String> {
-        Self::saved_code_session(storage, &format!("ssh:{connection_key}"))
-            .map(|session| session.all_paths())
-            .unwrap_or_default()
-    }
-
     pub fn saved_code_session(
         storage: &oxide_ui::storage::UiStorage,
         context: &str,
@@ -818,10 +808,6 @@ impl CodeWorkbenchView {
         self.model.signature_help()
     }
 
-    pub fn project_id(&self) -> u32 {
-        self.project_id.unwrap_or(0)
-    }
-
     pub fn active_path(&self) -> Option<&str> {
         self.model.active_path()
     }
@@ -864,22 +850,12 @@ impl CodeWorkbenchView {
         self.model.group_tabs(group)
     }
 
-    pub fn editor_group_active_path(&self, group: usize) -> Option<&str> {
-        self.model.group_active_path(group)
-    }
-
     pub fn is_editor_split_collapsed(&self) -> bool {
         self.model.is_editor_split_collapsed()
     }
 
     pub fn editor_split_ratio(&self) -> f32 {
         self.model.editor_split_ratio()
-    }
-
-    pub fn update_editor_area_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        if self.model.update_editor_area_width(width) {
-            cx.notify();
-        }
     }
 
     pub fn split_active_tab_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -920,10 +896,6 @@ impl CodeWorkbenchView {
 
     pub fn is_indentation_popover_open(&self) -> bool {
         self.indentation_popover_open
-    }
-
-    pub fn active_language(&self) -> Option<String> {
-        self.active_tab().map(EditorTab::effective_language)
     }
 
     pub fn active_markdown_scroll_y(&self) -> Option<f32> {
@@ -987,11 +959,6 @@ impl CodeWorkbenchView {
             .unwrap_or_default()
     }
 
-    pub fn set_problems_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.problems_open = open;
-        cx.notify();
-    }
-
     pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
         self.lsp.state_for(language).status
     }
@@ -1024,31 +991,6 @@ impl CodeWorkbenchView {
 
     pub fn active_indentation_detected(&self) -> bool {
         self.active_tab().is_some_and(|t| t.indentation_detected)
-    }
-
-    pub fn apply_indentation_settings(
-        &mut self,
-        insert_spaces: bool,
-        tab_size: u16,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.insert_spaces = insert_spaces;
-        self.settings.tab_size = tab_size;
-        let storage = CoreGlobal::read(cx).storage.clone();
-        self.settings = preferences::set_code_editor(&storage, &self.settings);
-        let tab = TabSize {
-            tab_size: usize::from(self.settings.tab_size),
-            hard_tabs: !self.settings.insert_spaces,
-        };
-        for open_tab in self.model.tabs_mut() {
-            open_tab.insert_spaces = self.settings.insert_spaces;
-            open_tab.tab_size = self.settings.tab_size;
-            open_tab.indentation_detected = false;
-            open_tab.buffer.editor_state.update(cx, |s, cx| {
-                s.set_tab_size(tab, cx);
-            });
-        }
-        cx.notify();
     }
 
     /// Sets indentation mode/size for the active tab only without modifying global defaults.

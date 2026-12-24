@@ -242,27 +242,6 @@ pub fn trust_known_host(
 }
 
 impl Core {
-    /// Checks a remote host's public key against Oxide's private `known_hosts` store and the
-    /// user's `~/.ssh/known_hosts` (read-only).
-    pub fn check_ssh_host_key(
-        &self,
-        host: &str,
-        port: u16,
-        algorithm: &str,
-        key_bytes: &[u8],
-    ) -> Result<HostKeyVerification> {
-        let _guard = self.known_hosts_lock.lock_recover();
-        let oxide_known_hosts = self.home.join(KNOWN_HOSTS_FILE);
-        let user_known_hosts = self.user_home.join(".ssh").join(KNOWN_HOSTS_FILE);
-        check_known_hosts(
-            &[&oxide_known_hosts, &user_known_hosts],
-            host,
-            port,
-            algorithm,
-            key_bytes,
-        )
-    }
-
     /// Persists a trusted remote host key in Oxide's private `known_hosts` store (`0600`).
     pub fn trust_ssh_host_key(
         &self,

@@ -26,7 +26,7 @@ use oxide_app_lib::workspace::session::{
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_core::{Core, SshAuthMode, SshHostDraft, SshHostTarget};
 use oxide_terminal_ui::picker_search::{
-    PickerRow, PickerSshHost, initial_highlight_with_ssh, picker_rows_with_ssh,
+    PickerRow, PickerSshHost, initial_highlight_with_ssh, picker_rows_with_remote,
 };
 use oxide_terminal_ui::saved_session::{TerminalSession, TerminalSessionBlock};
 use oxide_terminal_ui::sidebar_entries::{
@@ -338,7 +338,7 @@ async fn ssh_host_groups_fold_reorder_disconnect_reconnect_and_close(cx: &mut Te
     h.handle
         .update(cx, |_, window, cx| {
             h.shell.update(cx, |shell, cx| {
-                shell.reconnect_ssh_host(key, true, window, cx);
+                shell.reconnect_ssh_host(key, window, cx);
             });
         })
         .unwrap();
@@ -383,21 +383,19 @@ async fn new_terminal_picker_highlights_and_filters_ssh_hosts(_cx: &mut TestAppC
         detail: "alice@127.0.0.1".into(),
         connected: true,
     }];
-    let rows = picker_rows_with_ssh(&[], &ssh_hosts, "");
+    let rows = picker_rows_with_remote(&[], &[], &ssh_hosts, "");
     assert_eq!(rows.len(), 2);
     assert!(matches!(rows[1], PickerRow::SshHost(_)));
     assert_eq!(
         initial_highlight_with_ssh(&rows, None, Some("oxide:prod-ssh")),
         1
     );
-    let filtered = picker_rows_with_ssh(&[], &ssh_hosts, "prod");
+    let filtered = picker_rows_with_remote(&[], &[], &ssh_hosts, "prod");
     assert_eq!(filtered, vec![rows[1].clone()]);
 }
 
 #[gpui_kit::test]
-async fn session_restore_restores_ssh_groups_blocks_and_auto_reconnects_or_prompts(
-    cx: &mut TestAppContext,
-) {
+async fn session_restore_restores_ssh_groups_and_connects_only_when_asked(cx: &mut TestAppContext) {
     let storage = UiStorage::in_memory();
     let key = "oxide:prod-ssh";
     let host_key = ssh_host_key(key);
@@ -435,7 +433,6 @@ async fn session_restore_restores_ssh_groups_blocks_and_auto_reconnects_or_promp
                 selected_id: Some(1),
                 next_id: 3,
             },
-            code: vec![],
             last_half: BTreeMap::new(),
             folded: vec![],
             folded_ssh: vec![key.into()],
@@ -455,56 +452,38 @@ async fn session_restore_restores_ssh_groups_blocks_and_auto_reconnects_or_promp
         },
     );
 
-    // 1) Untrusted host: non-interactive restore leaves it in Disconnected state without modal spam
-    let h_untrusted = setup_with_storage(cx, &storage, false);
-    h_untrusted
-        .handle
-        .update(cx, |_, window, cx| {
-            h_untrusted.shell.update(cx, |shell, cx| {
-                shell.restore_ssh_sessions(window, cx);
-            });
-        })
-        .unwrap();
+    let h = setup_with_storage(cx, &storage, true);
+    cx.run_until_parked();
     assert!(
-        wait_for(cx, Duration::from_secs(5), |cx| {
-            h_untrusted.shell.read_with(cx, |s, cx| {
-                let m = s.model().read(cx);
-                m.ssh_host_state(key) == SshConnectionState::Disconnected
-                    && m.folded_ssh_hosts.contains(key)
-                    && m.tabs.len() == 2
-                    && m.tabs[0].name == "API logs"
-                    && m.tabs[0].folder.as_deref() == Some("/srv/api")
-            })
-        })
-        .await
+        !h.core.is_ssh_host_connected(key),
+        "a launch connects to no host by itself, a trusted one included"
     );
-    h_untrusted
-        .handle
+    h.shell.read_with(cx, |s, cx| {
+        let m = s.model().read(cx);
+        assert_eq!(m.ssh_host_state(key), SshConnectionState::Disconnected);
+        assert!(m.folded_ssh_hosts.contains(key));
+        assert_eq!(m.tabs.len(), 2);
+        assert_eq!(m.tabs[0].name, "API logs");
+        assert_eq!(m.tabs[0].folder.as_deref(), Some("/srv/api"));
+    });
+    h.handle
         .update(cx, |_, window, cx| {
             let _arena = window.draw(cx);
             assert!(
                 window
                     .try_find(("ssh-state-disconnected", host_key))
                     .is_some(),
-                "expected one-click Reconnect badge when host key needs interaction"
+                "expected the one-click Reconnect badge"
             );
-        })
-        .unwrap();
-
-    // 2) Trusted host: non-interactive restore auto-reconnects cleanly
-    let h_trusted = setup_with_storage(cx, &storage, true);
-    h_trusted
-        .handle
-        .update(cx, |_, window, cx| {
-            h_trusted.shell.update(cx, |shell, cx| {
-                shell.restore_ssh_sessions(window, cx);
+            h.shell.update(cx, |shell, cx| {
+                shell.reconnect_ssh_host(key, window, cx);
             });
         })
         .unwrap();
     assert!(
         wait_for(cx, Duration::from_secs(5), |cx| {
-            h_trusted.core.is_ssh_host_connected(key)
-                && h_trusted.shell.read_with(cx, |s, cx| {
+            h.core.is_ssh_host_connected(key)
+                && h.shell.read_with(cx, |s, cx| {
                     s.model().read(cx).ssh_host_state(key) == SshConnectionState::Connected
                 })
         })
@@ -619,7 +598,6 @@ async fn reopening_oxide_does_not_auto_connect_restored_ssh_hosts(cx: &mut TestA
                 selected_id: Some(1),
                 next_id: 2,
             },
-            code: vec![],
             last_half: BTreeMap::new(),
             folded: vec![],
             folded_ssh: vec![],

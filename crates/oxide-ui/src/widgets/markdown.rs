@@ -21,11 +21,12 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
     TestSupportExt as _, Window, div, img, linear_color_stop, linear_gradient, px, rems, rgb,
 };
-use oxide_core::{LockExt as _, PullRequestLabel, SignedImage};
+use oxide_core::{GithubTarget, LockExt as _, PullRequestLabel, SignedImage};
 
 use super::images::{
     GithubImageCache, ImageEntry, is_github_image_url, open_image_lightbox,
-    open_local_image_lightbox, request_cached_image, resolve_signed_url, retry_cached_image,
+    open_local_image_lightbox, request_cached_image_for_target, resolve_signed_url,
+    retry_cached_image_for_target,
 };
 use super::loading::render_image_loading_placeholder;
 use super::release_tags::ReleaseTag;
@@ -395,7 +396,7 @@ fn is_local_image_candidate(url: &str) -> bool {
             .any(|character| character.is_whitespace() || character.is_control())
 }
 
-fn replace_img_tags_with_markdown(src: &str, allow_local_images: bool) -> String {
+fn replace_img_tags_with_markdown(src: &str) -> String {
     let lower = src.to_ascii_lowercase();
     let mut out = String::with_capacity(src.len());
     let mut pos = 0;
@@ -415,7 +416,7 @@ fn replace_img_tags_with_markdown(src: &str, allow_local_images: bool) -> String
         };
         let attrs = &after[..end];
         let url = extract_attr(attrs, "src");
-        if is_https_url(&url) || (allow_local_images && is_local_image_candidate(&url)) {
+        if is_https_url(&url) {
             let alt = extract_attr(attrs, "alt").replace(['[', ']', '\n'], "");
             let safe_url = url.replace('(', "%28").replace(')', "%29");
             out.push_str(&format!("![{alt}]({safe_url})"));
@@ -444,12 +445,12 @@ fn normalize_markdown_source(src: &str) -> String {
     out
 }
 
-fn clean_markdown_source(src: &str, allow_local_images: bool) -> String {
+fn clean_markdown_source(src: &str) -> String {
     let normalized = normalize_markdown_source(src);
     let no_comments = strip_html_comments(&normalized);
     let no_dependabot = strip_dependabot_trailer(&no_comments);
     let with_times = replace_relative_times(&no_dependabot);
-    let with_imgs = replace_img_tags_with_markdown(&with_times, allow_local_images);
+    let with_imgs = replace_img_tags_with_markdown(&with_times);
 
     // Strip link reference definitions (`[vc]: https://...`) and prose `<br>` tags. Code fences
     // are data: in particular, Mermaid labels use `<br/>` for their own line breaks.
@@ -846,30 +847,22 @@ fn parse_markdown_image_with_link_at(
     Some((alt, url.to_string(), link_href, consumed))
 }
 
-fn parse_markdown_image_at(
-    text: &str,
-    allow_local_images: bool,
-) -> Option<(String, String, usize)> {
-    let (alt, url, _, consumed) = parse_markdown_image_with_link_at(text, allow_local_images)?;
+fn parse_markdown_image_at(text: &str) -> Option<(String, String, usize)> {
+    let (alt, url, _, consumed) = parse_markdown_image_with_link_at(text, false)?;
     Some((alt, url, consumed))
 }
 
-fn split_markdown_segments_with_policy(
+/// Cleans GitHub Markdown, linkifies `#123` references against `repo_slug`, and splits out
+/// embedded HTTPS images as separate segments so they can be fetched through Core and clicked to
+/// open in the Image Lightbox.
+pub fn split_markdown_segments_for_repo(
     src: &str,
-    allow_local_images: bool,
-    allow_mermaid: bool,
     repo_slug: Option<&str>,
 ) -> Vec<MarkdownSegment> {
-    let cleaned = clean_markdown_source(src, allow_local_images);
-    let cleaned = if !allow_local_images {
-        apply_github_hard_breaks(&cleaned)
-    } else {
-        cleaned
-    };
+    let cleaned = apply_github_hard_breaks(&clean_markdown_source(src));
     let mut segments: Vec<MarkdownSegment> = Vec::new();
     let mut text_buf = String::new();
     let mut in_fence = false;
-    let mut mermaid_source: Option<String> = None;
 
     let flush_text = |buf: &mut String, out: &mut Vec<MarkdownSegment>| {
         let trimmed = buf.trim();
@@ -883,27 +876,6 @@ fn split_markdown_segments_with_policy(
 
     for line in cleaned.split('\n') {
         let trimmed = line.trim_start();
-        if let Some(source) = mermaid_source.as_mut() {
-            if trimmed.starts_with("```") {
-                let source = mermaid_source.take().unwrap_or_default();
-                segments.push(MarkdownSegment::Mermaid {
-                    source: source.trim().to_string(),
-                });
-            } else {
-                source.push_str(line);
-                source.push('\n');
-            }
-            continue;
-        }
-        if allow_mermaid
-            && trimmed
-                .strip_prefix("```")
-                .is_some_and(|language| language.trim().eq_ignore_ascii_case("mermaid"))
-        {
-            flush_text(&mut text_buf, &mut segments);
-            mermaid_source = Some(String::new());
-            continue;
-        }
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
             text_buf.push_str(line);
@@ -916,18 +888,13 @@ fn split_markdown_segments_with_policy(
             continue;
         }
 
-        let line_with_mentions = linkify_mentions_in_line(line);
-        let line_with_refs = if !allow_local_images {
-            linkify_github_references_in_line(&line_with_mentions, repo_slug)
-        } else {
-            line_with_mentions
-        };
+        let line_with_refs =
+            linkify_github_references_in_line(&linkify_mentions_in_line(line), repo_slug);
         let mut idx = 0;
         let bytes = line_with_refs.as_bytes();
         while idx < bytes.len() {
             if (bytes[idx] == b'!' || line_with_refs[idx..].starts_with("[!["))
-                && let Some((alt, url, consumed)) =
-                    parse_markdown_image_at(&line_with_refs[idx..], allow_local_images)
+                && let Some((alt, url, consumed)) = parse_markdown_image_at(&line_with_refs[idx..])
             {
                 flush_text(&mut text_buf, &mut segments);
                 segments.push(MarkdownSegment::Image { alt, url });
@@ -940,33 +907,8 @@ fn split_markdown_segments_with_policy(
         }
         text_buf.push('\n');
     }
-    if let Some(source) = mermaid_source {
-        segments.push(MarkdownSegment::Mermaid {
-            source: source.trim().to_string(),
-        });
-    }
     flush_text(&mut text_buf, &mut segments);
     segments
-}
-
-/// Cleans GitHub Markdown and splits out embedded HTTPS images as separate segments so they
-/// can be fetched through Core and clicked to open in the Image Lightbox.
-pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
-    split_markdown_segments_with_policy(src, false, false, None)
-}
-
-/// Like [`split_markdown_segments`], also linkifying `#123` references against `repo_slug`.
-pub fn split_markdown_segments_for_repo(
-    src: &str,
-    repo_slug: Option<&str>,
-) -> Vec<MarkdownSegment> {
-    split_markdown_segments_with_policy(src, false, false, repo_slug)
-}
-
-/// Splits Code workspace Markdown into prose, image, and Mermaid segments, including local
-/// references. Callers must resolve local paths through Core before reading them.
-pub fn split_local_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
-    split_markdown_segments_with_policy(src, true, true, None)
 }
 
 fn parse_html_dimension(attrs: &str, name: &str) -> Option<u32> {
@@ -1622,21 +1564,6 @@ impl MarkdownSegmentCache {
     }
 }
 
-fn cached_segments_with(
-    cache: &Mutex<MarkdownSegmentCache>,
-    source: &str,
-    split: fn(&str) -> Vec<MarkdownSegment>,
-) -> Arc<[MarkdownSegment]> {
-    if let Some(hit) = cache.lock_recover().get(source) {
-        return hit;
-    }
-    let segments: Arc<[MarkdownSegment]> = Arc::from(split(source));
-    cache
-        .lock_recover()
-        .insert(source.to_string(), Arc::clone(&segments));
-    segments
-}
-
 fn markdown_cache_key(trimmed: &str, repo_slug: Option<&str>) -> String {
     match repo_slug {
         Some(slug) => format!("{slug}\0{trimmed}"),
@@ -1659,20 +1586,6 @@ fn cached_markdown_segments(trimmed: &str, repo_slug: Option<&str>) -> Arc<[Mark
         Arc::from(split_markdown_segments_for_repo(trimmed, repo_slug));
     cache.lock_recover().insert(key, Arc::clone(&segments));
     segments
-}
-
-/// Returns cached Code workspace segments; local paths remain unresolved until Core reads them.
-pub fn cached_local_markdown_segments(source: &str) -> Arc<[MarkdownSegment]> {
-    let trimmed = source.trim();
-    if trimmed.is_empty() {
-        return Arc::from([]);
-    }
-    static CACHE: OnceLock<Mutex<MarkdownSegmentCache>> = OnceLock::new();
-    cached_segments_with(
-        CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new())),
-        trimmed,
-        split_local_markdown_segments,
-    )
 }
 
 struct LocalMarkdownItemCache {
@@ -2122,12 +2035,8 @@ fn split_text_chunk_into_blocks(
     }
 }
 
-/// Cleans GitHub Markdown and splits it into virtualizable top-level blocks and images.
-pub fn split_markdown_blocks(src: &str) -> Vec<MarkdownBlock> {
-    split_markdown_blocks_for_repo(src, None)
-}
-
-/// Like [`split_markdown_blocks`], also linkifying `#123` references against `repo_slug`.
+/// Cleans GitHub Markdown and splits it into virtualizable top-level blocks and images,
+/// linkifying `#123` references against `repo_slug`.
 pub fn split_markdown_blocks_for_repo(src: &str, repo_slug: Option<&str>) -> Vec<MarkdownBlock> {
     let segments = split_markdown_segments_for_repo(src, repo_slug);
     let mut ref_defs = Vec::new();
@@ -2200,11 +2109,6 @@ impl MarkdownBlockCache {
         }
         self.entries.insert(key, (blocks, tick));
     }
-}
-
-/// Returns cached virtualizable Markdown blocks for `body`.
-pub fn cached_markdown_blocks(body: &str) -> Arc<[MarkdownBlock]> {
-    cached_markdown_blocks_for_repo(body, None)
 }
 
 /// Returns cached virtualizable Markdown blocks for `body`, linkifying `#123` against `repo_slug`.
@@ -2927,7 +2831,12 @@ pub fn render_markdown_image(
         && cache_entry.is_none()
         && let Some(pid) = md.project_id
     {
-        request_cached_image(pid, url.clone(), fetch_url.clone(), cx);
+        request_cached_image_for_target(
+            GithubTarget::Project(pid),
+            url.clone(),
+            fetch_url.clone(),
+            cx,
+        );
     }
 
     match cache_entry {
@@ -3086,7 +2995,12 @@ pub fn render_markdown_image(
                             .xsmall()
                             .label("Retry")
                             .on_click(move |_, _, cx| {
-                                retry_cached_image(pid, retry_url.clone(), retry_fetch.clone(), cx);
+                                retry_cached_image_for_target(
+                                    GithubTarget::Project(pid),
+                                    retry_url.clone(),
+                                    retry_fetch.clone(),
+                                    cx,
+                                );
                             }),
                     )
                 })
@@ -3325,13 +3239,21 @@ pub fn format_opened_ago(iso: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The segments a Code workspace preview draws for `src`.
+    fn local_segments(src: &str) -> Vec<MarkdownSegment> {
+        split_local_markdown_items(src)
+            .into_iter()
+            .map(|item| item.segment)
+            .collect()
+    }
+
     #[test]
     fn markdown_segment_identity_survives_unrelated_insertions() {
-        let before = split_local_markdown_segments(
+        let before = local_segments(
             "# Guide\n\n```mermaid\nflowchart LR\nA --> B\n```\n\n![Diagram](./diagram.png)\n",
         );
         let before_ids = markdown_segment_ids(&before);
-        let after = split_local_markdown_segments(
+        let after = local_segments(
             "![New](./new.png)\n\n# Guide\n\n```mermaid\nflowchart LR\nA --> B\n```\n\n![Diagram](./diagram.png)\n",
         );
         let after_ids = markdown_segment_ids(&after);
@@ -3344,7 +3266,7 @@ mod tests {
             assert_eq!(before_ids[segment_ix], after_ids[after_ix]);
         }
 
-        let duplicates = split_local_markdown_segments(
+        let duplicates = local_segments(
             "```mermaid\nflowchart LR\nA --> B\n```\n\n```mermaid\nflowchart LR\nA --> B\n```\n",
         );
         let duplicate_ids = markdown_segment_ids(&duplicates);
@@ -3372,7 +3294,7 @@ updated-dependencies:
 - dependency-name: foo
 ...
 ";
-        let segs = split_markdown_segments(src);
+        let segs = split_markdown_segments_for_repo(src, None);
         assert!(segs.iter().any(|s| matches!(
             s,
             MarkdownSegment::Image { alt, url }
@@ -3400,7 +3322,7 @@ updated-dependencies:
     #[test]
     fn local_markdown_splits_relative_images_without_changing_github_parsing() {
         let source = "Before\n\n![Diagram](./docs/My%20Diagram.png?raw=1#preview)\n\n<img src=\"../assets/logo.svg\" alt=\"Logo\">\n";
-        let local = split_local_markdown_segments(source);
+        let local = local_segments(source);
         assert!(local.iter().any(|segment| matches!(
             segment,
             MarkdownSegment::Image { alt, url }
@@ -3412,7 +3334,7 @@ updated-dependencies:
                 if alt == "Logo" && url == "../assets/logo.svg"
         )));
 
-        let github = split_markdown_segments(source);
+        let github = split_markdown_segments_for_repo(source, None);
         assert!(!github.iter().any(|segment| matches!(
             segment,
             MarkdownSegment::Image { url, .. } if !is_https_url(url)
@@ -3422,7 +3344,7 @@ updated-dependencies:
     #[test]
     fn local_markdown_extracts_mermaid_fences_without_changing_github_markdown() {
         let source = "Before\n\n```mermaid\nflowchart LR\n  A[\"one<br/>two\"] -.-> B[(Store)]\n```\n\nAfter\n\n```rust\nlet br = \"<br/>\";\n```\n";
-        let local = split_local_markdown_segments(source);
+        let local = local_segments(source);
         assert!(local.iter().any(|segment| matches!(
             segment,
             MarkdownSegment::Mermaid { source }
@@ -3433,7 +3355,7 @@ updated-dependencies:
             MarkdownSegment::Text(text) if text.contains("let br = \"<br/>\";")
         )));
 
-        let github = split_markdown_segments(source);
+        let github = split_markdown_segments_for_repo(source, None);
         assert!(
             !github
                 .iter()
@@ -3496,7 +3418,7 @@ First paragraph with [ref][r1].
 
 [r1]: https://example.com
 ";
-        let blocks = split_markdown_blocks(src);
+        let blocks = split_markdown_blocks_for_repo(src, None);
         assert!(matches!(
             &blocks[0],
             MarkdownBlock::Text { markdown, compact_gap: false } if markdown.as_ref() == "## Summary"
@@ -3542,7 +3464,7 @@ First paragraph with [ref][r1].
     #[test]
     fn preserves_markdown_footnotes_while_stripping_link_ref_definitions() {
         let src = "Body with footnote[^1].\n\n[^1]: Footnote text\n\n[vc]: https://example.com\n";
-        let segments = split_markdown_segments(src);
+        let segments = split_markdown_segments_for_repo(src, None);
         assert_eq!(segments.len(), 1);
         let MarkdownSegment::Text(text) = &segments[0] else {
             panic!("expected text segment");
@@ -3550,7 +3472,7 @@ First paragraph with [ref][r1].
         assert!(text.contains("[^1]: Footnote text"));
         assert!(!text.contains("[vc]: https://example.com"));
 
-        let blocks = split_markdown_blocks(src);
+        let blocks = split_markdown_blocks_for_repo(src, None);
         assert!(
             blocks.iter().any(
                 |b| matches!(b, MarkdownBlock::Text { markdown, .. } if markdown.contains("[^1]: Footnote text"))
@@ -3999,7 +3921,7 @@ After
     #[test]
     fn normalizes_line_endings_and_strips_stray_control_chars() {
         let raw = "Line 1\r\nLine 2\rLine 3\n\tindented\x07bell\x08bs\x0bvt\x0cff\x1besc\x7fdel";
-        let blocks = split_markdown_blocks(raw);
+        let blocks = split_markdown_blocks_for_repo(raw, None);
         assert_eq!(blocks.len(), 1);
         let MarkdownBlock::Text { markdown, .. } = &blocks[0] else {
             panic!("expected text block");

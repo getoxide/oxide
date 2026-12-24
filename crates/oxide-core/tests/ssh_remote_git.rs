@@ -150,7 +150,7 @@ fn ssh_terminal_tracks_remote_git_branch_and_clears_outside_git() {
     core.set_system(Arc::new(MemorySecretsSystem::default()));
 
     let key = connect_test_host(&core, server.port(), "box-git");
-    let term = core.open_ssh_terminal(&key, 80, 24).unwrap();
+    let term = core.open_ssh_terminal_in_cwd(&key, 80, 24, None).unwrap();
     let branch_rx = core.subscribe_terminal_branch(term.id).unwrap();
 
     core.write_terminal(term.id, b"\x1b]633;Oxide;prompt;/home/alice/repo\x07")
@@ -215,7 +215,7 @@ fn ssh_terminal_resolves_github_owner_repo_and_handles_unlinked() {
     core.set_system(Arc::new(MemorySecretsSystem::default()));
 
     let key = connect_test_host(&core, server.port(), "box-gh");
-    let term = core.open_ssh_terminal(&key, 80, 24).unwrap();
+    let term = core.open_ssh_terminal_in_cwd(&key, 80, 24, None).unwrap();
 
     core.write_terminal(term.id, b"\x1b]633;Oxide;prompt;/home/alice/repo\x07")
         .unwrap();
@@ -437,7 +437,7 @@ fn ssh_terminal_lists_and_switches_remote_branches_and_refreshes_on_block_end() 
     core.set_system(Arc::new(MemorySecretsSystem::default()));
 
     let key = connect_test_host(&core, server.port(), "box-switch");
-    let term = core.open_ssh_terminal(&key, 80, 24).unwrap();
+    let term = core.open_ssh_terminal_in_cwd(&key, 80, 24, None).unwrap();
     let branch_rx = core.subscribe_terminal_branch(term.id).unwrap();
 
     core.write_terminal(term.id, b"\x1b]633;Oxide;prompt;/home/alice/repo\x07")
@@ -532,7 +532,7 @@ fn ssh_terminal_switch_error_explains_reason_and_redacts_credentials() {
     core.set_system(Arc::new(MemorySecretsSystem::default()));
 
     let key = connect_test_host(&core, server.port(), "box-err");
-    let term = core.open_ssh_terminal(&key, 80, 24).unwrap();
+    let term = core.open_ssh_terminal_in_cwd(&key, 80, 24, None).unwrap();
     let branch_rx = core.subscribe_terminal_branch(term.id).unwrap();
 
     core.write_terminal(term.id, b"\x1b]633;Oxide;prompt;/home/alice/repo\x07")

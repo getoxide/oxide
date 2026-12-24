@@ -12,18 +12,6 @@ use oxide_ui::widgets::images::{
     GithubImageCache, ImageEntry, avatar_cache_key, request_cached_avatar_for_target,
 };
 
-/// Renders a circular GitHub user avatar (`size_px` diameter), fetching via [`GithubImageCache`]
-/// when `project_id` is available and falling back to the user's initial until loaded.
-pub fn render_avatar(
-    login: &str,
-    size_px: f32,
-    project_id: Option<u32>,
-    cx: &mut App,
-) -> AnyElement {
-    let target = project_id.map(GithubTarget::Project);
-    render_avatar_for_target(login, size_px, target.as_ref(), cx)
-}
-
 /// Renders a circular GitHub user avatar (`size_px` diameter) for `target`.
 pub fn render_avatar_for_target(
     login: &str,

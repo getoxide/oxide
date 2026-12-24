@@ -3033,16 +3033,6 @@ pub struct Osc8Snapshot {
 }
 
 impl Osc8Snapshot {
-    /// Returns the validated `http://` or `https://` OSC 8 URL at logical `(row, col)`, if any.
-    pub fn url_at_cell(&self, row: u32, col: u16) -> Option<String> {
-        let abs_row = self.scrolled_off.saturating_add(u64::from(row));
-        self.spans
-            .iter()
-            .rev()
-            .find(|span| span.contains(self.alt_screen, abs_row, col))
-            .map(|span| span.url.clone())
-    }
-
     /// Returns the validated OSC 8 URL at logical `(row, col)`, ignoring spans whose underlying
     /// screen cells have been overwritten, cleared, or scrolled by a TUI sub-region.
     pub fn url_at_cell_on_screen(
@@ -3874,15 +3864,17 @@ mod tests {
         );
         let snap = parser.callbacks().0.snapshot(parser.screen());
         assert_eq!(
-            snap.url_at_cell(0, 4).as_deref(),
+            snap.url_at_cell_on_screen(parser.screen_mut(), 0, 4)
+                .as_deref(),
             Some("https://example.com/a;b")
         );
         assert_eq!(
-            snap.url_at_cell(1, 3).as_deref(),
+            snap.url_at_cell_on_screen(parser.screen_mut(), 1, 3)
+                .as_deref(),
             Some("https://example.com/a;b")
         );
-        assert_eq!(snap.url_at_cell(0, 2), None);
-        assert_eq!(snap.url_at_cell(1, 7), None);
+        assert_eq!(snap.url_at_cell_on_screen(parser.screen_mut(), 0, 2), None);
+        assert_eq!(snap.url_at_cell_on_screen(parser.screen_mut(), 1, 7), None);
 
         // Scroll past scrollback capacity (2): logical row coordinates remain accurate.
         for i in 0..6 {
@@ -3893,10 +3885,12 @@ mod tests {
         let snap2 = parser.callbacks().0.snapshot(parser.screen());
         // Scrollback has 2 rows, cursor is on row 3 (scrolled up by \r\n), so link is at logical row 2 + 2 = 4.
         assert_eq!(
-            snap2.url_at_cell(4, 1).as_deref(),
+            snap2
+                .url_at_cell_on_screen(parser.screen_mut(), 4, 1)
+                .as_deref(),
             Some("http://localhost:8080/ok")
         );
-        assert_eq!(snap2.url_at_cell(4, 5), None);
+        assert_eq!(snap2.url_at_cell_on_screen(parser.screen_mut(), 4, 5), None);
     }
 
     #[test]

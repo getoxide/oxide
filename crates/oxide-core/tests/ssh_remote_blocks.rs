@@ -119,7 +119,7 @@ fn ssh_terminal_installs_ephemeral_hook_and_tracks_remote_cwd_and_blocks() {
     core.set_system(Arc::new(MemorySecretsSystem::default()));
 
     let key = connect_test_host(&core, server.port(), "box-blocks");
-    let term = core.open_ssh_terminal(&key, 80, 24).unwrap();
+    let term = core.open_ssh_terminal_in_cwd(&key, 80, 24, None).unwrap();
     let rx = core.subscribe_terminal(term.id).unwrap();
     let place_rx = core.subscribe_terminal_place(term.id).unwrap();
 
@@ -191,13 +191,13 @@ fn stopping_a_waiting_ssh_block_answers_that_it_was_stopped() {
     let core = Core::open_with_user_home(home.path(), user_home.path()).unwrap();
     core.set_system(Arc::new(MemorySecretsSystem::default()));
     let key = connect_test_host(&core, server.port(), "box-stop");
-    let term = core.open_ssh_terminal(&key, 80, 24).unwrap();
+    let term = core.open_ssh_terminal_in_cwd(&key, 80, 24, None).unwrap();
 
     let result = std::thread::scope(|scope| {
         let block = scope.spawn(|| core.run_terminal_block(term.id, "ls", "blk-stop"));
         // A stop sent before the block is queued does nothing, so stop until the block answers.
         while !block.is_finished() {
-            core.interrupt_terminal(term.id).unwrap();
+            core.write_terminal(term.id, b"\x03").unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
         block.join().unwrap()
@@ -230,7 +230,7 @@ fn ssh_terminal_probes_remote_foreground_programs_over_exec() {
     core.set_system(Arc::new(MemorySecretsSystem::default()));
 
     let key = connect_test_host(&core, server.port(), "box-ps");
-    let term = core.open_ssh_terminal(&key, 80, 24).unwrap();
+    let term = core.open_ssh_terminal_in_cwd(&key, 80, 24, None).unwrap();
     let rx = core.subscribe_terminal(term.id).unwrap();
 
     core.write_terminal(

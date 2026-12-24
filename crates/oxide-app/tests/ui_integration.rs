@@ -603,7 +603,6 @@ prs = [
         "isDraft": False,
         "baseRefName": "main",
         "headRefName": "feat/first",
-        "headRefOid": "1111111",
         "author": {"login": "alice"},
         "createdAt": "2026-01-01T00:00:00Z",
         "additions": 10,
@@ -627,7 +626,6 @@ prs = [
         "isDraft": True,
         "baseRefName": "main",
         "headRefName": "feat/second",
-        "headRefOid": "2222222",
         "author": {"login": "bob"},
         "createdAt": "2026-01-02T00:00:00Z",
         "additions": 4,
@@ -1020,7 +1018,7 @@ fn a_maximized_code_half_with_no_open_file_does_not_keep_focus_off_a_new_termina
     let model = window.read_entity(&shell, |s, _| s.model().clone());
     let folder = temp.path().to_string_lossy().into_owned();
     model.update(window, |m, cx| {
-        m.open_terminal_at_folder(folder.clone(), cx)
+        m.open_terminal_with_folder(None, Some(folder.clone()), cx)
     });
     window.run_until_parked();
 
@@ -1033,7 +1031,7 @@ fn a_maximized_code_half_with_no_open_file_does_not_keep_focus_off_a_new_termina
         assert_eq!(m.layout_for_target(&target).maximized, Some(Half::Code));
     });
     model.update(window, |m, cx| {
-        m.open_terminal_at_folder(folder.clone(), cx)
+        m.open_terminal_with_folder(None, Some(folder.clone()), cx)
     });
     window.run_until_parked();
 
@@ -3360,7 +3358,7 @@ impl GhProject {
             .iter()
             .map(|(number, author, created_at, head)| {
                 format!(
-                    r#"{{"number":{number},"title":"PR {number}","url":"https://github.com/fake/repo/pull/{number}","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"{head}","headRefOid":"1","author":{{"login":"{author}"}},"createdAt":"{created_at}","body":"","comments":[],"reviews":[],"reviewRequests":[],"assignees":[],"labels":[],"statusCheckRollup":[],"mergeStateStatus":"CLEAN"}}"#
+                    r#"{{"number":{number},"title":"PR {number}","url":"https://github.com/fake/repo/pull/{number}","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"{head}","author":{{"login":"{author}"}},"createdAt":"{created_at}","body":"","comments":[],"reviews":[],"reviewRequests":[],"assignees":[],"labels":[],"statusCheckRollup":[],"mergeStateStatus":"CLEAN"}}"#
                 )
             })
             .collect();
@@ -6549,7 +6547,7 @@ fn files_view_tree_traversal_and_scroll_into_view(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, _, cx| {
         let model = shell.read(cx).model().clone();
         model.update(cx, |m, cx| {
-            m.open_terminal_at_folder(term.cwd.clone(), cx);
+            m.open_terminal_with_folder(None, Some(term.cwd.clone()), cx);
             let tab_id = m.selected_tab().expect("tab").id;
             m.set_terminal_shell_id(tab_id, term.id, cx);
         });
@@ -7112,7 +7110,7 @@ fn files_view_marks_the_row_its_context_menu_is_open_for(cx: &mut TestAppContext
     cx.update_window(handle, |_, _, cx| {
         let model = shell.read(cx).model().clone();
         model.update(cx, |m, cx| {
-            m.open_terminal_at_folder(term.cwd.clone(), cx);
+            m.open_terminal_with_folder(None, Some(term.cwd.clone()), cx);
             let tab_id = m.selected_tab().expect("tab").id;
             m.set_terminal_shell_id(tab_id, term.id, cx);
         });
@@ -8677,7 +8675,6 @@ prs = [
         "isDraft": False,
         "baseRefName": "main",
         "headRefName": f"feat/branch-{i}",
-        "headRefOid": f"{100 + i}abcdef",
         "author": {"login": "alice" if i % 2 == 1 else "bob"},
         "createdAt": "2026-01-01T00:00:00Z",
         "additions": 10 + i,
@@ -8730,7 +8727,6 @@ if args[:2] == ["api", "graphql"]:
             "url": "https://github.com/fake/repo/pull/101",
             "bodyHTML": "",
             "reactionGroups": [],
-            "participants": {"nodes": []},
             "timelineItems": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
         }))
     elif "viewerDefaultMergeMethod" in jq:

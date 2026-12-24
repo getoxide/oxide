@@ -40,14 +40,6 @@ impl DelimitedBounds {
     pub const fn new(rows: usize, columns: usize) -> Self {
         Self { rows, columns }
     }
-
-    pub const fn rows(self) -> usize {
-        self.rows
-    }
-
-    pub const fn columns(self) -> usize {
-        self.columns
-    }
 }
 
 /// Bounded table cells plus totals for the complete parsed input. The first record is the header.

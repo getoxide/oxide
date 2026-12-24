@@ -50,11 +50,6 @@ impl RemoteListener {
     }
 }
 
-/// Creates `path` (and missing parents) and enforces `0700` owner-only permissions on Unix.
-pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    imp::ensure_private_dir(path)
-}
-
 /// Binds a private Unix domain socket at `path` (owner-only `0600` on Unix).
 pub fn bind_socket(path: &Path) -> io::Result<RemoteListener> {
     imp::bind_socket(path).map(RemoteListener)
@@ -68,11 +63,6 @@ pub fn connect_socket(path: &Path) -> io::Result<RemoteStream> {
 /// Spawns `exe daemon --socket <socket_path>` detached from the caller's session and stdio.
 pub fn spawn_detached_daemon(exe: &Path, socket_path: &Path) -> io::Result<()> {
     imp::spawn_detached_daemon(exe, socket_path)
-}
-
-/// Sends `SIGWINCH` to the foreground process group `pgid` so full-screen programs redraw cleanly.
-pub fn signal_winch_pgid(pgid: i32) -> io::Result<()> {
-    imp::signal_winch_pgid(pgid)
 }
 
 /// Snapshot of a PTY session's live working directory and foreground process names.

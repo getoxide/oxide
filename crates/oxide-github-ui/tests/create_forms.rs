@@ -326,8 +326,13 @@ const DOCK: (f32, f32) = (480., 720.);
 fn issues(fixture: &Fixture, cx: &mut TestAppContext, size: (f32, f32)) -> Ui<IssuesSurface> {
     let ui = Ui::open(cx, size, IssuesSurface::new);
     let project = fixture.project;
-    ui.surface
-        .update(cx, |s, cx| s.set_context(Some(1), Some(project), cx));
+    ui.surface.update(cx, |s, cx| {
+        s.set_github_context(
+            Some(1),
+            &oxide_github_ui::GithubContext::Project(project),
+            cx,
+        )
+    });
     ui.settle(cx);
     new_issue(&ui, cx);
     ui
@@ -359,8 +364,13 @@ fn pull_requests(
 ) -> Ui<PullRequestsSurface> {
     let ui = Ui::open(cx, size, PullRequestsSurface::new);
     let project = fixture.project;
-    ui.surface
-        .update(cx, |s, cx| s.set_context(Some(1), Some(project), cx));
+    ui.surface.update(cx, |s, cx| {
+        s.set_github_context(
+            Some(1),
+            &oxide_github_ui::GithubContext::Project(project),
+            cx,
+        )
+    });
     ui.settle(cx);
     new_pull_request(&ui, cx);
     ui

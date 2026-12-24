@@ -6,8 +6,7 @@ use oxide_remote::protocol::{
     ClientMessage, DaemonMessage, PROTOCOL_VERSION, PassiveTerminalState, RemoteSessionInfo,
     RemoteTerminalStatus, read_daemon_message, write_client_message,
 };
-use russh::Channel;
-use russh::client::{Handle, Msg};
+use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use sha2::{Digest as _, Sha256};
@@ -86,25 +85,6 @@ pub enum SshTransportMode {
     Persistent,
     /// Pure multiplexed SSHv2 PTY channels + SFTP (persistent sessions disabled or unsupported).
     DirectFallback { reason: Option<String> },
-}
-
-/// Verifies `bytes` locally against Oxide's compiled-in minisign public key, expected SHA-256 hex
-/// digest, expected version, and target platform before any SFTP upload occurs.
-pub fn verify_remote_binary(
-    bytes: &[u8],
-    signature_text: &str,
-    expected_sha256_hex: &str,
-    expected_version: &str,
-    target: RemoteTarget,
-) -> std::result::Result<(), String> {
-    verify_remote_binary_with_key(
-        bytes,
-        signature_text,
-        UPDATE_PUBKEY_LINE,
-        expected_sha256_hex,
-        expected_version,
-        target,
-    )
 }
 
 /// Verifies `bytes` against an explicit minisign `pubkey_b64`, SHA-256 hex digest, version, and
@@ -1077,10 +1057,6 @@ fn contains_alt_screen_enter(bytes: &[u8]) -> bool {
         .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
 }
 
-/// Ensures `Channel<Msg>` type is referenced cleanly.
-#[allow(dead_code)]
-fn _channel_type_check(_: Channel<Msg>) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,9 +1087,10 @@ mod tests {
     fn rejects_corrupted_binary_or_mismatched_hash_or_signature() {
         let payload = b"fake-oxide-remote-binary";
         let sha = sha256_hex(payload);
-        let err = verify_remote_binary(
+        let err = verify_remote_binary_with_key(
             payload,
             "not-a-valid-signature",
+            UPDATE_PUBKEY_LINE,
             &sha,
             "1.0.6",
             RemoteTarget::LinuxX86_64,
@@ -1121,9 +1098,10 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("signature"));
 
-        let hash_err = verify_remote_binary(
+        let hash_err = verify_remote_binary_with_key(
             b"tampered",
             "not-a-valid-signature",
+            UPDATE_PUBKEY_LINE,
             &sha,
             "1.0.6",
             RemoteTarget::LinuxX86_64,

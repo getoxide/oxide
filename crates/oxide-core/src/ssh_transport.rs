@@ -689,18 +689,6 @@ impl Core {
         }
     }
 
-    /// Opens a new remote Terminal on an already-connected host (via `oxide-remote` when in
-    /// Opens a new SSH remote Terminal on `connection_key` (backed by `oxide-remote` when in
-    /// persistent mode, or pure multiplexed SSHv2 PTY channel in fallback mode).
-    pub fn open_ssh_terminal(
-        &self,
-        connection_key: &str,
-        cols: u16,
-        rows: u16,
-    ) -> Result<TerminalSummary> {
-        self.open_ssh_terminal_in_cwd(connection_key, cols, rows, None)
-    }
-
     /// Opens a new SSH remote Terminal on `connection_key`, starting in `cwd` when given.
     pub fn open_ssh_terminal_in_cwd(
         &self,
@@ -949,16 +937,6 @@ impl Core {
         };
         let (guard, rx) = client.watch_folders(root, dirs)?;
         Ok(Some(crate::FolderWatcher::from_remote(guard, rx)))
-    }
-
-    /// Returns the active [`SshTransportMode`] for `connection_key`, if connected.
-    pub fn ssh_transport_mode(&self, connection_key: &str) -> Option<SshTransportMode> {
-        self.ssh
-            .connections
-            .lock_recover()
-            .get(connection_key)
-            .filter(|conn| !conn.handle.is_closed())
-            .map(|conn| conn.info.transport_mode.clone())
     }
 
     /// Installs (or verifies) `oxide-remote` on an already-connected SSH host without dropping

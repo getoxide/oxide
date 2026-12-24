@@ -257,18 +257,6 @@ pub enum CheckState {
     Skipped,
 }
 
-impl CheckState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CheckState::Success => "success",
-            CheckState::Failure => "failure",
-            CheckState::Pending => "pending",
-            CheckState::Neutral => "neutral",
-            CheckState::Skipped => "skipped",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestCheck {
@@ -368,8 +356,6 @@ pub struct PullRequestDetail {
     pub pull_request: PullRequest,
     pub phase: PullRequestPhase,
     pub body: String,
-    /// The commit the pull request's head points at.
-    pub head_sha: String,
     pub checks: Vec<PullRequestCheck>,
     pub merge_state: MergeState,
     pub review_decision: Option<ReviewDecision>,
@@ -394,8 +380,6 @@ pub struct PullRequestDetail {
     pub changed_files: u32,
     /// GitHub's GraphQL node id of the pull request; empty when the timeline could not be read.
     pub node_id: String,
-    /// Everyone GitHub counts as taking part in the conversation.
-    pub participants: Vec<String>,
     /// Comments, reviews, commits and activity, oldest first. Only the comments and reviews
     /// when GitHub refused the timeline query.
     pub timeline: Vec<TimelineItem>,
@@ -998,7 +982,7 @@ const PR_LIST_EXTRA_FIELDS: &str = "mergeable,mergeStateStatus,reviewDecision,st
 
 /// Added to [`PR_FIELDS`] when one pull request is opened. Every `--json` field set is listed in
 /// docs/contracts.md, and a test fails until it names them.
-const PR_DETAIL_EXTRA_FIELDS: &str = "body,headRefOid,comments,reviews,latestReviews,reviewRequests,assignees,labels,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+const PR_DETAIL_EXTRA_FIELDS: &str = "body,comments,reviews,latestReviews,reviewRequests,assignees,labels,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
 
 /// The merge settings of the repository `gh repo view` resolves from the checkout.
 const REPO_SETTINGS_FIELDS: &str =
@@ -1711,7 +1695,6 @@ pub(crate) fn pull_request_detail(
     let list = |key: &str| v[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let Timeline {
         node_id,
-        participants,
         reactions,
         mut items,
         signed_images,
@@ -1744,7 +1727,6 @@ pub(crate) fn pull_request_detail(
     Ok(PullRequestDetail {
         phase,
         body: text(&v["body"]),
-        head_sha: text(&v["headRefOid"]),
         checks,
         merge_state: merge_state_from(&v),
         review_decision: match v["reviewDecision"].as_str() {
@@ -1770,7 +1752,6 @@ pub(crate) fn pull_request_detail(
         changed_files: v["changedFiles"].as_u64().unwrap_or(0) as u32,
         pull_request,
         node_id,
-        participants,
         timeline: items,
         timeline_truncated: truncated,
         reactions,
@@ -2723,8 +2704,6 @@ pub struct IssueDetail {
     pub viewer: String,
     /// GitHub's GraphQL node id of the issue; empty when the timeline could not be read.
     pub node_id: String,
-    /// Everyone GitHub counts as taking part in the conversation.
-    pub participants: Vec<String>,
     /// Comments and activity, oldest first. Only the comments when GitHub refused the
     /// timeline query.
     pub timeline: Vec<TimelineItem>,
@@ -3167,7 +3146,6 @@ pub(crate) fn issue_detail(
     let (status, statuses) = statuses;
     let Timeline {
         node_id,
-        participants,
         reactions,
         mut items,
         signed_images,
@@ -3194,7 +3172,6 @@ pub(crate) fn issue_detail(
         assignees: logins_from(&v["assignees"]),
         viewer: viewer.unwrap_or_default(),
         node_id,
-        participants,
         timeline: items,
         timeline_truncated: truncated,
         reactions,

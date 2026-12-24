@@ -279,18 +279,6 @@ impl ButtonLoadingExt for Button {
     }
 }
 
-/// Animated skeleton bar suitable for a loading navigation title.
-pub fn render_title_skeleton(id_prefix: &str, cx: &App) -> AnyElement {
-    let skel = cx.theme().skeleton;
-    wrap_pulse(
-        SharedString::from(format!("{id_prefix}-title-skeleton")),
-        div()
-            .w_full()
-            .py(px(2.0))
-            .child(skeleton_block(0.65, 13.0, skel)),
-    )
-}
-
 /// Animated skeleton rows matching the geometry of the Issues or Pull Requests sidebar list.
 pub fn render_github_list_skeleton(
     id_prefix: &str,

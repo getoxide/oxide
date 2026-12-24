@@ -43,8 +43,6 @@ pub struct PersistedTerminals {
 pub struct SessionSnapshot {
     pub terminals: PersistedTerminals,
     #[serde(default)]
-    pub code: Vec<u32>,
-    #[serde(default)]
     pub last_half: BTreeMap<u32, Half>,
     #[serde(default)]
     pub folded: Vec<u32>,
@@ -107,7 +105,6 @@ mod tests {
                 selected_id: Some(1),
                 next_id: 2,
             },
-            code: vec![],
             last_half: BTreeMap::new(),
             folded: vec![],
             folded_ssh: vec![],
@@ -165,12 +162,51 @@ mod tests {
                 selected_id: Some(1),
                 next_id: 3,
             },
-            code: vec![],
             last_half: BTreeMap::new(),
             folded: vec![],
             folded_ssh: vec!["oxide:prod".into()],
         };
         write_session(&storage, &snap);
         assert_eq!(read_session(&storage), Some(snap));
+    }
+
+    /// What v1.0.7 wrote: it also has `code`, a list of Projects nothing reads anymore.
+    #[test]
+    fn a_session_saved_by_the_previous_release_is_read_back_whole() {
+        let storage = UiStorage::in_memory();
+        let saved: serde_json::Value = serde_json::from_str(
+            r#"{
+                "terminals": {
+                    "tabs": [
+                        {"id": 2, "projectId": 7, "name": "build", "customName": true},
+                        {"id": 1, "projectId": null, "name": "Terminal 1", "customName": false}
+                    ],
+                    "selectedId": 1,
+                    "nextId": 3
+                },
+                "code": [],
+                "lastHalf": {"7": "code"},
+                "folded": [7]
+            }"#,
+        )
+        .unwrap();
+        storage.write(keys::SESSION, &saved);
+
+        let session = read_session(&storage).unwrap();
+        let tabs: Vec<_> = session
+            .terminals
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.project_id, tab.name.as_str(), tab.custom_name))
+            .collect();
+        assert_eq!(
+            tabs,
+            [(2, Some(7), "build", true), (1, None, "Terminal 1", false)]
+        );
+        assert_eq!(session.terminals.selected_id, Some(1));
+        assert_eq!(session.terminals.next_id, 3);
+        assert_eq!(session.last_half, BTreeMap::from([(7, Half::Code)]));
+        assert_eq!(session.folded, [7]);
+        assert!(session.folded_ssh.is_empty());
     }
 }
