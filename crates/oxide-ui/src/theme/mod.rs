@@ -23,7 +23,6 @@ pub const THEME_SYSTEM: &str = "System";
 const FAILED_TINT: f32 = 0.10;
 const OUTPUT_SOFTEN: f32 = 0.18;
 const SELECTION_OPACITY: f32 = 0.60;
-const INACTIVE_SELECTION_OPACITY: f32 = 0.35;
 /// `gpui-component` treats `Theme::font_size` as `window.rem_size()`, defaulting to `16px`.
 /// Scaling from `DEFAULT_UI_FONT_SIZE` keeps `text_xs` (12px) / `text_sm` (14px) / `Icon` sizes
 /// exact and consistent across OSes and resolutions at the default setting.
@@ -201,8 +200,6 @@ pub struct OxidePalette {
     pub danger_hover: Hsla,
     pub danger_active: Hsla,
     pub on_danger: Hsla,
-    pub caption_close: Hsla,
-    pub caption_close_fg: Hsla,
     pub editor_bg: Hsla,
     pub editor_fg: Hsla,
     pub editor_gutter: Hsla,
@@ -210,22 +207,13 @@ pub struct OxidePalette {
     pub editor_active_line_number: Hsla,
     pub editor_active_line_bg: Hsla,
     pub editor_selection_bg: Hsla,
-    pub editor_cursor: Hsla,
     pub terminal_bg: Hsla,
     pub terminal_fg: Hsla,
     pub terminal_soft_fg: Hsla,
     pub terminal_failed_bg: Hsla,
     pub terminal_cursor: Hsla,
     pub terminal_selection_bg: Hsla,
-    pub terminal_selection_inactive_bg: Hsla,
     pub terminal_ansi: [Hsla; 16],
-    pub syntax_comment: Hsla,
-    pub syntax_keyword: Hsla,
-    pub syntax_string: Hsla,
-    pub syntax_number: Hsla,
-    pub syntax_type: Hsla,
-    pub syntax_identifier: Hsla,
-    pub syntax_operator: Hsla,
 }
 
 impl OxidePalette {
@@ -263,8 +251,6 @@ impl OxidePalette {
             danger_hover: hex(0xB3322A),
             danger_active: hex(0x9C2B24),
             on_danger: hex(0xFFFFFF),
-            caption_close: hex(0xC42B1C),
-            caption_close_fg: hex(0xFFFFFF),
             editor_bg: hex(0x1C1C1E),
             editor_fg: hex(0xE8E6E1),
             editor_gutter: hex(0x1C1C1E),
@@ -272,14 +258,12 @@ impl OxidePalette {
             editor_active_line_number: hex(0xB3B1AB),
             editor_active_line_bg: hex(0x242426),
             editor_selection_bg: selection_base,
-            editor_cursor: hex(0xE8E6E1),
             terminal_bg,
             terminal_fg,
             terminal_soft_fg: mix_hsla(terminal_fg, terminal_bg, OUTPUT_SOFTEN),
             terminal_failed_bg: mix_hsla(terminal_bg, error, FAILED_TINT),
             terminal_cursor: hex(0x58A6FF),
             terminal_selection_bg: with_alpha(selection_base, SELECTION_OPACITY),
-            terminal_selection_inactive_bg: with_alpha(selection_base, INACTIVE_SELECTION_OPACITY),
             terminal_ansi: [
                 hex(0x2C2C2E),
                 hex(0xF27A72),
@@ -298,13 +282,6 @@ impl OxidePalette {
                 hex(0xA1E6EA),
                 hex(0xFFFFFF),
             ],
-            syntax_comment: hex(0x9A9892),
-            syntax_keyword: hex(0xC9A8F0),
-            syntax_string: hex(0xA8D5A2),
-            syntax_number: hex(0xE6B673),
-            syntax_type: hex(0x8FC1E8),
-            syntax_identifier: hex(0xE8E6E1),
-            syntax_operator: hex(0xB3B1AB),
         }
     }
 
@@ -342,8 +319,6 @@ impl OxidePalette {
             danger_hover: hex(0xA5201A),
             danger_active: hex(0x8E1B16),
             on_danger: hex(0xFFFFFF),
-            caption_close: hex(0xC42B1C),
-            caption_close_fg: hex(0xFFFFFF),
             editor_bg: hex(0xFBFBFA),
             editor_fg: hex(0x2C2C2E),
             editor_gutter: hex(0xFBFBFA),
@@ -351,14 +326,12 @@ impl OxidePalette {
             editor_active_line_number: hex(0x5F5E5A),
             editor_active_line_bg: hex(0xF2F1EE),
             editor_selection_bg: selection_base,
-            editor_cursor: hex(0x1C1C1E),
             terminal_bg,
             terminal_fg,
             terminal_soft_fg: mix_hsla(terminal_fg, terminal_bg, OUTPUT_SOFTEN),
             terminal_failed_bg: mix_hsla(terminal_bg, error, FAILED_TINT),
             terminal_cursor: hex(0x0969DA),
             terminal_selection_bg: with_alpha(selection_base, SELECTION_OPACITY),
-            terminal_selection_inactive_bg: with_alpha(selection_base, INACTIVE_SELECTION_OPACITY),
             terminal_ansi: [
                 hex(0x2C2C2E),
                 hex(0xC4281F),
@@ -377,13 +350,6 @@ impl OxidePalette {
                 hex(0x095C6B),
                 hex(0x1C1C1E),
             ],
-            syntax_comment: hex(0x62615C),
-            syntax_keyword: hex(0x7148C0),
-            syntax_string: hex(0x15703C),
-            syntax_number: hex(0x8A5A00),
-            syntax_type: hex(0x1F5FA8),
-            syntax_identifier: hex(0x2C2C2E),
-            syntax_operator: hex(0x5F5E5A),
         }
     }
 
