@@ -311,8 +311,9 @@ impl Core {
         self.project(project_id)
     }
 
-    /// Records that the user did something in the Project (a prompt, a terminal command, Pull or
-    /// Push), which lets Oxide fetch its remote on its own from then on.
+    /// Records that the user did something in the Project (a Terminal command, a branch switch, or
+    /// Oxide creating or cloning the folder), which lets Oxide fetch its remote on its own from
+    /// then on.
     pub fn mark_project_acted_upon(&self, project_id: u32) -> Result<()> {
         let db = self.db.lock_recover();
         db.execute(

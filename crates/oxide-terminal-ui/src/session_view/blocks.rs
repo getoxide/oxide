@@ -114,8 +114,7 @@ impl TerminalSessionView {
                     .size_full()
                     // GPUI's own scrolling on this element, so `scroll_handle` moves it:
                     // gpui-component's scrollbar wrapper scrolls an inner area with a handle
-                    // of its own. It also stops at its ends, like the Tauri view, without the
-                    // macOS bounce.
+                    // of its own. It also stops at its ends, without the macOS bounce.
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
                     .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, _| {

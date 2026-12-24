@@ -100,7 +100,7 @@ incremental = true
 [profile.dev.package."*"]
 opt-level = 2
 
-# Optimize cryptographic hashing even in development profile so verifying downloaded
-# models or cold artifacts runs at near-release speed instead of 14 seconds unoptimized.
+# Optimize cryptographic hashing even in the development profile: checking a downloaded update
+# or language server takes seconds unoptimized.
 [profile.dev.package.sha2]
 opt-level = 3

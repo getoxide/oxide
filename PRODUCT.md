@@ -25,9 +25,9 @@ Terminal picker. The centre of the window is
 one large Terminal: the one selected in the sidebar. The right dock holds Issues
 and Pull request. Open Files, on the menu of a Project's group or row, opens its Files view;
 opening a file shows the Project's Code workspace in a half beside the Terminal. Switching Terminals, tools or Projects
-keeps scrollback, running processes, open files and unsaved changes. Settings is a
-seven-section preferences page (`Appearance`, `Terminal`, `Code`, `Session`, `Shortcuts`,
-`GitHub`, `Updates`), and customizable keyboard shortcuts honor strict Terminal priority.
+keeps scrollback, running processes, open files and unsaved changes. Settings is an
+eight-section preferences page (`Appearance`, `Projects`, `Terminal`, `Code`, `Session`,
+`Shortcuts`, `GitHub`, `Updates`), and customizable keyboard shortcuts honor strict Terminal priority.
 
 Python, C/C++, JavaScript/TypeScript and Rust are the first supported languages for
 the editor. Opening the first file of a language offers to download its support, as
