@@ -107,7 +107,6 @@ pub use ssh_hosts::{
     SSH_SECRET_SERVICE, SshAuthMode, SshHost, SshHostDraft, SshHostValidation, SshKeyFile,
     parse_ssh_host_port, validate_ssh_host_address, validate_ssh_host_alias,
 };
-pub use ssh_known_hosts::HostKeyVerification;
 pub use ssh_transport::{
     RemoteDaemonInstallPolicy, RemoteProject, SshConnectOptions, SshConnectOutcome,
     SshConnectionInfo, SshHostTarget, SshTrustedHostKey,

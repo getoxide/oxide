@@ -138,8 +138,8 @@ impl Core {
         github::issue_detail(&self.gh, loc.as_loc(), number, false)
     }
 
-    /// [`Core::issue_detail_for_target`] for a background poll: it reads only the first page of the
-    /// Activity Timeline, reusing the rest from a full read made in the last few minutes.
+    /// [`Core::issue_detail_for_target`] for a background poll: it reads only the first page
+    /// of the Activity Timeline, reusing the rest from a full read made in the last few minutes.
     pub fn poll_issue_detail_for_target(
         &self,
         target: &GithubTarget,
@@ -330,8 +330,8 @@ impl Core {
         github::pull_request_detail(&self.gh, loc.as_loc(), number, false)
     }
 
-    /// [`Core::pull_request_detail_for_target`] for a background poll: it reads only the first page of the
-    /// Activity Timeline, reusing the rest from a full read made in the last few minutes.
+    /// [`Core::pull_request_detail_for_target`] for a background poll: it reads only the first page
+    /// of the Activity Timeline, reusing the rest from a full read made in the last few minutes.
     pub fn poll_pull_request_detail_for_target(
         &self,
         target: &GithubTarget,

@@ -502,7 +502,7 @@ async fn full_ssh_workflow_connect_group_agent_paste_files_code_branch_disconnec
                 })
         })
         .await,
-        "expected Session restore to reconnect and restore both SSH tabs"
+        "expected reconnecting after Session restore to bring back both SSH tabs"
     );
     handle2
         .update(cx, |_, window, cx| {

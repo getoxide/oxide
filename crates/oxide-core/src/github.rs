@@ -257,8 +257,6 @@ pub enum CheckState {
     Skipped,
 }
 
-impl CheckState {}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestCheck {

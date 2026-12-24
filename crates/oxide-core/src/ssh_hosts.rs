@@ -580,8 +580,7 @@ fn is_remote_folder(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_REMOTE_FOLDER && !value.chars().any(char::is_control)
 }
 
-/// `canonical` as it is stored and typed: Windows' `ssh` does not read the `\\?\` form
-/// canonicalising gives there.
+/// `canonical` as it is stored: without the `\\?\` prefix canonicalising adds on Windows.
 fn stored_path(canonical: &Path) -> Option<String> {
     dunce::simplified(canonical).to_str().map(str::to_owned)
 }
