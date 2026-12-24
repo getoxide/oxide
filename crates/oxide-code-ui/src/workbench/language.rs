@@ -172,9 +172,9 @@ impl CodeWorkbenchView {
         state: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let (current, cursor, cursor_line) = {
+        let (current, cursor) = {
             let s = state.read(cx);
-            (s.value().to_string(), s.cursor(), s.cursor_position().line)
+            (s.value().to_string(), s.cursor())
         };
         self.dismiss_diagnostic_hover(cx);
         let key = self.dirty_key(rel_path);
@@ -184,7 +184,6 @@ impl CodeWorkbenchView {
         let Some(tab) = self.model.tab_mut(rel_path) else {
             return;
         };
-        tab.buffer.last_edited_line = Some(cursor_line);
         if let Some(mut session) = tab.buffer.snippet_session.take() {
             if session.apply_text_change(&change.previous, &current) {
                 tab.buffer.snippet_session = Some(session);
@@ -781,7 +780,6 @@ impl CodeWorkbenchView {
                 {
                     return;
                 }
-                this.model.tabs_mut()[idx].buffer.last_edited_line = None;
                 this.model.tabs_mut()[idx].syntax_diagnostics = diags;
                 let effective = this.effective_diagnostics_for_tab(&this.model.tabs()[idx]);
                 Self::sync_tab_diagnostics(&this.model.tabs()[idx], &effective, cx);
@@ -1042,7 +1040,6 @@ impl CodeWorkbenchView {
         {
             tab.syntax_diagnostics.clear();
             tab.buffer._syntax_diag_task = None;
-            tab.buffer.last_edited_line = None;
             Self::sync_tab_diagnostics(tab, &[], cx);
             if old_srv != srv_for_lang {
                 old_srv_to_close = old_srv.map(|s| (active.clone(), s));

@@ -99,22 +99,9 @@ impl Core {
         self.system().prevent_idle_sleep()
     }
 
-    /// Shows an existing local path in the OS file manager.
-    pub fn reveal_local_path(&self, path: &Path) {
-        self.system().reveal_in_finder(dunce::simplified(path));
-    }
-
     /// Opens an existing local file or folder with the OS default application.
     pub fn open_local_path(&self, path: &Path) {
         self.system().open_path(dunce::simplified(path));
-    }
-
-    /// The resident memory of Oxide and everything under it, split by running Terminal
-    /// (ADR-0034). Reads the process table (`ps` on macOS), so call it off the UI thread.
-    pub fn memory_usage(&self) -> Result<MemoryUsage> {
-        let shells = self.running_shells();
-        let table = self.process_table()?;
-        Ok(memory::attribute(&table, std::process::id(), &shells))
     }
 
     /// What the Footer shows, from one reading of the process table and of the listening ports
@@ -134,24 +121,6 @@ impl Core {
             }
         };
         Ok((memory, servers))
-    }
-
-    /// Every program running in a Terminal with the ports it listens on, and the listening programs
-    /// started outside Oxide (ADR-0034). Reads the process table and the listening ports (`ps` and
-    /// `lsof` on macOS), so call it off the UI thread.
-    pub fn local_servers(&self) -> Result<LocalServers> {
-        let shells = self.running_shells();
-        let ports = self
-            .system()
-            .listening_ports()
-            .map_err(|error| Error::Terminal(format!("cannot read the ports: {error}")))?;
-        let table = self.process_table()?;
-        Ok(local_servers::collect(
-            &table,
-            &ports,
-            std::process::id(),
-            &shells,
-        ))
     }
 
     /// Stops the program `pid` running in the Terminal `terminal_id` as Ctrl+C would (ADR-0034);

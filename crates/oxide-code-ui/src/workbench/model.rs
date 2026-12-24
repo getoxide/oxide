@@ -1176,22 +1176,18 @@ impl<B, I> WorkbenchModel<B, I> {
             .collect()
     }
 
-    /// Dirty text buffers safe to Auto Save (skips binary, truncated, loading, and externally
-    /// modified or deleted files so Auto Save never silently clobbers concurrent edits).
-    pub(super) fn autosave_paths(&self) -> Vec<String> {
-        self.tabs
-            .iter()
-            .filter(|tab| {
-                tab.dirty
-                    && !tab.loading
-                    && !tab.binary
-                    && !tab.truncated
-                    && !tab.externally_modified
-                    && !tab.deleted_on_disk
-                    && tab.has_text_buffer()
-            })
-            .map(|tab| tab.path.clone())
-            .collect()
+    /// Whether Auto Save may write the tab: a dirty text buffer that is loaded whole and whose file
+    /// was not modified or deleted outside Oxide, so Auto Save never silently clobbers other edits.
+    pub(super) fn can_auto_save(&self, path: &str) -> bool {
+        self.tab(path).is_some_and(|tab| {
+            tab.dirty
+                && !tab.loading
+                && !tab.binary
+                && !tab.truncated
+                && !tab.externally_modified
+                && !tab.deleted_on_disk
+                && tab.has_text_buffer()
+        })
     }
 
     /// The tabs without unsaved changes, other than `keep`: what Close others and Close all close.

@@ -454,14 +454,6 @@ impl Core {
         Ok(PathBuf::from(self.checkout_path(project_id)?))
     }
 
-    /// Read-only per-file Git working-tree statuses for a Project's main checkout.
-    ///
-    /// Returns an empty map when the folder is not a Git repository.
-    pub fn git_file_statuses(&self, project_id: u32) -> Result<HashMap<String, GitFileStatus>> {
-        let checkout = self.main_checkout(project_id)?;
-        Ok(git_file_statuses_at(&checkout))
-    }
-
     /// Read-only `HEAD` baseline content for `rel_path` in a Project's main checkout.
     ///
     /// Returns `Ok(None)` when the repository has no `HEAD`, the file is untracked,
@@ -469,12 +461,6 @@ impl Core {
     pub fn git_head_content(&self, project_id: u32, rel_path: &str) -> Result<Option<String>> {
         let checkout = self.main_checkout(project_id)?;
         git_head_content_at(&checkout, rel_path)
-    }
-
-    /// Read-only per-file diff hunks against `HEAD` for `rel_path` in a Project's main checkout.
-    pub fn git_diff_hunks(&self, project_id: u32, rel_path: &str) -> Result<Vec<GitDiffHunk>> {
-        let checkout = self.main_checkout(project_id)?;
-        git_diff_hunks_at(&checkout, rel_path)
     }
 }
 
@@ -513,28 +499,6 @@ impl GitFileStatus {
             Self::Ignored => 0,
         }
     }
-}
-
-/// Classification of a diff hunk returned by [`git_diff_hunks_at`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitDiffHunkKind {
-    Added,
-    Modified,
-    Deleted,
-}
-
-/// A single diff hunk against `HEAD` returned by [`git_diff_hunks_at`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitDiffHunk {
-    pub kind: GitDiffHunkKind,
-    /// 0-based start line in `HEAD`.
-    pub old_start: usize,
-    /// Original lines from `HEAD` (without trailing `\r` or `\n`).
-    pub old_lines: Vec<String>,
-    /// 0-based start line in the working tree (anchor line for deletions).
-    pub new_start: usize,
-    /// Current working-tree lines (empty for deletions).
-    pub new_lines: Vec<String>,
 }
 
 /// Normalizes a relative path for Git pathspecs and cross-platform map keys.
@@ -624,88 +588,6 @@ fn classify_porcelain_xy(x: u8, y: u8) -> Option<GitFileStatus> {
     }
 }
 
-/// Parses `git diff -U0 --no-color --no-renames` output into structured hunks.
-///
-/// Strips trailing `\r` from `CRLF` lines so callers get clean logical lines on every OS.
-pub fn parse_unified_diff_hunks(diff: &str) -> Vec<GitDiffHunk> {
-    let mut hunks = Vec::new();
-    let mut current: Option<GitDiffHunk> = None;
-
-    for raw_line in diff.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some(rest) = line.strip_prefix("@@ ") {
-            if let Some(hunk) = current.take() {
-                hunks.push(finalize_diff_hunk(hunk));
-            }
-            if let Some((old_start, new_start)) = parse_hunk_header(rest) {
-                current = Some(GitDiffHunk {
-                    kind: GitDiffHunkKind::Modified,
-                    old_start,
-                    old_lines: Vec::new(),
-                    new_start,
-                    new_lines: Vec::new(),
-                });
-            }
-            continue;
-        }
-        if let Some(hunk) = current.as_mut() {
-            if let Some(removed) = line.strip_prefix('-') {
-                hunk.old_lines.push(removed.to_owned());
-            } else if let Some(added) = line.strip_prefix('+') {
-                hunk.new_lines.push(added.to_owned());
-            } else if line.starts_with("diff --git ")
-                && let Some(done) = current.take()
-            {
-                hunks.push(finalize_diff_hunk(done));
-            }
-        }
-    }
-    if let Some(hunk) = current.take() {
-        hunks.push(finalize_diff_hunk(hunk));
-    }
-    hunks
-}
-
-fn finalize_diff_hunk(mut hunk: GitDiffHunk) -> GitDiffHunk {
-    hunk.kind = match (hunk.old_lines.is_empty(), hunk.new_lines.is_empty()) {
-        (true, false) => GitDiffHunkKind::Added,
-        (false, true) => GitDiffHunkKind::Deleted,
-        _ => GitDiffHunkKind::Modified,
-    };
-    hunk
-}
-
-/// Parses `-old_start[,old_count] +new_start[,new_count] @@` into 0-based start lines.
-fn parse_hunk_header(rest: &str) -> Option<(usize, usize)> {
-    let header = rest.split(" @@").next()?;
-    let mut parts = header.split_whitespace();
-    let old_part = parts.next()?.strip_prefix('-')?;
-    let new_part = parts.next()?.strip_prefix('+')?;
-
-    let (old_start_1, old_count) = parse_hunk_range(old_part)?;
-    let (new_start_1, new_count) = parse_hunk_range(new_part)?;
-
-    let old_start = if old_count == 0 {
-        old_start_1
-    } else {
-        old_start_1.saturating_sub(1)
-    };
-    let new_start = if new_count == 0 {
-        new_start_1
-    } else {
-        new_start_1.saturating_sub(1)
-    };
-    Some((old_start, new_start))
-}
-
-fn parse_hunk_range(part: &str) -> Option<(usize, usize)> {
-    if let Some((start, count)) = part.split_once(',') {
-        Some((start.parse().ok()?, count.parse().ok()?))
-    } else {
-        Some((part.parse().ok()?, 1))
-    }
-}
-
 /// Returns read-only per-file Git working-tree statuses for the repository at `cwd`.
 ///
 /// Returns an empty map if `cwd` is not a Git repository or Git fails.
@@ -752,109 +634,6 @@ pub fn git_head_content_at(cwd: &Path, rel_path: &str) -> Result<Option<String>>
     Ok(Some(output))
 }
 
-/// Computes read-only diff hunks for `rel_path` against `HEAD` (or empty tree before
-/// the first commit) at `cwd`.
-///
-/// Untracked files return a single [`GitDiffHunkKind::Added`] hunk containing their lines.
-/// Non-Git directories, binary files, and oversized files return an empty vector.
-pub fn git_diff_hunks_at(cwd: &Path, rel_path: &str) -> Result<Vec<GitDiffHunk>> {
-    let normalized = normalize_git_rel_path(rel_path)?;
-    if !succeeds(cwd, &["rev-parse", "--git-dir"]) {
-        return Ok(Vec::new());
-    }
-    let has_head = ref_exists(cwd, "HEAD");
-    let base = if has_head {
-        "HEAD".to_string()
-    } else {
-        run(cwd, &["hash-object", "-t", "tree", "--stdin"])
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    };
-    if !base.is_empty() {
-        let diff = run(
-            cwd,
-            &[
-                "--no-optional-locks",
-                "diff",
-                "-U0",
-                "--no-color",
-                "--no-renames",
-                &base,
-                "--",
-                &normalized,
-            ],
-        )
-        .unwrap_or_default();
-        if !diff.trim().is_empty() {
-            return Ok(parse_unified_diff_hunks(&diff));
-        }
-    }
-
-    // If `git diff` produced nothing, check whether the file is untracked.
-    let untracked_check = run(
-        cwd,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--",
-            &normalized,
-        ],
-    )
-    .unwrap_or_default();
-    let is_untracked = parse_porcelain_z_status(&untracked_check)
-        .get(&normalized)
-        .is_some_and(|s| *s == GitFileStatus::Untracked);
-    if !is_untracked {
-        return Ok(Vec::new());
-    }
-
-    let Ok(full_path) = crate::files::resolve(cwd, &normalized) else {
-        return Ok(Vec::new());
-    };
-    let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
-        return Ok(Vec::new());
-    };
-    if !meta.is_file() || meta.len() > MAX_COUNTED_BYTES {
-        return Ok(Vec::new());
-    }
-    let Ok(file) = File::open(&full_path) else {
-        return Ok(Vec::new());
-    };
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_COUNTED_BYTES) as usize);
-    if file
-        .take(MAX_COUNTED_BYTES)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Ok(Vec::new());
-    }
-    if bytes[..bytes.len().min(8000)].contains(&0) {
-        return Ok(Vec::new());
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut lines: Vec<String> = text
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
-        .collect();
-    if text.ends_with('\n') && lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    Ok(vec![GitDiffHunk {
-        kind: GitDiffHunkKind::Added,
-        old_start: 0,
-        old_lines: Vec::new(),
-        new_start: 0,
-        new_lines: lines,
-    }])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,38 +673,5 @@ mod tests {
         assert!(normalize_git_rel_path("/etc/passwd").is_err());
         assert!(normalize_git_rel_path(r"C:\Windows\system32").is_err());
         assert!(normalize_git_rel_path("").is_err());
-    }
-
-    #[test]
-    fn parses_unified_diff_hunks_with_crlf() {
-        let diff = concat!(
-            "diff --git a/foo.txt b/foo.txt\r\n",
-            "index 111..222 100644\r\n",
-            "--- a/foo.txt\r\n",
-            "+++ b/foo.txt\r\n",
-            "@@ -2 +2 @@\r\n",
-            "-old two\r\n",
-            "+new two\r\n",
-            "@@ -4 +4,2 @@\r\n",
-            "+added a\r\n",
-            "+added b\r\n",
-            "@@ -6,2 +7,0 @@\r\n",
-            "-gone 1\r\n",
-            "-gone 2\r\n",
-        );
-        let hunks = parse_unified_diff_hunks(diff);
-        assert_eq!(hunks.len(), 3);
-        assert_eq!(hunks[0].kind, GitDiffHunkKind::Modified);
-        assert_eq!(hunks[0].new_start, 1);
-        assert_eq!(hunks[0].old_lines, vec!["old two"]);
-        assert_eq!(hunks[0].new_lines, vec!["new two"]);
-
-        assert_eq!(hunks[1].kind, GitDiffHunkKind::Added);
-        assert_eq!(hunks[1].new_start, 3);
-        assert_eq!(hunks[1].new_lines, vec!["added a", "added b"]);
-
-        assert_eq!(hunks[2].kind, GitDiffHunkKind::Deleted);
-        assert_eq!(hunks[2].new_start, 7);
-        assert_eq!(hunks[2].old_lines, vec!["gone 1", "gone 2"]);
     }
 }

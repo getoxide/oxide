@@ -724,20 +724,6 @@ impl Core {
         })
     }
 
-    /// The Project holding a file of the Terminal's folder and the file's path inside that
-    /// Project's folder, for opening it in the Code workspace; `None` outside every Project.
-    /// `path` is resolved inside the folder and may not leave it.
-    pub fn terminal_file_in_project(
-        &self,
-        terminal_id: u32,
-        expected_folder: &str,
-        path: &str,
-    ) -> Result<Option<(u32, String)>> {
-        let folder = self.terminal_folder(terminal_id, expected_folder)?;
-        let full = resolve(Path::new(&folder), path)?;
-        Ok(self.project_for_resolved_path(&full))
-    }
-
     /// Shows the Terminal's folder in the OS file manager. Opens something outside the app.
     pub fn reveal_terminal_folder(&self, terminal_id: u32) -> Result<()> {
         let session = self.terminal(terminal_id)?;

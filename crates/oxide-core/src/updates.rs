@@ -35,7 +35,6 @@ pub fn feed_endpoints(feed: &str) -> Vec<&str> {
 }
 /// How often Oxide asks the feed, after the check at launch.
 pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
-const RELEASE_PAGE: &str = "https://github.com/getoxide/oxide/releases/tag/";
 
 /// The kind of package the running binary was built into, as detected from the bundle layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,8 +251,6 @@ impl UpdatePlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableUpdate {
     pub version: String,
-    /// The release page, built here from the version: the feed's own text is never trusted as a link.
-    pub release_notes_url: String,
 }
 
 /// What the window shows about updates. The Updates section and the titlebar button read the same state.
@@ -445,7 +442,6 @@ impl UpdateTracker {
             .filter(|version| state.channel.checks() && is_newer(&state.current_version, version))
             .map(|version| AvailableUpdate {
                 version: version.to_string(),
-                release_notes_url: format!("{RELEASE_PAGE}v{version}"),
             });
         state.available = available;
         state.last_checked_at = Some(now);
@@ -1085,7 +1081,6 @@ mod tests {
             state.available,
             Some(AvailableUpdate {
                 version: "0.2.0".into(),
-                release_notes_url: "https://github.com/getoxide/oxide/releases/tag/v0.2.0".into(),
             })
         );
         assert_eq!(tracker.snapshot(), state);

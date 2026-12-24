@@ -570,7 +570,6 @@ fn inline_intelligence_requests_inlay_hints_highlights_and_range_formatting() {
         "documentHighlightProvider": true,
         "documentRangeFormattingProvider": true
     }));
-    assert!(client.supports_inlay_hints("rust"));
     assert!(client.supports_document_highlights("rust"));
     assert!(client.supports_range_formatting("rust"));
 
@@ -673,7 +672,6 @@ fn inline_intelligence_requests_inlay_hints_highlights_and_range_formatting() {
 #[test]
 fn inline_intelligence_returns_none_when_capabilities_are_absent() {
     let (client, _server, _gen) = ready(&json!({}));
-    assert!(!client.supports_inlay_hints("rust"));
     assert!(!client.supports_document_highlights("rust"));
     assert!(!client.supports_range_formatting("rust"));
     let session = client.session("rust", "src/main.rs").unwrap();

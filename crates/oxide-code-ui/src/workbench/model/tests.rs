@@ -696,7 +696,7 @@ fn detect_and_apply_indentation_is_per_tab() {
 }
 
 #[test]
-fn autosave_paths_skips_externally_modified_deleted_and_truncated_tabs() {
+fn auto_save_skips_externally_modified_deleted_and_truncated_tabs() {
     let mut model = WorkbenchModel::<()>::default();
     open(&mut model, "clean.rs", true, "ok");
     open(&mut model, "dirty.rs", true, "a");
@@ -719,7 +719,17 @@ fn autosave_paths_skips_externally_modified_deleted_and_truncated_tabs() {
         .deleted_on_disk = true;
     model.tab_mut("truncated.rs").expect("truncated").truncated = true;
 
-    assert_eq!(model.autosave_paths(), ["dirty.rs"]);
+    let saved: Vec<&str> = [
+        "clean.rs",
+        "dirty.rs",
+        "conflict.rs",
+        "deleted.rs",
+        "truncated.rs",
+    ]
+    .into_iter()
+    .filter(|path| model.can_auto_save(path))
+    .collect();
+    assert_eq!(saved, ["dirty.rs"]);
 }
 
 #[test]

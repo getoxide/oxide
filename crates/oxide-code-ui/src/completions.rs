@@ -43,11 +43,6 @@ impl SnippetRegistry {
         guard.push(parsed);
     }
 
-    pub fn take_matching(&self, text: &str) -> Option<ParsedSnippet> {
-        let guard = self.inner.lock_recover();
-        guard.iter().rev().find(|p| p.text == text).cloned()
-    }
-
     pub fn snapshot(&self) -> Vec<ParsedSnippet> {
         self.inner.lock_recover().clone()
     }

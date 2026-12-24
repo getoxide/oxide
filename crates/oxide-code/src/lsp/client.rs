@@ -601,10 +601,6 @@ impl Client {
         self.offers(server_lang, |c| c.document_range_formatting_provider)
     }
 
-    pub fn supports_inlay_hints(&self, server_lang: &str) -> bool {
-        self.offers(server_lang, |c| c.inlay_hint_provider)
-    }
-
     pub fn supports_document_highlights(&self, server_lang: &str) -> bool {
         self.offers(server_lang, |c| c.document_highlight_provider)
     }

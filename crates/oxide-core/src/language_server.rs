@@ -54,7 +54,6 @@ pub struct LanguageTool {
     pub config: LanguageServerConfig,
     pub installed: bool,
     pub resolved_path: Option<String>,
-    pub install_command: String,
     pub documentation: String,
     pub custom: bool,
 }
@@ -150,18 +149,6 @@ fn custom_language_label(id: &str) -> String {
 
 pub fn tools(home: &Path) -> Vec<LanguageTool> {
     let saved = configurations(home);
-    let python_prefix = home
-        .join("tools")
-        .join("language-servers")
-        .join("python")
-        .to_string_lossy()
-        .replace('"', "");
-    let ts_prefix = home
-        .join("tools")
-        .join("language-servers")
-        .join("typescript")
-        .to_string_lossy()
-        .replace('"', "");
     let mut list: Vec<LanguageTool> = LANGUAGES
         .iter()
         .map(|(id, name, command, args)| {
@@ -174,20 +161,6 @@ pub fn tools(home: &Path) -> Vec<LanguageTool> {
                     interpreter: None,
                 });
             let resolved = resolve(&config.command, home);
-            let install_command = match *id {
-                "python" => format!(
-                    "npm install --ignore-scripts --prefix \"{python_prefix}\" pyright@1.1.414"
-                ),
-                "typescript" => format!(
-                    "npm install --ignore-scripts --prefix \"{ts_prefix}\" typescript@6.0.3 typescript-language-server@6.0.2"
-                ),
-                "rust" => "rustup component add rust-analyzer".into(),
-                "java" if cfg!(target_os = "macos") => "brew install jdtls".into(),
-                "java" => "Install jdtls from https://github.com/eclipse-jdtls/eclipse.jdt.ls".into(),
-                _ if cfg!(windows) => "winget install --id LLVM.LLVM --exact".into(),
-                _ if cfg!(target_os = "macos") => "brew install llvm".into(),
-                _ => "sudo apt install clangd".into(),
-            };
             let documentation = match *id {
                 "python" => "https://github.com/microsoft/pyright/blob/main/docs/installation.md",
                 "typescript" => {
@@ -203,7 +176,6 @@ pub fn tools(home: &Path) -> Vec<LanguageTool> {
                 installed: resolved.is_some(),
                 resolved_path: resolved.map(|p| p.to_string_lossy().into_owned()),
                 config,
-                install_command,
                 documentation: documentation.into(),
                 custom: false,
             }
@@ -225,7 +197,6 @@ pub fn tools(home: &Path) -> Vec<LanguageTool> {
                 installed: resolved.is_some(),
                 resolved_path: resolved.map(|p| p.to_string_lossy().into_owned()),
                 config,
-                install_command: String::new(),
                 documentation: String::new(),
                 custom: true,
             });
