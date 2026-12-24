@@ -73,10 +73,23 @@ pub struct BackSwipeVisual {
     pub animating: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleFinish {
+    Done(BackSwipeOutcome),
+    Wait(Duration),
+}
+
 /// Pure state machine for trackpad two-finger rightward back-swipe detection.
 #[derive(Debug, Default)]
 pub struct BackSwipeGesture {
     phase: GesturePhase,
+    /// `true` when the current gesture started from `TouchPhase::Moved` without
+    /// an explicit `TouchPhase::Started` (as on Wayland/Linux backends). Such
+    /// streams never emit `TouchPhase::Ended`, so the swipe finishes after
+    /// `GESTURE_GAP` of inactivity.
+    implicit_touch_phase: bool,
+    idle_gen: u64,
+    idle_timer_armed: bool,
     last_event_at: Option<Instant>,
     last_ended_at: Option<Instant>,
 }
@@ -85,8 +98,66 @@ impl BackSwipeGesture {
     /// Resets any active or dismissing gesture state back to idle.
     pub fn reset(&mut self) {
         self.phase = GesturePhase::Idle;
+        self.cancel_implicit_lifecycle();
         self.last_event_at = None;
         self.last_ended_at = None;
+    }
+
+    fn cancel_implicit_lifecycle(&mut self) {
+        self.implicit_touch_phase = false;
+        self.idle_gen = self.idle_gen.wrapping_add(1);
+        self.idle_timer_armed = false;
+    }
+
+    fn take_idle_timer(&mut self) -> Option<u64> {
+        if self.implicit_touch_phase
+            && matches!(self.phase, GesturePhase::Swiping { .. })
+            && !self.idle_timer_armed
+        {
+            self.idle_timer_armed = true;
+            Some(self.idle_gen)
+        } else {
+            None
+        }
+    }
+
+    fn poll_idle_finish(&mut self, generation: u64, now: Instant) -> IdleFinish {
+        if generation != self.idle_gen
+            || !self.implicit_touch_phase
+            || !matches!(self.phase, GesturePhase::Swiping { .. })
+        {
+            return IdleFinish::Done(BackSwipeOutcome::Ignored);
+        }
+        let Some(last) = self.last_event_at else {
+            self.cancel_implicit_lifecycle();
+            return IdleFinish::Done(BackSwipeOutcome::Ignored);
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < GESTURE_GAP {
+            return IdleFinish::Wait(GESTURE_GAP - elapsed);
+        }
+        IdleFinish::Done(self.finish_swipe(now))
+    }
+
+    fn finish_swipe(&mut self, now: Instant) -> BackSwipeOutcome {
+        self.last_event_at = Some(now);
+        self.last_ended_at = Some(now);
+        self.cancel_implicit_lifecycle();
+        if let GesturePhase::Swiping { drag_px } = self.phase {
+            if drag_px >= TRIGGER_DISTANCE_PX {
+                self.reset();
+                return BackSwipeOutcome::Triggered;
+            }
+            self.phase = GesturePhase::Dismissing {
+                from_progress: (drag_px / TRIGGER_DISTANCE_PX).clamp(0.0, 1.25),
+                started_at: now,
+            };
+            return BackSwipeOutcome::Active;
+        }
+        if !matches!(self.phase, GesturePhase::Dismissing { .. }) {
+            self.phase = GesturePhase::Idle;
+        }
+        BackSwipeOutcome::Ignored
     }
 
     /// Processes a trackpad pixel scroll delta at `now`.
@@ -103,28 +174,14 @@ impl BackSwipeGesture {
         match touch_phase {
             TouchPhase::Cancelled => {
                 self.last_event_at = Some(now);
+                self.cancel_implicit_lifecycle();
                 return self.dismiss_or_reset(now);
             }
             TouchPhase::Ended => {
-                self.last_event_at = Some(now);
-                self.last_ended_at = Some(now);
-                if let GesturePhase::Swiping { drag_px } = self.phase {
-                    if drag_px >= TRIGGER_DISTANCE_PX {
-                        self.reset();
-                        return BackSwipeOutcome::Triggered;
-                    }
-                    self.phase = GesturePhase::Dismissing {
-                        from_progress: (drag_px / TRIGGER_DISTANCE_PX).clamp(0.0, 1.25),
-                        started_at: now,
-                    };
-                    return BackSwipeOutcome::Active;
-                }
-                if !matches!(self.phase, GesturePhase::Dismissing { .. }) {
-                    self.phase = GesturePhase::Idle;
-                }
-                return BackSwipeOutcome::Ignored;
+                return self.finish_swipe(now);
             }
             TouchPhase::Started => {
+                self.cancel_implicit_lifecycle();
                 self.last_ended_at = None;
                 self.last_event_at = Some(now);
                 self.phase = GesturePhase::Detecting {
@@ -146,6 +203,12 @@ impl BackSwipeGesture {
                 let timed_out = self
                     .last_event_at
                     .is_some_and(|prev| now.saturating_duration_since(prev) >= GESTURE_GAP);
+                if timed_out
+                    && self.implicit_touch_phase
+                    && matches!(self.phase, GesturePhase::Swiping { .. })
+                {
+                    return self.finish_swipe(now);
+                }
                 if (timed_out
                     && matches!(
                         self.phase,
@@ -156,6 +219,8 @@ impl BackSwipeGesture {
                         GesturePhase::Idle | GesturePhase::Dismissing { .. }
                     )
                 {
+                    self.cancel_implicit_lifecycle();
+                    self.implicit_touch_phase = true;
                     self.phase = GesturePhase::Detecting {
                         accum_x: 0.0,
                         accum_y: 0.0,
@@ -419,6 +484,39 @@ impl Element for BackSwipeElement {
             match outcome {
                 BackSwipeOutcome::Ignored => {}
                 BackSwipeOutcome::Active => {
+                    if let Some(generation) = state.borrow_mut().take_idle_timer() {
+                        let state = Rc::clone(&state);
+                        let on_back = Rc::clone(&on_back);
+                        window
+                            .spawn(cx, async move |cx| {
+                                let mut wait = GESTURE_GAP;
+                                loop {
+                                    cx.background_executor().timer(wait).await;
+                                    let next = cx.update(|window, cx| {
+                                        let now = cx.background_executor().now();
+                                        let poll =
+                                            state.borrow_mut().poll_idle_finish(generation, now);
+                                        match poll {
+                                            IdleFinish::Wait(remaining) => Some(remaining),
+                                            IdleFinish::Done(BackSwipeOutcome::Ignored) => None,
+                                            IdleFinish::Done(BackSwipeOutcome::Active) => {
+                                                window.refresh();
+                                                None
+                                            }
+                                            IdleFinish::Done(BackSwipeOutcome::Triggered) => {
+                                                on_back(window, cx);
+                                                None
+                                            }
+                                        }
+                                    });
+                                    match next {
+                                        Ok(Some(remaining)) => wait = remaining,
+                                        _ => break,
+                                    }
+                                }
+                            })
+                            .detach();
+                    }
                     cx.stop_propagation();
                     window.refresh();
                 }
@@ -561,6 +659,165 @@ mod tests {
             .expect("still visible while reversing")
             .progress;
         assert!(p2 > 0.0 && p2 < p1, "expected gradual retreat: {p2} < {p1}");
+    }
+
+    #[test]
+    fn moved_only_swipe_triggers_or_dismisses_after_idle_gap() {
+        // Past threshold: triggers after GESTURE_GAP of inactivity.
+        let mut g = BackSwipeGesture::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            g.handle_scroll(40.0, 0.0, TouchPhase::Moved, t0),
+            BackSwipeOutcome::Active
+        );
+        let generation = g.take_idle_timer().expect("idle timer armed");
+        assert!(g.take_idle_timer().is_none(), "only one timer per gesture");
+
+        let t1 = t0 + Duration::from_millis(80);
+        assert_eq!(
+            g.handle_scroll(70.0, 0.0, TouchPhase::Moved, t1),
+            BackSwipeOutcome::Active
+        );
+        // Timer wakes at t0 + GESTURE_GAP: must wait the remaining 80ms.
+        assert_eq!(
+            g.poll_idle_finish(generation, t0 + GESTURE_GAP),
+            IdleFinish::Wait(Duration::from_millis(80))
+        );
+        // Timer wakes at t1 + GESTURE_GAP: triggers back navigation.
+        assert_eq!(
+            g.poll_idle_finish(generation, t1 + GESTURE_GAP),
+            IdleFinish::Done(BackSwipeOutcome::Triggered)
+        );
+        assert!(g.visual_state(t1 + GESTURE_GAP, false).is_none());
+
+        // Short swipe: dismisses smoothly after GESTURE_GAP of inactivity.
+        let t2 = t1 + Duration::from_millis(500);
+        assert_eq!(
+            g.handle_scroll(30.0, 0.0, TouchPhase::Moved, t2),
+            BackSwipeOutcome::Active
+        );
+        let gen2 = g.take_idle_timer().expect("second idle timer armed");
+        assert_eq!(
+            g.poll_idle_finish(gen2, t2 + GESTURE_GAP),
+            IdleFinish::Done(BackSwipeOutcome::Active)
+        );
+        let vis = g
+            .visual_state(t2 + GESTURE_GAP + Duration::from_millis(20), false)
+            .expect("dismissing");
+        assert!(vis.animating);
+        assert!(!vis.armed);
+        assert!(
+            g.visual_state(t2 + GESTURE_GAP + DISMISS_DURATION, false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn moved_only_swipe_finishes_on_next_event_after_gap() {
+        let mut g = BackSwipeGesture::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            g.handle_scroll(110.0, 0.0, TouchPhase::Moved, t0),
+            BackSwipeOutcome::Active
+        );
+        assert_eq!(
+            g.handle_scroll(10.0, 0.0, TouchPhase::Moved, t0 + GESTURE_GAP),
+            BackSwipeOutcome::Triggered
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn moved_only_swipe_triggers_and_dismisses_without_touch_ended(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Context, Render, point, test::TestWindowExt as _};
+        use std::cell::Cell;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        struct Harness {
+            state: Rc<RefCell<BackSwipeGesture>>,
+            triggered: Rc<Cell<bool>>,
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let palette = oxide_ui::theme::OxideTheme::read(cx).palette;
+                let triggered = Rc::clone(&self.triggered);
+                wrap_with_back_swipe(
+                    true,
+                    &self.state,
+                    &palette,
+                    window,
+                    cx,
+                    move |_, _| triggered.set(true),
+                    div().size_full().into_any_element(),
+                )
+            }
+        }
+
+        let triggered = Rc::new(Cell::new(false));
+        let (_, window) = cx.add_window_view(|_, _| Harness {
+            state: Rc::new(RefCell::new(BackSwipeGesture::default())),
+            triggered: Rc::clone(&triggered),
+        });
+        window.run_until_parked();
+
+        // Short Moved-only swipe (no Started, no Ended) dismisses after idle gap.
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(30.), px(0.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        window.run_until_parked();
+        window.update(|window, _| {
+            assert!(window.try_find("back-swipe-indicator").is_some());
+        });
+        window.executor().advance_clock(GESTURE_GAP);
+        window.run_until_parked();
+        assert!(!triggered.get(), "short swipe must not trigger navigation");
+        window.executor().advance_clock(DISMISS_DURATION);
+        window.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        window.run_until_parked();
+        window.update(|window, _| {
+            assert!(
+                window.try_find("back-swipe-indicator").is_none(),
+                "indicator must not stay stuck after idle dismiss"
+            );
+        });
+
+        // Full Moved-only swipe (no Started, no Ended) triggers on_back after idle gap.
+        window.executor().advance_clock(MOMENTUM_COOLDOWN);
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(40.), px(0.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        window.executor().advance_clock(Duration::from_millis(80));
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(70.), px(0.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        window.run_until_parked();
+        assert!(!triggered.get(), "must wait for idle gap before triggering");
+        window.executor().advance_clock(GESTURE_GAP);
+        window.run_until_parked();
+        assert!(
+            triggered.get(),
+            "full Moved-only swipe must trigger on_back"
+        );
     }
 
     #[gpui_kit::test]
