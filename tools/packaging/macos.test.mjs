@@ -121,8 +121,9 @@ describe("dmgbuildSettings", () => {
     });
     assert.match(py, /window_rect\s*=\s*\(\(100,\s*100\),\s*\(660,\s*400\)\)/);
     assert.match(py, /icon_size\s*=\s*128/);
-    assert.match(py, /'Oxide\.app':\s*\(180,\s*165\)/);
-    assert.match(py, /'Applications':\s*\(480,\s*165\)/);
+    assert.match(py, /text_size\s*=\s*13/);
+    assert.match(py, /'Oxide\.app':\s*\(180,\s*194\)/);
+    assert.match(py, /'Applications':\s*\(480,\s*194\)/);
     assert.match(py, /symlinks\s*=\s*\{'Applications':\s*'\/Applications'\}/);
     assert.match(py, /background\s*=\s*'.*background\.tiff'/);
     assert.match(py, /icon\s*=\s*'.*icon\.icns'/);
