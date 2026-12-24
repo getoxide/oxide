@@ -993,31 +993,6 @@ impl CodeWorkbenchView {
         self.active_tab().is_some_and(|t| t.indentation_detected)
     }
 
-    pub fn apply_indentation_settings(
-        &mut self,
-        insert_spaces: bool,
-        tab_size: u16,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.insert_spaces = insert_spaces;
-        self.settings.tab_size = tab_size;
-        let storage = CoreGlobal::read(cx).storage.clone();
-        self.settings = preferences::set_code_editor(&storage, &self.settings);
-        let tab = TabSize {
-            tab_size: usize::from(self.settings.tab_size),
-            hard_tabs: !self.settings.insert_spaces,
-        };
-        for open_tab in self.model.tabs_mut() {
-            open_tab.insert_spaces = self.settings.insert_spaces;
-            open_tab.tab_size = self.settings.tab_size;
-            open_tab.indentation_detected = false;
-            open_tab.buffer.editor_state.update(cx, |s, cx| {
-                s.set_tab_size(tab, cx);
-            });
-        }
-        cx.notify();
-    }
-
     /// Sets indentation mode/size for the active tab only without modifying global defaults.
     pub fn set_active_indentation(
         &mut self,

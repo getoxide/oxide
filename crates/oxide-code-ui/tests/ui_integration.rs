@@ -4007,7 +4007,7 @@ fn code_workbench_soft_tab_backspace_aligned_tab_and_partial_outdent(cx: &mut Te
     // 5. With insert_spaces = false, Backspace deletes 1 space at a time.
     window.update(|_, cx| {
         wb.update(cx, |view, cx| {
-            view.apply_indentation_settings(false, 4, cx);
+            view.set_active_indentation(false, 4, cx);
         });
     });
     window.update(|win, cx| {
