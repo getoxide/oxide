@@ -116,7 +116,7 @@ impl TerminalSessionView {
         }
 
         // Terminal priority: Ctrl+C sends 0x03 to the PTY so programs (like Antigravity) can
-        // handle single/double Ctrl+C themselves; the Interrupt button force-stops if needed.
+        // handle single/double Ctrl+C themselves.
         if m.control
             && !m.platform
             && !m.alt

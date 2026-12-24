@@ -158,9 +158,6 @@ pub struct Core {
     /// Each Terminal and the Project it was in when that Project was marked acted upon, so a
     /// keystroke does not write the database again.
     acted_terminals: Mutex<HashSet<(u32, u32)>>,
-    /// Background closes of terminals already taken out of Core, joined at shutdown so no
-    /// shell outlives it.
-    closing_terminals: Mutex<Vec<std::thread::JoinHandle<()>>>,
     language_servers: language_server::LanguageServers,
     dirty_editors: Mutex<HashSet<String>>,
     git: git::GitState,
@@ -239,7 +236,6 @@ impl Core {
             next_terminal_id: AtomicU32::new(1),
             known_projects,
             acted_terminals: Mutex::new(HashSet::new()),
-            closing_terminals: Mutex::new(Vec::new()),
             language_servers: language_server::LanguageServers::default(),
             dirty_editors: Mutex::new(HashSet::new()),
             git: git::GitState::default(),
@@ -259,13 +255,6 @@ impl Core {
         self.language_servers.shutdown();
         self.detach_persistent_and_close_local_terminals();
         self.disconnect_all_ssh_hosts();
-        let closing: Vec<_> = self.closing_terminals.lock_recover().drain(..).collect();
-        for handle in closing {
-            diag::best_effort(
-                "join terminal close",
-                handle.join().map_err(|_| "the closing thread panicked"),
-            );
-        }
     }
 
     /// Ends every shell, then returns.

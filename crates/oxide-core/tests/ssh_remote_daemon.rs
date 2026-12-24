@@ -176,7 +176,7 @@ fn core_connects_with_real_oxide_remote_and_survives_disconnect_reattach() {
     assert_eq!(info.transport_mode, SshTransportMode::Persistent);
 
     let term = core
-        .open_ssh_terminal(&info.connection_key, 80, 24)
+        .open_ssh_terminal_in_cwd(&info.connection_key, 80, 24, None)
         .unwrap();
     let remote_id = term
         .remote_session_id
@@ -268,7 +268,7 @@ fn core_receives_out_of_band_cwd_foreground_offline_osc_7501_and_live_watch_from
     assert_eq!(info.transport_mode, SshTransportMode::Persistent);
 
     let term = core
-        .open_ssh_terminal(&info.connection_key, 80, 24)
+        .open_ssh_terminal_in_cwd(&info.connection_key, 80, 24, None)
         .unwrap();
     let remote_id = term.remote_session_id.clone().unwrap();
     let out_rx = core.subscribe_terminal(term.id).unwrap();
@@ -461,7 +461,7 @@ fn core_falls_back_to_pure_sshv2_when_disabled_or_unsupported_os() {
         SshTransportMode::DirectFallback { .. }
     ));
     let win_term = core
-        .open_ssh_terminal(&win_info.connection_key, 80, 24)
+        .open_ssh_terminal_in_cwd(&win_info.connection_key, 80, 24, None)
         .unwrap();
     assert!(win_term.remote_session_id.is_none());
     let rx = core.subscribe_terminal(win_term.id).unwrap();
@@ -660,7 +660,7 @@ fn core_shutdown_detaches_persistent_sessions_and_close_remote_ssh_session_termi
     let info = connect_trusting_host(&core1, "detach-box");
     assert_eq!(info.transport_mode, SshTransportMode::Persistent);
     let term = core1
-        .open_ssh_terminal(&info.connection_key, 80, 24)
+        .open_ssh_terminal_in_cwd(&info.connection_key, 80, 24, None)
         .unwrap();
     let remote_id = term.remote_session_id.expect("remote session id");
 

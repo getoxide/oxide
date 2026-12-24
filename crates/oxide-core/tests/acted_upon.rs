@@ -11,7 +11,6 @@ mod support;
 use oxide_core::Core;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 use tempfile::TempDir;
 
 fn git(dir: &Path, args: &[&str]) {
@@ -69,17 +68,12 @@ fn fixture() -> Fixture {
     }
 }
 
-fn fetches(f: &Fixture, project: u32) -> bool {
-    f.core.fetch_project_at(project, Instant::now()).unwrap()
-}
-
 #[test]
-fn a_newly_added_project_is_not_fetched_until_the_user_acts() {
+fn a_newly_added_project_is_not_acted_upon() {
     let f = fixture();
     let project = f.core.add_project(&f.work.to_string_lossy()).unwrap();
 
     assert!(!f.core.project_acted_upon(project.id).unwrap());
-    assert!(!fetches(&f, project.id));
 }
 
 #[test]
@@ -128,5 +122,4 @@ fn projects_oxide_created_or_cloned_start_acted_upon() {
         .clone_project(&f.remote.to_string_lossy(), &parent.to_string_lossy())
         .unwrap();
     assert!(f.core.project_acted_upon(cloned.id).unwrap());
-    assert!(fetches(&f, cloned.id));
 }

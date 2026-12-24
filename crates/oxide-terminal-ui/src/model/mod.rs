@@ -119,8 +119,6 @@ pub(super) struct TerminalModel {
     history_cursor: Option<usize>,
     history_draft: Option<String>,
     pub(super) active_token: Option<String>,
-    /// The command and block token waiting for a new Terminal's shell to start.
-    pub(super) first_command: Option<(String, String)>,
     pub(super) running: bool,
     pub(super) show_running: bool,
     pub(super) running_command: String,
@@ -216,7 +214,6 @@ impl TerminalModel {
             history_cursor: None,
             history_draft: None,
             active_token: None,
-            first_command: None,
             running: false,
             show_running: false,
             running_command: String::new(),

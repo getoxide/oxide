@@ -100,7 +100,7 @@ fn setup_connected_ssh_terminal(server: &TestSshServer) -> (tempfile::TempDir, C
         other => panic!("expected Connected, got {other:?}"),
     };
     let summary = core
-        .open_ssh_terminal(&info.connection_key, 80, 24)
+        .open_ssh_terminal_in_cwd(&info.connection_key, 80, 24, None)
         .unwrap();
     (home, core, info.connection_key, summary.id)
 }

@@ -25,7 +25,6 @@ use crate::model::{
     compact_finished_block, decode_osc52_clipboard, encode_pty_paste, load_shared_history,
     record_shared_history_entry,
 };
-use crate::ssh::{SshClassification, classify_ssh_command};
 use gpui_kit::StatefulInteractiveElement as _;
 use oxide_ui::drag::DraggedGithubLink;
 use oxide_ui::storage::UiStorage;
@@ -387,102 +386,6 @@ async fn the_sidebar_recognises_a_title_split_across_two_reads(cx: &mut gpui_kit
     });
     window.run_until_parked();
     assert_eq!(reported_agent(&seen), Some("claude"));
-}
-
-fn view_without_shell<'a>(
-    core: &Arc<oxide_core::Core>,
-    cx: &'a mut gpui_kit::TestAppContext,
-) -> (
-    Entity<TerminalSessionView>,
-    &'a mut gpui_kit::VisualTestContext,
-) {
-    cx.update(|cx| crate::init_app(core, UiStorage::in_memory(), cx));
-    cx.add_window_view(|window, cx| {
-        TerminalSessionView::new(
-            105,
-            None,
-            None,
-            None,
-            false,
-            Arc::new(|_, _| {}),
-            Arc::new(|_, _| {}),
-            Arc::new(|_, _| {}),
-            window,
-            cx,
-        )
-    })
-}
-
-#[gpui_kit::test]
-async fn a_first_command_runs_as_the_first_block_once_the_shell_has_started(
-    cx: &mut gpui_kit::TestAppContext,
-) {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
-    let (view, window) = view_without_shell(&core, cx);
-    let command = if cfg!(windows) {
-        "echo ('first-' + (40+2))"
-    } else {
-        "echo first-$((40+2))"
-    };
-
-    view.update_in(window, |v, _, cx| {
-        v.run_first_command(command.to_string(), cx)
-    });
-    view.read_with(window, |v, _| {
-        assert_eq!(v.model.blocks.len(), 1);
-        assert_eq!(v.model.blocks[0].command, command);
-        assert!(v.model.running, "nothing else is typed before it");
-    });
-
-    let live = core.start_block_terminal(None).expect("start a shell");
-    let output = core.subscribe_terminal(live.id).expect("subscribe");
-    view.update_in(window, |v, _, cx| v.shell_started(live.id, cx));
-    window.run_until_parked();
-
-    let mut seen = String::new();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !seen.contains("first-42") && Instant::now() < deadline {
-        match output.try_recv() {
-            Ok(chunk) => {
-                // ConPTY asks where the cursor is and waits for the answer a terminal gives.
-                for _ in 0..chunk.windows(4).filter(|w| *w == b"\x1b[6n").count() {
-                    core.write_terminal(live.id, b"\x1b[1;1R").unwrap();
-                }
-                seen.push_str(&String::from_utf8_lossy(&chunk));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    core.close_terminal(live.id).unwrap();
-    assert!(seen.contains("first-42"), "{seen:?}");
-}
-
-#[gpui_kit::test]
-async fn the_ssh_command_oxide_types_opens_the_ssh_viewport(cx: &mut gpui_kit::TestAppContext) {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let user_home = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir(user_home.path().join(".ssh")).unwrap();
-    std::fs::write(user_home.path().join(".ssh/config"), "Host oxide-test\n").unwrap();
-    let core = Arc::new(
-        oxide_core::Core::open_with_user_home(temp.path(), user_home.path()).expect("open core"),
-    );
-    let command = core.ssh_command("oxide-test").expect("ssh command");
-    assert_eq!(
-        classify_ssh_command(&command),
-        SshClassification::Interactive {
-            target: "oxide-test".to_string()
-        }
-    );
-
-    let (view, window) = view_without_shell(&core, cx);
-    view.update_in(window, |v, _, cx| v.run_first_command(command, cx));
-    view.read_with(window, |v, _| {
-        assert_eq!(
-            v.model.ssh_session.as_ref().map(|ssh| ssh.target.as_str()),
-            Some("oxide-test")
-        );
-    });
 }
 
 #[gpui_kit::test]

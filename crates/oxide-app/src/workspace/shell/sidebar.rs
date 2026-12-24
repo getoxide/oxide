@@ -1161,7 +1161,7 @@ impl WorkspaceShell {
                                 true,
                                 move |_, window, cx| {
                                     let _updated = w.update(cx, |shell, cx| {
-                                        shell.reconnect_ssh_host(&k, true, window, cx);
+                                        shell.reconnect_ssh_host(&k, window, cx);
                                     });
                                 },
                             ))
@@ -1440,7 +1440,7 @@ impl WorkspaceShell {
                                 "handle ssh chip click",
                                 shell_click.update(cx, |shell, cx| {
                                     if ssh_state == SshConnectionState::Disconnected {
-                                        shell.reconnect_ssh_host(&key, true, window, cx);
+                                        shell.reconnect_ssh_host(&key, window, cx);
                                     } else {
                                         shell.open_ssh_hosts(window, cx);
                                     }
@@ -2210,7 +2210,7 @@ impl WorkspaceShell {
                                                     move |_, window, cx| {
                                                         let _updated = s.update(cx, |shell, cx| {
                                                             shell.reconnect_ssh_host(
-                                                                &k, true, window, cx,
+                                                                &k, window, cx,
                                                             );
                                                         });
                                                     },
@@ -2463,7 +2463,6 @@ impl WorkspaceShell {
                                                                 |shell, cx| {
                                                                     shell.reconnect_ssh_host(
                                                                         &key_reconn,
-                                                                        true,
                                                                         window,
                                                                         cx,
                                                                     );

@@ -76,11 +76,6 @@ pub fn release_job(pid: i32) {
     job::close_job(pid);
 }
 
-/// Force-terminates every descendant process of `root_pid`, leaving `root_pid` itself running.
-pub(crate) fn terminate_descendants(root_pid: u32) -> io::Result<()> {
-    job::terminate_descendants(root_pid)
-}
-
 /// Ends the program `pid` and everything it started: Windows has no interrupt to send it. It is
 /// never the shell, which Core has checked, and Windows has no process groups.
 pub fn interrupt_program(pid: u32, _group: Option<u32>, shell_pid: u32) -> io::Result<()> {

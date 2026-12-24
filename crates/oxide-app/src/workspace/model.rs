@@ -1583,7 +1583,6 @@ impl WorkspaceModel {
                 selected_id: self.selected_tab_id,
                 next_id: self.next_tab_id,
             },
-            code: Vec::new(),
             last_half: self.last_half.clone(),
             folded: self.folded_projects.iter().copied().collect(),
             folded_ssh: self.folded_ssh_hosts.iter().cloned().collect(),

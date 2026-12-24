@@ -266,13 +266,9 @@ impl WorkspaceShell {
     }
 
     /// Reconnects `connection_key` and attaches SSH PTY channels for any disconnected tabs on it.
-    ///
-    /// When `interactive` is `false` (used during Session restore), hosts that require host-key
-    /// approval or a passphrase stay in [`SshConnectionState::Disconnected`] without modal prompts.
     pub fn reconnect_ssh_host(
         &mut self,
         connection_key: &str,
-        interactive: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -285,11 +281,6 @@ impl WorkspaceShell {
         });
         let retry_target = target.clone();
         let key_cb = key.clone();
-        let install_policy = if interactive {
-            RemoteDaemonInstallPolicy::Prompt
-        } else {
-            RemoteDaemonInstallPolicy::Skip
-        };
         run_core_in(
             window,
             cx,
@@ -297,7 +288,7 @@ impl WorkspaceShell {
                 core.connect_ssh_host(
                     &target,
                     SshConnectOptions {
-                        remote_daemon_install: install_policy,
+                        remote_daemon_install: RemoteDaemonInstallPolicy::Prompt,
                         ..Default::default()
                     },
                 )
@@ -328,18 +319,16 @@ impl WorkspaceShell {
                     this.model.update(cx, |model, cx| {
                         model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
                     });
-                    if interactive {
-                        this.prompt_trust_ssh_host_key(
-                            retry_target,
-                            host,
-                            port,
-                            algorithm,
-                            fingerprint_sha256,
-                            key_base64,
-                            window,
-                            cx,
-                        );
-                    }
+                    this.prompt_trust_ssh_host_key(
+                        retry_target,
+                        host,
+                        port,
+                        algorithm,
+                        fingerprint_sha256,
+                        key_base64,
+                        window,
+                        cx,
+                    );
                 }
                 Ok(SshConnectOutcome::HostKeyMismatch {
                     host,
@@ -351,41 +340,33 @@ impl WorkspaceShell {
                     this.model.update(cx, |model, cx| {
                         model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
                     });
-                    if interactive {
-                        this.show_ssh_host_key_mismatch(
-                            host,
-                            port,
-                            algorithm,
-                            expected_fingerprint,
-                            actual_fingerprint,
-                            window,
-                            cx,
-                        );
-                    }
+                    this.show_ssh_host_key_mismatch(
+                        host,
+                        port,
+                        algorithm,
+                        expected_fingerprint,
+                        actual_fingerprint,
+                        window,
+                        cx,
+                    );
                 }
                 Ok(SshConnectOutcome::PassphraseRequired { key_path }) => {
                     this.model.update(cx, |model, cx| {
                         model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
                     });
-                    if interactive {
-                        this.prompt_ssh_key_passphrase(retry_target, key_path, window, cx);
-                    }
+                    this.prompt_ssh_key_passphrase(retry_target, key_path, window, cx);
                 }
                 Ok(SshConnectOutcome::NeedsRemoteDaemonInstall { version }) => {
                     this.model.update(cx, |model, cx| {
                         model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
                     });
-                    if interactive {
-                        this.prompt_install_oxide_remote(retry_target, version, window, cx);
-                    }
+                    this.prompt_install_oxide_remote(retry_target, version, window, cx);
                 }
                 Err(error) => {
                     this.model.update(cx, |model, cx| {
                         model.set_ssh_host_state(&key_cb, SshConnectionState::Disconnected, cx);
-                        if interactive {
-                            model.open_error = Some(error.to_string());
-                            cx.notify();
-                        }
+                        model.open_error = Some(error.to_string());
+                        cx.notify();
                     });
                 }
             },
@@ -582,22 +563,6 @@ impl WorkspaceShell {
             }
         });
         self.disconnect_ssh_host(connection_key, cx);
-    }
-
-    /// Restores SSH connections for tabs loaded from Session restore (non-interactively).
-    pub fn restore_ssh_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut keys = Vec::new();
-        for tab in &self.model.read(cx).tabs {
-            if tab.shell_id.is_none()
-                && let Some(ssh) = &tab.ssh
-                && !keys.contains(&ssh.connection_key)
-            {
-                keys.push(ssh.connection_key.clone());
-            }
-        }
-        for key in keys {
-            self.reconnect_ssh_host(&key, false, window, cx);
-        }
     }
 
     /// On a fresh connect to a persistent SSH host with no local tabs yet, checks for live

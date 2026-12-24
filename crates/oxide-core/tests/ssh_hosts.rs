@@ -1,4 +1,4 @@
-//! The SSH hosts of `~/.ssh/config` and the command that connects to one (ADR-0034).
+//! The SSH hosts of `~/.ssh/config` and the ones added in Oxide (ADR-0034, ADR-0038).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -12,8 +12,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use oxide_core::{
-    Core, LockExt as _, SecretError, ShellKind, SshAuthMode, SshConfigHost, SshHost, SshHostDraft,
-    SshHostValidation, System, TerminalSettings,
+    Core, LockExt as _, SecretError, SshAuthMode, SshConfigHost, SshHost, SshHostDraft,
+    SshHostValidation, System,
 };
 
 fn open(config: &str) -> (tempfile::TempDir, tempfile::TempDir, Core) {
@@ -41,7 +41,6 @@ fn hosts_are_the_concrete_aliases_of_the_config_and_its_includes() {
     let before = snapshot(&config);
 
     assert_eq!(core.ssh_hosts(), ["bastion", "prod", "staging"]);
-    assert_eq!(core.ssh_command("prod").unwrap(), "ssh -- 'prod'");
 
     assert_eq!(snapshot(&config), before);
     assert_eq!(
@@ -50,60 +49,6 @@ fn hosts_are_the_concrete_aliases_of_the_config_and_its_includes() {
             .count(),
         2
     );
-}
-
-#[test]
-fn only_a_listed_host_gets_a_command() {
-    let (_home, _user_home, core) = open("Host prod\n");
-    assert!(core.ssh_command("other").is_err());
-    assert!(core.ssh_command("prod; touch x").is_err());
-}
-
-#[test]
-fn an_alias_with_a_control_character_is_refused() {
-    // It would be typed into the shell, where it acts as a key.
-    let (_home, _user_home, core) = open("Host \"a\u{3}b\"\n");
-    assert_eq!(core.ssh_hosts(), ["a\u{3}b"]);
-    assert!(core.ssh_command("a\u{3}b").is_err());
-}
-
-/// The quoted alias reaches the program as one argument in the real shell of a Terminal.
-#[test]
-fn a_hostile_alias_stays_one_argument_in_a_real_shell() {
-    use std::time::{Duration, Instant};
-
-    // The line below is for zsh and bash; PowerShell quoting is pinned by the unit test.
-    if cfg!(windows) {
-        return;
-    }
-
-    let alias = "a b;$(touch pwned)`id`'q'&|>x!";
-    // In double quotes, the config keeps every one of these characters as part of the alias.
-    let (_home, user_home, core) = open(&format!("Host \"{alias}\"\n"));
-    assert_eq!(core.ssh_hosts(), [alias]);
-
-    let command = core.ssh_command(alias).unwrap();
-    let shell = core.start_block_terminal(None).unwrap();
-    let output = core.subscribe_terminal(shell.id).unwrap();
-    core.run_terminal_block(
-        shell.id,
-        &command.replacen("ssh", "printf '<%s>\\n'", 1),
-        "blk-1",
-    )
-    .unwrap();
-
-    let expected = format!("<-->\r\n<{alias}>");
-    let mut seen = String::new();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !seen.contains(&expected) && Instant::now() < deadline {
-        match output.try_recv() {
-            Ok(chunk) => seen.push_str(&String::from_utf8_lossy(&chunk)),
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    core.close_all_terminals();
-    assert!(seen.contains(&expected), "{seen:?}");
-    assert!(!user_home.path().join("pwned").exists());
 }
 
 fn draft(alias: &str) -> SshHostDraft {
@@ -315,46 +260,6 @@ fn a_key_file_must_be_a_file_under_dot_ssh() {
     host.key_file = ssh.join("keys/id_test").to_str().unwrap().into();
     let saved = core.save_ssh_host(None, &host).unwrap();
     assert!(Path::new(&saved.key_file.unwrap()).ends_with(".ssh/keys/id_test"));
-}
-
-#[test]
-fn an_added_host_gets_a_command_quoted_for_the_terminal_shell() {
-    let (_home, user_home, core) = open("");
-    let key = user_home.path().join(".ssh/my key");
-    std::fs::write(&key, "k").unwrap();
-    let mut host = draft("box");
-    host.user = "deploy".into();
-    host.port = "2222".into();
-    host.auth_mode = SshAuthMode::KeyFile;
-    host.key_file = key.to_str().unwrap().into();
-    let saved = core.save_ssh_host(None, &host).unwrap();
-    let saved_key = saved.key_file.unwrap();
-    core.save_ssh_host(None, &draft("plain")).unwrap();
-
-    for shell in [ShellKind::Default, ShellKind::PowerShell] {
-        if shell != ShellKind::Default && !support::windows_only("PowerShell is a Windows choice") {
-            continue;
-        }
-        core.set_terminal_settings(TerminalSettings {
-            shell,
-            ..TerminalSettings::default()
-        })
-        .unwrap();
-        assert_eq!(
-            core.oxide_ssh_command("box").unwrap(),
-            format!("ssh -p 2222 -l 'deploy' -i '{saved_key}' -- 'example.com'")
-        );
-        assert_eq!(
-            core.oxide_ssh_command("plain").unwrap(),
-            "ssh -p 22 -- 'example.com'"
-        );
-    }
-    assert!(core.oxide_ssh_command("prod").is_err());
-
-    // What was checked when the host was saved is checked again before it is typed.
-    std::fs::remove_file(&key).unwrap();
-    let error = core.oxide_ssh_command("box").unwrap_err().to_string();
-    assert!(error.contains("Key file"), "{error}");
 }
 
 #[test]

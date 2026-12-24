@@ -60,7 +60,7 @@ struct Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        self.core.close_all_terminals();
+        self.core.shutdown();
     }
 }
 

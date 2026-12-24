@@ -87,7 +87,7 @@ struct Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        self.core.close_all_terminals();
+        self.core.shutdown();
     }
 }
 

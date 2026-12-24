@@ -445,23 +445,6 @@ impl Core {
             .ok_or_else(|| Error::Git("This Terminal is not in a Git repository.".into()))
     }
 
-    /// `git fetch`, skipped when the last one was under [`FETCH_INTERVAL`] ago.
-    /// Returns whether it fetched.
-    pub fn fetch_project(&self, project_id: u32) -> Result<bool> {
-        self.fetch_project_at(project_id, Instant::now())
-    }
-
-    /// Like [`Core::fetch_project`], with the current time injected.
-    pub fn fetch_project_at(&self, project_id: u32, now: Instant) -> Result<bool> {
-        // A folder the user has not acted in yet is not contacted: its own configuration may
-        // name what a fetch would run.
-        if !self.project_acted_upon(project_id)? {
-            return Ok(false);
-        }
-        let checkout = self.main_checkout(project_id)?;
-        self.git.fetch(&checkout, now)
-    }
-
     /// The branch checked out in `folder`; `None` when detached or not a repository.
     pub fn folder_branch(&self, folder: &Path) -> Option<String> {
         current_branch(folder).ok().flatten()

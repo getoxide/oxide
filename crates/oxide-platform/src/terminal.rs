@@ -257,12 +257,6 @@ pub fn write_input(
     imp::write_input(writer, input, shell_pid, master)
 }
 
-/// Force-stops whatever command runs in the foreground of the shell without ending the shell
-/// itself, so it emits its block end marker and returns to its prompt.
-pub fn force_interrupt_foreground(shell_pid: u32, master: &dyn MasterPty) -> io::Result<()> {
-    imp::force_interrupt_foreground(shell_pid, master)
-}
-
 /// The names of the programs a command still runs in the Terminals of the shells `shell_pids`
 /// (a server, an editor, a build), sorted and without duplicates; empty when every shell waits at
 /// its prompt. On Unix that is the terminal's foreground job, so background jobs and the helpers a
