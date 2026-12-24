@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 use oxide_core::{TerminalBranch, TerminalPlace, diag};
 
-use self::links::TerminalLinkHint;
+use self::links::{PathVerdictCache, TerminalLinkHint};
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{DragViewportGeometry, MouseTrackState, TerminalMouseTrack};
 use super::history_modal::TerminalHistoryModal;
@@ -131,6 +131,9 @@ pub struct TerminalSessionView {
     inline_scroll_tick_scheduled: bool,
     fullscreen_selection: Option<((u32, u16), (u32, u16))>,
     link_hint: Option<TerminalLinkHint>,
+    /// Which path tokens in the output name a path that exists, so the disk is read for a token
+    /// once instead of on every frame.
+    path_verdicts: PathVerdictCache,
     /// The Command block a context menu is open for, by its token.
     menu_block: OpenMenuRow<String>,
     drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
@@ -299,6 +302,7 @@ impl TerminalSessionView {
             inline_scroll_tick_scheduled: false,
             fullscreen_selection: None,
             link_hint: None,
+            path_verdicts: Rc::new(RefCell::new(Default::default())),
             menu_block: OpenMenuRow::default(),
             drag_anchor: Rc::new(Cell::new(None)),
             drag_mouse_pos: Rc::new(Cell::new(None)),

@@ -70,16 +70,16 @@ pub(crate) fn owner(
 /// rest of the table counts for nothing.
 pub(crate) fn attribute(table: &[ProcessRow], own: u32, shells: &[(u32, u32)]) -> MemoryUsage {
     let rows: HashMap<u32, &ProcessRow> = table.iter().map(|row| (row.pid, row)).collect();
-    let terminal_of: HashMap<u32, u32> = shells
-        .iter()
-        .filter(|&&(_, pid)| pid > 0)
-        .map(|&(id, pid)| (pid, id))
-        .collect();
-    let mut bytes: HashMap<u32, u64> = shells
-        .iter()
-        .filter(|&&(_, pid)| pid > 0)
-        .map(|&(id, _)| (id, 0))
-        .collect();
+    let mut terminal_of: HashMap<u32, u32> = HashMap::new();
+    let mut bytes: HashMap<u32, u64> = HashMap::new();
+    for &(id, pid) in shells {
+        // Shell pid 0 is no shell: it would claim every process of session 0.
+        if pid == 0 {
+            continue;
+        }
+        terminal_of.insert(pid, id);
+        bytes.insert(id, 0);
+    }
     let mut oxide = 0_u64;
 
     for row in table {

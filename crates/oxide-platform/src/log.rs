@@ -455,19 +455,11 @@ impl Writer {
                 recv(&ctl_rx) -> received => {
                     match received {
                         Ok(Control::Flush(ack)) => {
-                            while let Ok(record) = data_rx.try_recv() {
-                                write_record(&mut file, &mut size, &dir, &record);
-                            }
-                            report_dropped(&mut file, &mut size, &dir, &dropped);
-                            flush_file(&mut file);
+                            drain_and_flush(&mut file, &mut size, &dir, &dropped, &data_rx);
                             diag::best_effort("answer the log flush", ack.send(()));
                         }
                         Ok(Control::Shutdown) => {
-                            while let Ok(record) = data_rx.try_recv() {
-                                write_record(&mut file, &mut size, &dir, &record);
-                            }
-                            report_dropped(&mut file, &mut size, &dir, &dropped);
-                            flush_file(&mut file);
+                            drain_and_flush(&mut file, &mut size, &dir, &dropped, &data_rx);
                             break;
                         }
                         Err(_) => break,
@@ -587,6 +579,22 @@ fn flush_file(file: &mut Option<File>) {
     if let Some(file) = file.as_mut() {
         diag::best_effort("flush the log file", file.flush());
     }
+}
+
+/// Delivers every record already queued and syncs the file, so whoever waits on the writer learns
+/// only once the log holds everything sent before them.
+fn drain_and_flush(
+    file: &mut Option<File>,
+    size: &mut u64,
+    dir: &Path,
+    dropped: &AtomicU64,
+    data_rx: &Receiver<Record>,
+) {
+    while let Ok(record) = data_rx.try_recv() {
+        write_record(file, size, dir, &record);
+    }
+    report_dropped(file, size, dir, dropped);
+    flush_file(file);
 }
 
 fn format_line(level: Level, target: &str, message: &str) -> String {
@@ -1136,5 +1144,21 @@ mod tests {
         harness.flush_and_wait();
         let text = read_file(&harness.path());
         assert!(text.contains("ERROR test: failed"), "{text}");
+    }
+
+    #[test]
+    fn a_flush_answers_only_once_every_record_queued_before_it_is_on_disk() {
+        let harness = Harness::new();
+        for index in 0..8 {
+            harness.send(entry(Level::Info, "test", &format!("queued {index}")));
+        }
+        harness.flush_and_wait();
+        let text = read_file(&harness.path());
+        for index in 0..8 {
+            assert!(
+                text.contains(&format!("queued {index}")),
+                "record {index} is missing after the flush answered: {text}"
+            );
+        }
     }
 }

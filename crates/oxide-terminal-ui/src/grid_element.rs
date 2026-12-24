@@ -523,6 +523,52 @@ fn weight_from_u16(weight: u16) -> FontWeight {
     }
 }
 
+/// How wide one terminal cell is in the terminal font, and how far that font's baseline sits from
+/// the shaped line's.
+#[derive(Clone, Copy)]
+struct CellMetrics {
+    width: Pixels,
+    baseline_delta: Pixels,
+}
+
+/// Reads the cell metrics off a shaped `M` in the terminal font. GPUI places glyph *n* of a span
+/// at `n * width`, so this is the unit every character of the grid is locked to.
+fn measure_cell_metrics(
+    window: &Window,
+    font_family: &SharedString,
+    font_size: Pixels,
+    font_weight: FontWeight,
+    fg: Hsla,
+) -> CellMetrics {
+    let measure_run = TextRun {
+        len: 1,
+        font: Font {
+            family: font_family.clone(),
+            features: terminal_font_features(),
+            fallbacks: None,
+            weight: font_weight,
+            style: FontStyle::Normal,
+        },
+        color: fg,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line("M".into(), font_size, &[measure_run], None);
+    let width = if shaped.width > px(1.) {
+        shaped.width
+    } else {
+        px(f32::from(font_size) * 0.6)
+    };
+    let baseline_delta = px((f32::from(shaped.ascent) - f32::from(shaped.descent)) * 0.5);
+    CellMetrics {
+        width,
+        baseline_delta,
+    }
+}
+
 /// Turns off every ligature feature a programming font ships with, so each terminal
 /// character shapes to exactly one glyph.
 ///
@@ -914,11 +960,6 @@ impl Element for TerminalGridElement {
         let font_weight = weight_from_u16(style_spec.weight);
         let line_height = px(terminal_cell_line_height(f32::from(style_spec.size)));
 
-        #[derive(Clone, Copy)]
-        struct CellMetrics {
-            width: Pixels,
-            baseline_delta: Pixels,
-        }
         type CellMetricsKey = (SharedString, u32, FontWeight);
         thread_local! {
             static CELL_METRICS_CACHE: RefCell<HashMap<CellMetricsKey, CellMetrics>> =
@@ -937,34 +978,13 @@ impl Element for TerminalGridElement {
         } = if let Some(metrics) = cached_metrics {
             metrics
         } else {
-            let measure_run = TextRun {
-                len: 1,
-                font: Font {
-                    family: font_family.clone(),
-                    features: terminal_font_features(),
-                    fallbacks: None,
-                    weight: font_weight,
-                    style: FontStyle::Normal,
-                },
-                color: theme.palette.terminal_fg,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped =
-                window
-                    .text_system()
-                    .shape_line("M".into(), font_size, &[measure_run], None);
-            let width = if shaped.width > px(1.) {
-                shaped.width
-            } else {
-                px(f32::from(style_spec.size) * 0.6)
-            };
-            let baseline_delta = px((f32::from(shaped.ascent) - f32::from(shaped.descent)) * 0.5);
-            let metrics = CellMetrics {
-                width,
-                baseline_delta,
-            };
+            let metrics = measure_cell_metrics(
+                window,
+                &font_family,
+                font_size,
+                font_weight,
+                theme.palette.terminal_fg,
+            );
             CELL_METRICS_CACHE.with(|cache| {
                 let mut map = cache.borrow_mut();
                 if map.len() > 32 {
@@ -2631,7 +2651,8 @@ fn joined_url_logical_line_at(
 }
 
 /// Which link kinds the grid's handlers can act on, and the check a path token has to pass before
-/// it counts as a link.
+/// it counts as a link. A file token with no check counts for nothing: the grid would be offering
+/// a link it cannot verify.
 #[derive(Clone)]
 struct LinkProbe {
     check_url: bool,
@@ -2658,10 +2679,9 @@ fn link_target_at_cell(
     }
     if probe.check_file
         && let Some(path) = screen.with_screen_mut(|guard| file_path_at_cell(guard, row, col))
-        && probe
-            .local_path_check
-            .as_ref()
-            .is_none_or(|check| check(&path))
+        // Fail closed: with no check the grid cannot tell a path that exists from a token that
+        // only reads like one, so the token stays ordinary text.
+        && probe.local_path_check.as_ref().is_some_and(|check| check(&path))
     {
         return Some(TerminalLinkTarget::File(path));
     }
@@ -3550,6 +3570,57 @@ mod tests {
             .collect()
     }
 
+    /// The cell width the grid measures for the terminal font, the unit every glyph is locked to.
+    fn terminal_cell_width(window: &Window, cx: &App) -> Pixels {
+        let theme = OxideTheme::read(cx);
+        let style_spec = theme
+            .appearance
+            .font_style(oxide_ui::theme::FontRole::Terminal);
+        let font_family: SharedString = theme
+            .appearance
+            .font_family(oxide_ui::theme::FontRole::Terminal)
+            .to_string()
+            .into();
+        measure_cell_metrics(
+            window,
+            &font_family,
+            px(f32::from(style_spec.size)),
+            weight_from_u16(style_spec.weight),
+            theme.palette.terminal_fg,
+        )
+        .width
+    }
+
+    /// Every glyph of a shaped span must sit on its own cell: GPUI places glyph `n` at
+    /// `n * cell_width`, so a glyph left of that is drawn in the column before its character.
+    fn assert_glyphs_on_the_cell_grid(cache: &LineShapeCache, rows: u32, cell_width: Pixels) {
+        let cache = cache.borrow();
+        let step = f32::from(cell_width);
+        for row in 0..rows {
+            let cached = cache
+                .rows
+                .get(&row)
+                .unwrap_or_else(|| panic!("row {row} should be cached"));
+            for span in &cached.text_spans {
+                for (glyph_ix, glyph) in span
+                    .shaped
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter())
+                    .enumerate()
+                {
+                    // GPUI's own force-width pass only corrects a glyph that drifts past a pixel.
+                    let drift = f32::from(glyph.position.x) - step * glyph_ix as f32;
+                    assert!(
+                        drift.abs() <= 1.0,
+                        "row {row}, span at column {}: glyph {glyph_ix} sits {drift:.2} px off its cell",
+                        span.start_col,
+                    );
+                }
+            }
+        }
+    }
+
     /// Every character of a shaped span must shape to a glyph of its own. A ligature
     /// merges several characters into one glyph, and GPUI places glyph `n` at
     /// `n * cell_width`, so every character past the merge lands left of its column.
@@ -3563,11 +3634,11 @@ mod tests {
             for span in &cached.text_spans {
                 let glyphs: usize = span.shaped.runs.iter().map(|run| run.glyphs.len()).sum();
                 let text: &str = &span.shaped.text;
-                let colon = span.start_col;
+                let col = span.start_col;
                 assert_eq!(
                     glyphs,
                     text.chars().count(),
-                    "row {row}, span at column {colon}: {text:?} merged glyphs",
+                    "row {row}, span at column {col}: {text:?} merged glyphs",
                 );
             }
         }
@@ -3636,6 +3707,8 @@ mod tests {
         window.run_until_parked();
 
         assert_one_glyph_per_character(&line_cache, 4);
+        let cell_width = window.update(|window, cx| terminal_cell_width(window, cx));
+        assert_glyphs_on_the_cell_grid(&line_cache, 4, cell_width);
     }
 
     #[gpui_kit::test]
@@ -4171,7 +4244,7 @@ mod tests {
             check_file: true,
             local_path_check: Some(opens),
         };
-        // Without one, every token that reads like a path is offered.
+        // Without one the grid cannot verify the token, so no token reads as a path.
         let unfiltered = LinkProbe {
             check_url: true,
             check_file: true,
@@ -4193,11 +4266,13 @@ mod tests {
                 "column {col} names no openable path"
             );
         }
-        // `10/20` is never a path; `foo/bar` and `text/plain` only read like one.
+        // `10/20` is never a path; `foo/bar` and `text/plain` only read like one, and with no
+        // check the grid offers neither. A URL needs no check, so it still reads.
         assert_eq!(link_target_at_cell(&screen, None, 0, 18, &unfiltered), None);
+        assert_eq!(link_target_at_cell(&screen, None, 0, 10, &unfiltered), None);
         assert_eq!(
-            link_target_at_cell(&screen, None, 0, 10, &unfiltered),
-            Some(TerminalLinkTarget::File("foo/bar".to_string()))
+            link_target_at_cell(&screen, None, 1, 5, &unfiltered),
+            Some(TerminalLinkTarget::Url("https://example.com".to_string()))
         );
     }
 
