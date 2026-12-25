@@ -6,7 +6,7 @@ use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use oxide_core::{LockExt as _, normalize_vt_sequences};
+use oxide_core::LockExt as _;
 
 use super::block::{build_finished_block_screen, nz};
 use super::query::{TerminalColors, TerminalQueryHandler, feed_parser_with_callbacks};
@@ -268,13 +268,12 @@ impl TerminalModel {
         colors: TerminalColors,
         suppress_side_effects: bool,
     ) {
-        let normalized = normalize_vt_sequences(bytes);
         let (prev_sb, was_alt, replies, sync_output, next_sb, is_alt) = {
             let mut parser = self.fullscreen_parser.lock_recover();
             let prev_sb = parser.screen().scrollback_len();
             let was_alt = parser.screen().alternate_screen();
             let (replies, sync_output) =
-                feed_parser_with_callbacks(&mut parser, &normalized, colors, self.sync_output);
+                feed_parser_with_callbacks(&mut parser, bytes, colors, self.sync_output);
             if suppress_side_effects {
                 parser.callbacks_mut().pending_clipboard = None;
             }

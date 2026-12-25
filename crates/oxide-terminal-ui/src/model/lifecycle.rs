@@ -111,6 +111,7 @@ impl TerminalModel {
         self.active_token = None;
         self.remote_foreground_active = false;
         self.replay_bytes_remaining = 0;
+        self.utf8_decoder.reset();
         self.alt_screen_filter.reset();
         self.sync_output = false;
         self.emit(Effect::ShellReset);

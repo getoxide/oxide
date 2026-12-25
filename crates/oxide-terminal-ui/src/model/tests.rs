@@ -804,6 +804,47 @@ fn kitty_keyboard_protocol_query_push_pop_set_and_alt_screen_stacks() {
 }
 
 #[test]
+fn ansi_cursor_save_restore_works_on_main_and_alt_without_colliding_with_kitty() {
+    let mut parser =
+        vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalQueryHandler::default());
+    let colors = TerminalColors {
+        fg: (255, 255, 255),
+        bg: (0, 0, 0),
+    };
+
+    // Main screen: save at (row 3, col 5) with bold, move away and reset attrs, restore & write.
+    let (replies, _) = query::feed_parser_with_callbacks(
+        &mut parser,
+        b"\x1b[4;6H\x1b[1m\x1b[s\x1b[0m\x1b[10;1H\x1b[uX",
+        colors,
+        false,
+    );
+    assert!(replies.is_empty());
+    assert_eq!(parser.screen().cursor_position(), (3, 6));
+    let cell = parser.screen().cell(3, 5).expect("cell at restored pos");
+    assert_eq!(cell.contents(), "X");
+    assert!(cell.bold());
+
+    // Alternate screen: interleave Kitty keyboard protocol push/query with CSI s / CSI u.
+    let (replies, _) = query::feed_parser_with_callbacks(
+        &mut parser,
+        b"\x1b[?1049h\x1b[>1u\x1b[2;4H\x1b[3m\x1b[s\x1b[?u\x1b[0m\x1b[8;1H\x1b[uY\x1b[<1u\x1b[?u",
+        colors,
+        false,
+    );
+    if !cfg!(windows) {
+        assert_eq!(replies, b"\x1b[?1u\x1b[?0u");
+    }
+    assert_eq!(parser.screen().cursor_position(), (1, 4));
+    let alt_cell = parser
+        .screen()
+        .cell(1, 3)
+        .expect("alt cell at restored pos");
+    assert_eq!(alt_cell.contents(), "Y");
+    assert!(alt_cell.italic());
+}
+
+#[test]
 fn encode_pty_paste_sanitizes_escape_sequences_in_bracketed_mode() {
     assert_eq!(encode_pty_paste("hello", true), b"\x1b[200~hello\x1b[201~");
     assert_eq!(encode_pty_paste("hello\x1b[201~", false), b"hello\x1b[201~");
