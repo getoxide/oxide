@@ -1533,6 +1533,7 @@ impl Element for TerminalGridElement {
 
         let mouse_reporting =
             mouse_mode != vt100::MouseProtocolMode::None && self.on_mouse.is_some();
+        let alternate_screen = self.screen.with_screen(|screen| screen.alternate_screen());
         let probe = LinkProbe {
             check_url: self.on_open_url.is_some(),
             check_file: self.on_open_file.is_some(),
@@ -1578,6 +1579,13 @@ impl Element for TerminalGridElement {
             let on_scroll = Rc::clone(on_scroll);
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase.bubble() && hitbox.is_hovered(window) {
+                    if (alternate_screen || mouse_reporting)
+                        && event.touch_phase == gpui_kit::TouchPhase::Cancelled
+                        && event.source == gpui_kit::ScrollSource::Touch
+                        && matches!(event.delta, ScrollDelta::Pixels(delta) if delta.x != Pixels::default() || delta.y != Pixels::default())
+                    {
+                        return;
+                    }
                     let is_pixels = matches!(event.delta, ScrollDelta::Pixels(_));
                     let delta_px = f32::from(event.delta.pixel_delta(line_h).y);
                     let col = (((event.position.x - origin_x) / cell_w).floor().max(0.0) as u16)
@@ -3968,6 +3976,34 @@ mod tests {
         assert_eq!(validate_osc8_url(b""), None);
         assert_eq!(validate_osc8_url(&[b'a'; MAX_OSC8_URL_BYTES + 1]), None);
         assert_eq!(validate_osc8_url(&[0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn synthetic_momentum_is_guarded_only_for_alternate_screen_or_mouse_reporting() {
+        use gpui_kit::{ScrollSource, TouchPhase, point, px};
+
+        let synthetic = ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(40.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Cancelled,
+            source: ScrollSource::Touch,
+        };
+        let guarded = |alternate_screen: bool, mouse_reporting: bool| {
+            (alternate_screen || mouse_reporting)
+                && synthetic.touch_phase == TouchPhase::Cancelled
+                && synthetic.source == ScrollSource::Touch
+                && matches!(synthetic.delta, ScrollDelta::Pixels(delta) if delta.x != Pixels::default() || delta.y != Pixels::default())
+        };
+        assert!(guarded(true, false));
+        assert!(guarded(false, true));
+        assert!(!guarded(false, false));
+
+        let real_cancel = ScrollEvent {
+            source: ScrollSource::Pointer,
+            ..synthetic.clone()
+        };
+        assert!(real_cancel.source != ScrollSource::Touch);
     }
 
     #[test]

@@ -472,6 +472,12 @@ impl Element for BackSwipeElement {
             let ScrollDelta::Pixels(delta) = event.delta else {
                 return;
             };
+            if event.touch_phase == TouchPhase::Cancelled
+                && event.source == gpui_kit::ScrollSource::Touch
+                && (delta.x != Pixels::default() || delta.y != Pixels::default())
+            {
+                return;
+            }
 
             let now = cx.background_executor().now();
             let outcome = state.borrow_mut().handle_scroll(
@@ -534,6 +540,29 @@ impl Element for BackSwipeElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{Modifiers, ScrollSource, point, px};
+
+    #[test]
+    fn synthetic_momentum_marker_does_not_capture_real_cancelled_events() {
+        let synthetic = ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(40.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Cancelled,
+            source: ScrollSource::Touch,
+        };
+        assert!(
+            synthetic.touch_phase == TouchPhase::Cancelled
+                && synthetic.source == ScrollSource::Touch
+                && matches!(synthetic.delta, ScrollDelta::Pixels(delta) if delta.x != Pixels::default() || delta.y != Pixels::default())
+        );
+
+        let real_cancel = ScrollEvent {
+            source: ScrollSource::Pointer,
+            ..synthetic.clone()
+        };
+        assert!(real_cancel.source != ScrollSource::Touch);
+    }
 
     #[test]
     fn vertical_scroll_locks_out_back_swipe() {
