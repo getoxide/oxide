@@ -266,5 +266,5 @@ jobs:
         run: |
           flags=()
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
-          # Only lightweight verification files and oxide-remote daemon artifacts are attached to GitHub Releases; installers are hosted on R2.
-          gh release create "$TAG" metadata/SHA256SUMS.txt "metadata/Oxide_${TAG#v}.spdx.json" deliverables/oxide-remote-* --draft --verify-tag --title "Oxide ${TAG#v}" --notes-file notes.md "${flags[@]}"
+          # Only lightweight verification files are attached to GitHub Releases; installers and oxide-remote daemon artifacts are hosted on R2.
+          gh release create "$TAG" metadata/SHA256SUMS.txt "metadata/Oxide_${TAG#v}.spdx.json" --draft --verify-tag --title "Oxide ${TAG#v}" --notes-file notes.md "${flags[@]}"

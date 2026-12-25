@@ -1645,6 +1645,11 @@ describe("oxide-remote release pipeline", () => {
     }
     assert.match(release, /verify-remote/);
     assert.match(release, /oxide-remote-/);
+    assert.doesNotMatch(
+      release,
+      /gh release create[^\n]*oxide-remote/,
+      "oxide-remote binaries belong on R2, not on GitHub Releases",
+    );
     assert.match(devops, /oxide-remote/);
   });
 
