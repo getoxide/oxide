@@ -62,9 +62,14 @@ describe("Windows NSIS installer template", () => {
     // Restart on /R with /ARGS
     assert.match(nsi, /\$RestartAfterUpdate\s*==\s*1/);
     assert.match(nsi, /\$INSTDIR\\\$\{MAINBINARYNAME\}/);
-    // Process handling via nsis_tauri_utils
+    // Process handling via nsis_tauri_utils with bounded poll loop before forced termination
     assert.match(nsi, /nsis_tauri_utils::FindProcess/);
     assert.match(nsi, /nsis_tauri_utils::KillProcess/);
+    assert.match(nsi, /\$\{DoWhile\}\s+\$R0\s*==\s*0/);
+    assert.match(nsi, /\$R2\s*>=\s*25/);
+    // Bounded retry loop when replacing the executable in case of transient file locks
+    assert.match(nsi, /ClearErrors[\s\S]*File\s+"\/oname=\$\{MAINBINARYNAME\}"[\s\S]*\$\{IfNot\}\s+\$\{Errors\}/);
+    assert.match(nsi, /\$R2\s*>=\s*20/);
   });
 });
 

@@ -12,13 +12,9 @@ fn appimage_path() -> Option<std::path::PathBuf> {
 }
 
 fn clear_appimage_env(command: &mut std::process::Command) {
-    if std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some() {
-        command
-            .env_remove("APPIMAGE")
-            .env_remove("APPDIR")
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("ARGV0");
-    }
+    let is_appimage =
+        std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some();
+    crate::system::strip_appimage_env(command, is_appimage);
 }
 
 fn spawn_detached_reaped(label: &'static str, mut command: std::process::Command) {
@@ -121,17 +117,29 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
     crate::fs::make_executable(temp.path())?;
     temp.persist(&target).map_err(|err| err.error)?;
     if relaunch {
-        crate::posix::process::spawn_after_exit(std::process::id(), &target, &[])?;
+        crate::posix::process::spawn_after_exit_with_env(
+            std::process::id(),
+            &target,
+            &[],
+            crate::system::APPIMAGE_ENV_VARS,
+        )?;
     }
     Ok(())
 }
 
 pub fn relaunch_current_app() -> std::io::Result<()> {
+    let is_appimage =
+        std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some();
     let target = match appimage_path() {
         Some(path) => path,
         None => std::env::current_exe()?,
     };
-    crate::posix::process::spawn_after_exit(std::process::id(), &target, &[])
+    let env_remove = if is_appimage {
+        crate::system::APPIMAGE_ENV_VARS
+    } else {
+        &[]
+    };
+    crate::posix::process::spawn_after_exit_with_env(std::process::id(), &target, &[], env_remove)
 }
 
 /// `xdg-open`.
