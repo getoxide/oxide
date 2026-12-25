@@ -5058,3 +5058,133 @@ async fn copy_keystroke_copies_selected_block_output_with_composer_focused(
         );
     });
 }
+
+#[gpui_kit::test]
+async fn streaming_utf8_preserves_multibyte_chars_across_split_chunks_in_blocks_and_fullscreen(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    // Local Command block: feed one byte at a time for box-drawing, accented, CJK, and emoji.
+    let sample = "─é中🚀ok";
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "cat utf8", cx);
+        for &b in sample.as_bytes() {
+            v.process_pty_bytes(&[b], cx);
+        }
+    });
+    window.run_until_parked();
+
+    view.read_with(window, |v, _| {
+        let block = &v.model.blocks[0];
+        assert_eq!(block.output, sample);
+        assert!(!block.output.contains('\u{FFFD}'));
+        let parser = block.parser.lock_recover();
+        let row = parser.screen().contents();
+        assert!(row.contains(sample), "unexpected block screen: {row:?}");
+        assert!(!row.contains('\u{FFFD}'));
+    });
+
+    // Invalid UTF-8 bytes degrade safely without stalling subsequent valid text.
+    view.update_in(window, |v, _, cx| {
+        v.process_pty_bytes(&[0xFF, 0xFE], cx);
+        v.process_pty_bytes(b"AFTER", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        let out = &v.model.blocks[0].output;
+        assert!(out.ends_with("AFTER"), "stream stalled: {out:?}");
+        assert!(out.contains('\u{FFFD}'));
+    });
+
+    // Full-screen / SSH session: split multi-byte characters across chunks inside alt-screen.
+    view.update_in(window, |v, _, cx| {
+        v.model.forget_shell();
+        v.process_pty_bytes(b"\x1b[?1049;2004h", cx);
+        for &b in sample.as_bytes() {
+            v.process_pty_bytes(&[b], cx);
+        }
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.is_alternate_screen());
+        assert!(v.model.active_bracketed_paste());
+        let parser = v.model.fullscreen_parser_handle();
+        let contents = parser.lock_recover().screen().contents();
+        assert!(
+            contents.contains(sample),
+            "unexpected fullscreen contents: {contents:?}"
+        );
+        assert!(!contents.contains('\u{FFFD}'));
+    });
+}
+
+#[gpui_kit::test]
+async fn streaming_utf8_decoder_resets_cleanly_on_shell_reset(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    // Feed an incomplete leading UTF-8 sequence (first 2 bytes of '中' = E4 B8 AD).
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "echo partial", cx);
+        v.process_pty_bytes(&[0xE4, 0xB8], cx);
+    });
+    window.run_until_parked();
+
+    // Reset the shell: buffered partial bytes must be discarded.
+    view.update_in(window, |v, _, cx| {
+        v.model.forget_shell();
+        start_block(v, "echo fresh", cx);
+        // Feed the former continuation byte followed by ASCII. If pending bytes were NOT cleared,
+        // [0xE4, 0xB8, 0xAD] would reconstruct '中' across the shell reset!
+        v.process_pty_bytes(&[0xAD], cx);
+        v.process_pty_bytes(b"FRESH", cx);
+    });
+    window.run_until_parked();
+
+    view.read_with(window, |v, _| {
+        let last = v.model.blocks.last().expect("fresh block");
+        assert!(
+            !last.output.contains('中'),
+            "stale UTF-8 leaked: {:?}",
+            last.output
+        );
+        assert!(
+            last.output.ends_with("FRESH"),
+            "unexpected output: {:?}",
+            last.output
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn combined_decset_and_decrst_routes_alt_screen_in_terminal_session(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "tui-app", cx);
+        v.process_pty_bytes(b"MAIN_BEFORE\x1b[?1049;2004hALT_FRAME", cx);
+    });
+    window.run_until_parked();
+
+    view.read_with(window, |v, _| {
+        assert!(v.model.is_alternate_screen());
+        assert!(v.model.active_bracketed_paste());
+        assert_eq!(v.model.blocks[0].output, "MAIN_BEFORE");
+        assert!(v.model.blocks[0].used_alt_screen);
+        let fs = v.model.fullscreen_parser_handle();
+        assert!(fs.lock_recover().screen().contents().contains("ALT_FRAME"));
+    });
+
+    view.update_in(window, |v, _, cx| {
+        v.process_pty_bytes(b"\x1b[?2004;1049lMAIN_AFTER", cx);
+    });
+    window.run_until_parked();
+
+    view.read_with(window, |v, _| {
+        assert!(!v.model.is_alternate_screen());
+        assert!(!v.model.active_bracketed_paste());
+        assert_eq!(v.model.blocks[0].output, "MAIN_BEFOREMAIN_AFTER");
+    });
+}

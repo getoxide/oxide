@@ -303,7 +303,8 @@ pub(super) fn feed_parser_with_callbacks(
         cb.fg_rgb = colors.fg;
         cb.bg_rgb = colors.bg;
     }
-    parser.process(bytes);
+    let normalized = oxide_core::normalize_vt_sequences(bytes);
+    parser.process(&normalized);
     let cb = parser.callbacks_mut();
     (std::mem::take(&mut cb.replies), cb.sync_output)
 }

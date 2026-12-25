@@ -25,6 +25,61 @@ use crate::status::{Reports, TerminalStatus};
 use crate::tab::RunningProgram;
 use oxide_ui::paths::readable_path;
 
+/// Incremental UTF-8 decoder that retains up to 3 trailing incomplete bytes across PTY reads
+/// while degrading genuinely invalid sequences to U+FFFD without stalling the stream.
+#[derive(Default)]
+pub(super) struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    pub(super) fn reset(&mut self) {
+        self.pending.clear();
+    }
+
+    pub(super) fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let owned: Vec<u8>;
+        let input = if self.pending.is_empty() {
+            bytes
+        } else {
+            let mut combined = std::mem::take(&mut self.pending);
+            combined.extend_from_slice(bytes);
+            owned = combined;
+            &owned
+        };
+
+        let mut out = String::with_capacity(input.len());
+        let mut remaining = input;
+        while !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0
+                        && let Ok(valid) = std::str::from_utf8(&remaining[..valid_up_to])
+                    {
+                        out.push_str(valid);
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        remaining = &remaining[valid_up_to + invalid_len..];
+                    } else {
+                        self.pending.extend_from_slice(&remaining[valid_up_to..]);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// How much earlier output agent detection looks back over, for a title split across reads.
 const AGENT_LOOKBACK: usize = 4096;
 /// The most scrollback rows one scan reads.
@@ -277,7 +332,7 @@ impl TerminalModel {
     fn feed(&mut self, bytes: &[u8], colors: TerminalColors, suppressing_replay: bool) -> bool {
         let mut force_notify = false;
 
-        let decoded = String::from_utf8_lossy(bytes);
+        let decoded = self.utf8_decoder.push(bytes);
         let events = self.block_parser.push(&decoded);
 
         for event in events {
