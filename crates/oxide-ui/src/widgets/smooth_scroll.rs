@@ -23,10 +23,10 @@ const SNAP_EPSILON_LINES: f32 = 0.015;
 const SNAP_EPSILON_PX: f32 = 0.25;
 const MAX_REMAINING_LINES: f32 = 120.0;
 const MAX_REMAINING_PX: f32 = 250_000.0;
-const INERTIA_IDLE_TIMEOUT: Duration = Duration::from_millis(8);
+const INERTIA_IDLE_TIMEOUT: Duration = Duration::from_millis(40);
 const INERTIA_DECAY_TAU_SECS: f32 = 0.18;
 const INERTIA_STEP_DEADZONE_PX: f32 = 0.25;
-const INERTIA_SAMPLE_WINDOW: Duration = Duration::from_millis(40);
+const INERTIA_SAMPLE_WINDOW: Duration = Duration::from_millis(80);
 const INERTIA_MAX_SAMPLES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,16 +377,40 @@ fn platform_trackpad() -> TrackpadPlatform {
     }
 }
 
+/// Identifies generated Linux trackpad momentum: a cancelled touch with a non-zero pixel delta.
+/// The sentinel tradeoff is that a genuine event with the same shape cannot be distinguished;
+/// consumers must keep this guard rather than treating every cancelled touch as synthetic.
+pub fn is_synthetic_momentum_scroll(event: &ScrollEvent) -> bool {
+    event.touch_phase == TouchPhase::Cancelled
+        && event.source == ScrollSource::Touch
+        && matches!(
+            event.delta,
+            ScrollDelta::Pixels(delta)
+                if delta.x != Pixels::default() || delta.y != Pixels::default()
+        )
+}
+
 /// Per-window `RootPlugin` that intercepts discrete `ScrollDelta::Lines` events and replays
 /// them smoothly across animation frames.
 pub struct SmoothWheelPlugin {
     state: Rc<RefCell<SmoothWheelState>>,
+    _activation_subscription: gpui_kit::Subscription,
 }
 
 impl SmoothWheelPlugin {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = Rc::new(RefCell::new(SmoothWheelState::default()));
+        let activation_state = Rc::clone(&state);
+        let activation_subscription = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                let mut state = activation_state.borrow_mut();
+                state.core.cancel();
+                state.inertia.cancel();
+            }
+        });
         Self {
-            state: Rc::new(RefCell::new(SmoothWheelState::default())),
+            state,
+            _activation_subscription: activation_subscription,
         }
     }
 }
@@ -694,10 +718,10 @@ mod tests {
         let mut core = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
         let t0 = Instant::now();
         assert!(core.push_pixels(0.0, 120.0, TouchPhase::Moved, t0));
-        core.release_after_idle(t0 + Duration::from_millis(4));
-        assert_eq!(core.advance(t0 + Duration::from_millis(8)), None);
-        core.release_after_idle(t0 + Duration::from_millis(8));
-        assert!(core.advance(t0 + Duration::from_millis(16)).is_some());
+        core.release_after_idle(t0 + Duration::from_millis(39));
+        assert_eq!(core.advance(t0 + Duration::from_millis(40)), None);
+        core.release_after_idle(t0 + Duration::from_millis(40));
+        assert!(core.advance(t0 + Duration::from_millis(56)).is_some());
 
         let mut low = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
         assert!(low.push_pixels(0.0, 1.0, TouchPhase::Moved, t0));
@@ -832,6 +856,45 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn window_activation_loss_cancels_active_core_and_inertia(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (plugin, window) = cx.add_window_view(SmoothWheelPlugin::new);
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        plugin.update(window, |plugin, _| {
+            let mut state = plugin.state.borrow_mut();
+            let t0 = Instant::now();
+            assert!(state.core.push_lines(0.0, -3.0, t0));
+            state.inertia = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
+            assert!(state.inertia.push_pixels(0.0, 120.0, TouchPhase::Moved, t0));
+            assert!(state.inertia.push_pixels(
+                0.0,
+                120.0,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(8)
+            ));
+            state.inertia.release(t0 + Duration::from_millis(16));
+            assert!(!state.core.is_idle());
+            assert!(!state.inertia.is_idle());
+        });
+        window.deactivate_window();
+        window.run_until_parked();
+        plugin.read_with(window, |plugin, _| {
+            let state = plugin.state.borrow();
+            assert!(
+                state.core.is_idle(),
+                "activation loss must cancel wheel easing"
+            );
+            assert!(
+                state.inertia.is_idle(),
+                "activation loss must cancel inertia"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     async fn smooth_wheel_element_repaints_eased_scroll_and_stays_retained_when_idle(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -869,9 +932,7 @@ mod tests {
                             }
                             ScrollDelta::Pixels(pixels) if pixels.y != Pixels::default() => {
                                 received_pixels.set(received_pixels.get() + f32::from(pixels.y));
-                                if event.touch_phase == TouchPhase::Cancelled
-                                    && event.source == ScrollSource::Touch
-                                {
+                                if is_synthetic_momentum_scroll(event) {
                                     synthetic_frames.set(synthetic_frames.get() + 1);
                                 }
                                 cx.notify();

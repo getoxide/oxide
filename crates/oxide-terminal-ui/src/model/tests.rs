@@ -833,9 +833,7 @@ fn ansi_cursor_save_restore_works_on_main_and_alt_without_colliding_with_kitty()
         colors,
         false,
     );
-    if !cfg!(windows) {
-        assert_eq!(replies, b"\x1b[?1u\x1b[?0u");
-    }
+    assert_eq!(replies, b"\x1b[?1u\x1b[?0u");
     assert_eq!(parser.screen().cursor_position(), (1, 4));
     let alt_cell = parser
         .screen()

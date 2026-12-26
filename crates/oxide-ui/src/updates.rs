@@ -40,6 +40,12 @@ impl UpdateModel {
         &self.state
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_state_for_test(&mut self, next: UpdateState, cx: &mut Context<Self>) {
+        self.state = next;
+        cx.notify();
+    }
+
     fn set_state(&mut self, next: UpdateState, cx: &mut Context<Self>) {
         self.state = next;
         cx.notify();
@@ -175,7 +181,8 @@ pub fn restart_to_apply(cx: &mut App) {
     restart_with(&core, cx);
 }
 
-fn restart_with(core: &Arc<Core>, cx: &mut App) {
+/// The post-install restart callback, public so integration tests exercise the same path.
+pub fn restart_with(core: &Arc<Core>, cx: &mut App) {
     if !core.request_update_restart() {
         return;
     }

@@ -838,7 +838,7 @@ impl WorkspaceModel {
                 "Still running: {}.\nClosing stops these processes.",
                 program_list(&programs)
             );
-            let _opened = this.update_in(cx, |_, window, cx| {
+            let opened = this.update_in(cx, |_, window, cx| {
                 let this_ok = this.clone();
                 let this_cancel = this.clone();
                 let ids_ok = tab_ids.clone();
@@ -867,6 +867,13 @@ impl WorkspaceModel {
                     },
                 );
             });
+            if opened.is_err() {
+                let _cleared = this.update(cx, |m, _| {
+                    for id in tab_ids {
+                        m.closing_tabs.remove(&id);
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -1548,7 +1555,7 @@ impl WorkspaceModel {
             } else {
                 "Quit without saving"
             };
-            let _opened = this.update_in(cx, |_, window, cx| {
+            let opened = this.update_in(cx, |_, window, cx| {
                 let this_ok = this.clone();
                 let this_cancel = this.clone();
                 open_confirm_modal(
@@ -1573,6 +1580,11 @@ impl WorkspaceModel {
                     },
                 );
             });
+            if opened.is_err() {
+                let _cleared = this.update(cx, |m, _| {
+                    m.quit_prompt_open = false;
+                });
+            }
         })
         .detach();
     }

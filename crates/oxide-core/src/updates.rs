@@ -550,6 +550,32 @@ impl UpdateTracker {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl Core {
+    /// Puts Core in the state left by an installed in-app update for UI restart tests.
+    pub fn set_installed_update_for_test(&self) {
+        self.configure_updates(InstallChannel::InApp, "1.0.0");
+        self.set_update_install_location(InstallLocation::Allowed);
+        self.updates
+            .record_check(Some("1.0.1"), 0)
+            .expect("record available update");
+        self.begin_update_install().expect("start test install");
+        self.updates.record_progress(1, Some(1));
+        self.updates.begin_installing();
+        self.finish_update_install(false);
+    }
+
+    /// Reads the pending restart request without consuming it, for UI cancellation/retry tests.
+    pub fn update_restart_requested_for_test(&self) -> bool {
+        self.updates.restart_requested.load(Ordering::SeqCst)
+    }
+
+    /// Reads the confirmed exit restart flag for cancellation assertions.
+    pub fn update_exit_restarts_for_test(&self) -> bool {
+        self.updates.exit_restarts()
+    }
+}
+
 impl Core {
     /// Tells Core where the install sits; outside the Applications folders (macOS) no install may start.
     fn set_update_install_location(&self, location: InstallLocation) {

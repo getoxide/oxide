@@ -1365,15 +1365,15 @@ impl Element for TerminalGridElement {
                             }
 
                             let ch_str = ch_str_override.unwrap_or(ch_str);
-                            let mut single_char = None;
-                            let non_printable_ascii =
-                                ch_str == "\u{0}" || ch_str.chars().all(|ch| ch.is_ascii_control());
+                            let non_printable_ascii = !ch_str.is_empty()
+                                && ch_str.chars().all(|ch| ch.is_ascii_control());
                             if non_printable_ascii {
                                 // Keep the cell in the text span even when the terminal supplied a
                                 // control glyph instead of a printable character.
                                 ch_str_override = Some(" ");
                             }
                             let ch_str = ch_str_override.unwrap_or(ch_str);
+                            let mut single_char = None;
                             {
                                 let mut chars = ch_str.chars();
                                 if let Some(first) = chars.next()
@@ -1619,9 +1619,7 @@ impl Element for TerminalGridElement {
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase.bubble() && hitbox.is_hovered(window) {
                     if (alternate_screen || mouse_reporting)
-                        && event.touch_phase == gpui_kit::TouchPhase::Cancelled
-                        && event.source == gpui_kit::ScrollSource::Touch
-                        && matches!(event.delta, ScrollDelta::Pixels(delta) if delta.x != Pixels::default() || delta.y != Pixels::default())
+                        && oxide_ui::widgets::smooth_scroll::is_synthetic_momentum_scroll(event)
                     {
                         return;
                     }
@@ -4082,9 +4080,7 @@ mod tests {
         };
         let guarded = |alternate_screen: bool, mouse_reporting: bool| {
             (alternate_screen || mouse_reporting)
-                && synthetic.touch_phase == TouchPhase::Cancelled
-                && synthetic.source == ScrollSource::Touch
-                && matches!(synthetic.delta, ScrollDelta::Pixels(delta) if delta.x != Pixels::default() || delta.y != Pixels::default())
+                && oxide_ui::widgets::smooth_scroll::is_synthetic_momentum_scroll(&synthetic)
         };
         assert!(guarded(true, false));
         assert!(guarded(false, true));
@@ -4094,7 +4090,7 @@ mod tests {
             source: ScrollSource::Pointer,
             ..synthetic.clone()
         };
-        assert!(real_cancel.source != ScrollSource::Touch);
+        assert!(!oxide_ui::widgets::smooth_scroll::is_synthetic_momentum_scroll(&real_cancel));
     }
 
     #[test]
