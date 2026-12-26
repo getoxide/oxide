@@ -19,6 +19,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 crossbeam-channel = { workspace = true }
 globset = "0.4.22"
 ignore = "0.4.35"
+memchr = "2"
 minisign-verify = "0.3.2"
 notify = "9.0"
 oxide-platform = { path = "../oxide-platform" }

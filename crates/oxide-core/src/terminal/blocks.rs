@@ -290,30 +290,30 @@ pub fn normalize_vt_sequences(bytes: &[u8]) -> Cow<'_, [u8]> {
         (b"\x1b[u", b"\x1b8"),
     ];
 
-    let needs_rewrite = REPLACEMENTS
-        .iter()
-        .any(|(from, _)| bytes.windows(from.len()).any(|w| w == *from));
-    if !needs_rewrite {
-        return Cow::Borrowed(bytes);
+    // Every target starts with ESC, so the scan only ever looks at ESC offsets.
+    let mut out: Vec<u8> = Vec::new();
+    let mut copied = 0;
+    let mut rewritten = false;
+    for pos in memchr::memchr_iter(0x1b, bytes) {
+        let Some((from, to)) = REPLACEMENTS
+            .iter()
+            .find(|(target, _)| bytes[pos..].starts_with(target))
+        else {
+            continue;
+        };
+        if !rewritten {
+            out.reserve(bytes.len());
+            rewritten = true;
+        }
+        out.extend_from_slice(&bytes[copied..pos]);
+        out.extend_from_slice(to);
+        copied = pos + from.len();
     }
 
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let mut matched = false;
-        for (from, to) in REPLACEMENTS {
-            if bytes[i..].starts_with(from) {
-                out.extend_from_slice(to);
-                i += from.len();
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            out.push(bytes[i]);
-            i += 1;
-        }
+    if !rewritten {
+        return Cow::Borrowed(bytes);
     }
+    out.extend_from_slice(&bytes[copied..]);
     Cow::Owned(out)
 }
 
@@ -452,6 +452,41 @@ mod tests {
             b"a\x1b[?47hb\x1b[?47lc"
         );
         assert!(matches!(normalize_vt_sequences(b"plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn borrows_when_no_target_sequence_is_present() {
+        assert!(matches!(normalize_vt_sequences(b""), Cow::Borrowed(_)));
+        assert!(matches!(normalize_vt_sequences(b"plain"), Cow::Borrowed(_)));
+        // Other escapes, Kitty protocol sequences, a parameterized DECSLRM and a bare ESC borrow.
+        assert!(matches!(
+            normalize_vt_sequences(b"\x1b[31mred\x1b[m\x1b[?u\x1b[?1047\x1b[1;2s\x1b"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn replaces_every_occurrence_around_untouched_spans() {
+        let span = "x".repeat(4096);
+        let input = format!("\x1b[s{span}\x1b[u\x1b[?1047h{span}\x1b[?1047l{span}\x1b[u");
+        let expected = format!("\x1b7{span}\x1b8\x1b[?47h{span}\x1b[?47l{span}\x1b8");
+        assert_eq!(
+            normalize_vt_sequences(input.as_bytes()).as_ref(),
+            expected.as_bytes()
+        );
+    }
+
+    #[test]
+    fn keeps_a_trailing_bare_escape() {
+        assert_eq!(
+            normalize_vt_sequences(b"\x1b[shello\x1b").as_ref(),
+            b"\x1b7hello\x1b"
+        );
+        // A partial target at the end is left alone, but the rewrite still happens for the rest.
+        assert_eq!(
+            normalize_vt_sequences(b"\x1b[u\x1b[s").as_ref(),
+            b"\x1b8\x1b7"
+        );
     }
 
     #[test]
