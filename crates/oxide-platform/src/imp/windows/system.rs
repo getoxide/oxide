@@ -78,6 +78,7 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
     temp.as_file().sync_all()?;
     let (_, installer_path) = temp.keep().map_err(|err| err.error)?;
     let mut cmd = crate::command::resolved_command(&installer_path);
+    crate::process::hide_console(&mut cmd);
     cmd.args(crate::system::windows_update_args(relaunch));
     let _child = cmd.spawn()?;
     Ok(())

@@ -12,7 +12,9 @@ use oxide_core::{SshUploadItem, diag};
 use super::TerminalSessionView;
 use super::input::set_command_line;
 use crate::grid_element::selected_text;
-use crate::model::{block_command_and_output, block_output_text, encode_pty_paste, now_ms};
+use crate::model::{
+    block_command_and_output, block_output_text, encode_pty_paste, now_ms, visible_screen,
+};
 use oxide_ui::drag::DraggedFilePath;
 use oxide_ui::drag::DraggedGithubLink;
 
@@ -469,8 +471,9 @@ impl TerminalSessionView {
     pub(super) fn copy_selection(&self, cx: &mut App) -> bool {
         if self.model.is_fullscreen_viewport() {
             if let Some(sel) = self.fullscreen_selection {
-                let mut parser = oxide_core::LockExt::lock_recover(&*self.model.fullscreen_parser);
-                let text = selected_text(parser.screen_mut(), sel);
+                let parser = oxide_core::LockExt::lock_recover(&*self.model.fullscreen_parser);
+                let mut screen = visible_screen(&parser).clone();
+                let text = selected_text(&mut screen, sel);
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     return true;
@@ -480,9 +483,8 @@ impl TerminalSessionView {
         }
         for block in &self.model.blocks {
             if let Some(sel) = block.selection {
-                let mut screen = oxide_core::LockExt::lock_recover(&*block.parser)
-                    .screen()
-                    .clone();
+                let parser = oxide_core::LockExt::lock_recover(&*block.parser);
+                let mut screen = visible_screen(&parser).clone();
                 let text = selected_text(&mut screen, sel);
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));

@@ -72,8 +72,11 @@ impl Drop for IdleSleepAssertion {
     }
 }
 
+static CACHED_APP_BUNDLE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
 pub fn detected_bundle_kind() -> Option<DetectedBundle> {
-    current_app_bundle().map(|_| DetectedBundle::App)
+    crate::system::resolve_relaunch_bundle(CACHED_APP_BUNDLE.get().cloned(), current_app_bundle())
+        .map(|_| DetectedBundle::App)
 }
 
 pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result<()> {
@@ -83,6 +86,9 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
             "current binary is not running from an .app bundle",
         )
     })?;
+    // Capture the original bundle path before renaming it to backup so a later
+    // `relaunch_current_app()` never resolves the moved/deleted bundle.
+    let _cached = CACHED_APP_BUNDLE.get_or_init(|| app_bundle.clone());
     let parent = app_bundle.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -151,7 +157,10 @@ fn relaunch_after_exit(bundle: &Path, pid: u32) -> std::io::Result<()> {
 
 /// Reopens the app once this process has exited, so the Dock keeps showing one icon.
 pub fn relaunch_current_app() -> std::io::Result<()> {
-    if let Some(bundle) = current_app_bundle() {
+    if let Some(bundle) = crate::system::resolve_relaunch_bundle(
+        CACHED_APP_BUNDLE.get().cloned(),
+        current_app_bundle(),
+    ) {
         return relaunch_after_exit(&bundle, std::process::id());
     }
     let exe = std::env::current_exe()?;

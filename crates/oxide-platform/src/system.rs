@@ -31,6 +31,41 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
     imp::install_update_package(payload, relaunch)
 }
 
+/// Environment variables injected by the AppImage runtime that must be stripped before spawning
+/// child processes or relaunching a replaced AppImage so stale FUSE mount library paths are not
+/// inherited.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by the Linux AppImage implementation")
+)]
+pub(crate) const APPIMAGE_ENV_VARS: &[&str] = &["APPIMAGE", "APPDIR", "LD_LIBRARY_PATH", "ARGV0"];
+
+/// Strips AppImage runtime environment variables from `command` when `is_appimage` is true.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by the Linux AppImage implementation")
+)]
+pub(crate) fn strip_appimage_env(command: &mut std::process::Command, is_appimage: bool) {
+    if is_appimage {
+        for key in APPIMAGE_ENV_VARS {
+            command.env_remove(key);
+        }
+    }
+}
+
+/// Prefers a bundle path captured before an atomic update swap over a live lookup that could
+/// resolve to the moved/deleted backup bundle after replacement.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "used by the macOS bundle relaunch implementation")
+)]
+pub(crate) fn resolve_relaunch_bundle(
+    cached: Option<std::path::PathBuf>,
+    live: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    cached.or(live)
+}
+
 /// Returns the NSIS installer flags for the Windows updater contract (`/P /UPDATE`, plus `/R`
 /// only when restarting on "Restart now"; `/NR` is never passed).
 #[cfg_attr(
@@ -194,7 +229,8 @@ pub fn flash_menu_bar_title(title: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        emit_dropped_paths, subscribe_dropped_files, windows_update_args, write_dropped_image_bytes,
+        APPIMAGE_ENV_VARS, emit_dropped_paths, resolve_relaunch_bundle, strip_appimage_env,
+        subscribe_dropped_files, windows_update_args, write_dropped_image_bytes,
     };
     use std::path::PathBuf;
 
@@ -202,6 +238,42 @@ mod tests {
     fn windows_update_args_use_passive_update_and_restart_only_when_requested() {
         assert_eq!(windows_update_args(false), &["/P", "/UPDATE"]);
         assert_eq!(windows_update_args(true), &["/P", "/UPDATE", "/R"]);
+    }
+
+    #[test]
+    fn strip_appimage_env_removes_runtime_vars_only_for_appimage() {
+        let mut plain = crate::command::os_command("true");
+        strip_appimage_env(&mut plain, false);
+        assert!(plain.get_envs().next().is_none());
+
+        let mut appimage = crate::command::os_command("true");
+        strip_appimage_env(&mut appimage, true);
+        let removed: Vec<&std::ffi::OsStr> = appimage
+            .get_envs()
+            .filter_map(|(key, val)| val.is_none().then_some(key))
+            .collect();
+        for expected in APPIMAGE_ENV_VARS {
+            assert!(
+                removed.iter().any(|k| *k == std::ffi::OsStr::new(expected)),
+                "expected {expected} to be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_relaunch_bundle_prefers_pre_swap_cached_path() {
+        let cached = PathBuf::from("/Applications/Oxide.app");
+        let moved = PathBuf::from("/Applications/.oxide-update-123/previous.app");
+        assert_eq!(
+            resolve_relaunch_bundle(Some(cached.clone()), Some(moved)),
+            Some(cached)
+        );
+        let live = PathBuf::from("/Applications/Oxide.app");
+        assert_eq!(
+            resolve_relaunch_bundle(None, Some(live.clone())),
+            Some(live)
+        );
+        assert_eq!(resolve_relaunch_bundle(None, None), None);
     }
 
     #[test]

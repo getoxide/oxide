@@ -122,19 +122,29 @@ pub struct AltScreenSplit {
     pub used_alt: bool,
 }
 
-const ALT_ENTER_SEQS: [&str; 3] = ["\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h"];
-const ALT_EXIT_SEQS: [&str; 3] = ["\x1b[?1049l", "\x1b[?1047l", "\x1b[?47l"];
-const ALL_ALT_SEQS: [&str; 6] = [
-    "\x1b[?1049h",
-    "\x1b[?1047h",
-    "\x1b[?47h",
-    "\x1b[?1049l",
-    "\x1b[?1047l",
-    "\x1b[?47l",
-];
+const DEC_PRIVATE_PREFIX: &str = "\x1b[?";
+const MAX_DECSET_BODY_LEN: usize = 64;
+
+fn is_alt_screen_mode(param: &str) -> bool {
+    matches!(param, "1049" | "1047" | "47")
+}
+
+/// Returns how many trailing bytes (0, 1, or 2) are a prefix of `DEC_PRIVATE_PREFIX`.
+fn trailing_dec_prefix_len(text: &str) -> usize {
+    if text.ends_with("\x1b[") {
+        2
+    } else if text.ends_with('\x1b') {
+        1
+    } else {
+        0
+    }
+}
 
 /// Splits command block output into normal-screen (`main`) and alternate-screen (`alt`) segments
 /// across arbitrary chunk boundaries so TUI frames like `btop` do not pollute block scrollback.
+/// Parses both standalone and combined DECSET/DECRST private-mode sequences (e.g.
+/// `CSI ? 1049 ; 2004 h`), routing alternate-screen transitions while preserving other modes on
+/// whichever screen is active at each parameter's position.
 #[derive(Default)]
 pub struct AltScreenFilter {
     in_alt: bool,
@@ -149,133 +159,157 @@ impl AltScreenFilter {
         self.pending.clear();
     }
 
-    pub fn push(&mut self, text: &str) -> AltScreenSplit {
-        if self.pending.is_empty() && !text.contains("\x1b[?") {
-            let mut keep = 0;
-            for seq in ALL_ALT_SEQS {
-                for n in 1..seq.len() {
-                    if text.ends_with(&seq[..n]) {
-                        keep = keep.max(n);
-                    }
-                }
-            }
-            let cut = text.len() - keep;
-            if keep > 0 {
-                self.pending.push_str(&text[cut..]);
-            }
-            let mut out = AltScreenSplit {
-                used_alt: self.used_alt,
-                ..Default::default()
-            };
-            if cut > 0 {
-                if self.in_alt {
-                    out.alt.push_str(&text[..cut]);
-                } else {
-                    out.main.push_str(&text[..cut]);
-                }
-            }
-            return out;
+    fn push_active(&self, out: &mut AltScreenSplit, text: &str) {
+        if self.in_alt {
+            out.alt.push_str(text);
+        } else {
+            out.main.push_str(text);
         }
+    }
 
-        self.pending.push_str(text);
+    pub fn push(&mut self, text: &str) -> AltScreenSplit {
         let mut out = AltScreenSplit {
             used_alt: self.used_alt,
             ..Default::default()
         };
 
-        while !self.pending.is_empty() {
-            let mut next_match: Option<(usize, usize, bool)> = None;
-            if self.pending.contains("\x1b[?") {
-                for seq in ALT_ENTER_SEQS {
-                    if let Some(pos) = self.pending.find(seq)
-                        && next_match.is_none_or(|(best, _, _)| pos < best)
-                    {
-                        next_match = Some((pos, seq.len(), true));
-                    }
-                }
-                for seq in ALT_EXIT_SEQS {
-                    if let Some(pos) = self.pending.find(seq)
-                        && next_match.is_none_or(|(best, _, _)| pos < best)
-                    {
-                        next_match = Some((pos, seq.len(), false));
-                    }
-                }
+        if self.pending.is_empty() && !text.contains(DEC_PRIVATE_PREFIX) {
+            let keep = trailing_dec_prefix_len(text);
+            let cut = text.len() - keep;
+            if cut > 0 {
+                self.push_active(&mut out, &text[..cut]);
             }
+            if keep > 0 {
+                self.pending.push_str(&text[cut..]);
+            }
+            return out;
+        }
 
-            let Some((pos, seq_len, entering)) = next_match else {
-                let mut keep = 0;
-                for seq in ALL_ALT_SEQS {
-                    for n in 1..seq.len() {
-                        if self.pending.ends_with(&seq[..n]) {
-                            keep = keep.max(n);
-                        }
-                    }
-                }
-                let cut = self.pending.len() - keep;
+        self.pending.push_str(text);
+
+        let mut cursor = 0;
+        while cursor < self.pending.len() {
+            let rest = &self.pending[cursor..];
+            let Some(rel_pos) = rest.find(DEC_PRIVATE_PREFIX) else {
+                let keep = trailing_dec_prefix_len(rest);
+                let cut = rest.len() - keep;
                 if cut > 0 {
-                    let chunk = &self.pending[..cut];
-                    if self.in_alt {
-                        out.alt.push_str(chunk);
-                    } else {
-                        out.main.push_str(chunk);
-                    }
+                    self.push_active(&mut out, &rest[..cut]);
                 }
-                if keep > 0 {
-                    self.pending = self.pending[cut..].to_string();
-                } else {
-                    self.pending.clear();
-                    if self.pending.capacity() > 64 * 1024 {
-                        self.pending.shrink_to_fit();
-                    }
-                }
+                cursor += cut;
                 break;
             };
 
-            if pos > 0 {
-                let before = &self.pending[..pos];
-                if self.in_alt {
-                    out.alt.push_str(before);
-                } else {
-                    out.main.push_str(before);
-                }
+            if rel_pos > 0 {
+                self.push_active(&mut out, &rest[..rel_pos]);
+                cursor += rel_pos;
             }
 
-            let seq_str = &self.pending[pos..pos + seq_len];
-            out.alt.push_str(seq_str);
-            self.in_alt = entering;
-            if entering {
-                self.used_alt = true;
-                out.used_alt = true;
+            let body = &self.pending[cursor + DEC_PRIVATE_PREFIX.len()..];
+            let scan_limit = body.len().min(MAX_DECSET_BODY_LEN);
+            let mut end_idx = None;
+            let mut invalid = false;
+            for (i, &b) in body.as_bytes()[..scan_limit].iter().enumerate() {
+                if b.is_ascii_digit() || b == b';' {
+                    continue;
+                }
+                if b == b'h' || b == b'l' {
+                    end_idx = Some((i, b as char));
+                } else {
+                    invalid = true;
+                }
+                break;
             }
-            self.pending = self.pending[pos + seq_len..].to_string();
+
+            if let Some((params_len, final_ch)) = end_idx {
+                let seq_len = DEC_PRIVATE_PREFIX.len() + params_len + 1;
+                let params_str = &body[..params_len];
+                if params_str.split(';').any(is_alt_screen_mode) {
+                    let entering = final_ch == 'h';
+                    for param in params_str.split(';') {
+                        if param.is_empty() {
+                            continue;
+                        }
+                        if is_alt_screen_mode(param) {
+                            out.alt.push_str(DEC_PRIVATE_PREFIX);
+                            out.alt.push_str(param);
+                            out.alt.push(final_ch);
+                            self.in_alt = entering;
+                            if entering {
+                                self.used_alt = true;
+                                out.used_alt = true;
+                            }
+                        } else {
+                            let target = if self.in_alt {
+                                &mut out.alt
+                            } else {
+                                &mut out.main
+                            };
+                            target.push_str(DEC_PRIVATE_PREFIX);
+                            target.push_str(param);
+                            target.push(final_ch);
+                        }
+                    }
+                } else {
+                    self.push_active(&mut out, &self.pending[cursor..cursor + seq_len]);
+                }
+                cursor += seq_len;
+            } else if invalid || body.len() >= MAX_DECSET_BODY_LEN {
+                // Not a valid DECSET/DECRST (or excessively long): emit prefix verbatim and continue.
+                self.push_active(&mut out, DEC_PRIVATE_PREFIX);
+                cursor += DEC_PRIVATE_PREFIX.len();
+            } else {
+                // Incomplete sequence at chunk boundary: wait for more bytes.
+                break;
+            }
+        }
+
+        if cursor >= self.pending.len() {
+            self.pending.clear();
+            if self.pending.capacity() > 64 * 1024 {
+                self.pending.shrink_to_fit();
+            }
+        } else if cursor > 0 {
+            self.pending.drain(..cursor);
         }
 
         out
     }
 }
 
-/// Normalizes `\x1b[?1047h` / `\x1b[?1047l` into `\x1b[?47h` / `\x1b[?47l` so `vt100` enters
-/// and exits alternate-screen mode for programs that use mode 1047 instead of 1049.
+/// Normalizes VT sequences that `vt100` does not handle directly:
+/// - `\x1b[?1047h` / `\x1b[?1047l` -> `\x1b[?47h` / `\x1b[?47l` (alternate-screen mode 1047)
+/// - `\x1b[s` / `\x1b[u` -> `\x1b7` / `\x1b8` (ANSI cursor save/restore, without touching Kitty
+///   keyboard protocol sequences `\x1b[?u`, `\x1b[>u`, `\x1b[<u`, `\x1b[=u` or parameterized
+///   `DECSLRM` `\x1b[Pl;Pr s`).
 pub fn normalize_vt_sequences(bytes: &[u8]) -> Cow<'_, [u8]> {
-    const ENTER_1047: &[u8] = b"\x1b[?1047h";
-    const EXIT_1047: &[u8] = b"\x1b[?1047l";
+    const REPLACEMENTS: [(&[u8], &[u8]); 4] = [
+        (b"\x1b[?1047h", b"\x1b[?47h"),
+        (b"\x1b[?1047l", b"\x1b[?47l"),
+        (b"\x1b[s", b"\x1b7"),
+        (b"\x1b[u", b"\x1b8"),
+    ];
 
-    let has_enter = bytes.windows(ENTER_1047.len()).any(|w| w == ENTER_1047);
-    let has_exit = bytes.windows(EXIT_1047.len()).any(|w| w == EXIT_1047);
-    if !has_enter && !has_exit {
+    let needs_rewrite = REPLACEMENTS
+        .iter()
+        .any(|(from, _)| bytes.windows(from.len()).any(|w| w == *from));
+    if !needs_rewrite {
         return Cow::Borrowed(bytes);
     }
 
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(ENTER_1047) {
-            out.extend_from_slice(b"\x1b[?47h");
-            i += ENTER_1047.len();
-        } else if bytes[i..].starts_with(EXIT_1047) {
-            out.extend_from_slice(b"\x1b[?47l");
-            i += EXIT_1047.len();
-        } else {
+        let mut matched = false;
+        for (from, to) in REPLACEMENTS {
+            if bytes[i..].starts_with(from) {
+                out.extend_from_slice(to);
+                i += from.len();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
             out.push(bytes[i]);
             i += 1;
         }
@@ -363,6 +397,54 @@ mod tests {
     }
 
     #[test]
+    fn alt_screen_filter_routes_combined_decset_and_decrst_preserving_other_modes() {
+        let mut filter = AltScreenFilter::default();
+
+        // Enter alt screen combined with bracketed paste: 1049 enters alt, 2004 stays on alt.
+        let s1 = filter.push("before\x1b[?1049;2004hinside\x1b[?25;1049lafter");
+        assert_eq!(s1.main, "beforeafter");
+        assert_eq!(s1.alt, "\x1b[?1049h\x1b[?2004hinside\x1b[?25l\x1b[?1049l");
+        assert!(s1.used_alt);
+
+        // Mode before 1049h goes to main; mode after 1049l goes to main.
+        filter.reset();
+        let s2 = filter.push("\x1b[?2004;1049hALT\x1b[?1049;2004lMAIN");
+        assert_eq!(s2.main, "\x1b[?2004h\x1b[?2004lMAIN");
+        assert_eq!(s2.alt, "\x1b[?1049hALT\x1b[?1049l");
+        assert!(s2.used_alt);
+
+        // Non-alt combined sequence passes through unchanged on active screen.
+        filter.reset();
+        let s3 = filter.push("\x1b[?25;2004lhello");
+        assert_eq!(s3.main, "\x1b[?25;2004lhello");
+        assert!(s3.alt.is_empty());
+        assert!(!s3.used_alt);
+
+        // Combined sequence split across chunks.
+        filter.reset();
+        let c1 = filter.push("pre\x1b[?25;10");
+        assert_eq!(c1.main, "pre");
+        assert!(c1.alt.is_empty());
+        let c2 = filter.push("47;2004hTUI\x1b[?104");
+        assert_eq!(c2.main, "\x1b[?25h");
+        assert_eq!(c2.alt, "\x1b[?1047h\x1b[?2004hTUI");
+        assert!(c2.used_alt);
+        let c3 = filter.push("7;25lpost");
+        assert_eq!(c3.main, "\x1b[?25lpost");
+        assert_eq!(c3.alt, "\x1b[?1047l");
+    }
+
+    #[test]
+    fn alt_screen_filter_does_not_stall_on_unterminated_private_csi() {
+        let mut filter = AltScreenFilter::default();
+        let garbage = format!("\x1b[?{}", "1".repeat(80));
+        let s = filter.push(&format!("{garbage}ok"));
+        assert_eq!(s.main, format!("{garbage}ok"));
+        assert!(s.alt.is_empty());
+        assert!(!s.used_alt);
+    }
+
+    #[test]
     fn normalizes_1047_alt_screen_sequences() {
         let input = b"a\x1b[?1047hb\x1b[?1047lc";
         assert_eq!(
@@ -370,5 +452,18 @@ mod tests {
             b"a\x1b[?47hb\x1b[?47lc"
         );
         assert!(matches!(normalize_vt_sequences(b"plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn normalizes_ansi_cursor_save_restore_without_touching_kitty_or_margins() {
+        let input = b"\x1b[shello\x1b[u\x1b[?u\x1b[>1u\x1b[<1u\x1b[=1;1u\x1b[2;10s";
+        assert_eq!(
+            normalize_vt_sequences(input).as_ref(),
+            b"\x1b7hello\x1b8\x1b[?u\x1b[>1u\x1b[<1u\x1b[=1;1u\x1b[2;10s"
+        );
+        assert!(matches!(
+            normalize_vt_sequences(b"\x1b[?u\x1b[>1u\x1b[<1u\x1b[=1;1u"),
+            Cow::Borrowed(_)
+        ));
     }
 }

@@ -128,6 +128,9 @@ impl KittyKeyboardStack {
 pub struct TerminalQueryHandler {
     pub(super) replies: Vec<u8>,
     pub(super) sync_output: bool,
+    pub(crate) sync_screen: Option<vt100::Screen>,
+    pub(crate) sync_revision: u64,
+    pub(super) sync_output_bytes: usize,
     pub focus_reporting: bool,
     pub kitty_keyboard: KittyKeyboardStack,
     fg_rgb: (u8, u8, u8),
@@ -199,7 +202,17 @@ impl vt100::Callbacks for TerminalQueryHandler {
                 let enable = c == 'h';
                 for p in params {
                     match p.first().copied() {
-                        Some(2026) => self.sync_output = enable,
+                        Some(2026) => {
+                            if enable && !self.sync_output {
+                                self.sync_screen = Some(screen.clone());
+                                self.sync_output_bytes = 0;
+                            } else if !enable && self.sync_output {
+                                self.sync_screen = None;
+                                self.sync_revision = self.sync_revision.wrapping_add(1);
+                                self.sync_output_bytes = 0;
+                            }
+                            self.sync_output = enable;
+                        }
                         Some(1004) => self.focus_reporting = enable,
                         _ => {}
                     }
@@ -288,6 +301,10 @@ impl vt100::Callbacks for TerminalQueryHandler {
     }
 }
 
+/// A synchronized frame is released once this many bytes have been parsed, so a stalled program
+/// cannot hold the previous frame indefinitely.
+pub(crate) const SYNC_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+
 /// Feeds `bytes` to `parser`. Returns the replies to the queries in them and whether the program
 /// now holds its output back (synchronized output).
 pub(super) fn feed_parser_with_callbacks(
@@ -296,14 +313,40 @@ pub(super) fn feed_parser_with_callbacks(
     colors: TerminalColors,
     sync_output: bool,
 ) -> (Vec<u8>, bool) {
+    // Mode 2026 is terminal-wide. If another parser entered it, capture this parser's previous
+    // complete frame before its first synchronized mutation as well.
+    let inherited_screen = if sync_output && !parser.callbacks().sync_output {
+        Some(parser.screen().clone())
+    } else {
+        None
+    };
     {
         let cb = parser.callbacks_mut();
         cb.replies.clear();
-        cb.sync_output = sync_output;
         cb.fg_rgb = colors.fg;
         cb.bg_rgb = colors.bg;
+        if let Some(screen) = inherited_screen {
+            cb.sync_screen = Some(screen);
+            cb.sync_output_bytes = 0;
+        } else if !sync_output && cb.sync_output {
+            cb.sync_screen = None;
+            cb.sync_output_bytes = 0;
+            cb.sync_revision = cb.sync_revision.wrapping_add(1);
+        }
+        cb.sync_output = sync_output;
+        cb.sync_revision = cb.sync_revision.wrapping_add(1);
     }
-    parser.process(bytes);
+    let normalized = oxide_core::normalize_vt_sequences(bytes);
+    parser.process(&normalized);
     let cb = parser.callbacks_mut();
+    if cb.sync_output {
+        cb.sync_output_bytes = cb.sync_output_bytes.saturating_add(normalized.len());
+        if cb.sync_output_bytes >= SYNC_OUTPUT_MAX_BYTES {
+            cb.sync_output = false;
+            cb.sync_screen = None;
+            cb.sync_revision = cb.sync_revision.wrapping_add(1);
+            cb.sync_output_bytes = 0;
+        }
+    }
     (std::mem::take(&mut cb.replies), cb.sync_output)
 }

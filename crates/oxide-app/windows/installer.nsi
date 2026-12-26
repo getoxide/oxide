@@ -138,9 +138,31 @@ Section "Install"
     ${If} $PassiveMode == 1
     ${OrIf} $UpdateMode == 1
     ${OrIf} ${Silent}
-      nsis_tauri_utils::KillProcess "${MAINBINARYNAME}"
-      Pop $R1
-      Sleep 500
+      ; Wait in a bounded poll loop (up to 5s) for the exiting process to close cleanly.
+      StrCpy $R2 0
+      ${DoWhile} $R0 == 0
+        ${If} $R2 >= 25
+          ${Break}
+        ${EndIf}
+        Sleep 200
+        IntOp $R2 $R2 + 1
+        nsis_tauri_utils::FindProcess "${MAINBINARYNAME}"
+        Pop $R0
+      ${Loop}
+      ${If} $R0 == 0
+        nsis_tauri_utils::KillProcess "${MAINBINARYNAME}"
+        Pop $R1
+        StrCpy $R2 0
+        ${DoWhile} $R0 == 0
+          ${If} $R2 >= 15
+            ${Break}
+          ${EndIf}
+          Sleep 200
+          IntOp $R2 $R2 + 1
+          nsis_tauri_utils::FindProcess "${MAINBINARYNAME}"
+          Pop $R0
+        ${Loop}
+      ${EndIf}
     ${Else}
       MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "${PRODUCTNAME} is currently running. Click OK to close it and continue installing." IDOK kill_running
       Abort
@@ -158,7 +180,20 @@ Section "Install"
   ${EndIf}
 
   SetOutPath "$INSTDIR"
-  File "/oname=${MAINBINARYNAME}" "${BINARYPATH}"
+  ; Retry overwriting the binary while any exiting handle or scanner briefly holds a file lock.
+  StrCpy $R2 0
+  ${Do}
+    ClearErrors
+    File "/oname=${MAINBINARYNAME}" "${BINARYPATH}"
+    ${IfNot} ${Errors}
+      ${Break}
+    ${EndIf}
+    IntOp $R2 $R2 + 1
+    ${If} $R2 >= 20
+      Abort "Failed to replace ${MAINBINARYNAME}; file is still locked."
+    ${EndIf}
+    Sleep 250
+  ${Loop}
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   WriteRegStr HKCU "${MANUF_KEY}" "" "$INSTDIR"

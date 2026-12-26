@@ -24,14 +24,14 @@ pub fn spawn_in_own_group(command: &mut Command) -> &mut Command {
 const AFTER_EXIT_SCRIPT: &str =
     r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; shift; exec "$@""#;
 
-/// Starts `program args` in a detached helper once process `pid` has exited, so a relaunch never
-/// overlaps the instance that is quitting. The helper outlives the caller: it has its own process
-/// group and no stdio.
-pub(crate) fn spawn_after_exit(
+/// Builds the detached helper command used by [`spawn_after_exit_with_env`], removing any keys in
+/// `env_remove` from the child environment.
+pub(crate) fn build_after_exit_command(
     pid: u32,
     program: &Path,
     args: &[&std::ffi::OsStr],
-) -> io::Result<()> {
+    env_remove: &[&str],
+) -> Command {
     let mut command = crate::command::os_command("sh");
     command
         .arg("-c")
@@ -43,8 +43,39 @@ pub(crate) fn spawn_after_exit(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    for key in env_remove {
+        command.env_remove(key);
+    }
     spawn_in_own_group(&mut command);
+    command
+}
+
+/// Starts `program args` in a detached helper once process `pid` has exited, so a relaunch never
+/// overlaps the instance that is quitting. The helper outlives the caller: it has its own process
+/// group and no stdio. Keys in `env_remove` are stripped from the helper's environment.
+pub(crate) fn spawn_after_exit_with_env(
+    pid: u32,
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    env_remove: &[&str],
+) -> io::Result<()> {
+    let mut command = build_after_exit_command(pid, program, args, env_remove);
     command.spawn().map(drop)
+}
+
+/// Starts `program args` in a detached helper once process `pid` has exited, so a relaunch never
+/// overlaps the instance that is quitting. The helper outlives the caller: it has its own process
+/// group and no stdio.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "used by the macOS implementation")
+)]
+pub(crate) fn spawn_after_exit(
+    pid: u32,
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+) -> io::Result<()> {
+    spawn_after_exit_with_env(pid, program, args, &[])
 }
 
 /// SIGINT to the group of the program `pid`, or to it alone when that group is the shell's.
@@ -190,6 +221,26 @@ mod tests {
         );
         shell.kill().unwrap();
         shell.wait().unwrap();
+    }
+
+    #[test]
+    fn build_after_exit_command_strips_requested_env_vars() {
+        let cmd = build_after_exit_command(
+            42,
+            Path::new("/tmp/Oxide.AppImage"),
+            &[],
+            crate::system::APPIMAGE_ENV_VARS,
+        );
+        let removed: Vec<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .filter_map(|(key, val)| val.is_none().then_some(key))
+            .collect();
+        for expected in crate::system::APPIMAGE_ENV_VARS {
+            assert!(
+                removed.iter().any(|k| *k == std::ffi::OsStr::new(expected)),
+                "expected {expected} to be removed from after-exit command"
+            );
+        }
     }
 
     #[test]

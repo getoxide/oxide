@@ -18,6 +18,7 @@ use gpui_kit::{
 
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::theme::OxidePalette;
+use oxide_ui::widgets::smooth_scroll::is_synthetic_momentum_scroll;
 
 const GESTURE_GAP: Duration = Duration::from_millis(160);
 const MOMENTUM_COOLDOWN: Duration = Duration::from_millis(260);
@@ -472,6 +473,9 @@ impl Element for BackSwipeElement {
             let ScrollDelta::Pixels(delta) = event.delta else {
                 return;
             };
+            if is_synthetic_momentum_scroll(event) {
+                return;
+            }
 
             let now = cx.background_executor().now();
             let outcome = state.borrow_mut().handle_scroll(
@@ -534,6 +538,25 @@ impl Element for BackSwipeElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{Modifiers, ScrollSource, point, px};
+
+    #[test]
+    fn synthetic_momentum_marker_does_not_capture_real_cancelled_events() {
+        let synthetic = ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(40.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Cancelled,
+            source: ScrollSource::Touch,
+        };
+        assert!(is_synthetic_momentum_scroll(&synthetic));
+
+        let real_cancel = ScrollEvent {
+            source: ScrollSource::Pointer,
+            ..synthetic
+        };
+        assert!(!is_synthetic_momentum_scroll(&real_cancel));
+    }
 
     #[test]
     fn vertical_scroll_locks_out_back_swipe() {

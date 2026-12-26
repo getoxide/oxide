@@ -33,8 +33,20 @@ pub(super) use block::{block_command_and_output, block_output_text, ended_agent_
 #[cfg(test)]
 pub(super) use history::{load_shared_history, record_shared_history_entry};
 pub(super) use keys::{encode_pty_paste, translate_pty_key};
+#[cfg(test)]
+pub(super) use query::SYNC_OUTPUT_MAX_BYTES;
 pub use query::TerminalQueryHandler;
 pub(super) use query::{KITTY_DISAMBIGUATE, TerminalColors};
+
+/// The screen a live parser should render: synchronized output reads the complete frame captured
+/// at `CSI ?2026h`, while ordinary output reads the parser's mutable screen.
+pub(super) fn visible_screen(parser: &vt100::Parser<TerminalQueryHandler>) -> &vt100::Screen {
+    parser
+        .callbacks()
+        .sync_screen
+        .as_ref()
+        .unwrap_or_else(|| parser.screen())
+}
 #[cfg(test)]
 pub(super) use query::{OSC52_MAX_DECODED_BYTES, decode_osc52_clipboard};
 pub(super) use screens::Resize;
@@ -139,6 +151,7 @@ pub(super) struct TerminalModel {
     pub(super) pty_screen: Rc<RefCell<vt100::Screen>>,
     pub(super) pty_rows: u16,
     pub(super) pty_cols: u16,
+    utf8_decoder: output::Utf8Decoder,
     block_parser: BlockParser,
     alt_screen_filter: AltScreenFilter,
     pub(super) sync_output: bool,
@@ -239,6 +252,7 @@ impl TerminalModel {
             )),
             pty_rows,
             pty_cols,
+            utf8_decoder: output::Utf8Decoder::default(),
             block_parser: BlockParser::default(),
             alt_screen_filter: AltScreenFilter::default(),
             sync_output: false,
