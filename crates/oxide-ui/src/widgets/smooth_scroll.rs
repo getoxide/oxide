@@ -352,11 +352,11 @@ struct SmoothWheelState {
     source: ScrollSource,
 }
 
-impl Default for SmoothWheelState {
-    fn default() -> Self {
+impl SmoothWheelState {
+    fn new(inertia: TrackpadInertiaCore) -> Self {
         Self {
             core: SmoothWheelCore::default(),
-            inertia: TrackpadInertiaCore::new(platform_trackpad()),
+            inertia,
             tick_scheduled: false,
             dispatching_synthetic: false,
             position: Point::default(),
@@ -364,6 +364,12 @@ impl Default for SmoothWheelState {
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
         }
+    }
+}
+
+impl Default for SmoothWheelState {
+    fn default() -> Self {
+        Self::new(TrackpadInertiaCore::new(platform_trackpad()))
     }
 }
 
@@ -952,8 +958,13 @@ mod tests {
         let received_dy = Rc::new(Cell::new(0.0));
         let received_pixels = Rc::new(Cell::new(0.0));
         let synthetic_frames = Rc::new(Cell::new(0));
+        // Trackpad momentum is gated to Linux by `platform_trackpad`; inject the Linux
+        // platform so the synthetic-frame wiring is exercised on every host. macOS and
+        // Windows pass-through is covered by `trackpad_inertia_is_linux_only_...`.
         let (_, window) = cx.add_window_view(|_, _| Harness {
-            state: Rc::new(RefCell::new(SmoothWheelState::default())),
+            state: Rc::new(RefCell::new(SmoothWheelState::new(
+                TrackpadInertiaCore::new(TrackpadPlatform::Linux),
+            ))),
             renders: Rc::clone(&renders),
             received_dy: Rc::clone(&received_dy),
             received_pixels: Rc::clone(&received_pixels),

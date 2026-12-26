@@ -833,7 +833,14 @@ fn ansi_cursor_save_restore_works_on_main_and_alt_without_colliding_with_kitty()
         colors,
         false,
     );
-    assert_eq!(replies, b"\x1b[?1u\x1b[?0u");
+    // ConPTY takes no Kitty input, so Windows never engages the protocol and ignores the
+    // Kitty push/pop/query there; cursor save/restore still works on every platform.
+    let expected_replies: &[u8] = if cfg!(windows) {
+        b""
+    } else {
+        b"\x1b[?1u\x1b[?0u"
+    };
+    assert_eq!(replies, expected_replies);
     assert_eq!(parser.screen().cursor_position(), (1, 4));
     let alt_cell = parser
         .screen()
