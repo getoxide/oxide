@@ -57,14 +57,10 @@ pub struct TerminalLineCache {
     is_dark: bool,
     cursor: Option<(u32, u16)>,
     cursor_style: vt100::CursorStyle,
-    /// `(scrollback_len, rows, cols, alternate_screen)` of the screen the cached rows were
-    /// shaped from.
-    ///
-    /// A cached row is keyed by *logical* row, and these decide which grid that key reads:
-    /// a resize rewraps every row, and entering or leaving the alternate screen swaps in a
-    /// different grid altogether. Without them a row keeps painting the text it held before
-    /// the switch, because its key never changed.
-    screen_layout: (u32, u16, u16, bool),
+    /// Layout, parser revision, and whether the cache was shaped from the live screen or a frozen
+    /// synchronized frame. A source switch must invalidate the keyed rows even when their layout
+    /// and cursor are unchanged.
+    screen_layout: (u32, u16, u16, bool, u64, bool),
     rows: HashMap<u32, CachedTerminalRow>,
 }
 
@@ -83,6 +79,11 @@ struct CachedTerminalRow {
 impl TerminalLineCache {
     pub fn clear(&mut self) {
         self.rows.clear();
+    }
+
+    #[cfg(test)]
+    pub fn cached_row_count(&self) -> usize {
+        self.rows.len()
     }
 }
 
@@ -217,7 +218,7 @@ impl TerminalScreenSource {
             Self::Cached(screen) => f(&screen.borrow()),
             Self::Live(parser) => {
                 let guard = oxide_core::LockExt::lock_recover(&**parser);
-                f(guard.screen())
+                f(super::model::visible_screen(&guard))
             }
         }
     }
@@ -227,7 +228,23 @@ impl TerminalScreenSource {
             Self::Cached(screen) => f(&mut screen.borrow_mut()),
             Self::Live(parser) => {
                 let mut guard = oxide_core::LockExt::lock_recover(&**parser);
-                f(guard.screen_mut())
+                let screen = if let Some(screen) = guard.callbacks_mut().sync_screen.as_mut() {
+                    screen
+                } else {
+                    guard.screen_mut()
+                };
+                f(screen)
+            }
+        }
+    }
+
+    fn revision(&self) -> (u64, bool) {
+        match self {
+            Self::Cached(_) => (0, false),
+            Self::Live(parser) => {
+                let guard = oxide_core::LockExt::lock_recover(&**parser);
+                let cb = guard.callbacks();
+                (cb.sync_revision, cb.sync_screen.is_some())
             }
         }
     }
@@ -1097,6 +1114,7 @@ impl Element for TerminalGridElement {
         window.paint_quad(fill(bounds, bg_default));
 
         let visible = window.content_mask().bounds;
+        let (revision, frozen) = self.screen.revision();
         let (scrollback_len, start_row, visible_rows, row_origin_y, cols, max_pty_row, mouse_mode) =
             self.screen.with_screen_mut(|screen| {
                 let (screen_rows, screen_cols) = screen.size();
@@ -1133,6 +1151,8 @@ impl Element for TerminalGridElement {
                     screen_rows.get(),
                     cols,
                     screen.alternate_screen(),
+                    revision,
+                    frozen,
                 );
                 let font_key = (
                     layout.font_family.clone(),
@@ -1255,6 +1275,7 @@ impl Element for TerminalGridElement {
                             let is_cursor = active_cursor == Some((row, col));
 
                             let cell = screen.cell(grid_row, col);
+                            let mut ch_str_override = None;
                             let (
                                 ch_str,
                                 mut fg,
@@ -1331,10 +1352,28 @@ impl Element for TerminalGridElement {
                             }
 
                             if wide_cont {
-                                continue;
+                                let follows_wide = col > 0
+                                    && screen
+                                        .cell(grid_row, col.saturating_sub(1))
+                                        .is_some_and(|previous| previous.is_wide());
+                                if follows_wide {
+                                    continue;
+                                }
+                                // An orphan continuation still occupies its terminal cell. Render
+                                // one styled blank rather than hiding it or advancing twice.
+                                ch_str_override = Some(" ");
                             }
 
+                            let ch_str = ch_str_override.unwrap_or(ch_str);
                             let mut single_char = None;
+                            let non_printable_ascii =
+                                ch_str == "\u{0}" || ch_str.chars().all(|ch| ch.is_ascii_control());
+                            if non_printable_ascii {
+                                // Keep the cell in the text span even when the terminal supplied a
+                                // control glyph instead of a printable character.
+                                ch_str_override = Some(" ");
+                            }
+                            let ch_str = ch_str_override.unwrap_or(ch_str);
                             {
                                 let mut chars = ch_str.chars();
                                 if let Some(first) = chars.next()
@@ -3640,6 +3679,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui_kit::test]
+    async fn orphan_wide_continuations_and_zero_width_ascii_keep_the_cell_grid(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{IntoElement, Render};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::assets::register_bundled_fonts(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        struct GridHarness {
+            parser: Arc<Mutex<vt100::Parser<crate::model::TerminalQueryHandler>>>,
+            line_cache: LineShapeCache,
+        }
+
+        impl Render for GridHarness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                TerminalGridElement::new(
+                    "alignment-grid",
+                    TerminalScreenSource::Live(Arc::clone(&self.parser)),
+                )
+                .start_row(0)
+                .content_rows(2)
+                .line_cache(Rc::clone(&self.line_cache))
+            }
+        }
+
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+            nz(2),
+            nz(40),
+            0,
+            crate::model::TerminalQueryHandler::default(),
+        )));
+        oxide_core::LockExt::lock_recover(&*parser)
+            .process("A\x1b[4mB\x1b[24mC\x1b[1m中\x1b[22mD\x1b[6D".as_bytes());
+        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
+        let (_view, window) = cx.add_window_view(|_, _| GridHarness {
+            parser: Arc::clone(&parser),
+            line_cache: Rc::clone(&line_cache),
+        });
+        window.run_until_parked();
+        let cell_width = window.update(|window, cx| terminal_cell_width(window, cx));
+        assert_glyphs_on_the_cell_grid(&line_cache, 2, cell_width);
+        assert_one_glyph_per_character(&line_cache, 2);
     }
 
     #[test]

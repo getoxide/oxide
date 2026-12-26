@@ -86,6 +86,30 @@ const AGENT_LOOKBACK: usize = 4096;
 const LINK_SCAN_ROWS: usize = 500;
 
 impl TerminalModel {
+    /// Releases an unterminated synchronized frame and invalidates the live blocks' shaped rows.
+    pub(crate) fn flush_sync_output(&mut self) {
+        self.sync_output = false;
+        {
+            let mut parser = self.fullscreen_parser.lock_recover();
+            let cb = parser.callbacks_mut();
+            cb.sync_screen = None;
+            cb.sync_revision = cb.sync_revision.wrapping_add(1);
+        }
+        for block in &mut self.blocks {
+            {
+                let mut parser = block.parser.lock_recover();
+                let cb = parser.callbacks_mut();
+                cb.sync_screen = None;
+                cb.sync_revision = cb.sync_revision.wrapping_add(1);
+            }
+            if !block.ended {
+                block.screen_cache = None;
+                block.metrics_dirty = true;
+                block.line_cache.borrow_mut().clear();
+            }
+        }
+    }
+
     /// Reads what the shell printed and tells what it changed.
     pub(crate) fn process_output(&mut self, bytes: &[u8], colors: TerminalColors) -> bool {
         let suppressing_replay = self.replay_bytes_remaining > 0;
@@ -96,7 +120,7 @@ impl TerminalModel {
         let was_full_screen = self.is_alternate_screen();
         let force_notify = self.feed(bytes, colors, suppressing_replay);
         if suppressing_replay && self.replay_bytes_remaining == 0 {
-            self.sync_output = false;
+            self.flush_sync_output();
         }
         if self.is_alternate_screen() != was_full_screen {
             self.publish_status();
@@ -601,9 +625,9 @@ impl TerminalModel {
                                 exit_code,
                             );
                         }
+                        self.flush_sync_output();
                         self.active_token = None;
                         self.alt_screen_filter.reset();
-                        self.sync_output = false;
                         self.leave_fullscreen();
                         self.outcome = TerminalStatus::of_exit(exit_code);
                         self.set_running(false, String::new());

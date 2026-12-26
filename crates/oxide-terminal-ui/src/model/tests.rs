@@ -1,6 +1,7 @@
 //! The model's rules, with no window.
 
 use gpui_kit::KeyDownEvent;
+use oxide_core::LockExt as _;
 
 use super::block::{CommandBlock, nz};
 use super::history::{load_terminal_history, record_shared_history_entry};
@@ -842,6 +843,79 @@ fn ansi_cursor_save_restore_works_on_main_and_alt_without_colliding_with_kitty()
         .expect("alt cell at restored pos");
     assert_eq!(alt_cell.contents(), "Y");
     assert!(alt_cell.italic());
+}
+
+#[test]
+fn synchronized_output_reads_the_previous_complete_frame_until_termination() {
+    let mut parser =
+        vt100::Parser::new_with_callbacks(nz(4), nz(40), 0, TerminalQueryHandler::default());
+    query::feed_parser_with_callbacks(&mut parser, b"OLD\r\n", COLORS, false);
+    let (replies, sync) = query::feed_parser_with_callbacks(
+        &mut parser,
+        b"\x1b[?2026h\x1b[2J\x1b[HNEW\r\n",
+        COLORS,
+        false,
+    );
+    assert!(replies.is_empty());
+    assert!(sync);
+    let visible = visible_screen(&parser);
+    assert_eq!(visible.contents(), "OLD");
+    assert_ne!(visible.contents(), parser.screen().contents());
+
+    let (_, sync) = query::feed_parser_with_callbacks(&mut parser, b"\x1b[?2026l", COLORS, true);
+    assert!(!sync);
+    assert_eq!(visible_screen(&parser).contents(), "NEW");
+}
+
+#[test]
+fn unterminated_synchronized_output_flushes_on_the_byte_cap() {
+    let mut parser =
+        vt100::Parser::new_with_callbacks(nz(4), nz(40), 0, TerminalQueryHandler::default());
+    query::feed_parser_with_callbacks(&mut parser, b"OLD\r\n", COLORS, false);
+    let mut bytes = b"\x1b[?2026h\x1b[2J\x1b[HNEW\r\n".to_vec();
+    bytes.resize(SYNC_OUTPUT_MAX_BYTES, b'x');
+    let (_, sync) = query::feed_parser_with_callbacks(&mut parser, &bytes, COLORS, false);
+    assert!(!sync);
+    assert!(parser.callbacks().sync_screen.is_none());
+    assert_eq!(
+        visible_screen(&parser).contents(),
+        parser.screen().contents()
+    );
+}
+
+#[test]
+fn model_safety_flush_releases_frozen_frames_and_invalidates_block_caches() {
+    let mut model = model();
+    let token = model.begin_block("sync-test".into());
+    model.process_output(format!("{}OLD\r\n", started(&token)).as_bytes(), COLORS);
+    model.process_output(b"\x1b[?2026h\x1b[2J\x1b[HNEW\r\n", COLORS);
+    assert!(model.sync_output);
+    assert!(
+        model
+            .active_block_parser()
+            .expect("active block parser")
+            .lock_recover()
+            .callbacks()
+            .sync_screen
+            .is_some()
+    );
+
+    model.flush_sync_output();
+    assert!(!model.sync_output);
+    assert!(
+        model
+            .active_block_parser()
+            .expect("active block parser")
+            .lock_recover()
+            .callbacks()
+            .sync_screen
+            .is_none()
+    );
+    assert_eq!(
+        model.blocks[0].line_cache.borrow().cached_row_count(),
+        0,
+        "safety flush must invalidate cached rows"
+    );
 }
 
 #[test]

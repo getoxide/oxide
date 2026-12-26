@@ -66,19 +66,21 @@ impl TerminalModel {
     }
 
     pub(crate) fn fullscreen_scrollback_len(&self) -> usize {
-        self.fullscreen_parser
-            .lock_recover()
-            .screen()
-            .scrollback_len()
+        let guard = self.fullscreen_parser.lock_recover();
+        super::visible_screen(&guard).scrollback_len()
     }
 
     pub(crate) fn fullscreen_screen_size(&self) -> (NonZeroU16, NonZeroU16) {
-        self.fullscreen_parser.lock_recover().screen().size()
+        let guard = self.fullscreen_parser.lock_recover();
+        super::visible_screen(&guard).size()
     }
 
     pub(crate) fn fullscreen_osc8_snapshot(&self) -> Osc8Snapshot {
         let guard = self.fullscreen_parser.lock_recover();
-        guard.callbacks().osc8.snapshot(guard.screen())
+        guard
+            .callbacks()
+            .osc8
+            .snapshot(super::visible_screen(&guard))
     }
 
     pub(crate) fn allows_fullscreen_scrollback(&self) -> bool {
@@ -327,10 +329,12 @@ impl TerminalModel {
         }
         self.pty_rows = rows;
         self.pty_cols = cols;
-        self.fullscreen_parser
-            .lock_recover()
-            .screen_mut()
-            .set_size(nz(rows), nz(cols));
+        {
+            let mut parser = self.fullscreen_parser.lock_recover();
+            parser.screen_mut().set_size(nz(rows), nz(cols));
+            let cb = parser.callbacks_mut();
+            cb.sync_revision = cb.sync_revision.wrapping_add(1);
+        }
         self.pty_screen = Rc::new(RefCell::new(
             vt100::Parser::new(nz(rows), nz(cols), 0).screen().clone(),
         ));
@@ -342,6 +346,8 @@ impl TerminalModel {
                     let cur = parser.screen().size();
                     if cur.0.get() != rows || cur.1.get() != cols {
                         parser.screen_mut().set_size(nz(rows), nz(cols));
+                        let cb = parser.callbacks_mut();
+                        cb.sync_revision = cb.sync_revision.wrapping_add(1);
                         true
                     } else {
                         false
