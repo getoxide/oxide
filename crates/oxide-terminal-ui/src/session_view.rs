@@ -750,7 +750,7 @@ impl TerminalSessionView {
                         .timer(Duration::from_millis(50))
                         .await;
                     let _updated = this.update(cx, |this, cx| {
-                        this.model.sync_output = false;
+                        this.model.flush_sync_output();
                         this._sync_flush_task = None;
                         this.last_output_notify = Some(Instant::now());
                         cx.notify();

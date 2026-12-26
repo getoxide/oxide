@@ -108,11 +108,12 @@ impl TerminalModel {
     /// What a view keeps only for the shell it reads: the running block and the
     /// output modes the shell left on.
     fn reset_shell_state(&mut self) {
+        self.flush_sync_output();
         self.active_token = None;
         self.remote_foreground_active = false;
         self.replay_bytes_remaining = 0;
+        self.utf8_decoder.reset();
         self.alt_screen_filter.reset();
-        self.sync_output = false;
         self.emit(Effect::ShellReset);
     }
 

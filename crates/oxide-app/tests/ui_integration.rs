@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -11051,4 +11052,458 @@ fn sidebar_close_button_clicks_even_with_pointer_jitter(cx: &mut TestAppContext)
         );
     })
     .expect("terminal closed");
+}
+
+#[gpui_kit::test]
+fn close_and_quit_confirmation_modals_support_keyboard_focus_and_guard_reentrancy(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    // Helper to create an SSH tab with a simulated running program (no real OS child needed).
+    let add_running_ssh_tab =
+        |cx: &mut TestAppContext, project_id: Option<u32>, command: &str| -> u32 {
+            cx.update_window(handle, |_, _, cx| {
+                let model = shell.read(cx).model().clone();
+                model.update(cx, |m, cx| {
+                    let id = m.next_tab_id;
+                    m.next_tab_id += 1;
+                    m.tabs.push(oxide_terminal_ui::tab::TerminalTab {
+                        id,
+                        shell_id: Some(1000 + id),
+                        project_id,
+                        folder: None,
+                        repository: None,
+                        ssh: Some(oxide_core::TerminalSshHost {
+                            connection_key: format!("host-{id}"),
+                            alias: format!("host-{id}"),
+                            endpoint: format!("user@host-{id}"),
+                        }),
+                        remote_session_id: None,
+                        name: format!("SSH {id}"),
+                        custom_name: false,
+                        running: Some(RunningProgram {
+                            command: command.to_string(),
+                            agent: None,
+                            session: None,
+                        }),
+                        status: None,
+                    });
+                    cx.notify();
+                    id
+                })
+            })
+            .expect("add ssh tab")
+        };
+
+    let tab_single = add_running_ssh_tab(cx, None, "cargo watch");
+
+    // Focus a real rendered view before opening the close modal so we can verify focus trap & restoration.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let files_view = shell.read(cx).files_view().clone();
+        files_view.update(cx, |fv, cx| fv.focus(window, cx));
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("focus setup");
+
+    // 1. Single-Terminal close opens Oxide-styled AlertDialog (never GPUI fallback prompt).
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.request_close_terminal(tab_single, window, cx);
+            // Duplicate close request while confirmation is pending must not stack another modal.
+            m.request_close_terminal(tab_single, window, cx);
+        });
+    })
+    .expect("request close single");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "expected Oxide-styled AlertDialog for closing running terminal"
+        );
+        let desc = window
+            .try_find("close-terminals-prompt")
+            .and_then(|el| el.label().map(str::to_string))
+            .expect("close-terminals-prompt description");
+        assert_eq!(
+            desc,
+            "Still running: cargo watch.\nClosing stops these processes."
+        );
+    })
+    .expect("single close modal visible");
+
+    // Tabbing inside the modal stays trapped and never returns focus to files-view.
+    for _ in 0..4 {
+        press_key(cx, handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("files-view").focused(),
+                Some(true),
+                "Tab must stay trapped inside close modal"
+            );
+        })
+        .expect("tab trapped");
+    }
+
+    // Default focus is Cancel: pressing Enter immediately cancels and keeps terminal open.
+    press_key(cx, handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "cancelling close modal must restore prior focus"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .tabs
+                .iter()
+                .any(|t| t.id == tab_single),
+            "default Enter on Cancel must keep terminal open"
+        );
+    })
+    .expect("cancel via default enter");
+
+    // Re-open, Tab to destructive "Close" button, and Enter to confirm.
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.request_close_terminal(tab_single, window, cx);
+        });
+    })
+    .expect("reopen close single");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+    })
+    .expect("reopened");
+
+    press_key(cx, handle, "tab");
+    press_key(cx, handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert!(
+            !shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .tabs
+                .iter()
+                .any(|t| t.id == tab_single),
+            "confirming Close must close the terminal"
+        );
+    })
+    .expect("confirmed close single");
+
+    // 2. Multi-Terminal close (project group) lists all running programs and closes all on confirm.
+    let project_id = 42u32;
+    let tab_a = add_running_ssh_tab(cx, Some(project_id), "node server.js");
+    let tab_b = add_running_ssh_tab(cx, Some(project_id), "pytest -f");
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.request_close_project_terminals(project_id, window, cx);
+        });
+    })
+    .expect("request close project terminals");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        let desc = window
+            .try_find("close-terminals-prompt")
+            .and_then(|el| el.label().map(str::to_string))
+            .expect("close-terminals-prompt description for project");
+        assert!(desc.contains("node server.js"), "{desc}");
+        assert!(desc.contains("pytest -f"), "{desc}");
+    })
+    .expect("multi close modal visible");
+
+    press_key(cx, handle, "tab");
+    press_key(cx, handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        let tabs = &shell.read(cx).model().read(cx).tabs;
+        assert!(!tabs.iter().any(|t| t.id == tab_a));
+        assert!(!tabs.iter().any(|t| t.id == tab_b));
+    })
+    .expect("confirmed multi close");
+
+    // 3. Quit Oxide modal with both unsaved Code files and running Terminal programs.
+    let _tab_quit = add_running_ssh_tab(cx, None, "vim main.rs");
+    core.set_editor_dirty("unsaved-file-1".into(), true);
+
+    cx.update_window(handle, |_, window, cx| {
+        let files_view = shell.read(cx).files_view().clone();
+        files_view.update(cx, |fv, cx| fv.focus(window, cx));
+        window.render_frame(cx);
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.request_quit(window, cx);
+            // Duplicate quit request while confirmation is open must be suppressed.
+            m.request_quit(window, cx);
+        });
+    })
+    .expect("request quit");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        let desc = window
+            .try_find("quit-oxide-prompt")
+            .and_then(|el| el.label().map(str::to_string))
+            .expect("quit-oxide-prompt description");
+        assert!(desc.contains("1 file has unsaved changes."), "{desc}");
+        assert!(
+            desc.contains("Still running in your terminals: vim main.rs."),
+            "{desc}"
+        );
+    })
+    .expect("quit modal visible");
+
+    // Escape cancels quit modal, restores prior focus, and clears re-entrancy guard.
+    press_key(cx, handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "Escape on quit modal must restore prior focus"
+        );
+    })
+    .expect("quit modal cancelled");
+
+    // Subsequent quit request works again (guard was cleared).
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.request_quit(window, cx);
+        });
+    })
+    .expect("request quit again");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "quit modal must reopen after prior cancel cleared guard"
+        );
+    })
+    .expect("quit modal reopened");
+
+    press_key(cx, handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    // Verify rendering works cleanly in Oxide Light theme as well.
+    cx.update(|cx| {
+        let mut appearance = OxideTheme::read(cx).appearance.clone();
+        appearance.theme_name = THEME_OXIDE_LIGHT.to_string();
+        oxide_ui::theme::apply_theme(appearance, cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.request_quit(window, cx);
+        });
+    })
+    .expect("request quit in light theme");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(window.try_find("quit-oxide-prompt").is_some());
+    })
+    .expect("quit modal visible in light theme");
+}
+
+/// The workspace shell mounted the way [`oxide_app_lib::run`] mounts the main window: through
+/// `gpui_kit::open_window`, whose root is `gpui-kit`'s `Root` holding the view the app built.
+fn open_production_workspace(
+    cx: &mut TestAppContext,
+) -> (gpui_kit::AnyWindowHandle, Entity<WorkspaceShell>) {
+    open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    })
+}
+
+fn open_installed_update_workspace(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Arc<Core>,
+    gpui_kit::AnyWindowHandle,
+    Entity<WorkspaceShell>,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    core.set_installed_update_for_test();
+    cx.update(|cx| {
+        let state = core.update_state();
+        let model = oxide_ui::updates::UpdatesGlobal::read(cx).model.clone();
+        model.update(cx, |m, cx| m.set_state_for_test(state, cx));
+    });
+    let (handle, shell) = open_production_workspace(cx);
+    (temp, core, handle, shell)
+}
+
+fn assert_update_restart_trigger(cx: &mut TestAppContext, trigger: &str) {
+    let (_temp, core, handle, _) = open_installed_update_workspace(cx);
+    if trigger == "command-palette" {
+        let palette_key = if cfg!(target_os = "macos") {
+            "cmd-shift-p"
+        } else {
+            "ctrl-shift-p"
+        };
+        cx.simulate_keystrokes(handle, palette_key);
+        cx.simulate_input(handle, "restart to update");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        match trigger {
+            "titlebar" => {
+                assert!(window.try_find("titlebar-update").is_some());
+                window.click("titlebar-update", cx);
+            }
+            "settings" => {
+                window.click("titlebar-open-settings", cx);
+                window.render_frame(cx);
+                window.click("settings-tab-updates", cx);
+                window.render_frame(cx);
+                assert!(window.try_find("updates-restart-now").is_some());
+                window.click("updates-restart-now", cx);
+            }
+            "command-palette" => {
+                assert!(
+                    window
+                        .try_find("command-palette-row-apply-titlebar-update")
+                        .is_some()
+                );
+                window.click("command-palette-row-apply-titlebar-update", cx);
+            }
+            _ => unreachable!(),
+        }
+    })
+    .expect("trigger restart");
+    cx.run_until_parked();
+    assert!(
+        core.update_restart_requested_for_test(),
+        "{trigger} must preserve the pending update restart"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("quit-oxide-prompt").is_none(),
+            "an idle {trigger} restart must quit without a prompt"
+        );
+    })
+    .expect("idle restart");
+}
+
+#[gpui_kit::test]
+fn titlebar_update_restart_reaches_the_production_shell(cx: &mut TestAppContext) {
+    assert_update_restart_trigger(cx, "titlebar");
+}
+
+#[gpui_kit::test]
+fn settings_update_restart_reaches_the_production_shell(cx: &mut TestAppContext) {
+    assert_update_restart_trigger(cx, "settings");
+}
+
+#[gpui_kit::test]
+fn command_palette_update_restart_reaches_the_production_shell(cx: &mut TestAppContext) {
+    assert_update_restart_trigger(cx, "command-palette");
+}
+
+/// Post-install restart uses the same production-shell hook and cancel/retry preserves the flag.
+#[gpui_kit::test]
+fn automatic_update_restart_asks_and_cancellation_stays_retriable(cx: &mut TestAppContext) {
+    let (_temp, core, handle, _) = open_installed_update_workspace(cx);
+    core.set_editor_dirty("unsaved-file-1".into(), true);
+    cx.update(|cx| oxide_ui::updates::restart_with(&core, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("quit-oxide-prompt").is_some());
+        assert!(core.update_restart_requested_for_test());
+    })
+    .expect("restart prompt");
+
+    press_key(cx, handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert!(window.try_find("quit-oxide-prompt").is_none());
+    })
+    .expect("cancel prompt");
+    assert!(
+        !core.update_restart_requested_for_test(),
+        "cancel clears the pending restart request"
+    );
+    assert!(!core.update_exit_restarts_for_test());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-update", cx);
+    })
+    .expect("retry restart");
+    cx.run_until_parked();
+    assert!(
+        core.update_restart_requested_for_test(),
+        "retry restores the pending restart request"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+    })
+    .expect("retry prompt");
 }

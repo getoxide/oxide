@@ -23,7 +23,7 @@ use crate::history::CommandHistory;
 use crate::model::{
     CommandBlock, FINISHED_BLOCK_SCROLLBACK, KITTY_DISAMBIGUATE, OSC52_MAX_DECODED_BYTES,
     compact_finished_block, decode_osc52_clipboard, encode_pty_paste, load_shared_history,
-    record_shared_history_entry,
+    record_shared_history_entry, visible_screen,
 };
 use gpui_kit::StatefulInteractiveElement as _;
 use oxide_ui::drag::DraggedGithubLink;
@@ -5056,5 +5056,261 @@ async fn copy_keystroke_copies_selected_block_output_with_composer_focused(
             !cfg!(target_os = "macos"),
             "bare Ctrl+C copy should clear selection on non-macOS so a second Ctrl+C can interrupt"
         );
+    });
+}
+
+#[gpui_kit::test]
+async fn streaming_utf8_preserves_multibyte_chars_across_split_chunks_in_blocks_and_fullscreen(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    // Local Command block: feed one byte at a time for box-drawing, accented, CJK, and emoji.
+    let sample = "─é中🚀ok";
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "cat utf8", cx);
+        for &b in sample.as_bytes() {
+            v.process_pty_bytes(&[b], cx);
+        }
+    });
+    window.run_until_parked();
+
+    view.read_with(window, |v, _| {
+        let block = &v.model.blocks[0];
+        assert_eq!(block.output, sample);
+        assert!(!block.output.contains('\u{FFFD}'));
+        let parser = block.parser.lock_recover();
+        let row = parser.screen().contents();
+        assert!(row.contains(sample), "unexpected block screen: {row:?}");
+        assert!(!row.contains('\u{FFFD}'));
+    });
+
+    // Invalid UTF-8 bytes degrade safely without stalling subsequent valid text.
+    view.update_in(window, |v, _, cx| {
+        v.process_pty_bytes(&[0xFF, 0xFE], cx);
+        v.process_pty_bytes(b"AFTER", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        let out = &v.model.blocks[0].output;
+        assert!(out.ends_with("AFTER"), "stream stalled: {out:?}");
+        assert!(out.contains('\u{FFFD}'));
+    });
+
+    // Full-screen / SSH session: split multi-byte characters across chunks inside alt-screen.
+    view.update_in(window, |v, _, cx| {
+        v.model.forget_shell();
+        v.process_pty_bytes(b"\x1b[?1049;2004h", cx);
+        for &b in sample.as_bytes() {
+            v.process_pty_bytes(&[b], cx);
+        }
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.is_alternate_screen());
+        assert!(v.model.active_bracketed_paste());
+        let parser = v.model.fullscreen_parser_handle();
+        let contents = parser.lock_recover().screen().contents();
+        assert!(
+            contents.contains(sample),
+            "unexpected fullscreen contents: {contents:?}"
+        );
+        assert!(!contents.contains('\u{FFFD}'));
+    });
+}
+
+#[gpui_kit::test]
+async fn streaming_utf8_decoder_resets_cleanly_on_shell_reset(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    // Feed an incomplete leading UTF-8 sequence (first 2 bytes of '中' = E4 B8 AD).
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "echo partial", cx);
+        v.process_pty_bytes(&[0xE4, 0xB8], cx);
+    });
+    window.run_until_parked();
+
+    // Reset the shell: buffered partial bytes must be discarded.
+    view.update_in(window, |v, _, cx| {
+        v.model.forget_shell();
+        start_block(v, "echo fresh", cx);
+        // Feed the former continuation byte followed by ASCII. If pending bytes were NOT cleared,
+        // [0xE4, 0xB8, 0xAD] would reconstruct '中' across the shell reset!
+        v.process_pty_bytes(&[0xAD], cx);
+        v.process_pty_bytes(b"FRESH", cx);
+    });
+    window.run_until_parked();
+
+    view.read_with(window, |v, _| {
+        let last = v.model.blocks.last().expect("fresh block");
+        assert!(
+            !last.output.contains('中'),
+            "stale UTF-8 leaked: {:?}",
+            last.output
+        );
+        assert!(
+            last.output.ends_with("FRESH"),
+            "unexpected output: {:?}",
+            last.output
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn synchronized_output_keeps_the_previous_frame_through_forced_repaints(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "sync-repaint", cx);
+        v.process_pty_bytes(b"OLD_FRAME\r\n", cx);
+        v.process_pty_bytes(b"\x1b[?2026;1004h\x1b[2J\x1b[HNEW_FRAME", cx);
+        v.set_block_selection(0, Some(((0, 0), (0, 3))), cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert_eq!(
+            visible_screen(&v.model.blocks[0].parser.lock_recover()).contents(),
+            "OLD_FRAME"
+        );
+    });
+    view.update_in(window, |v, _, cx| {
+        v.process_pty_bytes(b"\x1b[?1004;2026l", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        let block = &v.model.blocks[0];
+        assert!(!v.model.sync_output);
+        assert!(
+            block
+                .parser
+                .lock_recover()
+                .callbacks()
+                .sync_screen
+                .is_none()
+        );
+        assert_eq!(
+            visible_screen(&block.parser.lock_recover()).contents(),
+            "NEW_FRAME"
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn synchronized_output_timeout_releases_an_unterminated_frame(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "sync-timeout", cx);
+        v.process_pty_bytes(b"OLD_FRAME\r\n\x1b[?2026h\x1b[2J\x1b[HNEW_FRAME", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.sync_output);
+        assert!(
+            v.model.blocks[0]
+                .parser
+                .lock_recover()
+                .callbacks()
+                .sync_screen
+                .is_some()
+        );
+    });
+    window.executor().advance_clock(Duration::from_millis(60));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(!v.model.sync_output);
+        assert!(
+            v.model.blocks[0]
+                .parser
+                .lock_recover()
+                .callbacks()
+                .sync_screen
+                .is_none()
+        );
+        assert!(v._sync_flush_task.is_none());
+        assert_eq!(
+            visible_screen(&v.model.blocks[0].parser.lock_recover()).contents(),
+            "NEW_FRAME"
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn resize_invalidates_live_command_block_shaped_rows(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window, _) = view_reporting_running(cx);
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "sync-resize", cx);
+        v.process_pty_bytes(b"RESIZE_ME\r\n", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.blocks[0].line_cache.borrow().cached_row_count() > 0);
+    });
+    view.update(window, |v, cx| v.resize_pty(12, 20, cx));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        let parser = v.model.blocks[0].parser.lock_recover();
+        assert_eq!(parser.screen().size().1.get(), 20);
+        assert!(parser.callbacks().sync_revision > 0);
+        assert_eq!(v.model.blocks[0].line_cache.borrow().cached_row_count(), 0);
+    });
+}
+
+#[gpui_kit::test]
+async fn live_command_block_selection_copies_the_same_frozen_frame_it_renders(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "sync-selection", cx);
+        v.process_pty_bytes(b"OLD_COPY\r\n\x1b[?2026h\x1b[2J\x1b[HHIDDEN_NEW", cx);
+        v.set_block_selection(0, Some(((0, 0), (0, 8))), cx);
+    });
+    window.run_until_parked();
+    view.update(window, |v, cx| {
+        assert_eq!(
+            visible_screen(&v.model.blocks[0].parser.lock_recover()).contents(),
+            "OLD_COPY"
+        );
+        assert!(v.copy_selection(cx));
+    });
+    let copied = window
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap_or_default();
+    assert_eq!(copied, "OLD_COPY");
+}
+
+#[gpui_kit::test]
+async fn combined_decset_and_decrst_routes_alt_screen_in_terminal_session(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "tui-app", cx);
+        v.process_pty_bytes(b"MAIN_BEFORE\x1b[?1049;2004hALT_FRAME", cx);
+    });
+    window.run_until_parked();
+
+    view.read_with(window, |v, _| {
+        assert!(v.model.is_alternate_screen());
+        assert!(v.model.active_bracketed_paste());
+        assert_eq!(v.model.blocks[0].output, "MAIN_BEFORE");
+        assert!(v.model.blocks[0].used_alt_screen);
+        let fs = v.model.fullscreen_parser_handle();
+        assert!(fs.lock_recover().screen().contents().contains("ALT_FRAME"));
+    });
+
+    view.update_in(window, |v, _, cx| {
+        v.process_pty_bytes(b"\x1b[?2004;1049lMAIN_AFTER", cx);
+    });
+    window.run_until_parked();
+
+    view.read_with(window, |v, _| {
+        assert!(!v.model.is_alternate_screen());
+        assert!(!v.model.active_bracketed_paste());
+        assert_eq!(v.model.blocks[0].output, "MAIN_BEFOREMAIN_AFTER");
     });
 }

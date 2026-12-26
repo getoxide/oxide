@@ -6,13 +6,14 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::{
     AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Empty, GlobalElementId,
-    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers, Pixels, PlatformInput,
-    Point, Render, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseDownEvent, Pixels,
+    PlatformInput, Point, Render, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window,
+    point, px,
 };
 
 const SMOOTH_TAU_SECS: f32 = 0.045;
@@ -22,6 +23,155 @@ const SNAP_EPSILON_LINES: f32 = 0.015;
 const SNAP_EPSILON_PX: f32 = 0.25;
 const MAX_REMAINING_LINES: f32 = 120.0;
 const MAX_REMAINING_PX: f32 = 250_000.0;
+const INERTIA_IDLE_TIMEOUT: Duration = Duration::from_millis(40);
+const INERTIA_DECAY_TAU_SECS: f32 = 0.18;
+const INERTIA_STEP_DEADZONE_PX: f32 = 0.25;
+const INERTIA_SAMPLE_WINDOW: Duration = Duration::from_millis(80);
+const INERTIA_MAX_SAMPLES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackpadPlatform {
+    Macos,
+    Windows,
+    Linux,
+}
+
+/// Linux trackpad momentum. Real pixel deltas remain visible to normal handlers.
+#[derive(Debug)]
+pub struct TrackpadInertiaCore {
+    platform: TrackpadPlatform,
+    samples: Vec<(f32, f32, Instant)>,
+    velocity_x: f32,
+    velocity_y: f32,
+    last_input_at: Option<Instant>,
+    released: bool,
+    last_frame_at: Option<Instant>,
+}
+
+impl TrackpadInertiaCore {
+    pub fn new(platform: TrackpadPlatform) -> Self {
+        Self {
+            platform,
+            samples: Vec::new(),
+            velocity_x: 0.0,
+            velocity_y: 0.0,
+            last_input_at: None,
+            released: false,
+            last_frame_at: None,
+        }
+    }
+
+    pub fn push_pixels(&mut self, dx: f32, dy: f32, touch_phase: TouchPhase, now: Instant) -> bool {
+        if self.platform != TrackpadPlatform::Linux {
+            return false;
+        }
+        match touch_phase {
+            TouchPhase::Ended => {
+                self.release(now);
+                return !self.is_idle();
+            }
+            TouchPhase::Cancelled => {
+                self.cancel();
+                return false;
+            }
+            TouchPhase::Started => self.cancel(),
+            TouchPhase::Moved => {}
+        }
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return false;
+        }
+        if self.released || dx * self.velocity_x < 0.0 || dy * self.velocity_y < 0.0 {
+            self.cancel();
+        }
+        self.last_input_at = Some(now);
+        self.released = false;
+        self.samples.push((dx, dy, now));
+        if self.samples.len() > INERTIA_MAX_SAMPLES {
+            self.samples.remove(0);
+        }
+        self.samples
+            .retain(|(_, _, at)| now.saturating_duration_since(*at) <= INERTIA_SAMPLE_WINDOW);
+        let first_at = self.samples.first().map(|sample| sample.2).unwrap_or(now);
+        let elapsed = now.saturating_duration_since(first_at).as_secs_f32();
+        let (sum_x, sum_y) = self
+            .samples
+            .iter()
+            .fold((0.0, 0.0), |(x, y), (dx, dy, _)| (x + dx, y + dy));
+        let elapsed = if self.samples.len() > 1 {
+            elapsed.max(1.0 / 120.0)
+        } else {
+            INERTIA_SAMPLE_WINDOW.as_secs_f32()
+        };
+        self.velocity_x = sum_x / elapsed;
+        self.velocity_y = sum_y / elapsed;
+        true
+    }
+
+    fn release(&mut self, now: Instant) {
+        if self.last_input_at.is_none() {
+            return;
+        }
+        if self.velocity_x.abs() < 120.0 && self.velocity_y.abs() < 120.0 {
+            self.cancel();
+            return;
+        }
+        self.released = true;
+        self.last_frame_at = Some(now);
+    }
+
+    pub fn release_after_idle(&mut self, now: Instant) {
+        if self.released {
+            return;
+        }
+        let Some(last) = self.last_input_at else {
+            return;
+        };
+        if now.saturating_duration_since(last) >= INERTIA_IDLE_TIMEOUT {
+            self.release(last);
+        }
+    }
+
+    pub fn advance(&mut self, now: Instant) -> Option<(f32, f32)> {
+        if !self.released {
+            return None;
+        }
+        let last = self.last_frame_at.unwrap_or(now);
+        let dt = now
+            .saturating_duration_since(last)
+            .as_secs_f32()
+            .clamp(MIN_DT_SECS, MAX_DT_SECS);
+        let decay = (-dt / INERTIA_DECAY_TAU_SECS).exp();
+        let step_x = self.velocity_x * INERTIA_DECAY_TAU_SECS * (1.0 - decay);
+        let step_y = self.velocity_y * INERTIA_DECAY_TAU_SECS * (1.0 - decay);
+        self.velocity_x *= decay;
+        self.velocity_y *= decay;
+        self.last_frame_at = Some(now);
+        if step_x.abs() < INERTIA_STEP_DEADZONE_PX && step_y.abs() < INERTIA_STEP_DEADZONE_PX {
+            self.cancel();
+            return None;
+        }
+        Some((step_x, step_y))
+    }
+
+    pub fn cancel(&mut self) {
+        self.samples.clear();
+        self.velocity_x = 0.0;
+        self.velocity_y = 0.0;
+        self.last_input_at = None;
+        self.released = false;
+        self.last_frame_at = None;
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.last_input_at.is_none()
+            || (!self.released && self.velocity_x == 0.0 && self.velocity_y == 0.0)
+            || (self.released && self.velocity_x == 0.0 && self.velocity_y == 0.0)
+    }
+
+    pub fn has_samples(&self) -> bool {
+        self.last_input_at.is_some()
+    }
+}
 
 /// Pure exponential-smoothing accumulator for mouse-wheel line deltas.
 #[derive(Debug, Default)]
@@ -193,6 +343,7 @@ fn step_axis(remaining: &mut f32, alpha: f32, snap_epsilon: f32) -> f32 {
 
 struct SmoothWheelState {
     core: SmoothWheelCore,
+    inertia: TrackpadInertiaCore,
     tick_scheduled: bool,
     dispatching_synthetic: bool,
     position: Point<Pixels>,
@@ -205,6 +356,7 @@ impl Default for SmoothWheelState {
     fn default() -> Self {
         Self {
             core: SmoothWheelCore::default(),
+            inertia: TrackpadInertiaCore::new(platform_trackpad()),
             tick_scheduled: false,
             dispatching_synthetic: false,
             position: Point::default(),
@@ -215,16 +367,50 @@ impl Default for SmoothWheelState {
     }
 }
 
+fn platform_trackpad() -> TrackpadPlatform {
+    if cfg!(target_os = "macos") {
+        TrackpadPlatform::Macos
+    } else if cfg!(windows) {
+        TrackpadPlatform::Windows
+    } else {
+        TrackpadPlatform::Linux
+    }
+}
+
+/// Identifies generated Linux trackpad momentum: a cancelled touch with a non-zero pixel delta.
+/// The sentinel tradeoff is that a genuine event with the same shape cannot be distinguished;
+/// consumers must keep this guard rather than treating every cancelled touch as synthetic.
+pub fn is_synthetic_momentum_scroll(event: &ScrollEvent) -> bool {
+    event.touch_phase == TouchPhase::Cancelled
+        && event.source == ScrollSource::Touch
+        && matches!(
+            event.delta,
+            ScrollDelta::Pixels(delta)
+                if delta.x != Pixels::default() || delta.y != Pixels::default()
+        )
+}
+
 /// Per-window `RootPlugin` that intercepts discrete `ScrollDelta::Lines` events and replays
 /// them smoothly across animation frames.
 pub struct SmoothWheelPlugin {
     state: Rc<RefCell<SmoothWheelState>>,
+    _activation_subscription: gpui_kit::Subscription,
 }
 
 impl SmoothWheelPlugin {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = Rc::new(RefCell::new(SmoothWheelState::default()));
+        let activation_state = Rc::clone(&state);
+        let activation_subscription = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                let mut state = activation_state.borrow_mut();
+                state.core.cancel();
+                state.inertia.cancel();
+            }
+        });
         Self {
-            state: Rc::new(RefCell::new(SmoothWheelState::default())),
+            state,
+            _activation_subscription: activation_subscription,
         }
     }
 }
@@ -312,15 +498,44 @@ impl Element for SmoothWheelElement {
                 return;
             }
             if cx.reduce_motion() {
-                state.borrow_mut().core.cancel();
+                let mut state = state.borrow_mut();
+                state.core.cancel();
+                state.inertia.cancel();
                 return;
             }
 
             match event.delta {
-                ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => {
-                    state.borrow_mut().core.cancel();
+                ScrollDelta::Pixels(pixels) => {
+                    let should_schedule = {
+                        let mut s = state.borrow_mut();
+                        s.core.cancel();
+                        s.position = event.position;
+                        s.modifiers = event.modifiers;
+                        s.touch_phase = event.touch_phase;
+                        s.source = event.source;
+                        let delta = point(f32::from(pixels.x), f32::from(pixels.y));
+                        let now = cx.background_executor().now();
+                        let active =
+                            s.inertia
+                                .push_pixels(delta.x, delta.y, event.touch_phase, now);
+                        if active && !s.tick_scheduled {
+                            s.tick_scheduled = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_schedule {
+                        schedule_tick(Rc::clone(&state), window);
+                    }
+                }
+                ScrollDelta::Pages(_) => {
+                    let mut s = state.borrow_mut();
+                    s.core.cancel();
+                    s.inertia.cancel();
                 }
                 ScrollDelta::Lines(lines) => {
+                    state.borrow_mut().inertia.cancel();
                     if !lines.x.is_finite()
                         || !lines.y.is_finite()
                         || (lines.x == 0.0 && lines.y == 0.0)
@@ -353,8 +568,20 @@ impl Element for SmoothWheelElement {
         let state_key = Rc::clone(&self.state);
         window.on_key_event(move |event: &KeyDownEvent, phase, _window, _cx| {
             if phase == DispatchPhase::Capture && !event.keystroke.key.is_empty() {
-                state_key.borrow_mut().core.cancel();
+                let mut state = state_key.borrow_mut();
+                state.core.cancel();
+                state.inertia.cancel();
             }
+        });
+
+        let state_mouse = Rc::clone(&self.state);
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, _cx| {
+            if phase == DispatchPhase::Capture {
+                let mut state = state_mouse.borrow_mut();
+                state.core.cancel();
+                state.inertia.cancel();
+            }
+            let _ = event;
         });
 
         self.child.paint(window, cx);
@@ -367,30 +594,55 @@ fn schedule_tick(state: Rc<RefCell<SmoothWheelState>>, window: &Window) {
         let next_event = {
             let mut s = state.borrow_mut();
             s.tick_scheduled = false;
-            let step = if cx.reduce_motion() {
-                s.core.drain_all()
+            let inertia_step = if !cx.reduce_motion() && s.inertia.has_samples() {
+                s.inertia.release_after_idle(now);
+                s.inertia.advance(now)
             } else {
-                s.core.advance(now)
+                None
             };
-            let Some((step_x, step_y)) = step else {
-                return;
-            };
-            s.dispatching_synthetic = true;
-            ScrollEvent {
-                position: s.position,
-                delta: ScrollDelta::Lines(point(step_x, step_y)),
-                modifiers: s.modifiers,
-                touch_phase: s.touch_phase,
-                source: s.source,
+            if let Some((step_x, step_y)) = inertia_step {
+                s.dispatching_synthetic = true;
+                Some(ScrollEvent {
+                    position: s.position,
+                    delta: ScrollDelta::Pixels(point(px(step_x), px(step_y))),
+                    modifiers: s.modifiers,
+                    touch_phase: TouchPhase::Cancelled,
+                    source: ScrollSource::Touch,
+                })
+            } else {
+                let step = if cx.reduce_motion() {
+                    s.inertia.cancel();
+                    s.core.drain_all()
+                } else {
+                    s.core.advance(now)
+                };
+                match step {
+                    Some((step_x, step_y)) => {
+                        s.dispatching_synthetic = true;
+                        Some(ScrollEvent {
+                            position: s.position,
+                            delta: ScrollDelta::Lines(point(step_x, step_y)),
+                            modifiers: s.modifiers,
+                            touch_phase: s.touch_phase,
+                            source: s.source,
+                        })
+                    }
+                    None => {
+                        s.tick_scheduled = false;
+                        None
+                    }
+                }
             }
         };
 
-        let _ = window.dispatch_event(PlatformInput::Scroll(next_event), cx);
+        if let Some(next_event) = next_event {
+            let _ = window.dispatch_event(PlatformInput::Scroll(next_event), cx);
+        }
 
         let should_reschedule = {
             let mut s = state.borrow_mut();
             s.dispatching_synthetic = false;
-            if !s.core.is_idle() && !s.tick_scheduled {
+            if !s.tick_scheduled && (!s.core.is_idle() || s.inertia.has_samples()) {
                 s.tick_scheduled = true;
                 true
             } else {
@@ -408,6 +660,96 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn trackpad_inertia_is_linux_only_and_decelerates_at_60hz_and_120hz() {
+        for platform in [TrackpadPlatform::Macos, TrackpadPlatform::Windows] {
+            let mut core = TrackpadInertiaCore::new(platform);
+            let now = Instant::now();
+            assert!(!core.push_pixels(10.0, -20.0, TouchPhase::Moved, now));
+            core.release_after_idle(now + Duration::from_millis(8));
+            assert_eq!(core.advance(now + Duration::from_millis(16)), None);
+        }
+
+        for frame_ms in [16u64, 8u64] {
+            let mut core = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
+            let t0 = Instant::now();
+            assert!(core.push_pixels(10.0, -20.0, TouchPhase::Moved, t0));
+            assert!(core.push_pixels(
+                10.0,
+                -20.0,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(8)
+            ));
+            core.release(t0 + Duration::from_millis(16));
+
+            let mut previous = 0.0_f32;
+            let mut frames = 0;
+            let mut t = t0 + Duration::from_millis(16);
+            while let Some((dx, dy)) = core.advance({
+                t += Duration::from_millis(frame_ms);
+                t
+            }) {
+                let magnitude = dx.abs() + dy.abs();
+                assert!(magnitude.is_finite(), "non-finite momentum step");
+                if frames > 0 {
+                    assert!(
+                        magnitude <= previous,
+                        "momentum did not decelerate at {frame_ms}ms"
+                    );
+                }
+                previous = magnitude;
+                frames += 1;
+                assert!(
+                    frames < 120,
+                    "failed to settle within 120 frames at {frame_ms}ms: dx={dx}, dy={dy}, previous={previous}"
+                );
+            }
+            assert!(
+                frames > 2,
+                "expected multiple momentum frames at {frame_ms}ms"
+            );
+            assert!(core.is_idle());
+        }
+    }
+
+    #[test]
+    fn trackpad_inertia_releases_after_idle_and_honors_deadzone() {
+        let mut core = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
+        let t0 = Instant::now();
+        assert!(core.push_pixels(0.0, 120.0, TouchPhase::Moved, t0));
+        core.release_after_idle(t0 + Duration::from_millis(39));
+        assert_eq!(core.advance(t0 + Duration::from_millis(40)), None);
+        core.release_after_idle(t0 + Duration::from_millis(40));
+        assert!(core.advance(t0 + Duration::from_millis(56)).is_some());
+
+        let mut low = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
+        assert!(low.push_pixels(0.0, 1.0, TouchPhase::Moved, t0));
+        low.release(t0 + Duration::from_millis(8));
+        assert!(low.is_idle());
+        assert_eq!(low.advance(t0 + Duration::from_millis(16)), None);
+    }
+
+    #[test]
+    fn trackpad_inertia_cancels_on_reversal_and_other_input() {
+        let mut core = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
+        let t0 = Instant::now();
+        assert!(core.push_pixels(0.0, -120.0, TouchPhase::Moved, t0));
+        core.release(t0 + Duration::from_millis(8));
+        assert!(core.advance(t0 + Duration::from_millis(16)).is_some());
+        assert!(core.push_pixels(
+            0.0,
+            120.0,
+            TouchPhase::Moved,
+            t0 + Duration::from_millis(20)
+        ));
+        assert!(!core.has_samples() || core.velocity_x == 0.0);
+
+        core.cancel();
+        assert!(core.is_idle());
+        assert_eq!(core.advance(t0 + Duration::from_millis(32)), None);
+        assert!(!core.push_pixels(1.0, 1.0, TouchPhase::Cancelled, t0));
+    }
 
     #[test]
     fn conserves_total_distance_at_60hz_and_120hz() {
@@ -514,6 +856,45 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn window_activation_loss_cancels_active_core_and_inertia(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (plugin, window) = cx.add_window_view(SmoothWheelPlugin::new);
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        plugin.update(window, |plugin, _| {
+            let mut state = plugin.state.borrow_mut();
+            let t0 = Instant::now();
+            assert!(state.core.push_lines(0.0, -3.0, t0));
+            state.inertia = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
+            assert!(state.inertia.push_pixels(0.0, 120.0, TouchPhase::Moved, t0));
+            assert!(state.inertia.push_pixels(
+                0.0,
+                120.0,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(8)
+            ));
+            state.inertia.release(t0 + Duration::from_millis(16));
+            assert!(!state.core.is_idle());
+            assert!(!state.inertia.is_idle());
+        });
+        window.deactivate_window();
+        window.run_until_parked();
+        plugin.read_with(window, |plugin, _| {
+            let state = plugin.state.borrow();
+            assert!(
+                state.core.is_idle(),
+                "activation loss must cancel wheel easing"
+            );
+            assert!(
+                state.inertia.is_idle(),
+                "activation loss must cancel inertia"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     async fn smooth_wheel_element_repaints_eased_scroll_and_stays_retained_when_idle(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -529,24 +910,36 @@ mod tests {
             state: Rc<RefCell<SmoothWheelState>>,
             renders: Rc<Cell<usize>>,
             received_dy: Rc<Cell<f32>>,
+            received_pixels: Rc<Cell<f32>>,
+            synthetic_frames: Rc<Cell<usize>>,
         }
 
         impl Render for Harness {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 self.renders.set(self.renders.get() + 1);
                 let received_dy = Rc::clone(&self.received_dy);
+                let received_pixels = Rc::clone(&self.received_pixels);
+                let synthetic_frames = Rc::clone(&self.synthetic_frames);
                 let child = div()
                     .id("smooth-wheel-test-target")
                     .w(px(200.))
                     .h(px(200.))
-                    .on_scroll(cx.listener(move |_, event: &ScrollEvent, _, cx| {
-                        if let ScrollDelta::Lines(lines) = event.delta
-                            && lines.y != 0.0
-                        {
-                            received_dy.set(received_dy.get() + lines.y);
-                            cx.notify();
-                        }
-                    }))
+                    .on_scroll(cx.listener(
+                        move |_, event: &ScrollEvent, _, cx| match event.delta {
+                            ScrollDelta::Lines(lines) if lines.y != 0.0 => {
+                                received_dy.set(received_dy.get() + lines.y);
+                                cx.notify();
+                            }
+                            ScrollDelta::Pixels(pixels) if pixels.y != Pixels::default() => {
+                                received_pixels.set(received_pixels.get() + f32::from(pixels.y));
+                                if is_synthetic_momentum_scroll(event) {
+                                    synthetic_frames.set(synthetic_frames.get() + 1);
+                                }
+                                cx.notify();
+                            }
+                            _ => {}
+                        },
+                    ))
                     .into_any_element();
                 SmoothWheelElement {
                     child,
@@ -557,10 +950,14 @@ mod tests {
 
         let renders = Rc::new(Cell::new(0));
         let received_dy = Rc::new(Cell::new(0.0));
+        let received_pixels = Rc::new(Cell::new(0.0));
+        let synthetic_frames = Rc::new(Cell::new(0));
         let (_, window) = cx.add_window_view(|_, _| Harness {
             state: Rc::new(RefCell::new(SmoothWheelState::default())),
             renders: Rc::clone(&renders),
             received_dy: Rc::clone(&received_dy),
+            received_pixels: Rc::clone(&received_pixels),
+            synthetic_frames: Rc::clone(&synthetic_frames),
         });
         window.run_until_parked();
         assert_eq!(renders.get(), 1);
@@ -580,6 +977,39 @@ mod tests {
             assert_eq!(renders.get(), 1);
         }
         assert_eq!(received_dy.get(), 0.0);
+
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(120.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        window.run_until_parked();
+        assert_eq!(
+            received_pixels.get(),
+            120.0,
+            "real pixel deltas must propagate unchanged"
+        );
+        window.simulate_event(ScrollEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Ended,
+            source: ScrollSource::Pointer,
+        });
+        for _ in 0..40 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|window, cx| window.simulate_next_frame(cx));
+            window.run_until_parked();
+            if synthetic_frames.get() > 0 {
+                break;
+            }
+        }
+        assert!(
+            synthetic_frames.get() > 0,
+            "released trackpad momentum must emit marked synthetic pixel frames"
+        );
 
         // A discrete wheel notch is eased across frames and repaints the target.
         let before_scroll = renders.get();

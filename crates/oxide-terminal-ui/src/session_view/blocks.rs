@@ -20,7 +20,7 @@ use crate::grid_element::{
     TerminalGridElement, TerminalScreenSource, first_content_row, has_visible_content,
     terminal_cell_line_height, total_content_rows,
 };
-use crate::model::ended_agent_banner;
+use crate::model::{ended_agent_banner, visible_screen};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::CoreGlobal;
 use oxide_ui::theme::{OxideTheme, mix_hsla};
@@ -58,7 +58,7 @@ impl TerminalSessionView {
                 if block.metrics_dirty {
                     let is_running = block.started && !blocks_closed_flag;
                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
-                    let screen = guard.screen();
+                    let screen = visible_screen(&guard);
                     block.has_visible_output = has_visible_content(screen);
                     let start_row = first_content_row(screen, is_running);
                     let end_row = total_content_rows(screen, is_running);
@@ -70,7 +70,7 @@ impl TerminalSessionView {
                 let is_running = block.started && !block.ended && !blocks_closed_flag;
                 let screen = {
                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
-                    guard.screen().clone()
+                    visible_screen(&guard).clone()
                 };
                 block.has_visible_output = has_visible_content(&screen);
                 let start_row = first_content_row(&screen, is_running);
@@ -497,7 +497,7 @@ impl TerminalSessionView {
                                         .osc8_links(Rc::new({
                                             let guard =
                                                 oxide_core::LockExt::lock_recover(&*block.parser);
-                                            guard.callbacks().osc8.snapshot(guard.screen())
+                                            guard.callbacks().osc8.snapshot(visible_screen(&guard))
                                         }))
                                         .when_some(
                                             self.on_open_file.clone(),

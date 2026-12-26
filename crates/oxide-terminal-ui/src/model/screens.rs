@@ -6,7 +6,7 @@ use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use oxide_core::{LockExt as _, normalize_vt_sequences};
+use oxide_core::LockExt as _;
 
 use super::block::{build_finished_block_screen, nz};
 use super::query::{TerminalColors, TerminalQueryHandler, feed_parser_with_callbacks};
@@ -66,19 +66,21 @@ impl TerminalModel {
     }
 
     pub(crate) fn fullscreen_scrollback_len(&self) -> usize {
-        self.fullscreen_parser
-            .lock_recover()
-            .screen()
-            .scrollback_len()
+        let guard = self.fullscreen_parser.lock_recover();
+        super::visible_screen(&guard).scrollback_len()
     }
 
     pub(crate) fn fullscreen_screen_size(&self) -> (NonZeroU16, NonZeroU16) {
-        self.fullscreen_parser.lock_recover().screen().size()
+        let guard = self.fullscreen_parser.lock_recover();
+        super::visible_screen(&guard).size()
     }
 
     pub(crate) fn fullscreen_osc8_snapshot(&self) -> Osc8Snapshot {
         let guard = self.fullscreen_parser.lock_recover();
-        guard.callbacks().osc8.snapshot(guard.screen())
+        guard
+            .callbacks()
+            .osc8
+            .snapshot(super::visible_screen(&guard))
     }
 
     pub(crate) fn allows_fullscreen_scrollback(&self) -> bool {
@@ -268,13 +270,12 @@ impl TerminalModel {
         colors: TerminalColors,
         suppress_side_effects: bool,
     ) {
-        let normalized = normalize_vt_sequences(bytes);
         let (prev_sb, was_alt, replies, sync_output, next_sb, is_alt) = {
             let mut parser = self.fullscreen_parser.lock_recover();
             let prev_sb = parser.screen().scrollback_len();
             let was_alt = parser.screen().alternate_screen();
             let (replies, sync_output) =
-                feed_parser_with_callbacks(&mut parser, &normalized, colors, self.sync_output);
+                feed_parser_with_callbacks(&mut parser, bytes, colors, self.sync_output);
             if suppress_side_effects {
                 parser.callbacks_mut().pending_clipboard = None;
             }
@@ -328,10 +329,12 @@ impl TerminalModel {
         }
         self.pty_rows = rows;
         self.pty_cols = cols;
-        self.fullscreen_parser
-            .lock_recover()
-            .screen_mut()
-            .set_size(nz(rows), nz(cols));
+        {
+            let mut parser = self.fullscreen_parser.lock_recover();
+            parser.screen_mut().set_size(nz(rows), nz(cols));
+            let cb = parser.callbacks_mut();
+            cb.sync_revision = cb.sync_revision.wrapping_add(1);
+        }
         self.pty_screen = Rc::new(RefCell::new(
             vt100::Parser::new(nz(rows), nz(cols), 0).screen().clone(),
         ));
@@ -343,6 +346,8 @@ impl TerminalModel {
                     let cur = parser.screen().size();
                     if cur.0.get() != rows || cur.1.get() != cols {
                         parser.screen_mut().set_size(nz(rows), nz(cols));
+                        let cb = parser.callbacks_mut();
+                        cb.sync_revision = cb.sync_revision.wrapping_add(1);
                         true
                     } else {
                         false

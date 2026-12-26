@@ -25,12 +25,91 @@ use crate::status::{Reports, TerminalStatus};
 use crate::tab::RunningProgram;
 use oxide_ui::paths::readable_path;
 
+/// Incremental UTF-8 decoder that retains up to 3 trailing incomplete bytes across PTY reads
+/// while degrading genuinely invalid sequences to U+FFFD without stalling the stream.
+#[derive(Default)]
+pub(super) struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    pub(super) fn reset(&mut self) {
+        self.pending.clear();
+    }
+
+    pub(super) fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let owned: Vec<u8>;
+        let input = if self.pending.is_empty() {
+            bytes
+        } else {
+            let mut combined = std::mem::take(&mut self.pending);
+            combined.extend_from_slice(bytes);
+            owned = combined;
+            &owned
+        };
+
+        let mut out = String::with_capacity(input.len());
+        let mut remaining = input;
+        while !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0
+                        && let Ok(valid) = std::str::from_utf8(&remaining[..valid_up_to])
+                    {
+                        out.push_str(valid);
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        remaining = &remaining[valid_up_to + invalid_len..];
+                    } else {
+                        self.pending.extend_from_slice(&remaining[valid_up_to..]);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// How much earlier output agent detection looks back over, for a title split across reads.
 const AGENT_LOOKBACK: usize = 4096;
 /// The most scrollback rows one scan reads.
 const LINK_SCAN_ROWS: usize = 500;
 
 impl TerminalModel {
+    /// Releases an unterminated synchronized frame and invalidates the live blocks' shaped rows.
+    pub(crate) fn flush_sync_output(&mut self) {
+        self.sync_output = false;
+        {
+            let mut parser = self.fullscreen_parser.lock_recover();
+            let cb = parser.callbacks_mut();
+            cb.sync_screen = None;
+            cb.sync_revision = cb.sync_revision.wrapping_add(1);
+        }
+        for block in &mut self.blocks {
+            {
+                let mut parser = block.parser.lock_recover();
+                let cb = parser.callbacks_mut();
+                cb.sync_screen = None;
+                cb.sync_revision = cb.sync_revision.wrapping_add(1);
+            }
+            if !block.ended {
+                block.screen_cache = None;
+                block.metrics_dirty = true;
+                block.line_cache.borrow_mut().clear();
+            }
+        }
+    }
+
     /// Reads what the shell printed and tells what it changed.
     pub(crate) fn process_output(&mut self, bytes: &[u8], colors: TerminalColors) -> bool {
         let suppressing_replay = self.replay_bytes_remaining > 0;
@@ -41,7 +120,7 @@ impl TerminalModel {
         let was_full_screen = self.is_alternate_screen();
         let force_notify = self.feed(bytes, colors, suppressing_replay);
         if suppressing_replay && self.replay_bytes_remaining == 0 {
-            self.sync_output = false;
+            self.flush_sync_output();
         }
         if self.is_alternate_screen() != was_full_screen {
             self.publish_status();
@@ -277,7 +356,7 @@ impl TerminalModel {
     fn feed(&mut self, bytes: &[u8], colors: TerminalColors, suppressing_replay: bool) -> bool {
         let mut force_notify = false;
 
-        let decoded = String::from_utf8_lossy(bytes);
+        let decoded = self.utf8_decoder.push(bytes);
         let events = self.block_parser.push(&decoded);
 
         for event in events {
@@ -546,9 +625,9 @@ impl TerminalModel {
                                 exit_code,
                             );
                         }
+                        self.flush_sync_output();
                         self.active_token = None;
                         self.alt_screen_filter.reset();
-                        self.sync_output = false;
                         self.leave_fullscreen();
                         self.outcome = TerminalStatus::of_exit(exit_code);
                         self.set_running(false, String::new());

@@ -1,11 +1,19 @@
 //! Single authoritative [`WorkspaceModel`] entity owning projects, terminal tabs,
 //! active selection, panel visibility, split layouts, and session persistence.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use gpui_kit::{App, AsyncWindowContext, Context, EventEmitter, PromptLevel, Task, Window};
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::{Icon, IconName, WindowExt as _};
+use gpui_kit::{
+    App, AsyncWindowContext, Context, EventEmitter, InteractiveElement as _, ParentElement as _,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
+    Window, div, px,
+};
 use oxide_core::{GithubTarget, ProjectSummary, TerminalPlace};
 
 use super::session::{
@@ -25,6 +33,7 @@ use oxide_terminal_ui::tab::{RunningProgram, SshConnectionState, TerminalTab};
 use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{self, MAX_FILES_FRACTION, MIN_FILES_FRACTION};
 use oxide_ui::storage::{UiStorage, keys};
+use oxide_ui::theme::OxideTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTool {
@@ -116,7 +125,7 @@ pub struct WorkspaceModel {
     window_active: bool,
     /// The Terminal the centre last drew: Settings or the Code half may stand in its place.
     drawn_terminal: Option<u32>,
-    /// A native "Quit Oxide?" dialog is waiting for an answer, so another quit request waits.
+    /// An Oxide-styled "Quit Oxide?" dialog is waiting for an answer, so another quit request waits.
     quit_prompt_open: bool,
     /// Tabs whose "Close terminal?" check or dialog is still open, so a repeated request waits.
     closing_tabs: BTreeSet<u32>,
@@ -811,37 +820,60 @@ impl WorkspaceModel {
                     programs.push(cmd);
                 }
             }
-            if !programs.is_empty() {
-                let message = if count == 1 {
-                    "Close this terminal?".to_string()
-                } else {
-                    format!("Close {count} terminals?")
-                };
-                let detail = format!(
-                    "Still running: {}.\nClosing stops these processes.",
-                    program_list(&programs)
-                );
-                let answer = cx.prompt(
-                    PromptLevel::Warning,
-                    &message,
-                    Some(&detail),
-                    &["Close", "Cancel"],
-                );
-                if !matches!(answer.await, Ok(0)) {
-                    let _updated = this.update(cx, |m, _| {
-                        for id in &tab_ids {
-                            m.closing_tabs.remove(id);
-                        }
-                    });
-                    return;
-                }
+            if programs.is_empty() {
+                let _updated = this.update(cx, |m, cx| {
+                    for id in tab_ids {
+                        m.closing_tabs.remove(&id);
+                        m.close_terminal(id, cx);
+                    }
+                });
+                return;
             }
-            let _updated = this.update(cx, |m, cx| {
-                for id in tab_ids {
-                    m.closing_tabs.remove(&id);
-                    m.close_terminal(id, cx);
-                }
+            let message = if count == 1 {
+                "Close this terminal?".to_string()
+            } else {
+                format!("Close {count} terminals?")
+            };
+            let detail = format!(
+                "Still running: {}.\nClosing stops these processes.",
+                program_list(&programs)
+            );
+            let opened = this.update_in(cx, |_, window, cx| {
+                let this_ok = this.clone();
+                let this_cancel = this.clone();
+                let ids_ok = tab_ids.clone();
+                let ids_cancel = tab_ids.clone();
+                open_confirm_modal(
+                    window,
+                    cx,
+                    "close-terminals-prompt",
+                    message,
+                    detail,
+                    "Close",
+                    move |_, cx| {
+                        let _updated = this_ok.update(cx, |m, cx| {
+                            for id in &ids_ok {
+                                m.closing_tabs.remove(id);
+                                m.close_terminal(*id, cx);
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _updated = this_cancel.update(cx, |m, _| {
+                            for id in &ids_cancel {
+                                m.closing_tabs.remove(id);
+                            }
+                        });
+                    },
+                );
             });
+            if opened.is_err() {
+                let _cleared = this.update(cx, |m, _| {
+                    for id in tab_ids {
+                        m.closing_tabs.remove(&id);
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -1479,19 +1511,25 @@ impl WorkspaceModel {
         preferences::set_split_layouts(&CoreGlobal::read(cx).storage, &self.layouts);
     }
 
-    /// Quits Oxide, first asking with a native dialog when files have unsaved changes or programs
-    /// besides the shells still run in the Terminals, since quitting ends them.
+    /// Quits Oxide, first asking with an Oxide-styled confirmation modal when files have unsaved
+    /// changes or programs besides the shells still run in the Terminals, since quitting ends them.
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.quit_prompt_open {
             return;
         }
         self.flush_pending_layout(cx);
         let shells = self.shell_ids(|_| true);
+        let ssh_running_programs: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.ssh.is_some() && t.shell_id.is_some())
+            .filter_map(|t| t.running.as_ref().map(|r| r.command.clone()))
+            .collect();
         let core = Arc::clone(&CoreGlobal::read(cx).core);
         let core_after_prompt = Arc::clone(&core);
         self.quit_prompt_open = true;
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
-            let (dirty_count, programs) = cx
+            let (dirty_count, mut programs) = cx
                 .background_executor()
                 .spawn(async move {
                     (
@@ -1500,32 +1538,53 @@ impl WorkspaceModel {
                     )
                 })
                 .await;
-            let confirmed = match quit_detail(dirty_count, &programs) {
-                None => true,
-                Some(detail) => {
-                    let quit = if dirty_count == 0 {
-                        "Quit"
-                    } else {
-                        "Quit without saving"
-                    };
-                    let answer = cx.prompt(
-                        PromptLevel::Warning,
-                        "Quit Oxide?",
-                        Some(&detail),
-                        &[quit, "Cancel"],
-                    );
-                    matches!(answer.await, Ok(0))
+            for cmd in ssh_running_programs {
+                if !programs.contains(&cmd) {
+                    programs.push(cmd);
                 }
-            };
-            let _updated = this.update(cx, |m, cx| {
-                m.quit_prompt_open = false;
-                if confirmed {
+            }
+            let Some(detail) = quit_detail(dirty_count, &programs) else {
+                let _updated = this.update(cx, |m, cx| {
+                    m.quit_prompt_open = false;
                     cx.quit();
-                } else {
-                    // A cancelled quit also cancels the update restart that asked for it.
-                    core_after_prompt.cancel_update_restart_request();
-                }
+                });
+                return;
+            };
+            let quit = if dirty_count == 0 {
+                "Quit"
+            } else {
+                "Quit without saving"
+            };
+            let opened = this.update_in(cx, |_, window, cx| {
+                let this_ok = this.clone();
+                let this_cancel = this.clone();
+                open_confirm_modal(
+                    window,
+                    cx,
+                    "quit-oxide-prompt",
+                    "Quit Oxide?".to_string(),
+                    detail,
+                    quit,
+                    move |_, cx| {
+                        let _updated = this_ok.update(cx, |m, cx| {
+                            m.quit_prompt_open = false;
+                            cx.quit();
+                        });
+                    },
+                    move |_, cx| {
+                        let _updated = this_cancel.update(cx, |m, _| {
+                            m.quit_prompt_open = false;
+                        });
+                        // A cancelled quit also cancels the update restart that asked for it.
+                        core_after_prompt.cancel_update_restart_request();
+                    },
+                );
             });
+            if opened.is_err() {
+                let _cleared = this.update(cx, |m, _| {
+                    m.quit_prompt_open = false;
+                });
+            }
         })
         .detach();
     }
@@ -1561,6 +1620,66 @@ impl WorkspaceModel {
 }
 
 use std::sync::Arc;
+
+/// Opens an Oxide-styled destructive confirmation modal using `gpui-kit`'s `AlertDialog`.
+///
+/// Matches Oxide's other confirmation modals (such as stopping a Local server): warning icon,
+/// `Cancel` focused by default, modal focus trap, `Escape` cancels, `Tab`/`Shift+Tab` navigates
+/// between buttons, `Enter` activates the focused button, and backdrop clicks never confirm.
+#[allow(clippy::too_many_arguments)]
+fn open_confirm_modal(
+    window: &mut Window,
+    cx: &mut App,
+    description_id: &'static str,
+    title: String,
+    detail: String,
+    ok_label: &'static str,
+    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let warning_color = OxideTheme::read(cx).palette.warning;
+    let confirmed = Rc::new(Cell::new(false));
+    let confirmed_ok = Rc::clone(&confirmed);
+    let confirmed_close = Rc::clone(&confirmed);
+    let on_confirm = Rc::new(on_confirm);
+    let on_cancel = Rc::new(on_cancel);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let confirmed_ok = Rc::clone(&confirmed_ok);
+        let confirmed_close = Rc::clone(&confirmed_close);
+        let on_confirm_cb = Rc::clone(&on_confirm);
+        let on_cancel_cb = Rc::clone(&on_cancel);
+        alert
+            .confirm()
+            .icon(
+                Icon::new(IconName::TriangleAlert)
+                    .size(px(18.0))
+                    .mt(px(2.0))
+                    .text_color(warning_color),
+            )
+            .title(title.clone())
+            .description(
+                div()
+                    .id(description_id)
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(SharedString::from(detail.clone()))
+                    .child(detail.clone()),
+            )
+            .ok_text(ok_label)
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("Cancel")
+            .on_ok(move |_, window, cx| {
+                confirmed_ok.set(true);
+                on_confirm_cb(window, cx);
+                true
+            })
+            .on_close(move |_, window, cx| {
+                if !confirmed_close.get() {
+                    on_cancel_cb(window, cx);
+                }
+            })
+    });
+}
 
 /// `programs` as a dialog names them: the first few, then how many more.
 fn program_list(programs: &[String]) -> String {
