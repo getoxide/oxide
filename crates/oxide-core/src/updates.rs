@@ -552,6 +552,10 @@ impl UpdateTracker {
 
 #[cfg(any(test, feature = "test-support"))]
 impl Core {
+    #[allow(
+        clippy::expect_used,
+        reason = "test support: setup failures are test failures"
+    )]
     /// Puts Core in the state left by an installed in-app update for UI restart tests.
     pub fn set_installed_update_for_test(&self) {
         self.configure_updates(InstallChannel::InApp, "1.0.0");
