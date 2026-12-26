@@ -553,7 +553,7 @@ mod tests {
 
         let real_cancel = ScrollEvent {
             source: ScrollSource::Pointer,
-            ..synthetic.clone()
+            ..synthetic
         };
         assert!(!is_synthetic_momentum_scroll(&real_cancel));
     }
