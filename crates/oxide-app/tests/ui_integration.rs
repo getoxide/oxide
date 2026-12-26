@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::component::{ActiveTheme as _, IconName};
+use gpui_kit::component::{ActiveTheme as _, IconName, Root};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement, MouseButton,
@@ -19,7 +19,7 @@ use gpui_kit::{
     div, point, px, size,
 };
 use oxide_app_lib::workspace::model::{RightTool, WorkspaceModel};
-use oxide_app_lib::workspace::shell::WorkspaceShell;
+use oxide_app_lib::workspace::shell::{WorkspaceShell, quit_for_restart};
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_app_lib::{init_app, schedule_startup_check};
 use oxide_code::test_support::{
@@ -11359,4 +11359,108 @@ fn close_and_quit_confirmation_modals_support_keyboard_focus_and_guard_reentranc
         assert!(window.try_find("quit-oxide-prompt").is_some());
     })
     .expect("quit modal visible in light theme");
+}
+
+/// The workspace shell mounted the way [`oxide_app_lib::run`] mounts the main window: through
+/// `gpui_kit::open_window`, whose root is `gpui-kit`'s `Root` holding the view the app built.
+fn open_production_workspace(
+    cx: &mut TestAppContext,
+) -> (gpui_kit::AnyWindowHandle, Entity<WorkspaceShell>) {
+    open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    })
+}
+
+/// Every "Restart to update" entry point — the restart that follows an install, the titlebar
+/// button, Settings' "Restart to apply" and the command palette — ends in the same hook, which has
+/// to find the shell inside the production `Root`-wrapped window instead of cancelling the restart.
+#[gpui_kit::test]
+fn the_update_restart_hook_reaches_the_shell_of_a_production_window(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _shell) = open_production_workspace(cx);
+
+    // Production windows are rooted in `gpui-kit`'s `Root`, so a hook that downcasts the window
+    // root straight to the shell finds nothing and the restart is silently cancelled.
+    cx.update(|cx| {
+        assert!(
+            cx.windows()
+                .iter()
+                .any(|window| window.downcast::<Root>().is_some()),
+            "the window must be rooted in gpui-kit's Root, as the production main window is"
+        );
+    });
+
+    // Nothing runs and no file is unsaved, so the restart quits at once and asks nothing.
+    assert!(
+        cx.update(quit_for_restart),
+        "the restart hook must find the workspace shell inside the Root"
+    );
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("quit-oxide-prompt").is_none(),
+            "an idle restart must quit without the Quit Oxide? prompt"
+        );
+    })
+    .expect("idle restart asks nothing");
+}
+
+/// A restart that would lose work opens the Oxide-styled "Quit Oxide?" prompt, and cancelling it
+/// leaves "Restart to update" actionable for a later retry.
+#[gpui_kit::test]
+fn a_restart_with_unsaved_work_asks_and_stays_retriable(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _shell) = open_production_workspace(cx);
+    core.set_editor_dirty("unsaved-file-1".into(), true);
+
+    assert!(
+        cx.update(quit_for_restart),
+        "the restart hook must reach the shell"
+    );
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let detail = window
+            .try_find("quit-oxide-prompt")
+            .and_then(|el| el.label().map(str::to_string))
+            .expect("a restart with an unsaved file must open the Quit Oxide? prompt");
+        assert!(detail.contains("1 file has unsaved changes."), "{detail}");
+    })
+    .expect("restart prompt visible");
+
+    // Cancelling keeps Oxide running and clears the guard the prompt set.
+    press_key(cx, handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "Escape must cancel the restart prompt"
+        );
+        assert!(window.try_find("quit-oxide-prompt").is_none());
+    })
+    .expect("restart prompt cancelled");
+
+    // A second "Restart to update" asks again rather than staying dead.
+    assert!(
+        cx.update(quit_for_restart),
+        "a restart after cancelling must reach the shell again"
+    );
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Restart to update must be actionable again after a cancelled prompt"
+        );
+    })
+    .expect("restart prompt reopened");
 }

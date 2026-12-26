@@ -15,8 +15,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, InteractiveElementExt as _, Root, Sizable as _,
+    StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -138,16 +138,38 @@ fn footer_terminals(model: &WorkspaceModel) -> Vec<FooterTerminal> {
 
 /// The restart hook the shell gives to the update glue: quits through the usual quit flow (which
 /// asks about unsaved files and running programs). False when no window could be asked.
-pub(crate) fn quit_for_restart(cx: &mut App) -> bool {
-    let shell = cx
-        .windows()
-        .into_iter()
-        .find_map(|window| window.downcast::<WorkspaceShell>());
-    shell.is_some_and(|shell| {
-        shell
-            .update(cx, |shell, window, cx| shell.request_quit(window, cx))
-            .is_ok()
+///
+/// Public so the UI integration tests drive the hook every restart trigger goes through.
+pub fn quit_for_restart(cx: &mut App) -> bool {
+    cx.windows().into_iter().any(|window| {
+        let Some(shell) = workspace_shell_of(&window, cx) else {
+            return false;
+        };
+        let mut asked = false;
+        shell.update(cx, |shell, cx| asked = shell.request_quit(cx));
+        asked
     })
+}
+
+/// The [`WorkspaceShell`] a window shows. `gpui_kit`'s `Root` wraps it in a window opened the
+/// production way, so that root is unwrapped first; a window opened straight at the shell (a test
+/// harness or a dialog) is the fallback.
+fn workspace_shell_of(window: &AnyWindowHandle, cx: &App) -> Option<Entity<WorkspaceShell>> {
+    window
+        .downcast::<Root>()
+        .and_then(|root| {
+            root.read(cx)
+                .ok()?
+                .view()
+                .clone()
+                .downcast::<WorkspaceShell>()
+                .ok()
+        })
+        .or_else(|| {
+            window
+                .downcast::<WorkspaceShell>()
+                .and_then(|shell| shell.entity(cx).ok())
+        })
 }
 
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
@@ -521,9 +543,15 @@ impl WorkspaceShell {
         }));
     }
 
-    /// Quits Oxide through the same prompt as Cmd-Q.
-    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.request_quit(window, cx));
+    /// Quits Oxide through the same prompt as Cmd-Q, in the window this shell draws in. False when
+    /// that window is gone.
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        let model = self.model.clone();
+        self.window_handle
+            .update(cx, |_, window, cx| {
+                model.update(cx, |m, cx| m.request_quit(window, cx))
+            })
+            .is_ok()
     }
 
     pub fn model(&self) -> &Entity<WorkspaceModel> {
