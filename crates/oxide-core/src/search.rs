@@ -2,11 +2,12 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
+use oxide_platform::sync::LockExt as _;
 use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -169,6 +170,7 @@ pub(crate) fn compile_matcher(options: &SearchOptions) -> Result<Regex> {
     };
     RegexBuilder::new(&pattern)
         .case_insensitive(!options.case_sensitive)
+        .multi_line(true)
         .size_limit(2 * 1024 * 1024)
         .build()
         .map_err(|err| Error::Editor(format!("Invalid regular expression: {err}")))
@@ -276,8 +278,8 @@ fn build_snippet(line: &str, match_start: usize, match_end: usize) -> (String, (
     (snippet, (rel_start, rel_end))
 }
 
-/// Searches UTF-8 text line by line using a compiled [`Regex`], returning matches and whether the
-/// per-file cap was reached.
+/// Searches UTF-8 text across the whole buffer using a compiled line-scoped [`Regex`], returning
+/// matches and whether the per-file cap was reached.
 pub(crate) fn search_text(
     content: &str,
     matcher: &Regex,
@@ -287,22 +289,61 @@ pub(crate) fn search_text(
     if max_matches == 0 {
         return (matches, false);
     }
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        for m in matcher.find_iter(line) {
-            if matches.len() >= max_matches {
-                return (matches, true);
-            }
-            let (line_text, snippet_match_range) = build_snippet(line, m.start(), m.end());
-            matches.push(SearchMatch {
-                line: line_no,
-                col: u32::try_from(m.start()).unwrap_or(u32::MAX),
-                match_len: u32::try_from(m.len()).unwrap_or(u32::MAX),
-                line_text,
-                snippet_match_range,
-            });
+    let bytes = content.as_bytes();
+    let mut line_start = 0usize;
+    let mut line_idx = 0usize;
+    let mut cached_line_end: Option<(usize, usize)> = None;
+
+    for m in matcher.find_iter(content) {
+        let m_start = m.start();
+        let m_end = m.end();
+        // Skip matches spanning across line boundaries so whole-buffer search matches
+        // line-by-line semantics identically.
+        if bytes[m_start..m_end].contains(&b'\n') {
+            continue;
         }
+        if m_start > line_start {
+            if let Some(rel_nl) = memchr::memrchr(b'\n', &bytes[line_start..m_start]) {
+                let prev_nls = memchr::memchr_iter(b'\n', &bytes[line_start..line_start + rel_nl])
+                    .count();
+                line_idx += prev_nls + 1;
+                line_start = line_start + rel_nl + 1;
+                cached_line_end = None;
+            }
+        }
+        let line_end = match cached_line_end {
+            Some((start, end)) if start == line_start => end,
+            _ => {
+                let raw_end = memchr::memchr(b'\n', &bytes[line_start..])
+                    .map_or(bytes.len(), |off| line_start + off);
+                let trimmed = if raw_end > line_start && bytes[raw_end - 1] == b'\r' {
+                    raw_end - 1
+                } else {
+                    raw_end
+                };
+                cached_line_end = Some((line_start, trimmed));
+                trimmed
+            }
+        };
+        if m_start > line_end {
+            // Match began on a `\r` immediately before `\n`, which `lines()` strips.
+            continue;
+        }
+        let clamped_end = m_end.min(line_end);
+        let line = &content[line_start..line_end];
+        let col_start = m_start - line_start;
+        let col_end = clamped_end - line_start;
+        if matches.len() >= max_matches {
+            return (matches, true);
+        }
+        let (line_text, snippet_match_range) = build_snippet(line, col_start, col_end);
+        matches.push(SearchMatch {
+            line: u32::try_from(line_idx + 1).unwrap_or(u32::MAX),
+            col: u32::try_from(col_start).unwrap_or(u32::MAX),
+            match_len: u32::try_from(clamped_end - m_start).unwrap_or(u32::MAX),
+            line_text,
+            snippet_match_range,
+        });
     }
     (matches, false)
 }
@@ -406,89 +447,145 @@ pub fn search_in_dir(
         .follow_links(false)
         .filter_entry(|entry| entry.file_name() != ".git");
 
-    let mut results = SearchResults::default();
     let max_results = options.max_results.max(1);
     let max_per_file = options.max_matches_per_file.max(1);
     let max_bytes = options.max_file_bytes;
+    let read_limit = max_bytes.saturating_add(1);
 
-    for entry in walker.build().flatten() {
-        if cancel.is_some_and(SearchCancel::is_cancelled) {
-            results.cancelled = true;
-            break;
-        }
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let Some(rel_path) = relative_forward_slash_path(&canonical_root, entry.path()) else {
-            continue;
-        };
-        if is_inside_git_dir(&rel_path) {
-            continue;
-        }
-        if !path_matches_filters(&rel_path, include.as_ref(), exclude.as_ref()) {
-            continue;
-        }
-        let Ok(resolved) = resolve(&canonical_root, &rel_path) else {
-            continue;
-        };
-        let Ok(file) = open_without_blocking(&resolved) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        if meta.len() > max_bytes {
-            results.skipped_large += 1;
-            continue;
-        }
+    let stop = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    let truncated = AtomicBool::new(false);
+    let searched_files = AtomicUsize::new(0);
+    let skipped_binary = AtomicUsize::new(0);
+    let skipped_large = AtomicUsize::new(0);
+    let collected = Mutex::new((Vec::<FileSearchResults>::new(), 0usize));
 
+    walker.build_parallel().run(|| {
+        let matcher = &matcher;
+        let include = include.as_ref();
+        let exclude = exclude.as_ref();
+        let canonical_root = &canonical_root;
+        let stop = &stop;
+        let cancelled = &cancelled;
+        let truncated = &truncated;
+        let searched_files = &searched_files;
+        let skipped_binary = &skipped_binary;
+        let skipped_large = &skipped_large;
+        let collected = &collected;
         let mut buf = Vec::new();
-        let read_limit = max_bytes.saturating_add(1);
-        if file.take(read_limit).read_to_end(&mut buf).is_err() {
-            continue;
-        }
-        if buf.len() as u64 > max_bytes {
-            results.skipped_large += 1;
-            continue;
-        }
-        if is_binary_bytes(&buf) {
-            results.skipped_binary += 1;
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&buf) else {
-            results.skipped_binary += 1;
-            continue;
-        };
 
-        results.searched_files += 1;
-        let remaining = max_results.saturating_sub(results.total_matches);
-        if remaining == 0 {
-            results.truncated = true;
-            break;
-        }
-        let file_limit = max_per_file.min(remaining);
-        let (matches, hit_file_cap) = search_text(text, &matcher, file_limit);
-        if matches.is_empty() {
-            continue;
-        }
-        results.total_matches += matches.len();
-        let truncated_total = results.total_matches >= max_results;
-        results.files.push(FileSearchResults {
-            path: rel_path,
-            matches,
-            truncated: hit_file_cap && !truncated_total,
-        });
-        if truncated_total {
-            results.truncated = true;
-            break;
-        }
-    }
+        Box::new(move |entry| {
+            if stop.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            if cancel.is_some_and(SearchCancel::is_cancelled) {
+                cancelled.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            // `follow_links(false)` ensures symlinks report `is_file() == false`, so ordinary
+            // files inside `canonical_root` do not need a redundant `canonicalize()` call.
+            let Some(ft) = entry.file_type() else {
+                return WalkState::Continue;
+            };
+            if !ft.is_file() {
+                return WalkState::Continue;
+            }
+            let entry_path = entry.path();
+            if !entry_path.starts_with(canonical_root) {
+                return WalkState::Continue;
+            }
+            let Some(rel_path) = relative_forward_slash_path(canonical_root, entry_path) else {
+                return WalkState::Continue;
+            };
+            if is_inside_git_dir(&rel_path) {
+                return WalkState::Continue;
+            }
+            if !path_matches_filters(&rel_path, include, exclude) {
+                return WalkState::Continue;
+            }
+            // ADR-0016: `open_without_blocking` uses `O_NOFOLLOW` on Unix so a symlink swapped
+            // in after `read_dir` is never followed.
+            let Ok(file) = open_without_blocking(entry_path) else {
+                return WalkState::Continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                return WalkState::Continue;
+            };
+            if !meta.is_file() {
+                return WalkState::Continue;
+            }
+            if meta.len() > max_bytes {
+                skipped_large.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
+            }
 
-    results.files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(results)
+            buf.clear();
+            if file.take(read_limit).read_to_end(&mut buf).is_err() {
+                return WalkState::Continue;
+            }
+            if buf.len() as u64 > max_bytes {
+                skipped_large.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
+            }
+            if is_binary_bytes(&buf) {
+                skipped_binary.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
+            }
+            let Ok(text) = std::str::from_utf8(&buf) else {
+                skipped_binary.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
+            };
+
+            searched_files.fetch_add(1, Ordering::Relaxed);
+            let (mut matches, hit_file_cap) = search_text(text, matcher, max_per_file);
+            if matches.is_empty() {
+                return WalkState::Continue;
+            }
+
+            let mut guard = collected.lock_recover();
+            if stop.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            let remaining = max_results.saturating_sub(guard.1);
+            if remaining == 0 {
+                truncated.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            if matches.len() > remaining {
+                matches.truncate(remaining);
+            }
+            guard.1 += matches.len();
+            let truncated_total = guard.1 >= max_results;
+            guard.0.push(FileSearchResults {
+                path: rel_path,
+                matches,
+                truncated: hit_file_cap && !truncated_total,
+            });
+            if truncated_total {
+                truncated.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            WalkState::Continue
+        })
+    });
+
+    let (mut files, total_matches) = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(SearchResults {
+        files,
+        total_matches,
+        searched_files: searched_files.into_inner(),
+        skipped_binary: skipped_binary.into_inner(),
+        skipped_large: skipped_large.into_inner(),
+        truncated: truncated.into_inner(),
+        cancelled: cancelled.into_inner(),
+    })
 }
 
 struct PreparedWrite {
@@ -955,5 +1052,36 @@ mod tests {
         assert_eq!(&m.line_text[s..e], "TARGET");
         assert!(m.line_text.starts_with('…'));
         assert!(m.line_text.ends_with('…'));
+    }
+
+    #[test]
+    fn whole_buffer_search_preserves_line_anchors_crlf_and_no_newline_crossing() {
+        let content = "start mid\r\nother start\nend\r\nfoo\nbar\n";
+
+        let mut start_opts = SearchOptions::new("^start");
+        start_opts.is_regex = true;
+        let start_matcher = compile_matcher(&start_opts).unwrap();
+        let (start_matches, _) = search_text(content, &start_matcher, 10);
+        assert_eq!(start_matches.len(), 1);
+        assert_eq!(start_matches[0].line, 1);
+        assert_eq!(start_matches[0].col, 0);
+        assert_eq!(start_matches[0].line_text, "start mid");
+
+        let mut end_opts = SearchOptions::new(r"start\r?$");
+        end_opts.is_regex = true;
+        let end_matcher = compile_matcher(&end_opts).unwrap();
+        let (end_matches, _) = search_text(content, &end_matcher, 10);
+        assert_eq!(end_matches.len(), 1);
+        assert_eq!(end_matches[0].line, 2);
+        assert_eq!(end_matches[0].col, 6);
+
+        let mut cross_opts = SearchOptions::new(r"foo\nbar");
+        cross_opts.is_regex = true;
+        let cross_matcher = compile_matcher(&cross_opts).unwrap();
+        let (cross_matches, _) = search_text(content, &cross_matcher, 10);
+        assert!(
+            cross_matches.is_empty(),
+            "matches crossing newline must be skipped"
+        );
     }
 }
