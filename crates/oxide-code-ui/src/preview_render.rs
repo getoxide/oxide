@@ -199,10 +199,8 @@ pub(crate) fn render_delimited_preview(
             if h > 1.0 { h } else { 600.0 }
         };
         let body_scroll_y = (scroll_y - DELIMITED_ROW_HEIGHT_PX).max(0.0);
-        let first_visible =
-            ((body_scroll_y / DELIMITED_ROW_HEIGHT_PX).floor() as usize).saturating_sub(
-                DELIMITED_OVERSCAN_ROWS,
-            );
+        let first_visible = ((body_scroll_y / DELIMITED_ROW_HEIGHT_PX).floor() as usize)
+            .saturating_sub(DELIMITED_OVERSCAN_ROWS);
         let visible_count =
             ((viewport_h / DELIMITED_ROW_HEIGHT_PX).ceil() as usize) + DELIMITED_OVERSCAN_ROWS * 2;
         let first_visible = first_visible.min(body_count);
@@ -220,12 +218,10 @@ pub(crate) fn render_delimited_preview(
             .when(top_spacer_px > 0.0, |el| {
                 el.child(div().w_full().h(px(top_spacer_px)).flex_none())
             })
-            .children(
-                (first_visible..last_visible).map(|body_ix| {
-                    let row_ix = body_ix + 1;
-                    render_delimited_row(&rows[row_ix], row_ix, &column_widths, cx)
-                }),
-            )
+            .children((first_visible..last_visible).map(|body_ix| {
+                let row_ix = body_ix + 1;
+                render_delimited_row(&rows[row_ix], row_ix, &column_widths, cx)
+            }))
             .when(bottom_spacer_px > 0.0, |el| {
                 el.child(div().w_full().h(px(bottom_spacer_px)).flex_none())
             })

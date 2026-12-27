@@ -121,11 +121,15 @@ impl DelimitedParseState {
     fn into_table(self, bounds: DelimitedBounds) -> DelimitedTable {
         let displayed_columns = self.total_columns.min(bounds.columns);
         let mut max_chars = vec![0usize; displayed_columns];
-        let display_rows = self.rows.iter().map(|row| {
-            row.iter()
-                .map(|value| value.replace('\n', " ↵ "))
-                .collect::<Vec<_>>()
-        }).collect::<Vec<_>>();
+        let display_rows = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| value.replace('\n', " ↵ "))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
         for (row_ix, row) in display_rows.iter().enumerate() {
             for (col_ix, max) in max_chars.iter_mut().enumerate() {
                 let value = row.get(col_ix).map_or("", String::as_str);

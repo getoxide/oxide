@@ -304,8 +304,8 @@ pub(crate) fn search_text(
         }
         if m_start > line_start {
             if let Some(rel_nl) = memchr::memrchr(b'\n', &bytes[line_start..m_start]) {
-                let prev_nls = memchr::memchr_iter(b'\n', &bytes[line_start..line_start + rel_nl])
-                    .count();
+                let prev_nls =
+                    memchr::memchr_iter(b'\n', &bytes[line_start..line_start + rel_nl]).count();
                 line_idx += prev_nls + 1;
                 line_start = line_start + rel_nl + 1;
                 cached_line_end = None;
