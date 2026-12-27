@@ -4378,6 +4378,25 @@ async fn terminal_priority_delivers_navigation_and_control_bytes_with_global_sho
         oxide_core::LockExt::lock_recover(&*writes).is_empty(),
         "landmark navigation shortcuts must not write bytes to the PTY"
     );
+    oxide_core::LockExt::lock_recover(&*writes).clear();
+
+    window.update(|_, cx| {
+        let overrides = std::collections::BTreeMap::from([(
+            oxide_ui::shortcuts::ShortcutActionId::FocusNextRegion,
+            "F7".to_string(),
+        )]);
+        oxide_ui::shortcuts::ShortcutsGlobal::save_and_apply(
+            overrides,
+            &UiStorage::in_memory(),
+            cx,
+        );
+    });
+    window.simulate_keystrokes("f7");
+    window.run_until_parked();
+    assert!(
+        oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+        "a rebound Terminal shortcut must use the updated parsed cache immediately"
+    );
 }
 
 #[gpui_kit::test]
