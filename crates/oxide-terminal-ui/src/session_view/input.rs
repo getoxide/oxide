@@ -171,10 +171,9 @@ impl TerminalSessionView {
         if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>() {
             let is_mac = cfg!(target_os = "macos");
             let matches_shortcut = shortcuts.parsed().iter().any(|(id, parsed)| {
-                let spec = SHORTCUT_SPECS
-                    .iter()
-                    .find(|spec| spec.id == *id)
-                    .expect("cached shortcut must have a spec");
+                let Some(spec) = SHORTCUT_SPECS.iter().find(|spec| spec.id == *id) else {
+                    return false;
+                };
                 if spec.scope == ShortcutScope::Code {
                     return false;
                 }

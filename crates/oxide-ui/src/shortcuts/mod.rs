@@ -1203,42 +1203,36 @@ impl ParsedShortcut {
     }
 
     pub fn gpui_key_name(&self) -> String {
-        match self.key.as_str() {
-            "Enter" => "enter".to_string(),
-            "Escape" => "escape".to_string(),
-            "Backspace" => "backspace".to_string(),
-            "Delete" => "delete".to_string(),
-            "Tab" => "tab".to_string(),
-            " " => "space".to_string(),
-            "PageUp" => "pageup".to_string(),
-            "PageDown" => "pagedown".to_string(),
-            "Home" => "home".to_string(),
-            "End" => "end".to_string(),
-            "ArrowUp" => "up".to_string(),
-            "ArrowDown" => "down".to_string(),
-            "ArrowLeft" => "left".to_string(),
-            "ArrowRight" => "right".to_string(),
-            other => other.to_ascii_lowercase(),
+        match self.normalized_gpui_key_name() {
+            Some(name) => name.to_string(),
+            None => self.key.to_ascii_lowercase(),
         }
     }
 
+    fn normalized_gpui_key_name(&self) -> Option<&'static str> {
+        Some(match self.key.as_str() {
+            "Enter" => "enter",
+            "Escape" => "escape",
+            "Backspace" => "backspace",
+            "Delete" => "delete",
+            "Tab" => "tab",
+            " " => "space",
+            "PageUp" => "pageup",
+            "PageDown" => "pagedown",
+            "Home" => "home",
+            "End" => "end",
+            "ArrowUp" => "up",
+            "ArrowDown" => "down",
+            "ArrowLeft" => "left",
+            "ArrowRight" => "right",
+            _ => return None,
+        })
+    }
+
     fn gpui_key_name_eq(&self, key: &str) -> bool {
-        match self.key.as_str() {
-            "Enter" => key.eq_ignore_ascii_case("enter"),
-            "Escape" => key.eq_ignore_ascii_case("escape"),
-            "Backspace" => key.eq_ignore_ascii_case("backspace"),
-            "Delete" => key.eq_ignore_ascii_case("delete"),
-            "Tab" => key.eq_ignore_ascii_case("tab"),
-            " " => key.eq_ignore_ascii_case("space"),
-            "PageUp" => key.eq_ignore_ascii_case("pageup"),
-            "PageDown" => key.eq_ignore_ascii_case("pagedown"),
-            "Home" => key.eq_ignore_ascii_case("home"),
-            "End" => key.eq_ignore_ascii_case("end"),
-            "ArrowUp" => key.eq_ignore_ascii_case("up"),
-            "ArrowDown" => key.eq_ignore_ascii_case("down"),
-            "ArrowLeft" => key.eq_ignore_ascii_case("left"),
-            "ArrowRight" => key.eq_ignore_ascii_case("right"),
-            other => key.eq_ignore_ascii_case(other),
+        match self.normalized_gpui_key_name() {
+            Some(expected) => key.eq_ignore_ascii_case(expected),
+            None => key.eq_ignore_ascii_case(&self.key),
         }
     }
 
@@ -1287,17 +1281,14 @@ impl ParsedShortcut {
         let want_ctrl = self.ctrl || (!is_mac && self.mod_key);
         let want_platform = self.meta || (is_mac && self.mod_key);
         let m = &keystroke.modifiers;
-        m.control == want_ctrl
-            && m.platform == want_platform
-            && m.alt == self.alt
-            && m.shift == false
-            && keystroke.key.eq_ignore_ascii_case("=")
-            || m.control == want_ctrl
-                && m.platform == want_platform
-                && m.alt == self.alt
-                && m.shift == true
-                && (keystroke.key.eq_ignore_ascii_case("=")
-                    || keystroke.key.eq_ignore_ascii_case("+"))
+        if m.control != want_ctrl || m.platform != want_platform || m.alt != self.alt {
+            return false;
+        }
+        if !m.shift {
+            keystroke.key.eq_ignore_ascii_case("=")
+        } else {
+            keystroke.key.eq_ignore_ascii_case("=") || keystroke.key.eq_ignore_ascii_case("+")
+        }
     }
 
     /// Returns `true` if `other` resolves to the exact same keystroke on the given OS family.

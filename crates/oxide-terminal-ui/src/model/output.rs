@@ -483,8 +483,12 @@ impl TerminalModel {
                                     colors,
                                     next_sync,
                                 );
-                                let clears_screen =
-                                    split.main.contains("\x1b[2J") || split.main.contains("\x1b[J");
+                                let clears_screen = split.main.contains("\x1b[2J")
+                                    || split.main.contains("\x1b[J")
+                                    || split.main.contains("\x1b[0J")
+                                    || split.main.contains("\x1b[1J")
+                                    || split.main.contains("\x1b[3J")
+                                    || split.main.contains("\x1bc");
                                 let has_visible = if block.metrics_dirty
                                     && block.has_visible_output
                                     && !clears_screen

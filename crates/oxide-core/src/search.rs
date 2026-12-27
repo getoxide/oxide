@@ -171,6 +171,7 @@ pub(crate) fn compile_matcher(options: &SearchOptions) -> Result<Regex> {
     RegexBuilder::new(&pattern)
         .case_insensitive(!options.case_sensitive)
         .multi_line(true)
+        .crlf(true)
         .size_limit(2 * 1024 * 1024)
         .build()
         .map_err(|err| Error::Editor(format!("Invalid regular expression: {err}")))
@@ -302,14 +303,14 @@ pub(crate) fn search_text(
         if bytes[m_start..m_end].contains(&b'\n') {
             continue;
         }
-        if m_start > line_start {
-            if let Some(rel_nl) = memchr::memrchr(b'\n', &bytes[line_start..m_start]) {
-                let prev_nls =
-                    memchr::memchr_iter(b'\n', &bytes[line_start..line_start + rel_nl]).count();
-                line_idx += prev_nls + 1;
-                line_start = line_start + rel_nl + 1;
-                cached_line_end = None;
-            }
+        if m_start > line_start
+            && let Some(rel_nl) = memchr::memrchr(b'\n', &bytes[line_start..m_start])
+        {
+            let prev_nls =
+                memchr::memchr_iter(b'\n', &bytes[line_start..line_start + rel_nl]).count();
+            line_idx += prev_nls + 1;
+            line_start = line_start + rel_nl + 1;
+            cached_line_end = None;
         }
         let line_end = match cached_line_end {
             Some((start, end)) if start == line_start => end,
@@ -1067,10 +1068,10 @@ mod tests {
         assert_eq!(start_matches[0].col, 0);
         assert_eq!(start_matches[0].line_text, "start mid");
 
-        let mut end_opts = SearchOptions::new(r"start\r?$");
+        let mut end_opts = SearchOptions::new("start$");
         end_opts.is_regex = true;
         let end_matcher = compile_matcher(&end_opts).unwrap();
-        let (end_matches, _) = search_text(content, &end_matcher, 10);
+        let (end_matches, _) = search_text("start mid\r\nother start\r\nend\r\n", &end_matcher, 10);
         assert_eq!(end_matches.len(), 1);
         assert_eq!(end_matches[0].line, 2);
         assert_eq!(end_matches[0].col, 6);

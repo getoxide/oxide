@@ -922,14 +922,14 @@ impl WorkspaceShell {
                 &label,
                 None,
                 Rc::new(move |s, w, cx| {
-                    s.settings_view
-                        .update(cx, |sv, cx| sv.select_section(section, w, cx));
+                    let sv = s.ensure_settings_view(w, cx);
+                    sv.update(cx, |sv, cx| sv.select_section(section, w, cx));
                     s.model.update(cx, |m, cx| {
                         if !m.show_settings {
                             m.toggle_settings(cx);
                         }
                     });
-                    s.settings_view.update(cx, |sv, cx| sv.focus(w, cx));
+                    sv.update(cx, |sv, cx| sv.focus(w, cx));
                 }),
             ));
         }
@@ -1046,7 +1046,8 @@ impl WorkspaceShell {
         } else if update_in_app_allowed {
             updates::install_now(cx);
         } else {
-            self.settings_view.update(cx, |settings, cx| {
+            let sv = self.ensure_settings_view(window, cx);
+            sv.update(cx, |settings, cx| {
                 settings.select_section(SettingsSectionId::Updates, window, cx);
             });
             self.model.update(cx, |model, cx| {
@@ -1054,8 +1055,7 @@ impl WorkspaceShell {
                     model.toggle_settings(cx);
                 }
             });
-            self.settings_view
-                .update(cx, |settings, cx| settings.focus(window, cx));
+            sv.update(cx, |settings, cx| settings.focus(window, cx));
         }
     }
 }

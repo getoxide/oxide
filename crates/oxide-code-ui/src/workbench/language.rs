@@ -262,15 +262,14 @@ impl CodeWorkbenchView {
             return;
         }
         let lang = self.model.tabs()[tab_idx].effective_language();
-        let (text, sel) = {
+        let (text, sel): (std::borrow::Cow<'_, str>, _) = {
             let state = self.model.tabs()[tab_idx].buffer.editor_state.read(cx);
             let sel = state.selected_range();
-            (
-                snapshot
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| state.value().to_string()),
-                sel,
-            )
+            let text = match snapshot {
+                Some(s) => std::borrow::Cow::Borrowed(s),
+                None => std::borrow::Cow::Owned(state.value().to_string()),
+            };
+            (text, sel)
         };
 
         if full_rescan {
@@ -343,7 +342,7 @@ impl CodeWorkbenchView {
                 self.schedule_document_highlights(
                     rel_path,
                     srv,
-                    text,
+                    text.into_owned(),
                     sel.clone(),
                     word_ranges,
                     cx,
