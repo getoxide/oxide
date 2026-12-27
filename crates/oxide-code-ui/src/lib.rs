@@ -60,10 +60,9 @@ macro_rules! numbered_selection_handlers {
 }
 pub(crate) use numbered_selection_handlers;
 
-/// Registers what the Code workspace adds to the UI foundation: the editing rules of every
-/// supported language.
+/// Initializes the Code workspace's lazy editing-rule registry.
 pub fn init(cx: &mut App) {
-    language_rules::register_language_rules(cx);
+    cx.set_global(language_rules::RegisteredLanguages::default());
 }
 
 /// Polls a view's folder watcher on a fixed interval without panicking if `App` is

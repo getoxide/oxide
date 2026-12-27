@@ -1067,6 +1067,7 @@ impl CodeWorkbenchView {
             if old_srv != srv_for_lang {
                 old_srv_to_close = old_srv.map(|s| (active.clone(), s));
             }
+            crate::language_rules::ensure_language_rules(lang, cx);
             tab.set_language(lang);
             tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_highlighter(lang.to_string(), cx);

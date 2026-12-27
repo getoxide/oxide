@@ -140,6 +140,7 @@ impl CodeWorkbenchView {
         }
 
         let lang = editor_language(&rel_path).to_string();
+        crate::language_rules::ensure_language_rules(&lang, cx);
         let editor_state = self.create_editor_state(&lang, window, cx);
         let (
             bracket_match_decorations,
