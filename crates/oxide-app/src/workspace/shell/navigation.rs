@@ -142,9 +142,8 @@ impl WorkspaceShell {
             Some(FocusLandmark::FilesView)
         } else if self
             .settings_view
-            .read(cx)
-            .focus_handle()
-            .contains_focused(window, cx)
+            .as_ref()
+            .is_some_and(|sv| sv.read(cx).focus_handle().contains_focused(window, cx))
         {
             Some(FocusLandmark::Settings)
         } else if self
@@ -217,7 +216,8 @@ impl WorkspaceShell {
                     .update(cx, |footer, cx| footer.focus(window, cx));
             }
             FocusLandmark::Settings => {
-                self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
+                let sv = self.ensure_settings_view(window, cx);
+                sv.update(cx, |sv, cx| sv.focus(window, cx));
             }
         }
     }

@@ -229,7 +229,7 @@ impl PullRequestsSurface {
             .detail
             .as_ref()
             .filter(|d| d.pull_request.number == number)
-            .cloned();
+            .map(Arc::clone);
         let summary = if detail.is_none() {
             self.model.prs.iter().find(|p| p.number == number).cloned()
         } else {

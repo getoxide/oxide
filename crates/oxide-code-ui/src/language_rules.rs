@@ -1,14 +1,31 @@
 //! Hands `oxide-code`'s per-language editing rules to the editor component.
 
-use gpui_kit::App;
+use std::collections::HashSet;
+
 use gpui_kit::component::input::{
     AutoClosingPair, BracketPair, IndentationRules, SyntaxContext, language_config::LanguageConfig,
     set_language_config,
 };
+use gpui_kit::{App, Global};
 use oxide_code::language_rules::{LanguageRules, rules_for};
 use oxide_code::languages::ALL_EDITOR_LANGUAGES;
 
-/// Registers the editing rules of every supported editor language at application startup.
+#[derive(Default)]
+pub struct RegisteredLanguages(HashSet<String>);
+impl Global for RegisteredLanguages {}
+
+/// Registers one language's editing rules the first time it is demanded.
+pub fn ensure_language_rules(language: &str, cx: &mut App) {
+    let newly_registered = cx
+        .default_global::<RegisteredLanguages>()
+        .0
+        .insert(language.to_string());
+    if newly_registered {
+        set_language_config(language, language_config(rules_for(language)), cx);
+    }
+}
+
+/// Registers the editing rules of every supported editor language.
 pub fn register_language_rules(cx: &mut App) {
     for &lang in ALL_EDITOR_LANGUAGES {
         set_language_config(lang, language_config(rules_for(lang)), cx);
@@ -44,6 +61,92 @@ fn language_config(rules: LanguageRules) -> LanguageConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::component::input::{Editor, EditorState, Position};
+    use gpui_kit::{
+        AppContext as _, Context, Entity, EntityInputHandler as _, IntoElement, ParentElement as _,
+        Render, Styled as _, TestAppContext, VisualContext as _, Window, div,
+    };
+
+    struct EditorHarness {
+        state: Entity<EditorState>,
+    }
+
+    impl Render for EditorHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(Editor::new(&self.state))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn lazy_registration_applies_rules_on_first_demand(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut state = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            ensure_language_rules("rust", cx);
+            let editor = cx.new(|cx| EditorState::new(window, cx).language("rust"));
+            editor.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "(", window, cx);
+                assert_eq!(state.text().to_string(), "()");
+                state.set_value("{}", window, cx);
+                state.set_cursor_position(Position::new(0, 1), window, cx);
+            });
+            state = Some(editor.clone());
+            EditorHarness { state: editor }
+        });
+        let state = state.expect("editor state");
+        cx.focus(&state);
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| {
+            assert_eq!(state.read(cx).text().to_string(), "{\n  \n}");
+        });
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                state.set_value("fn main() {", window, cx);
+                state.set_cursor_position(Position::new(0, 11), window, cx);
+            });
+        });
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| {
+            assert_eq!(state.read(cx).text().to_string(), "fn main() {\n  ");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn repeated_lazy_registration_does_not_replace_a_newer_configuration(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            ensure_language_rules("rust", cx);
+            ensure_language_rules("rust", cx);
+        });
+        cx.add_window_view(|window, cx| {
+            set_language_config(
+                "rust",
+                LanguageConfig::default().auto_closing_pairs([AutoClosingPair::new("«", "»")]),
+                cx,
+            );
+            ensure_language_rules("rust", cx);
+            let state = cx.new(|cx| EditorState::new(window, cx).language("rust"));
+            state.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "«", window, cx);
+                assert_eq!(state.text().to_string(), "«»");
+            });
+            EditorHarness { state }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unknown_language_registration_keeps_editor_defaults(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.add_window_view(|window, cx| {
+            ensure_language_rules("cobol", cx);
+            let state = cx.new(|cx| EditorState::new(window, cx).language("cobol"));
+            state.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "(", window, cx);
+                assert_eq!(state.text().to_string(), "()");
+            });
+            EditorHarness { state }
+        });
+    }
 
     #[test]
     fn rules_become_the_editor_configuration() {

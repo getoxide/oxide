@@ -13,7 +13,7 @@ use crate::completion_menu::CompletionMenu;
 use crate::history_modal::TerminalHistoryModal;
 use crate::model::{KITTY_DISAMBIGUATE, translate_pty_key};
 use oxide_ui::bridge::run_core;
-use oxide_ui::shortcuts::{ParsedShortcut, ShortcutActionId, ShortcutsGlobal};
+use oxide_ui::shortcuts::{SHORTCUT_SPECS, ShortcutActionId, ShortcutScope, ShortcutsGlobal};
 
 /// Returns whether `keystroke` should copy the active terminal selection on `os`.
 ///
@@ -170,36 +170,24 @@ impl TerminalSessionView {
         // Terminal) reach GPUI's keybinding dispatcher instead of `translate_pty_key`.
         if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>() {
             let is_mac = cfg!(target_os = "macos");
-            let matches_shortcut = oxide_ui::shortcuts::SHORTCUT_SPECS
-                .iter()
-                .filter(|spec| spec.scope != oxide_ui::shortcuts::ShortcutScope::Code)
-                .any(|spec| {
-                    ParsedShortcut::parse(shortcuts.binding(spec.id)).is_some_and(|mut parsed| {
-                        let allowed_in_terminal = !parsed.is_terminal_conflict(is_mac)
-                            || shortcuts.is_explicit_override(spec.id)
-                            || spec.id == ShortcutActionId::NewTerminalPicker
-                            || spec.id == ShortcutActionId::NewRemoteTerminalPicker;
-                        if !allowed_in_terminal {
-                            return false;
-                        }
-                        if parsed.matches_keystroke(&event.keystroke, is_mac) {
-                            return true;
-                        }
-                        if spec.id == ShortcutActionId::TerminalZoomIn
-                            && parsed.key == "+"
-                            && !parsed.shift
-                        {
-                            for (alt_key, alt_shift) in [("=", false), ("=", true), ("+", true)] {
-                                parsed.key = alt_key.to_string();
-                                parsed.shift = alt_shift;
-                                if parsed.matches_keystroke(&event.keystroke, is_mac) {
-                                    return true;
-                                }
-                            }
-                        }
-                        false
-                    })
-                });
+            let matches_shortcut = shortcuts.parsed().iter().any(|(id, parsed)| {
+                let Some(spec) = SHORTCUT_SPECS.iter().find(|spec| spec.id == *id) else {
+                    return false;
+                };
+                if spec.scope == ShortcutScope::Code {
+                    return false;
+                }
+                let allowed_in_terminal = !parsed.is_terminal_conflict(is_mac)
+                    || shortcuts.is_explicit_override(*id)
+                    || *id == ShortcutActionId::NewTerminalPicker
+                    || *id == ShortcutActionId::NewRemoteTerminalPicker;
+                if !allowed_in_terminal {
+                    return false;
+                }
+                parsed.matches_keystroke(&event.keystroke, is_mac)
+                    || (*id == ShortcutActionId::TerminalZoomIn
+                        && parsed.matches_terminal_zoom_in_variant(&event.keystroke, is_mac))
+            });
             if matches_shortcut {
                 return;
             }

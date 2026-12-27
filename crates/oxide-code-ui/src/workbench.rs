@@ -192,6 +192,7 @@ struct TabBuffer {
     last_document_highlights: Vec<(Range<usize>, Option<lsp_types::DocumentHighlightKind>)>,
     document_highlight_task: Option<Task<()>>,
     symbols_task: Option<Task<()>>,
+    git_hunks_task: Option<Task<()>>,
     _sub: Subscription,
     _observe_sub: Subscription,
     _edits_sub: Subscription,

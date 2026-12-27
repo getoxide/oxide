@@ -172,9 +172,11 @@ impl CodeWorkbenchView {
         state: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
+        // Materialized once per keystroke and shared with the helpers below; `value()` rebuilds
+        // the string from the rope, so re-reading the editor per helper is the expensive part.
         let (current, cursor) = {
             let s = state.read(cx);
-            (s.value().to_string(), s.cursor())
+            (s.text().to_string(), s.cursor())
         };
         self.dismiss_diagnostic_hover(cx);
         let key = self.dirty_key(rel_path);
@@ -210,9 +212,11 @@ impl CodeWorkbenchView {
             CoreGlobal::read(cx).core.set_editor_dirty(key, dirty);
         }
         self.lsp
-            .did_change(rel_path, srv.as_deref(), current, cx, |v| &mut v.lsp);
-        self.sync_tab_visuals(rel_path, true, false, cx);
-        self.recompute_tab_git_hunks(rel_path, cx);
+            .did_change(rel_path, srv.as_deref(), current.clone(), cx, |v| {
+                &mut v.lsp
+            });
+        self.sync_tab_visuals_with_text(rel_path, Some(&current), true, false, cx);
+        self.recompute_tab_git_hunks_debounced(rel_path, cx);
         self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
         self.schedule_dual_mode_preview(rel_path, cx);
@@ -236,6 +240,19 @@ impl CodeWorkbenchView {
         force_colors: bool,
         cx: &mut Context<Self>,
     ) {
+        self.sync_tab_visuals_with_text(rel_path, None, full_rescan, force_colors, cx);
+    }
+
+    /// [`Self::sync_tab_visuals`] reusing a buffer snapshot the caller already holds, so callers
+    /// that just read the editor do not pay for a second materialization of the same text.
+    fn sync_tab_visuals_with_text(
+        &mut self,
+        rel_path: &str,
+        snapshot: Option<&str>,
+        full_rescan: bool,
+        force_colors: bool,
+        cx: &mut Context<Self>,
+    ) {
         let palette = OxideTheme::read(cx).palette;
         let colorize = self.settings.bracket_pair_colorization;
         let Some(tab_idx) = self.model.tabs().iter().position(|t| t.path == rel_path) else {
@@ -245,9 +262,14 @@ impl CodeWorkbenchView {
             return;
         }
         let lang = self.model.tabs()[tab_idx].effective_language();
-        let (text, sel) = {
+        let (text, sel): (std::borrow::Cow<'_, str>, _) = {
             let state = self.model.tabs()[tab_idx].buffer.editor_state.read(cx);
-            (state.value().to_string(), state.selected_range())
+            let sel = state.selected_range();
+            let text = match snapshot {
+                Some(s) => std::borrow::Cow::Borrowed(s),
+                None => std::borrow::Cow::Owned(state.value().to_string()),
+            };
+            (text, sel)
         };
 
         if full_rescan {
@@ -320,7 +342,7 @@ impl CodeWorkbenchView {
                 self.schedule_document_highlights(
                     rel_path,
                     srv,
-                    text,
+                    text.into_owned(),
                     sel.clone(),
                     word_ranges,
                     cx,
@@ -1044,6 +1066,7 @@ impl CodeWorkbenchView {
             if old_srv != srv_for_lang {
                 old_srv_to_close = old_srv.map(|s| (active.clone(), s));
             }
+            crate::language_rules::ensure_language_rules(lang, cx);
             tab.set_language(lang);
             tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_highlighter(lang.to_string(), cx);

@@ -5801,6 +5801,7 @@ dependencies = [
  "flate2",
  "globset",
  "ignore",
+ "memchr",
  "minisign-verify",
  "notify",
  "oxide-platform",

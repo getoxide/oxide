@@ -180,7 +180,7 @@ pub struct WorkspaceShell {
     files_view: Entity<FilesView>,
     issues_view: Entity<IssuesSurface>,
     prs_view: Entity<PullRequestsSurface>,
-    settings_view: Entity<SettingsView>,
+    settings_view: Option<Entity<SettingsView>>,
     menu_bar: Entity<AppMenuBar>,
     footer: Entity<FooterView>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
@@ -314,7 +314,6 @@ impl WorkspaceShell {
             }));
         });
 
-        let shell_weak_code = cx.entity().downgrade();
         let issues_view = cx.new(|cx| IssuesSurface::new(window, cx));
         let prs_view = cx.new(|cx| PullRequestsSurface::new(window, cx));
         {
@@ -336,43 +335,7 @@ impl WorkspaceShell {
                 }));
             });
         }
-        let shell_weak_settings_close = cx.entity().downgrade();
-        let settings_view = cx.new(|cx| {
-            SettingsView::new(
-                Rc::new(move |window, cx| {
-                    let _updated = shell_weak_settings_close.update(cx, |shell, cx| {
-                        shell.model.update(cx, |m, cx| {
-                            if m.show_settings {
-                                m.toggle_settings(cx);
-                            }
-                        });
-                        shell.restore_workspace_focus(window, cx);
-                    });
-                }),
-                Rc::new(move |window, cx| {
-                    let _updated = shell_weak_code.update(cx, |shell, cx| {
-                        let views: Vec<_> = shell.code_views.values().cloned().collect();
-                        for cv in views {
-                            cv.update(cx, |view, cx| view.reload_settings(window, cx));
-                        }
-                    });
-                }),
-                window,
-                cx,
-            )
-        });
-
-        let shell_weak_settings_projects = cx.entity().downgrade();
-        settings_view.update(cx, |sv, _| {
-            sv.set_on_projects_changed(Rc::new(move |projects, cx| {
-                let _updated = shell_weak_settings_projects.update(cx, |shell, cx| {
-                    shell.model.update(cx, |m, cx| {
-                        m.projects = projects;
-                        cx.notify();
-                    });
-                });
-            }));
-        });
+        let settings_view = None;
 
         let menu_bar = AppMenuBar::new(cx);
         let menu_bar_for_sub = menu_bar.clone();
@@ -1503,13 +1466,63 @@ impl WorkspaceShell {
         self.model.update(cx, |m, cx| m.toggle_tools(cx));
     }
 
+    pub(super) fn ensure_settings_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsView> {
+        if let Some(sv) = &self.settings_view {
+            return sv.clone();
+        }
+        let shell_weak_close = cx.entity().downgrade();
+        let shell_weak_code = cx.entity().downgrade();
+        let settings_view = cx.new(|cx| {
+            SettingsView::new(
+                Rc::new(move |window, cx| {
+                    let _updated = shell_weak_close.update(cx, |shell, cx| {
+                        shell.model.update(cx, |m, cx| {
+                            if m.show_settings {
+                                m.toggle_settings(cx);
+                            }
+                        });
+                        shell.restore_workspace_focus(window, cx);
+                    });
+                }),
+                Rc::new(move |window, cx| {
+                    let _updated = shell_weak_code.update(cx, |shell, cx| {
+                        let views: Vec<_> = shell.code_views.values().cloned().collect();
+                        for cv in views {
+                            cv.update(cx, |view, cx| view.reload_settings(window, cx));
+                        }
+                    });
+                }),
+                window,
+                cx,
+            )
+        });
+        let shell_weak_projects = cx.entity().downgrade();
+        settings_view.update(cx, |sv, _| {
+            sv.set_on_projects_changed(Rc::new(move |projects, cx| {
+                let _updated = shell_weak_projects.update(cx, |shell, cx| {
+                    shell.model.update(cx, |m, cx| {
+                        m.projects = projects;
+                        cx.notify();
+                    });
+                });
+            }));
+        });
+        self.settings_view = Some(settings_view.clone());
+        settings_view
+    }
+
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         let opened = self.model.update(cx, |m, cx| {
             m.toggle_settings(cx);
             m.show_settings
         });
         if opened {
-            self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
+            let sv = self.ensure_settings_view(window, cx);
+            sv.update(cx, |sv, cx| sv.focus(window, cx));
         } else {
             self.restore_workspace_focus(window, cx);
         }
@@ -1521,7 +1534,8 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_view.update(cx, |settings, cx| {
+        let sv = self.ensure_settings_view(window, cx);
+        sv.update(cx, |settings, cx| {
             settings.select_section(SettingsSectionId::Updates, window, cx);
         });
         self.model.update(cx, |model, cx| {
@@ -1529,7 +1543,7 @@ impl WorkspaceShell {
                 model.toggle_settings(cx);
             }
         });
-        self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
+        sv.update(cx, |sv, cx| sv.focus(window, cx));
         updates::check_now(cx);
     }
 
@@ -1993,18 +2007,17 @@ impl WorkspaceShell {
 
         if m.show_settings {
             self.report_drawn_terminal(None, cx);
-            return v_flex()
+            let content = v_flex()
                 .id("workspace-settings-centre")
                 .test_support()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .bg(cx.theme().background)
-                .child(
-                    self.settings_view
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                );
+                .bg(cx.theme().background);
+            return match self.settings_view.clone() {
+                Some(sv) => content.child(sv.cached(StyleRefinement::default().size_full())),
+                None => content,
+            };
         }
 
         let active_tab_id = m.selected_tab_id;
@@ -2431,6 +2444,10 @@ impl Render for WorkspaceShell {
         let model_drag_sidebar = self.model.clone();
         let model_drag_tools = self.model.clone();
         let model_drag_split = self.model.clone();
+
+        if settings_open && self.settings_view.is_none() {
+            let _ = self.ensure_settings_view(window, cx);
+        }
 
         if layout.sidebar_visible && footer_shown(cx) {
             self.footer

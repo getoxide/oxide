@@ -3905,10 +3905,8 @@ mod tests {
                 .to_string();
             resolved.insert(spec.id, val);
         }
-        let shortcuts = ShortcutsGlobal {
-            overrides,
-            resolved,
-        };
+        let shortcuts = ShortcutsGlobal::from_overrides(overrides);
+        assert_eq!(shortcuts.resolved, resolved);
 
         let linux_dups = compute_shortcut_duplicates(&shortcuts, false);
         assert!(

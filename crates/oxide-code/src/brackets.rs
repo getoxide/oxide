@@ -73,18 +73,21 @@ fn has_backtick_strings(language: &str) -> bool {
     )
 }
 
-fn is_rust_char_literal_end(bytes: &[u8], quote_pos: usize) -> Option<usize> {
-    let rest = bytes.get(quote_pos + 1..)?;
-    if rest.is_empty() {
+fn is_rust_char_literal_end(text: &str, quote_pos: usize) -> Option<usize> {
+    // `text.as_bytes()[quote_pos]` is `b'\''`, so `quote_pos + 1` is always a char
+    // boundary and slicing here is O(1) rather than validating the whole remainder.
+    let rest = text.get(quote_pos + 1..)?;
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
         return None;
     }
-    if rest[0] == b'\\' {
+    if bytes[0] == b'\\' {
         let mut i = 2;
-        while i < rest.len() && i <= 12 {
-            if rest[i] == b'\n' || rest[i] == b'\r' {
+        while i < bytes.len() && i <= 12 {
+            if bytes[i] == b'\n' || bytes[i] == b'\r' {
                 return None;
             }
-            if rest[i] == b'\'' {
+            if bytes[i] == b'\'' {
                 return Some(quote_pos + 1 + i + 1);
             }
             i += 1;
@@ -92,13 +95,12 @@ fn is_rust_char_literal_end(bytes: &[u8], quote_pos: usize) -> Option<usize> {
         return None;
     }
     // Single UTF-8 character followed by `'`
-    let s = std::str::from_utf8(rest).ok()?;
-    let ch = s.chars().next()?;
+    let ch = rest.chars().next()?;
     if ch == '\n' || ch == '\r' || ch == '\'' {
         return None;
     }
     let next_idx = ch.len_utf8();
-    if rest.get(next_idx) == Some(&b'\'') {
+    if bytes.get(next_idx) == Some(&b'\'') {
         Some(quote_pos + 1 + next_idx + 1)
     } else {
         None
@@ -209,7 +211,7 @@ pub fn scan_brackets(text: &str, language: &str) -> Vec<BracketPairInfo> {
         // Single-quoted strings / Rust char literals vs lifetimes
         if skip_strings && b == b'\'' {
             if language == "rust" {
-                if let Some(end) = is_rust_char_literal_end(bytes, i) {
+                if let Some(end) = is_rust_char_literal_end(text, i) {
                     i = end;
                     continue;
                 }
@@ -320,6 +322,8 @@ pub fn find_matching_bracket_in_pairs(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -376,5 +380,101 @@ fn demo<'a>(x: Vec<i32>) {
         let code = "let s = \"(\"; // )\nlet x = 1;";
         let quote_paren = code.find('(').unwrap();
         assert!(find_matching_bracket(code, quote_paren, "rust").is_none());
+    }
+
+    #[test]
+    fn rust_char_literal_end_accepts_ascii_multibyte_and_escaped_literals() {
+        // A complete literal starting at byte 0 ends one past its closing quote.
+        let cases: &[&str] = &[
+            r"'a'",
+            "'é'",
+            "'🦀'",
+            r"'\n'",
+            r"'\t'",
+            r"'\''",
+            r"'\u{0}'",
+            r"'\u{1f600}'",
+            r"'\u{1F600}'",
+        ];
+        for text in cases {
+            assert_eq!(
+                is_rust_char_literal_end(text, 0),
+                Some(text.len()),
+                "{text:?}"
+            );
+        }
+        // The end points just past the quote, not past what follows it.
+        assert_eq!(is_rust_char_literal_end("'🦀' + x", 0), Some(6));
+    }
+
+    #[test]
+    fn rust_char_literal_end_rejects_lifetimes_and_degenerate_quotes() {
+        let cases: &[(&str, Option<usize>)] = &[
+            (r"'a", None), // lifetime, no closing quote
+            (r"'ab'", None),
+            (r"'static", None),
+            ("''", None),  // empty quote
+            ("'", None),   // quote at the very end
+            ("'\n", None), // quote followed by a newline
+            ("'\r", None), // quote followed by a carriage return
+            (r"'\", None), // dangling escape
+        ];
+        for (text, expected) in cases {
+            assert_eq!(is_rust_char_literal_end(text, 0), *expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn rust_lifetimes_and_char_literals_pair_exactly() {
+        let code = r"fn f<'a>(v: &'a [char]) { let d = ['(', ')', 'é', '🦀', '\n', '\u{1f600}']; }";
+        let pairs = scan_brackets(code, "rust");
+        assert_eq!(pairs.len(), 4, "{pairs:?}");
+        assert!(pairs.iter().all(|p| {
+            let o = &code[p.open.clone()];
+            let c = &code[p.close.clone()];
+            matches!((o, c), ("(", ")") | ("[", "]") | ("{", "}"))
+        }));
+        // The `(` and `)` inside the array literal stay skipped, so they never pair up.
+        let array_open = code.find("['('").unwrap();
+        assert!(pairs.iter().any(|p| p.open.start == array_open));
+        assert!(
+            pairs
+                .iter()
+                .any(|p| p.depth == 1 && p.open.start == array_open)
+        );
+    }
+
+    // Scanning must stay linear in file size: re-validating the remainder of the file for
+    // every quote turns this 20,000-line input (100,000 lifetimes) into a multi-second scan.
+    #[test]
+    fn large_rust_file_with_many_lifetimes_pairs_exactly_without_quadratic_slowdown() {
+        const LINES: usize = 20_000;
+        let mut text = String::with_capacity(LINES * 80);
+        for line in 0..LINES {
+            text.push_str(&format!(
+                "fn f{line}<'a, 'b>(x: &'a [u8], y: &'static str) -> &'b str {{ let v = [1, 2]; }}\n"
+            ));
+        }
+
+        let started = Instant::now();
+        let pairs = scan_brackets(&text, "rust");
+        let elapsed = started.elapsed();
+
+        // Per line: `[u8]` (depth 1), `(...)` (depth 0), `[1, 2]` (depth 1), `{...}` (depth 0).
+        assert_eq!(pairs.len(), LINES * 4, "{} pairs", pairs.len());
+        for (idx, pair) in pairs.iter().enumerate() {
+            let (open, close, depth) = match idx % 4 {
+                0 | 2 => ("[", "]", 1),
+                1 => ("(", ")", 0),
+                _ => ("{", "}", 0),
+            };
+            assert_eq!(&text[pair.open.clone()], open, "pair {idx}");
+            assert_eq!(&text[pair.close.clone()], close, "pair {idx}");
+            assert_eq!(pair.depth, depth, "pair {idx}");
+            assert!(pair.open.start < pair.close.start, "pair {idx}");
+        }
+
+        // Measured: ~40ms linear, ~1.4s once the per-quote remainder scan returns.
+        assert!(elapsed.as_millis() < 500, "scan took {elapsed:?}");
     }
 }

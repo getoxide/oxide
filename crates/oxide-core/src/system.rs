@@ -112,9 +112,10 @@ impl Core {
         let ports = self.system().listening_ports();
         let table = self.process_table()?;
         let own = std::process::id();
-        let memory = memory::attribute(&table, own, &shells);
+        let ownership = memory::Ownership::new(&table, own, &shells);
+        let memory = memory::attribute(&ownership);
         let servers = match ports {
-            Ok(ports) => Some(local_servers::collect(&table, &ports, own, &shells)),
+            Ok(ports) => Some(local_servers::collect(&ports, &ownership)),
             Err(error) => {
                 diag::best_effort::<(), _>("read the listening ports", Err(error));
                 None

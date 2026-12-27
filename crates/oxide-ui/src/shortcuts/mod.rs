@@ -1203,22 +1203,36 @@ impl ParsedShortcut {
     }
 
     pub fn gpui_key_name(&self) -> String {
-        match self.key.as_str() {
-            "Enter" => "enter".to_string(),
-            "Escape" => "escape".to_string(),
-            "Backspace" => "backspace".to_string(),
-            "Delete" => "delete".to_string(),
-            "Tab" => "tab".to_string(),
-            " " => "space".to_string(),
-            "PageUp" => "pageup".to_string(),
-            "PageDown" => "pagedown".to_string(),
-            "Home" => "home".to_string(),
-            "End" => "end".to_string(),
-            "ArrowUp" => "up".to_string(),
-            "ArrowDown" => "down".to_string(),
-            "ArrowLeft" => "left".to_string(),
-            "ArrowRight" => "right".to_string(),
-            other => other.to_ascii_lowercase(),
+        match self.normalized_gpui_key_name() {
+            Some(name) => name.to_string(),
+            None => self.key.to_ascii_lowercase(),
+        }
+    }
+
+    fn normalized_gpui_key_name(&self) -> Option<&'static str> {
+        Some(match self.key.as_str() {
+            "Enter" => "enter",
+            "Escape" => "escape",
+            "Backspace" => "backspace",
+            "Delete" => "delete",
+            "Tab" => "tab",
+            " " => "space",
+            "PageUp" => "pageup",
+            "PageDown" => "pagedown",
+            "Home" => "home",
+            "End" => "end",
+            "ArrowUp" => "up",
+            "ArrowDown" => "down",
+            "ArrowLeft" => "left",
+            "ArrowRight" => "right",
+            _ => return None,
+        })
+    }
+
+    fn gpui_key_name_eq(&self, key: &str) -> bool {
+        match self.normalized_gpui_key_name() {
+            Some(expected) => key.eq_ignore_ascii_case(expected),
+            None => key.eq_ignore_ascii_case(&self.key),
         }
     }
 
@@ -1256,7 +1270,25 @@ impl ParsedShortcut {
         {
             return false;
         }
-        keystroke.key.eq_ignore_ascii_case(&self.gpui_key_name())
+        self.gpui_key_name_eq(&keystroke.key)
+    }
+
+    /// Returns `true` for the keyboard variants accepted by `TerminalZoomIn`.
+    pub fn matches_terminal_zoom_in_variant(&self, keystroke: &Keystroke, is_mac: bool) -> bool {
+        if self.key != "+" || self.shift {
+            return false;
+        }
+        let want_ctrl = self.ctrl || (!is_mac && self.mod_key);
+        let want_platform = self.meta || (is_mac && self.mod_key);
+        let m = &keystroke.modifiers;
+        if m.control != want_ctrl || m.platform != want_platform || m.alt != self.alt {
+            return false;
+        }
+        if !m.shift {
+            keystroke.key.eq_ignore_ascii_case("=")
+        } else {
+            keystroke.key.eq_ignore_ascii_case("=") || keystroke.key.eq_ignore_ascii_case("+")
+        }
     }
 
     /// Returns `true` if `other` resolves to the exact same keystroke on the given OS family.
@@ -1411,6 +1443,7 @@ pub fn format_shortcut_parts(binding: &str, is_mac: bool) -> Vec<String> {
 pub struct ShortcutsGlobal {
     pub overrides: ShortcutOverrides,
     pub resolved: BTreeMap<ShortcutActionId, String>,
+    parsed: Vec<(ShortcutActionId, ParsedShortcut)>,
 }
 
 impl Global for ShortcutsGlobal {}
@@ -1426,21 +1459,37 @@ impl ShortcutsGlobal {
 
     pub fn from_overrides(overrides: ShortcutOverrides) -> Self {
         let mut resolved = BTreeMap::new();
+        let mut parsed = Vec::new();
         for spec in SHORTCUT_SPECS {
             let binding = overrides
                 .get(&spec.id)
                 .cloned()
                 .unwrap_or_else(|| spec.default_binding.to_string());
+            if let Some(parsed_binding) = ParsedShortcut::parse(&binding) {
+                parsed.push((spec.id, parsed_binding));
+            }
             resolved.insert(spec.id, binding);
         }
         Self {
             overrides,
             resolved,
+            parsed,
         }
     }
 
     pub fn binding(&self, id: ShortcutActionId) -> &str {
         self.resolved.get(&id).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn parsed(&self) -> &[(ShortcutActionId, ParsedShortcut)] {
+        &self.parsed
+    }
+
+    pub fn parsed_binding(&self, id: ShortcutActionId) -> Option<&ParsedShortcut> {
+        self.parsed
+            .iter()
+            .find(|(action, _)| *action == id)
+            .map(|(_, parsed)| parsed)
     }
 
     pub fn is_explicit_override(&self, id: ShortcutActionId) -> bool {
@@ -2182,6 +2231,48 @@ mod tests {
         assert_eq!(parsed.to_gpui_keystroke(), "shift-secondary-t");
         assert_eq!(format_shortcut("Mod+Shift+T", true), "⇧⌘T");
         assert_eq!(format_shortcut("Mod+Shift+T", false), "Ctrl+Shift+T");
+    }
+
+    #[test]
+    fn terminal_zoom_in_matches_keyboard_variants_on_both_os_families() {
+        let zoom_in = ParsedShortcut::parse("Mod++").expect("valid zoom-in shortcut");
+        let unshifted_equals = Keystroke::parse("ctrl-=").unwrap();
+        let shifted_equals = Keystroke::parse("ctrl-shift-=").unwrap();
+        let shifted_plus = Keystroke::parse("ctrl-shift-+").unwrap();
+        assert!(zoom_in.matches_terminal_zoom_in_variant(&unshifted_equals, false));
+        assert!(zoom_in.matches_terminal_zoom_in_variant(&shifted_equals, false));
+        assert!(zoom_in.matches_terminal_zoom_in_variant(&shifted_plus, false));
+
+        let cmd_equals = Keystroke::parse("cmd-=").unwrap();
+        let cmd_shift_equals = Keystroke::parse("cmd-shift-=").unwrap();
+        let cmd_shift_plus = Keystroke::parse("cmd-shift-+").unwrap();
+        assert!(zoom_in.matches_terminal_zoom_in_variant(&cmd_equals, true));
+        assert!(zoom_in.matches_terminal_zoom_in_variant(&cmd_shift_equals, true));
+        assert!(zoom_in.matches_terminal_zoom_in_variant(&cmd_shift_plus, true));
+        assert!(!zoom_in.matches_terminal_zoom_in_variant(&unshifted_equals, true));
+    }
+
+    #[test]
+    fn shortcuts_global_caches_parsed_bindings_and_overrides() {
+        let defaults = ShortcutsGlobal::from_overrides(BTreeMap::new());
+        let new_terminal = defaults
+            .parsed_binding(ShortcutActionId::NewTerminal)
+            .expect("default NewTerminal binding is cached");
+        assert_eq!(
+            new_terminal,
+            &ParsedShortcut::parse("Mod+Shift+T").expect("valid default binding")
+        );
+
+        let overrides =
+            BTreeMap::from([(ShortcutActionId::NewTerminal, "Ctrl+Shift+O".to_string())]);
+        let rebound = ShortcutsGlobal::from_overrides(overrides);
+        let new_terminal = rebound
+            .parsed_binding(ShortcutActionId::NewTerminal)
+            .expect("rebound NewTerminal binding is cached");
+        assert_eq!(
+            new_terminal,
+            &ParsedShortcut::parse("Ctrl+Shift+O").expect("valid override")
+        );
     }
 
     #[test]

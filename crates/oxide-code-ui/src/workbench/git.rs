@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
@@ -27,6 +28,9 @@ use oxide_ui::shortcuts::{NextChange, PeekDiffHunk, PreviousChange, RevertHunk};
 use oxide_ui::theme::{OxidePalette, OxideTheme};
 
 use super::{CodeWorkbenchView, run_core};
+
+/// How long typing pauses before a keystroke-triggered Git recompute runs.
+const GIT_HUNKS_DEBOUNCE_MS: u64 = 150;
 
 /// State for the active inline diff peek bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +268,33 @@ impl CodeWorkbenchView {
         }
     }
 
+    /// Schedules [`Self::recompute_tab_git_hunks`] for `rel_path` once typing settles, replacing
+    /// any edit still waiting. Use it only from `InputEvent::Change`; baseline loads and saves
+    /// recompute synchronously so gutter markers are right the moment they happen.
+    pub(super) fn recompute_tab_git_hunks_debounced(
+        &mut self,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.model.tabs().iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(GIT_HUNKS_DEBOUNCE_MS))
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                if let Some(tab) = this.model.tab_mut(&path) {
+                    tab.buffer.git_hunks_task = None;
+                }
+                this.recompute_tab_git_hunks(&path, cx);
+            });
+        });
+        // Assigning over the slot drops the previous task, cancelling the edit still waiting.
+        self.model.tabs_mut()[tab_idx].buffer.git_hunks_task = Some(task);
+    }
+
     /// Recomputes diff hunks and repaints Git gutter / overview ruler decorations for `rel_path`.
     pub(super) fn recompute_tab_git_hunks(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         let palette = OxideTheme::read(cx).palette;
@@ -271,6 +302,8 @@ impl CodeWorkbenchView {
         let Some(tab) = self.model.tab_mut(rel_path) else {
             return;
         };
+        // This run already sees the newest text and baseline, so a queued keystroke edit is stale.
+        tab.buffer.git_hunks_task = None;
         if !tab.has_text_buffer() {
             tab.git_hunks.clear();
             tab.buffer.git_gutter_decorations.set(Vec::new(), cx);
@@ -280,7 +313,7 @@ impl CodeWorkbenchView {
 
         let (rope, text) = {
             let s = tab.buffer.editor_state.read(cx);
-            (s.text().clone(), s.value().to_string())
+            (s.text().clone(), s.text().to_string())
         };
         let is_untracked = tab.git_status == Some(GitFileStatus::Untracked);
         let hunks = if tab.git_head_content.is_some() || is_untracked {

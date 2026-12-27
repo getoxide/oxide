@@ -73,6 +73,61 @@ fn git_gutter_renders_hunks_and_respects_setting_toggle(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn git_hunk_recompute_defers_edits_and_runs_for_baseline_loads(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::open(tmp.path().join("oxide.db")).unwrap());
+    let storage = UiStorage::in_memory();
+    let project_dir = tempfile::tempdir().unwrap();
+    let root = project_dir.path().to_str().unwrap().to_string();
+    std::fs::write(
+        project_dir.path().join("main.rs"),
+        "line1\nLINE2\nline3\nline4\n",
+    )
+    .unwrap();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    // A Folder workbench has no Project, so nothing refreshes the HEAD baseline behind our back.
+    let window =
+        cx.add_window(|_, cx| CodeWorkbenchView::new_folder(root.clone(), Rc::new(|_, _| {}), cx));
+
+    window
+        .update(cx, |v, window, cx| {
+            v.open_file("main.rs".to_string(), true, window, cx);
+        })
+        .unwrap();
+
+    // Let the asynchronous read finish first, so nothing overwrites the buffer mid-test.
+    let mut loaded = false;
+    for _ in 0..100 {
+        cx.run_until_parked();
+        loaded = cx.read(|app| window.read(app).is_ok_and(|v| v.is_active_tab_loaded()));
+        if loaded {
+            break;
+        }
+    }
+    assert!(loaded);
+
+    let _res = window.update(cx, |v, window, cx| {
+        // A baseline load recomputes inline.
+        v.set_active_git_head_content(Some("line1\nline2\nline3\nline4\nline5\n".to_string()), cx);
+        assert_eq!(v.active_git_hunks().len(), 2);
+
+        // An edit only schedules the recompute, leaving the cached hunks untouched.
+        v.set_active_editor_text("line1\nLINE2\nline3\nline4\nline5\n", window, cx);
+        assert_eq!(v.active_git_hunks().len(), 2);
+    });
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+
+    let _res = window.update(cx, |v, _window, _cx| {
+        assert_eq!(v.active_git_hunks().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
 fn diff_peek_opens_and_reverts_single_hunk(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let core = Arc::new(Core::open(tmp.path().join("oxide.db")).unwrap());

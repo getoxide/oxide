@@ -140,6 +140,7 @@ impl CodeWorkbenchView {
         }
 
         let lang = editor_language(&rel_path).to_string();
+        crate::language_rules::ensure_language_rules(&lang, cx);
         let editor_state = self.create_editor_state(&lang, window, cx);
         let (
             bracket_match_decorations,
@@ -240,6 +241,7 @@ impl CodeWorkbenchView {
             last_document_highlights: Vec::new(),
             document_highlight_task: None,
             symbols_task: None,
+            git_hunks_task: None,
             _sub: sub,
             _observe_sub: observe_sub,
             _edits_sub: edits_sub,

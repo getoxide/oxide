@@ -94,6 +94,17 @@ fn a_command_is_a_block_from_the_moment_it_is_entered_until_the_shell_ends_it() 
 }
 
 #[test]
+fn visible_block_output_is_recomputed_after_clear_screen() {
+    let mut model = model();
+    let token = model.begin_block("clear".into());
+    model.process_output(format!("{}first\r\n", started(&token)).as_bytes(), COLORS);
+    assert!(model.blocks[0].has_visible_output);
+
+    model.process_output(b"\x1b[2J\x1b[H", COLORS);
+    assert!(!model.blocks[0].has_visible_output);
+}
+
+#[test]
 fn a_command_that_lasts_is_working_and_then_done() {
     let mut model = model();
     let token = model.begin_block("sleep 9".into());

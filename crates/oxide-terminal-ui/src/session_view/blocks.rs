@@ -17,8 +17,7 @@ use gpui_kit::SharedString;
 
 use super::TerminalSessionView;
 use crate::grid_element::{
-    TerminalGridElement, TerminalScreenSource, first_content_row, has_visible_content,
-    terminal_cell_line_height, total_content_rows,
+    TerminalGridElement, TerminalScreenSource, terminal_cell_line_height, terminal_content_metrics,
 };
 use crate::model::{ended_agent_banner, visible_screen};
 use oxide_ui::assets::LucideIcon;
@@ -59,11 +58,11 @@ impl TerminalSessionView {
                     let is_running = block.started && !blocks_closed_flag;
                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
                     let screen = visible_screen(&guard);
-                    block.has_visible_output = has_visible_content(screen);
-                    let start_row = first_content_row(screen, is_running);
-                    let end_row = total_content_rows(screen, is_running);
-                    block.start_row = start_row;
-                    block.content_rows = end_row.saturating_sub(start_row).max(1);
+                    let metrics = terminal_content_metrics(screen, is_running);
+                    block.has_visible_output = metrics.has_visible;
+                    block.start_row = metrics.first_row;
+                    block.content_rows =
+                        metrics.total_rows.saturating_sub(metrics.first_row).max(1);
                     block.metrics_dirty = false;
                 }
             } else if block.screen_cache.is_none() {
@@ -72,11 +71,10 @@ impl TerminalSessionView {
                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
                     visible_screen(&guard).clone()
                 };
-                block.has_visible_output = has_visible_content(&screen);
-                let start_row = first_content_row(&screen, is_running);
-                let end_row = total_content_rows(&screen, is_running);
-                block.start_row = start_row;
-                block.content_rows = end_row.saturating_sub(start_row).max(1);
+                let metrics = terminal_content_metrics(&screen, is_running);
+                block.has_visible_output = metrics.has_visible;
+                block.start_row = metrics.first_row;
+                block.content_rows = metrics.total_rows.saturating_sub(metrics.first_row).max(1);
                 block.screen_cache = Some(Rc::new(RefCell::new(screen)));
                 block.metrics_dirty = false;
             }

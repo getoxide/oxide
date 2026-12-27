@@ -640,6 +640,71 @@ fn cell_in_selection(row: u32, col: u16, selection: Option<((u32, u16), (u32, u1
     (row, col) >= start && (row, col) <= end
 }
 
+pub struct TerminalContentMetrics {
+    pub has_visible: bool,
+    pub first_row: u32,
+    pub total_rows: u32,
+}
+
+/// Combines visibility, first content, and content extent with early-exit scans from both ends.
+pub fn terminal_content_metrics(
+    screen: &vt100::Screen,
+    include_cursor: bool,
+) -> TerminalContentMetrics {
+    let (rows, cols) = screen.size();
+    let rows = rows.get();
+    let cols = cols.get();
+    let row_has_content = |r: u16| {
+        (0..cols).any(|c| {
+            screen
+                .cell(r, c)
+                .is_some_and(|cell| cell.has_contents() || cell.bgcolor() != vt100::Color::Default)
+        })
+    };
+    let has_scrollback = screen.scrollback_len() > 0;
+    let mut first_non_empty = None;
+    if !has_scrollback {
+        for r in 0..rows {
+            if row_has_content(r) {
+                first_non_empty = Some(r);
+                break;
+            }
+        }
+    }
+    let mut visible_rows = 0;
+    if has_scrollback || first_non_empty.is_some() {
+        for r in (0..rows).rev() {
+            if row_has_content(r) {
+                visible_rows = r + 1;
+                break;
+            }
+        }
+    }
+    let has_visible = has_scrollback || first_non_empty.is_some();
+    let first_row = if has_scrollback {
+        0
+    } else if let Some(first) = first_non_empty {
+        if include_cursor && !screen.hide_cursor() {
+            first.min(screen.cursor_position().0)
+        } else {
+            first
+        }
+    } else {
+        0
+    };
+    if include_cursor && !screen.hide_cursor() {
+        visible_rows = visible_rows.max(screen.cursor_position().0.saturating_add(1));
+    }
+    let visible_rows = visible_rows.max(1);
+    let scrollback = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let total_rows = scrollback.saturating_add(u32::from(visible_rows));
+    TerminalContentMetrics {
+        has_visible,
+        first_row: u32::from(first_row),
+        total_rows,
+    }
+}
+
 /// Rows up to the last one with content in the visible viewport; at least one.
 pub fn content_row_count(screen: &vt100::Screen) -> u16 {
     let (rows, cols) = screen.size();
@@ -3332,6 +3397,51 @@ mod tests {
                 shift_mods,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn content_metrics_cover_empty_positioned_and_cursor_extended_screens() {
+        let mut parser = vt100::Parser::new(nz(20), nz(40), 100);
+        let empty = terminal_content_metrics(parser.screen(), false);
+        assert!(!empty.has_visible);
+        assert_eq!(empty.first_row, 0);
+        assert_eq!(empty.total_rows, 1);
+        assert_eq!(empty.has_visible, has_visible_content(parser.screen()));
+        assert_eq!(empty.first_row, first_content_row(parser.screen(), false));
+        assert_eq!(empty.total_rows, total_content_rows(parser.screen(), false));
+
+        parser.process(b"\x1b[2J\x1b[13;1HOpenCode");
+        let positioned = terminal_content_metrics(parser.screen(), false);
+        assert!(positioned.has_visible);
+        assert_eq!(positioned.first_row, 12);
+        assert_eq!(positioned.total_rows, 13);
+        assert_eq!(positioned.has_visible, has_visible_content(parser.screen()));
+        assert_eq!(
+            positioned.first_row,
+            first_content_row(parser.screen(), false)
+        );
+        assert_eq!(
+            positioned.total_rows,
+            total_content_rows(parser.screen(), false)
+        );
+
+        parser.process(b"\x1b[2J\x1b[5;1Hfoo\x1b[10;1H");
+        let with_cursor = terminal_content_metrics(parser.screen(), true);
+        assert!(with_cursor.has_visible);
+        assert_eq!(with_cursor.first_row, 4);
+        assert_eq!(with_cursor.total_rows, 10);
+        assert_eq!(
+            with_cursor.has_visible,
+            has_visible_content(parser.screen())
+        );
+        assert_eq!(
+            with_cursor.first_row,
+            first_content_row(parser.screen(), true)
+        );
+        assert_eq!(
+            with_cursor.total_rows,
+            total_content_rows(parser.screen(), true)
         );
     }
 

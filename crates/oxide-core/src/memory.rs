@@ -64,26 +64,83 @@ pub(crate) fn owner(
     None
 }
 
-/// Splits `table` into Oxide (the process `own`) and the Terminals of `shells`, given as
-/// (Terminal id, shell pid). A process belongs to a Terminal when it descends from the Terminal's
-/// shell or sits in the shell's session (Unix); anything else under Oxide is Oxide itself, and the
-/// rest of the table counts for nothing.
-pub(crate) fn attribute(table: &[ProcessRow], own: u32, shells: &[(u32, u32)]) -> MemoryUsage {
-    let rows: HashMap<u32, &ProcessRow> = table.iter().map(|row| (row.pid, row)).collect();
-    let mut terminal_of: HashMap<u32, u32> = HashMap::new();
-    let mut bytes: HashMap<u32, u64> = HashMap::new();
-    for &(id, pid) in shells {
-        // Shell pid 0 is no shell: it would claim every process of session 0.
-        if pid == 0 {
-            continue;
+/// The process ownership for one footer reading. Each pid is resolved once, and chains that meet
+/// a pid already on the current chain have no owner.
+pub(crate) struct Ownership<'a> {
+    pub(crate) table: &'a [ProcessRow],
+    rows: HashMap<u32, &'a ProcessRow>,
+    own: u32,
+    pub(crate) terminal_of: HashMap<u32, u32>,
+    resolved: HashMap<u32, Option<Owner>>,
+    visited: Vec<u32>,
+}
+
+impl<'a> Ownership<'a> {
+    pub(crate) fn new(table: &'a [ProcessRow], own: u32, shells: &[(u32, u32)]) -> Self {
+        let rows = table.iter().map(|row| (row.pid, row)).collect();
+        let terminal_of = shells
+            .iter()
+            .filter_map(|&(id, pid)| (pid != 0).then_some((pid, id)))
+            .collect();
+        let mut ownership = Self {
+            table,
+            rows,
+            own,
+            terminal_of,
+            resolved: HashMap::new(),
+            visited: Vec::new(),
+        };
+        for row in table {
+            let pid = row.pid;
+            if ownership.resolved.contains_key(&pid) {
+                continue;
+            }
+            ownership.visited.clear();
+            let mut current = pid;
+            let owner = loop {
+                if let Some(owner) = ownership.resolved.get(&current) {
+                    break *owner;
+                }
+                if ownership.visited.contains(&current) {
+                    break None;
+                }
+                let Some(row) = ownership.rows.get(&current).copied() else {
+                    break None;
+                };
+                ownership.visited.push(current);
+                let terminal = ownership.terminal_of.get(&current).copied().or_else(|| {
+                    row.session
+                        .and_then(|session| ownership.terminal_of.get(&session).copied())
+                });
+                if let Some(terminal) = terminal {
+                    break Some(Owner::Terminal(terminal));
+                }
+                if current == ownership.own {
+                    break Some(Owner::Oxide);
+                }
+                current = row.parent;
+            };
+            for &pid in &ownership.visited {
+                ownership.resolved.insert(pid, owner);
+            }
         }
-        terminal_of.insert(pid, id);
-        bytes.insert(id, 0);
+        ownership
     }
+
+    pub(crate) fn get(&self, pid: u32) -> Option<Owner> {
+        self.resolved.get(&pid).copied().flatten()
+    }
+}
+
+/// Splits one footer reading into Oxide and the Terminals of `shells`. A process belongs to a
+/// Terminal when it descends from the Terminal's shell or sits in the shell's session (Unix);
+/// anything else under Oxide is Oxide itself, and the rest of the table counts for nothing.
+pub(crate) fn attribute(ownership: &Ownership) -> MemoryUsage {
+    let mut bytes: HashMap<u32, u64> = ownership.terminal_of.values().map(|&id| (id, 0)).collect();
     let mut oxide = 0_u64;
 
-    for row in table {
-        match owner(row, &rows, own, &terminal_of) {
+    for row in ownership.table {
+        match ownership.get(row.pid) {
             Some(Owner::Terminal(terminal)) => {
                 let sum = bytes.entry(terminal).or_default();
                 *sum = sum.saturating_add(row.memory);
@@ -136,7 +193,9 @@ mod tests {
     }
 
     fn usage(extra: &[ProcessRow]) -> MemoryUsage {
-        attribute(&table(extra), OXIDE, &[(1, 200), (2, 300)])
+        let rows = table(extra);
+        let ownership = Ownership::new(&rows, OXIDE, &[(1, 200), (2, 300)]);
+        attribute(&ownership)
     }
 
     fn of(usage: &MemoryUsage, terminal_id: u32) -> u64 {
@@ -212,7 +271,8 @@ mod tests {
             row.session = None;
         }
 
-        let usage = attribute(&rows, OXIDE, &[(1, 200), (2, 300)]);
+        let ownership = Ownership::new(&rows, OXIDE, &[(1, 200), (2, 300)]);
+        let usage = attribute(&ownership);
 
         assert_eq!(of(&usage, 1), 17);
         assert_eq!(of(&usage, 2), 20);
@@ -226,9 +286,27 @@ mod tests {
     }
 
     #[test]
+    fn pid_reuse_cycles_and_their_descendants_have_no_owner() {
+        let rows = table(&[
+            process(500, 501, 500, 9),
+            process(501, 500, 500, 9),
+            process(502, 500, 502, 7),
+            process(201, 200, 200, 7),
+        ]);
+        let ownership = Ownership::new(&rows, OXIDE, &[(1, 200), (2, 300)]);
+        let usage = attribute(&ownership);
+
+        assert_eq!(of(&usage, 1), 17);
+        assert_eq!(of(&usage, 2), 20);
+        assert_eq!(usage.oxide, 100);
+        assert_eq!(usage.total(), 137);
+    }
+
+    #[test]
     fn shell_pid_zero_never_claims_session_zero_processes() {
         let rows = table(&[process(700, 1, 0, 999_999)]);
-        let usage = attribute(&rows, OXIDE, &[(1, 200), (2, 300), (3, 0)]);
+        let ownership = Ownership::new(&rows, OXIDE, &[(1, 200), (2, 300), (3, 0)]);
+        let usage = attribute(&ownership);
 
         assert_eq!(of(&usage, 3), 0);
         assert_eq!(usage.terminals.len(), 2);

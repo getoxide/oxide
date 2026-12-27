@@ -713,7 +713,7 @@ impl IssuesSurface {
             .detail
             .as_ref()
             .filter(|d| d.number == number)
-            .cloned();
+            .map(Arc::clone);
         let summary = if detail.is_none() {
             self.model
                 .list
