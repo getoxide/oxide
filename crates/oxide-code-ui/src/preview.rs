@@ -46,6 +46,8 @@ impl DelimitedBounds {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelimitedTable {
     rows: Vec<Vec<String>>,
+    display_rows: Vec<Vec<String>>,
+    column_widths: Vec<usize>,
     total_rows: usize,
     total_columns: usize,
     bounds: DelimitedBounds,
@@ -54,6 +56,14 @@ pub struct DelimitedTable {
 impl DelimitedTable {
     pub fn rows(&self) -> &[Vec<String>] {
         &self.rows
+    }
+
+    pub fn display_rows(&self) -> &[Vec<String>] {
+        &self.display_rows
+    }
+
+    pub fn column_widths(&self) -> &[usize] {
+        &self.column_widths
     }
 
     pub const fn total_rows(&self) -> usize {
@@ -109,8 +119,29 @@ impl DelimitedParseState {
     }
 
     fn into_table(self, bounds: DelimitedBounds) -> DelimitedTable {
+        let displayed_columns = self.total_columns.min(bounds.columns);
+        let mut max_chars = vec![0usize; displayed_columns];
+        let display_rows = self.rows.iter().map(|row| {
+            row.iter()
+                .map(|value| value.replace('\n', " ↵ "))
+                .collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        for (row_ix, row) in display_rows.iter().enumerate() {
+            for (col_ix, max) in max_chars.iter_mut().enumerate() {
+                let value = row.get(col_ix).map_or("", String::as_str);
+                let len = if row_ix == 0 && value.is_empty() {
+                    format!("Column {}", col_ix + 1).chars().count()
+                } else {
+                    value.chars().count()
+                };
+                *max = (*max).max(len);
+            }
+        }
+        let column_widths = max_chars;
         DelimitedTable {
             rows: self.rows,
+            display_rows,
+            column_widths,
             total_rows: self.total_rows,
             total_columns: self.total_columns,
             bounds,

@@ -21,6 +21,8 @@ use super::workbench::CodeWorkbenchView;
 use oxide_ui::theme::OxideTheme;
 
 const DELIMITED_GUTTER_REMS: f32 = 3.5;
+const DELIMITED_ROW_HEIGHT_PX: f32 = 24.0;
+const DELIMITED_OVERSCAN_ROWS: usize = 6;
 
 pub(crate) fn human_readable_size(size: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -34,23 +36,11 @@ pub(crate) fn human_readable_size(size: u64) -> String {
     }
 }
 
-fn compute_delimited_column_widths(table: &DelimitedTable) -> Vec<f32> {
-    let column_count = table.displayed_columns();
-    let mut max_chars = vec![0usize; column_count];
-    for (row_ix, row) in table.rows().iter().enumerate() {
-        for (col_ix, max) in max_chars.iter_mut().enumerate() {
-            let value = row.get(col_ix).map_or("", String::as_str);
-            let len = if row_ix == 0 && value.is_empty() {
-                format!("Column {}", col_ix + 1).chars().count()
-            } else {
-                value.chars().count()
-            };
-            *max = (*max).max(len);
-        }
-    }
-    max_chars
-        .into_iter()
-        .map(|chars| (chars as f32 * 0.52 + 2.0).clamp(6.0, 20.0))
+fn delimited_column_widths(table: &DelimitedTable) -> Vec<f32> {
+    table
+        .column_widths()
+        .iter()
+        .map(|&chars| (chars as f32 * 0.52 + 2.0).clamp(6.0, 20.0))
         .collect()
 }
 
@@ -72,6 +62,7 @@ fn render_delimited_row(
     let row_element = h_flex()
         .w_full()
         .flex_none()
+        .h(px(DELIMITED_ROW_HEIGHT_PX))
         .border_b_1()
         .border_color(if is_header {
             palette.border_focused
@@ -115,7 +106,7 @@ fn render_delimited_row(
             let label = if is_placeholder_header {
                 format!("Column {}", column_ix + 1)
             } else {
-                value.replace('\n', " ↵ ")
+                value.to_string()
             };
             div()
                 .w(rems(col_w))
@@ -185,7 +176,7 @@ pub(crate) fn render_delimited_preview(
         )),
         (false, false) => None,
     };
-    let column_widths = compute_delimited_column_widths(table);
+    let column_widths = delimited_column_widths(table);
     let total_width_rems = DELIMITED_GUTTER_REMS + column_widths.iter().sum::<f32>();
     let content = if table.rows().is_empty() {
         v_flex()
@@ -200,18 +191,44 @@ pub(crate) fn render_delimited_preview(
             )
             .into_any_element()
     } else {
+        let rows = table.display_rows();
+        let body_count = rows.len().saturating_sub(1);
+        let scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
+        let viewport_h = {
+            let h = f32::from(scroll_handle.bounds().size.height);
+            if h > 1.0 { h } else { 600.0 }
+        };
+        let body_scroll_y = (scroll_y - DELIMITED_ROW_HEIGHT_PX).max(0.0);
+        let first_visible =
+            ((body_scroll_y / DELIMITED_ROW_HEIGHT_PX).floor() as usize).saturating_sub(
+                DELIMITED_OVERSCAN_ROWS,
+            );
+        let visible_count =
+            ((viewport_h / DELIMITED_ROW_HEIGHT_PX).ceil() as usize) + DELIMITED_OVERSCAN_ROWS * 2;
+        let first_visible = first_visible.min(body_count);
+        let last_visible = first_visible.saturating_add(visible_count).min(body_count);
+        let top_spacer_px = first_visible as f32 * DELIMITED_ROW_HEIGHT_PX;
+        let bottom_spacer_px = (body_count - last_visible) as f32 * DELIMITED_ROW_HEIGHT_PX;
+
         v_flex()
             .id("delimited-table-content")
             .test_support()
             .w(rems(total_width_rems))
+            .h(px(rows.len() as f32 * DELIMITED_ROW_HEIGHT_PX))
             .flex_none()
+            .child(render_delimited_row(&rows[0], 0, &column_widths, cx))
+            .when(top_spacer_px > 0.0, |el| {
+                el.child(div().w_full().h(px(top_spacer_px)).flex_none())
+            })
             .children(
-                table
-                    .rows()
-                    .iter()
-                    .enumerate()
-                    .map(|(row_ix, row)| render_delimited_row(row, row_ix, &column_widths, cx)),
+                (first_visible..last_visible).map(|body_ix| {
+                    let row_ix = body_ix + 1;
+                    render_delimited_row(&rows[row_ix], row_ix, &column_widths, cx)
+                }),
             )
+            .when(bottom_spacer_px > 0.0, |el| {
+                el.child(div().w_full().h(px(bottom_spacer_px)).flex_none())
+            })
             .into_any_element()
     };
     Some(
