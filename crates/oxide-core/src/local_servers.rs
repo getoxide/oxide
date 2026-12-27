@@ -1,6 +1,6 @@
 //! What listens on the machine and what runs in Oxide's Terminals (ADR-0034).
 
-use crate::memory::{Owner, owner};
+use crate::memory::{Owner, Ownership, owner};
 use oxide_platform::{ListeningPort, ProcessRow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -54,14 +54,9 @@ pub(crate) fn program_of(
 /// Splits the processes of `table` and the ports they listen on into the Terminals of `shells`,
 /// given as (Terminal id, shell pid), and everything outside Oxide (the process `own`). A process
 /// belongs to a Terminal as for Memory; the rest of Oxide's own tree is in neither section.
-pub(crate) fn collect(
-    table: &[ProcessRow],
-    ports: &[ListeningPort],
-    own: u32,
-    shells: &[(u32, u32)],
-) -> LocalServers {
-    let rows: HashMap<u32, &ProcessRow> = table.iter().map(|row| (row.pid, row)).collect();
-    let terminal_of: HashMap<u32, u32> = shells.iter().map(|&(id, pid)| (pid, id)).collect();
+pub(crate) fn collect(ports: &[ListeningPort], ownership: &Ownership) -> LocalServers {
+    let table = ownership.table;
+    let terminal_of = &ownership.terminal_of;
     let mut listening: HashMap<u32, BTreeSet<u16>> = HashMap::new();
     for port in ports {
         listening.entry(port.pid).or_default().insert(port.port);
@@ -82,7 +77,7 @@ pub(crate) fn collect(
             ports,
             shell: terminal_of.contains_key(&row.pid),
         };
-        match owner(row, &rows, own, &terminal_of) {
+        match ownership.get(row.pid) {
             // The shell is the Terminal, not a program in it, unless it listens itself.
             Some(Owner::Terminal(id)) if !program.shell || !program.ports.is_empty() => {
                 terminals.entry(id).or_default().push(program);
@@ -148,11 +143,13 @@ mod tests {
     }
 
     fn servers(others: &[ProcessRow], ports: &[(u32, u16)]) -> LocalServers {
+        let rows = table(others);
         let ports: Vec<ListeningPort> = ports
             .iter()
             .map(|&(pid, port)| ListeningPort { pid, port })
             .collect();
-        collect(&table(others), &ports, OXIDE, &SHELLS)
+        let ownership = Ownership::new(&rows, OXIDE, &SHELLS);
+        collect(&ports, &ownership)
     }
 
     fn program(pid: u32, name: &str, ports: &[u16]) -> LocalProgram {
@@ -278,6 +275,52 @@ mod tests {
                 program(401, "nginx", &[8081])
             ]
         );
+    }
+
+    #[test]
+    fn memory_and_local_servers_share_ownership() {
+        let rows = table(&[
+            process(201, 200, 200, "python3"),
+            process(400, 1, 400, "postgres"),
+            process(500, 501, 500, "cycle-a"),
+            process(501, 500, 501, "cycle-b"),
+        ]);
+        let ports = vec![
+            ListeningPort {
+                pid: 201,
+                port: 8123,
+            },
+            ListeningPort {
+                pid: 400,
+                port: 5432,
+            },
+        ];
+        let ownership = Ownership::new(&rows, OXIDE, &SHELLS);
+        let memory = crate::memory::attribute(&ownership);
+        let found = collect(&ports, &ownership);
+
+        assert_eq!(memory.oxide, 1);
+        assert_eq!(
+            memory.terminals,
+            vec![
+                crate::memory::TerminalMemory {
+                    terminal_id: 1,
+                    bytes: 2,
+                },
+                crate::memory::TerminalMemory {
+                    terminal_id: 2,
+                    bytes: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            found.terminals,
+            vec![TerminalPrograms {
+                terminal_id: 1,
+                programs: vec![program(201, "python3", &[8123])],
+            }]
+        );
+        assert_eq!(found.others, vec![program(400, "postgres", &[5432])]);
     }
 
     #[test]
