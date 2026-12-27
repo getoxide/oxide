@@ -2445,6 +2445,10 @@ impl Render for WorkspaceShell {
         let model_drag_tools = self.model.clone();
         let model_drag_split = self.model.clone();
 
+        if settings_open && self.settings_view.is_none() {
+            let _ = self.ensure_settings_view(window, cx);
+        }
+
         if layout.sidebar_visible && footer_shown(cx) {
             self.footer
                 .update(cx, |footer, cx| footer.set_width(layout.sidebar.value, cx));
