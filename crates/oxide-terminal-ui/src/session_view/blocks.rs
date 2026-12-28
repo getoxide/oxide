@@ -1,6 +1,7 @@
 //! The Command blocks, oldest first.
 
 use std::cell::RefCell;
+use std::f32::consts::GOLDEN_RATIO;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -42,6 +43,7 @@ impl TerminalSessionView {
         &mut self,
         term_font_size: f32,
         mono_font: &SharedString,
+        suggesting: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let view_entity = cx.entity();
@@ -96,7 +98,16 @@ impl TerminalSessionView {
                 .fill_height(true)
                 .measure_only(true)
                 .on_resize(move |rows, cols, cx| {
-                    view_measure.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
+                    view_measure.update(cx, |this, cx| {
+                        // The room a suggestion takes is only lent to it: the shell keeps its rows
+                        // while the user types, and is measured again once the suggestion is gone.
+                        let rows = if suggesting {
+                            this.model.pty_rows
+                        } else {
+                            rows
+                        };
+                        this.resize_pty(rows, cols, cx);
+                    });
                 }),
             );
 
@@ -351,8 +362,14 @@ impl TerminalSessionView {
                                     .occlude(true)
                                     .child(
                                         // The $ hangs in the gutter, so the command keeps its output's text edge.
+                                        // Text has no baseline to align on, so the parts share one line
+                                        // height (GPUI's default for the command's size) that keeps them
+                                        // on the command's first line.
                                         h_flex()
-                                            .items_baseline()
+                                            .items_start()
+                                            .line_height(
+                                                px((term_font_size * GOLDEN_RATIO).round()),
+                                            )
                                             .gap(px(8.))
                                             .pl(px(14.))
                                             .pr(px(20.))
@@ -361,6 +378,7 @@ impl TerminalSessionView {
                                             .text_size(px(term_font_size))
                                             .child(
                                                 div()
+                                                    .debug_selector(|| "block-prompt".into())
                                                     .flex_none()
                                                     .w(px(8.))
                                                     .mr(px(4.))
@@ -369,6 +387,7 @@ impl TerminalSessionView {
                                             )
                                             .child(
                                                 div()
+                                                    .debug_selector(|| "block-command".into())
                                                     .flex_1()
                                                     .min_w_0()
                                                     .font_semibold()
@@ -378,6 +397,7 @@ impl TerminalSessionView {
                                             .when(!status_text.is_empty(), |row| {
                                                 row.child(
                                                     div()
+                                                        .debug_selector(|| "block-status".into())
                                                         .flex_none()
                                                         .text_size(px(11.))
                                                         .text_color(status_color)

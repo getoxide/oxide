@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState, WrappingIndent};
 use gpui_kit::{
     App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable as _, Hsla, Rgba, ScrollHandle, Subscription, Task, Window,
@@ -194,7 +194,9 @@ impl TerminalSessionView {
 
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(1, composer::COMPOSER_MAX_ROWS)
+                // As the suggestion and the Command blocks draw a command.
+                .wrapping_indent(WrappingIndent::None)
                 .submit_on_enter(true)
                 .placeholder("")
         });

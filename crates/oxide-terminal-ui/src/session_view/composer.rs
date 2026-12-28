@@ -6,14 +6,26 @@ use gpui_kit::component::{
     ActiveTheme as _, InteractiveElementExt as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _,
+    AnyElement, Context, Div, HighlightStyle, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, StyledText,
     TestSupportExt as _, div, prelude::FluentBuilder as _, px,
 };
 
 use super::TerminalSessionView;
 use gpui_kit::SharedString;
 use oxide_ui::theme::{OxidePalette, OxideTheme};
+
+/// The rows the command line grows to before it scrolls.
+pub(super) const COMPOSER_MAX_ROWS: usize = 8;
+
+/// The padding a `small` `Textarea` puts around its text (`Size::input_px` and `input_py` in
+/// gpui-component) and the room it keeps for the caret at the end of a row (`RIGHT_MARGIN` in
+/// gpui-base, private): the suggestion under it wraps at the same width.
+const EDITOR_PADDING_X: f32 = 8.0;
+const EDITOR_PADDING_Y: f32 = 2.0;
+const EDITOR_WRAP_MARGIN: f32 = 10.0;
+/// The space above and below the editor.
+const EDITOR_MARGIN_Y: f32 = 2.0;
 
 /// One row of the command line's history or completion menu.
 fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette) -> Stateful<Div> {
@@ -69,13 +81,40 @@ impl TerminalSessionView {
         let palette = OxideTheme::read(cx).palette;
         let term_line_height = (term_font_size * (20.0 / 13.0)).round();
         let current = self.composer.read(cx).value().to_string();
+        // The suggested command, laid out as the editor will once it is accepted: one text, the
+        // typed part unseen under the editor's own, that wraps at the editor's width and gives
+        // the command line its height. A word that wraps only once it is complete is therefore
+        // typed on one row and completed on the next.
         let ghost = suggestion
             .and_then(|s| {
                 s.strip_prefix(current.as_str())
                     .or_else(|| s.get(current.len()..))
             })
             .filter(|rest| !rest.is_empty())
-            .map(str::to_string);
+            .map(|rest| {
+                // Only the lines that can show are laid out: a history entry may be a long script.
+                let rest: String = rest.split_inclusive('\n').take(COMPOSER_MAX_ROWS).collect();
+                let suggested = current.len()..current.len() + rest.len();
+                div()
+                    .debug_selector(|| "command-suggestion".into())
+                    .py(px(EDITOR_PADDING_Y))
+                    .pr(px(EDITOR_PADDING_X + EDITOR_WRAP_MARGIN))
+                    .child(
+                        div()
+                            .max_h(px(term_line_height * COMPOSER_MAX_ROWS as f32))
+                            .overflow_hidden()
+                            // A transparent highlight leaves the colour under it, so the text is
+                            // transparent and the suggested part is the highlight.
+                            .text_color(cx.theme().transparent)
+                            .child(
+                                StyledText::new(format!("{current}{rest}")).with_highlights([(
+                                    suggested,
+                                    HighlightStyle::from(palette.text_disabled),
+                                )]),
+                            ),
+                    )
+            });
+        let has_ghost = ghost.is_some();
         let menu_rows: Vec<AnyElement> = if let Some(menu) = &self.completion {
             menu.items
                 .iter()
@@ -105,6 +144,7 @@ impl TerminalSessionView {
         let (history_left, history_width) =
             history_popup_layout(pane_width, cursor_col, term_font_size * 0.6);
         v_flex()
+            .debug_selector(|| "terminal-composer".into())
             .relative()
             .w_full()
             .min_h(px(oxide_ui::theme::BOTTOM_BAR_HEIGHT))
@@ -142,43 +182,29 @@ impl TerminalSessionView {
                             .relative()
                             .flex_1()
                             .min_w_0()
-                            .py(px(2.))
-                            // The rest of the suggested command, after what is typed.
-                            .when_some(ghost, |editor, rest| {
-                                editor.child(
-                                    h_flex()
-                                        .absolute()
-                                        .top(px(4.))
-                                        .left_0()
-                                        .right_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_color(cx.theme().transparent)
-                                                .child(current.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_color(palette.text_disabled)
-                                                .child(rest),
-                                        ),
-                                )
-                            })
+                            .py(px(EDITOR_MARGIN_Y))
+                            .when_some(ghost, |editor, ghost| editor.child(ghost))
                             .child(
                                 // The editor's own padding moves into the gutter, so its
                                 // text starts on the output's text edge.
-                                div().ml(px(-8.)).child(
-                                    Textarea::new(&self.composer)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .small()
-                                        .font_family(mono_font.clone())
-                                        .text_size(px(term_font_size))
-                                        .line_height(px(term_line_height)),
-                                ),
+                                div()
+                                    .when(has_ghost, |editor| {
+                                        editor
+                                            .absolute()
+                                            .top(px(EDITOR_MARGIN_Y))
+                                            .left_0()
+                                            .right_0()
+                                    })
+                                    .ml(px(-EDITOR_PADDING_X))
+                                    .child(
+                                        Textarea::new(&self.composer)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .small()
+                                            .font_family(mono_font.clone())
+                                            .text_size(px(term_font_size))
+                                            .line_height(px(term_line_height)),
+                                    ),
                             ),
                     ),
             )
