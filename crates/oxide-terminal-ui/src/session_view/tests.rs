@@ -5441,3 +5441,46 @@ async fn multi_line_command_block_keeps_its_prompt_on_the_first_line(
         "the prompt and status left the first line of the command"
     );
 }
+
+#[gpui_kit::test]
+async fn wrapping_suggestion_with_an_indented_line_is_shown_whole(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let indented = format!("{}{}", " ".repeat(40), "word ".repeat(215).trim_end());
+    assert_suggestion_fits(&format!("if true; then\n{indented}\nfi"), "i", cx);
+}
+
+/// The room a suggestion takes is only lent to it: the shell keeps its size while the user types.
+#[gpui_kit::test]
+async fn a_suggestion_does_not_resize_the_shell(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, view, window) = suggestion_window("echo one\necho two\necho three", "", cx);
+    let resizes = attach_resize_sink(&view, window);
+    let rows = view.read_with(window, |v, _| v.model.pty_rows);
+    let output_height = |window: &mut gpui_kit::VisualTestContext| {
+        window
+            .debug_bounds("terminal-composer")
+            .expect("composer")
+            .top()
+    };
+    let idle = output_height(window);
+    for typed in ["e", "c"] {
+        window.simulate_input(typed);
+        window.run_until_parked();
+        assert!(output_height(window) < idle, "the suggestion takes room");
+    }
+    window.simulate_input("x");
+    window.run_until_parked();
+    assert_eq!(output_height(window), idle, "no suggestion is left");
+    assert_eq!(*resizes.lock_recover(), Vec::new());
+
+    // A window resized meanwhile reaches the shell once the suggestion is gone.
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.simulate_resize(gpui_kit::size(px(1920.), px(700.)));
+    window.run_until_parked();
+    assert_eq!(*resizes.lock_recover(), Vec::new());
+    window.simulate_input("x");
+    window.run_until_parked();
+    assert!(view.read_with(window, |v, _| v.model.pty_rows) < rows);
+    assert_eq!(resizes.lock_recover().len(), 1);
+}

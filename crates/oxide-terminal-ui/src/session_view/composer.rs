@@ -18,11 +18,14 @@ use oxide_ui::theme::{OxidePalette, OxideTheme};
 /// The rows the command line grows to before it scrolls.
 pub(super) const COMPOSER_MAX_ROWS: usize = 8;
 
-/// The padding a `small` `Textarea` puts around its text, and the room it keeps for the caret at
-/// the end of a row: the suggestion under it wraps at the same width.
+/// The padding a `small` `Textarea` puts around its text (`Size::input_px` and `input_py` in
+/// gpui-component) and the room it keeps for the caret at the end of a row (`RIGHT_MARGIN` in
+/// gpui-base, private): the suggestion under it wraps at the same width.
 const EDITOR_PADDING_X: f32 = 8.0;
 const EDITOR_PADDING_Y: f32 = 2.0;
 const EDITOR_WRAP_MARGIN: f32 = 10.0;
+/// The space above and below the editor.
+const EDITOR_MARGIN_Y: f32 = 2.0;
 
 /// One row of the command line's history or completion menu.
 fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette) -> Stateful<Div> {
@@ -79,8 +82,9 @@ impl TerminalSessionView {
         let term_line_height = (term_font_size * (20.0 / 13.0)).round();
         let current = self.composer.read(cx).value().to_string();
         // The suggested command, laid out as the editor will once it is accepted: one text, the
-        // typed part unseen under the editor's own, that wraps where the editor wraps and gives
-        // the command line its height.
+        // typed part unseen under the editor's own, that wraps at the editor's width and gives
+        // the command line its height. A word that wraps only once it is complete is therefore
+        // typed on one row and completed on the next.
         let ghost = suggestion
             .and_then(|s| {
                 s.strip_prefix(current.as_str())
@@ -88,6 +92,8 @@ impl TerminalSessionView {
             })
             .filter(|rest| !rest.is_empty())
             .map(|rest| {
+                // Only the lines that can show are laid out: a history entry may be a long script.
+                let rest: String = rest.split_inclusive('\n').take(COMPOSER_MAX_ROWS).collect();
                 let suggested = current.len()..current.len() + rest.len();
                 div()
                     .debug_selector(|| "command-suggestion".into())
@@ -176,14 +182,18 @@ impl TerminalSessionView {
                             .relative()
                             .flex_1()
                             .min_w_0()
-                            .py(px(2.))
+                            .py(px(EDITOR_MARGIN_Y))
                             .when_some(ghost, |editor, ghost| editor.child(ghost))
                             .child(
                                 // The editor's own padding moves into the gutter, so its
                                 // text starts on the output's text edge.
                                 div()
                                     .when(has_ghost, |editor| {
-                                        editor.absolute().top(px(2.)).left_0().right_0()
+                                        editor
+                                            .absolute()
+                                            .top(px(EDITOR_MARGIN_Y))
+                                            .left_0()
+                                            .right_0()
                                     })
                                     .ml(px(-EDITOR_PADDING_X))
                                     .child(

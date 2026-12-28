@@ -357,7 +357,8 @@ impl Render for TerminalSessionView {
             .child(if fullscreen {
                 self.render_fullscreen(cx)
             } else {
-                self.render_blocks(term_font_size, &mono_font, cx)
+                let suggesting = suggestion.is_some() && !self.model.show_running;
+                self.render_blocks(term_font_size, &mono_font, suggesting, cx)
             })
             .when(self.model.closed, |col| {
                 col.child(

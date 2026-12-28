@@ -43,6 +43,7 @@ impl TerminalSessionView {
         &mut self,
         term_font_size: f32,
         mono_font: &SharedString,
+        suggesting: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let view_entity = cx.entity();
@@ -97,7 +98,16 @@ impl TerminalSessionView {
                 .fill_height(true)
                 .measure_only(true)
                 .on_resize(move |rows, cols, cx| {
-                    view_measure.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
+                    view_measure.update(cx, |this, cx| {
+                        // The room a suggestion takes is only lent to it: the shell keeps its rows
+                        // while the user types, and is measured again once the suggestion is gone.
+                        let rows = if suggesting {
+                            this.model.pty_rows
+                        } else {
+                            rows
+                        };
+                        this.resize_pty(rows, cols, cx);
+                    });
                 }),
             );
 
@@ -352,8 +362,9 @@ impl TerminalSessionView {
                                     .occlude(true)
                                     .child(
                                         // The $ hangs in the gutter, so the command keeps its output's text edge.
-                                        // Text has no baseline to align on, so the parts share the
-                                        // line height that keeps them on the command's first line.
+                                        // Text has no baseline to align on, so the parts share one line
+                                        // height (GPUI's default for the command's size) that keeps them
+                                        // on the command's first line.
                                         h_flex()
                                             .items_start()
                                             .line_height(
