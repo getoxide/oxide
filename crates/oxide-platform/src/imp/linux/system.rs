@@ -170,6 +170,22 @@ pub fn file_manager_name() -> &'static str {
     "File Manager"
 }
 
+/// Starts an external file drag for `paths` (see [`crate::system::start_external_file_drag`]).
+///
+/// Linux has no outgoing drag session available: starting one needs an XDND selection transfer
+/// on X11 (drag messages sent over the X server selection protocol) or a Wayland
+/// `data_device`/`data_control` session offered by the compositor, and neither the X11 nor the
+/// Wayland integration GPUI uses exposes drag-out. Writing a `text/uri-list` to the clipboard
+/// with `wl-copy`/`xclip` is not a drag session either, so this returns an honest error rather
+/// than pretending the drag started.
+pub fn start_external_file_drag(_paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "starting an external file drag on Linux requires an XDND (X11) or Wayland \
+         data-control drag session, which is not available",
+    ))
+}
+
 /// Opens the file manager at `path`, or at the folder of a file: `xdg-open` on a file would
 /// launch its application instead.
 pub fn reveal_in_file_manager(path: &Path) {

@@ -214,6 +214,113 @@ pub fn reveal_in_file_manager(path: &Path) {
     spawn_detached_reaped("open", cmd);
 }
 
+/// Starts an AppKit dragging session for `paths` from the key window's content view, so browsers,
+/// Finder and the desktop can accept the dropped files (see
+/// [`crate::system::start_external_file_drag`]).
+pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject};
+    use objc2::{ClassType as _, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{
+        NSApplication, NSDragOperation, NSDraggingContext, NSDraggingSource, NSEvent,
+        NSPasteboardWriting,
+    };
+    use objc2_foundation::{NSArray, NSString, NSURL};
+
+    let Some(main) = MainThreadMarker::new() else {
+        return Err(std::io::Error::other(
+            "the external file drag must start on the main thread",
+        ));
+    };
+
+    let app = NSApplication::sharedApplication(main);
+    let Some(window) = app.keyWindow() else {
+        return Err(std::io::Error::other(
+            "no key window to start the external file drag from",
+        ));
+    };
+    let Some(content) = window.contentView() else {
+        return Err(std::io::Error::other("the key window has no content view"));
+    };
+    // SAFETY: `currentEvent` is an `NSEvent` class method returning the event being processed, or
+    // nil when no event is being processed.
+    let event: Option<Retained<NSEvent>> = unsafe { msg_send![NSEvent::class(), currentEvent] };
+    let Some(event) = event else {
+        return Err(std::io::Error::other(
+            "no current event to start the external file drag from",
+        ));
+    };
+
+    let item_class = AnyClass::get(c"NSDraggingItem")
+        .ok_or_else(|| std::io::Error::other("NSDraggingItem is not available in this AppKit"))?;
+    let frame = content.bounds();
+    let mut items: Vec<Retained<NSObject>> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        // `NSURL` conforms to `NSPasteboardWriting`, so it is a valid pasteboard writer.
+        let writer = ProtocolObject::<dyn NSPasteboardWriting>::from_retained(url);
+        // SAFETY: `NSDraggingItem` is an `NSObject` subclass, so `alloc` returns an allocated
+        // instance of it with a +1 retain count.
+        let allocated: Allocated<NSObject> = unsafe { msg_send![item_class, alloc] };
+        // SAFETY: `initWithPasteboardWriter:` initializes the allocated `NSDraggingItem` and
+        // returns it; `writer` outlives the call.
+        let item: Retained<NSObject> =
+            unsafe { msg_send![allocated, initWithPasteboardWriter: &*writer] };
+        // SAFETY: `setDraggingFrame:` takes the item's frame by value, and `frame` is a valid
+        // `NSRect` that outlives the call.
+        let _: () = unsafe { msg_send![&*item, setDraggingFrame: frame] };
+        items.push(item);
+    }
+    let item_refs: Vec<&NSObject> = items.iter().map(|item| &**item).collect();
+    let items_array = NSArray::from_slice(&item_refs);
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "OxideExternalDragSource"]
+        struct OxideExternalDragSource;
+
+        impl OxideExternalDragSource {
+            #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+            fn source_operation_mask(
+                &self,
+                _session: &AnyObject,
+                _context: NSDraggingContext,
+            ) -> NSDragOperation {
+                NSDragOperation::Copy
+            }
+        }
+    );
+
+    // SAFETY: `OxideExternalDragSource` is an `NSObject` subclass defined above.
+    unsafe impl objc2::runtime::NSObjectProtocol for OxideExternalDragSource {}
+    // SAFETY: `OxideExternalDragSource` implements the required
+    // `draggingSession:sourceOperationMaskForDraggingContext:` selector above.
+    unsafe impl NSDraggingSource for OxideExternalDragSource {}
+
+    // SAFETY: `OxideExternalDragSource::alloc(main)` is initialized on the main thread, which the
+    // class's `MainThreadOnly` kind requires.
+    let source: Retained<OxideExternalDragSource> =
+        unsafe { msg_send![OxideExternalDragSource::alloc(main), init] };
+    let source = ProtocolObject::<dyn NSDraggingSource>::from_retained(source);
+
+    // SAFETY: `content` is a valid `NSView` on the main thread, `items_array`, `event` and
+    // `source` are valid objects that outlive the call, and `source` conforms to
+    // `NSDraggingSource`.
+    let session: Retained<NSObject> = unsafe {
+        msg_send![
+            &*content,
+            beginDraggingSessionWithItems: &*items_array,
+            event: &*event,
+            source: &*source
+        ]
+    };
+    // AppKit keeps the session alive for the duration of the drag; dropping this reference only
+    // releases Oxide's own.
+    drop(session);
+    Ok(())
+}
+
 /// Shows the "Oxide Dev" icon in the Dock when running a bare development binary with no bundle,
 /// so macOS does not show a generic icon and the dev build can be told from a release.
 pub fn set_dev_dock_icon(png: &[u8]) {

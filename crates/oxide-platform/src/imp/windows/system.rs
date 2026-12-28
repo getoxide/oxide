@@ -152,6 +152,21 @@ pub fn open_url(url: &str) {
     diag::best_effort("spawn open_url thread", spawned);
 }
 
+/// Starts an external file drag for `paths` (see [`crate::system::start_external_file_drag`]).
+///
+/// Windows drag-out runs through OLE: `DoDragDrop` needs an `IDataObject` COM object whose
+/// `GetData` hands out a `CF_HDROP` (`DROPFILES` payload allocated with `GlobalAlloc`), and this
+/// platform layer's `windows-sys` bindings expose neither the OLE data-object construction nor
+/// the `CF_HDROP`/`GlobalAlloc` pieces needed to build one. Rather than start a session that can
+/// never carry the files, this returns an honest error.
+pub fn start_external_file_drag(_paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "starting an external file drag on Windows requires an OLE drag-and-drop \
+         session (DoDragDrop with a CF_HDROP data object), which is not available",
+    ))
+}
+
 /// File Explorer.
 pub fn file_manager_name() -> &'static str {
     "File Explorer"
