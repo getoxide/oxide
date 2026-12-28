@@ -4,12 +4,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::{Hsla, Rgba};
-use mermaid_rs_renderer::{RenderOptions, Theme, render_strict};
+use mermaid_rs_renderer::ir::{DiagramKind, Graph};
+use mermaid_rs_renderer::{
+    LayoutConfig, ParseError, Theme, compute_layout, parse_mermaid_strict, render_svg,
+};
 use oxide_core::LockExt as _;
 
 use oxide_ui::theme::OxidePalette;
 
+use super::preview::MARKDOWN_BODY_FONT_SIZE;
+
 const MERMAID_CACHE_CAPACITY: usize = 64;
+
+/// The size of box labels in the SVG. The renderer measures labels at 16 pixels or more, so a
+/// smaller font only leaves empty space in every box.
+const LABEL_FONT_SIZE: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MermaidThemeVariant {
@@ -128,7 +137,7 @@ fn renderer_theme(palette: OxidePalette) -> Theme {
     let border = css_color(palette.element_border);
     let mut theme = Theme::modern();
     theme.font_family = "Inter, sans-serif".to_string();
-    theme.font_size = 14.0;
+    theme.font_size = LABEL_FONT_SIZE;
     theme.primary_color = surface.clone();
     theme.primary_text_color = text.clone();
     theme.primary_border_color = border.clone();
@@ -155,10 +164,41 @@ fn renderer_theme(palette: OxidePalette) -> Theme {
     theme
 }
 
+/// Keeps boxes and arrows compact, so that a diagram as wide as the reading column has readable
+/// labels.
+fn layout_config(graph: &Graph) -> LayoutConfig {
+    let mut config = LayoutConfig {
+        // Fixed character widths give every machine the same layout, whatever fonts it has.
+        fast_text_metrics: true,
+        node_spacing: 40.0,
+        node_padding_x: 12.0,
+        node_padding_y: 12.0,
+        ..LayoutConfig::default()
+    };
+    // Labels on arrows need the default distance between boxes, or the boxes cover them.
+    let has_arrow_labels = graph
+        .edges
+        .iter()
+        .any(|edge| edge.label.is_some() || edge.start_label.is_some() || edge.end_label.is_some());
+    if graph.kind == DiagramKind::Flowchart && !has_arrow_labels {
+        config.rank_spacing = 30.0;
+    }
+    config
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MermaidSvg {
     pub(crate) svg: Arc<str>,
     pub(crate) natural_size: Option<(u32, u32)>,
+}
+
+impl MermaidSvg {
+    /// The widest the diagram is drawn inside a Markdown document: the width at which its labels
+    /// are as large as the body text.
+    pub(crate) fn inline_width(&self) -> Option<f32> {
+        let (width, _) = self.natural_size?;
+        Some(width as f32 * MARKDOWN_BODY_FONT_SIZE / LABEL_FONT_SIZE)
+    }
 }
 
 fn validate_balanced_delimiters(source: &str) -> Result<(), String> {
@@ -224,11 +264,14 @@ fn validate_balanced_delimiters(source: &str) -> Result<(), String> {
 
 fn render_uncached(source: &str, palette: OxidePalette) -> Result<MermaidSvg, String> {
     validate_balanced_delimiters(source)?;
-    let options = RenderOptions {
-        theme: renderer_theme(palette),
-        ..RenderOptions::default()
+    let render = || {
+        let graph = parse_mermaid_strict(source)?.graph;
+        let theme = renderer_theme(palette);
+        let config = layout_config(&graph);
+        let layout = compute_layout(&graph, &theme, &config);
+        Ok::<_, ParseError>(render_svg(&layout, &theme, &config))
     };
-    let svg = match std::panic::catch_unwind(|| render_strict(source, options)) {
+    let svg = match std::panic::catch_unwind(render) {
         Ok(Ok(svg)) => svg,
         Ok(Err(error)) => return Err(error.to_string()),
         Err(_) => {
@@ -261,7 +304,15 @@ pub(crate) fn render_cached(source: &str, palette: OxidePalette) -> Result<Merma
 mod tests {
     use std::sync::Arc;
 
-    use super::{MermaidCache, MermaidSvg, MermaidThemeVariant, cache_key, render_cached};
+    use gpui_kit::{SvgRenderer, SvgTextFont};
+    use mermaid_rs_renderer::{compute_layout, parse_mermaid_strict};
+    use oxide_ui::assets::OxideAssets;
+
+    use super::{
+        LABEL_FONT_SIZE, MermaidCache, MermaidSvg, MermaidThemeVariant, cache_key, layout_config,
+        render_cached, renderer_theme,
+    };
+    use crate::preview::MARKDOWN_BODY_FONT_SIZE as BODY_FONT_SIZE;
     use oxide_ui::theme::OxidePalette;
 
     fn mermaid_fences(document: &str) -> Vec<&str> {
@@ -340,6 +391,100 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("invalid source unexpectedly rendered: {invalid}"));
             assert!(!error.trim().is_empty());
+        }
+    }
+
+    fn chain(labels: [&str; 7]) -> String {
+        let boxes: Vec<String> = labels
+            .iter()
+            .enumerate()
+            .map(|(ix, label)| format!("N{ix}[{label}]"))
+            .collect();
+        format!("flowchart LR\n  {}\n", boxes.join(" --> "))
+    }
+
+    /// The size of the box labels, in pixels, in a reading column 768 pixels wide.
+    fn label_size(source: &str) -> f32 {
+        let rendered = render_cached(source, OxidePalette::dark())
+            .unwrap_or_else(|error| panic!("could not render: {error}"));
+        let (width, _) = rendered.natural_size.expect("natural size");
+        LABEL_FONT_SIZE * rendered.inline_width().expect("width").min(768.0) / width as f32
+    }
+
+    #[test]
+    fn labels_of_a_seven_step_chain_are_forty_percent_larger_and_never_exceed_the_body() {
+        // The second value is the label size before issue #1007, measured in the same column.
+        for (labels, before) in [
+            (
+                [
+                    "Idea", "Spec", "Tickets", "Build", "Verify", "Review", "Ship",
+                ],
+                10.57,
+            ),
+            (
+                [
+                    "Idea",
+                    "Write spec",
+                    "Break down tickets",
+                    "Build",
+                    "Verify",
+                    "Review the diff",
+                    "Ship",
+                ],
+                8.30,
+            ),
+            (
+                [
+                    "Collect the ideas",
+                    "Write the spec",
+                    "Break into tickets",
+                    "Build the change",
+                    "Verify the result",
+                    "Review the diff",
+                    "Ship to users",
+                ],
+                6.18,
+            ),
+        ] {
+            let size = label_size(&chain(labels));
+            assert!(
+                size >= 1.4 * before,
+                "{labels:?}: {size} is not 1.4 x {before}"
+            );
+            assert!(size <= BODY_FONT_SIZE + 0.05, "{labels:?}: {size}");
+        }
+        let small = label_size("flowchart LR\n  A[One] --> B[Two]\n");
+        assert!((small - BODY_FONT_SIZE).abs() < 0.05, "{small}");
+    }
+
+    /// The layout uses fixed character widths, and the page draws the labels in Inter.
+    #[test]
+    fn labels_fit_their_boxes_in_the_font_the_page_draws() {
+        let source = "flowchart LR\n  A[WWW MMM WWW] --> B[Break down tickets] --> C[MAXIMUM WIDTH]\n  C --> D([Stadium one]) --> E[(Database)] --> F[[Subroutine]]\n  F --> G[Überprüfung läuft] --> H[Привет мир] --> I[0123456789]\n";
+        let graph = parse_mermaid_strict(source)
+            .unwrap_or_else(|error| panic!("parse: {error}"))
+            .graph;
+        let theme = renderer_theme(OxidePalette::dark());
+        let layout = compute_layout(&graph, &theme, &layout_config(&graph));
+        let renderer = SvgRenderer::new(Arc::new(OxideAssets));
+        let font = SvgTextFont {
+            family: "Inter",
+            weight: "400",
+            style: "normal",
+            size: LABEL_FONT_SIZE,
+        };
+        assert_eq!(layout.nodes.len(), 9);
+        for node in layout.nodes.values() {
+            for line in &node.label.lines {
+                let width = renderer
+                    .measure_text_width(line, &font)
+                    .unwrap_or_else(|error| panic!("measure {line}: {error}"));
+                assert!(
+                    width + 8.0 <= node.width,
+                    "{line} is {width} wide in a box of {}",
+                    node.width
+                );
+            }
         }
     }
 

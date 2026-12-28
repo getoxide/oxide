@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::base::{ElementExt as _, Toggle, ToggleGroup, spring};
+use gpui_kit::base::{Toggle, ToggleGroup, spring};
 use gpui_kit::{BoxShadow, RenderOnce};
 
 use super::*;

@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Entity, Image, ImageFormat, IntoElement as _, ParentElement as _,
-    PathBuilder, Pixels, Point, RenderImage, ScrollHandle, Styled as _, Task, Window, canvas, div,
-    fill, point, px, size,
+    AnyElement, App, Bounds, DevicePixels, Entity, Image, ImageFormat, IntoElement as _,
+    ParentElement as _, PathBuilder, Pixels, Point, RenderImage, ScrollHandle, Size, Styled as _,
+    Task, Window, canvas, div, fill, point, px, size,
 };
 
-use super::mermaid::MermaidCacheKey;
+use super::mermaid::{MermaidCacheKey, MermaidSvg};
 use super::preview::{
     DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, DelimitedBounds, DelimitedKind,
     DelimitedTable, parse_delimited,
@@ -348,6 +348,18 @@ pub(crate) enum LocalMarkdownImage {
     Failed(RasterPreviewError),
 }
 
+/// A diagram rasterized at the exact size it has in the page. Scaling a larger raster down makes
+/// thin labels ragged.
+#[derive(Default)]
+pub(crate) struct InlineRaster {
+    /// The size last asked for, in device pixels.
+    pub(crate) requested: Option<Size<DevicePixels>>,
+    /// The last raster ready to draw. While a pane is resized it can have another size.
+    pub(crate) image: Option<Arc<RenderImage>>,
+    /// Present while a raster is being made, so that a resize makes one at a time.
+    pub(crate) task: Option<Task<()>>,
+}
+
 pub(crate) enum LocalMermaidDiagram {
     Loading {
         key: MermaidCacheKey,
@@ -355,8 +367,10 @@ pub(crate) enum LocalMermaidDiagram {
     },
     Loaded {
         key: MermaidCacheKey,
+        rendered: MermaidSvg,
+        /// The diagram at twice its natural size, for the image viewer.
         image: Arc<RenderImage>,
-        natural_size: Option<(u32, u32)>,
+        inline: InlineRaster,
     },
     Failed {
         key: MermaidCacheKey,
