@@ -237,7 +237,7 @@ mod tests {
     use super::inhibit_what;
 
     #[test]
-    fn inhibit_what_asks_for_idle_sleep_only_when_the_display_is_not_kept() {
+    fn inhibit_what_adds_idle_when_keeping_the_display_on() {
         assert_eq!(inhibit_what(false), "--what=sleep");
         assert_eq!(inhibit_what(true), "--what=sleep:idle");
     }

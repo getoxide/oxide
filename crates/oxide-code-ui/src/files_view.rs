@@ -1888,11 +1888,13 @@ impl Render for FilesView {
                                                 if drag.ssh_connection_key.is_some() {
                                                     return None;
                                                 }
-                                                start_external_drag_for_path(&drag.full_path, cx);
-                                                // The OS session takes the drag out of the window; ending
-                                                // the in-window drag keeps its ghost from following the
-                                                // pointer afterwards.
-                                                cx.stop_active_drag(window);
+                                                if start_external_drag_for_path(&drag.full_path, cx)
+                                                {
+                                                    // The OS session takes the drag out of the window; ending
+                                                    // the in-window drag keeps its ghost from following the
+                                                    // pointer afterwards.
+                                                    cx.stop_active_drag(window);
+                                                }
                                                 None
                                             })
                                             .on_click(cx.listener(
@@ -2040,14 +2042,14 @@ impl Render for FilesView {
 }
 
 /// Offers `path` to the OS as an external file drag, for a file row whose drag left the window.
-/// A failure is logged and the drag simply ends; it never breaks the view.
-fn start_external_drag_for_path(path: &std::path::Path, cx: &App) {
+/// Returns `true` when the OS accepted the drag; a failure is logged and leaves the view intact.
+fn start_external_drag_for_path(path: &std::path::Path, cx: &App) -> bool {
     let result = CoreGlobal::read(cx)
         .core
         .start_external_file_drag(&[path.to_path_buf()]);
-    if let Err(err) = result {
-        diag::best_effort::<(), _>("start the external file drag", Err(err));
-    }
+    let started = result.is_ok();
+    diag::best_effort("start the external file drag", result);
+    started
 }
 
 /// Builds the context menu for a file or folder row, shared between right-click and `Shift+F10`.

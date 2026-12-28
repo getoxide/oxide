@@ -157,7 +157,8 @@ pub fn idle_sleep_preventable() -> bool {
     imp::idle_sleep_preventable()
 }
 
-/// Takes an idle system sleep assertion (ADR-0034), never a display one.
+/// Takes an idle system sleep assertion (ADR-0034). To also keep the display on, call
+/// [`prevent_idle_sleep_with_display`] with `true`.
 ///
 /// It can wait on the system's power service, so call it off the UI thread.
 pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {

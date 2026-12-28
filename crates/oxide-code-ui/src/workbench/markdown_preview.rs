@@ -2,6 +2,27 @@
 
 use super::*;
 
+/// Returns `true` when `markdown` contains a GFM table (header row followed by a `|---|` rule).
+fn markdown_contains_table(markdown: &str) -> bool {
+    let mut lines = markdown.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(next) = lines.peek() else {
+            break;
+        };
+        let header_has_pipe = line.contains('|');
+        let trimmed = next.trim();
+        let is_separator = trimmed.contains('-')
+            && trimmed.contains('|')
+            && trimmed
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+        if header_has_pipe && is_separator {
+            return true;
+        }
+    }
+    false
+}
+
 /// Scrolls a Markdown preview so that `line`, in window coordinates, is at its top.
 pub(super) fn scroll_line_to_top(
     scroll_handle: &gpui_kit::ScrollHandle,
@@ -339,10 +360,10 @@ impl CodeWorkbenchView {
                         tab.path,
                         segment_id.key()
                     ));
-                    let state = self
-                        .markdown_views
-                        .borrow_mut()
-                        .get_or_create(key, markdown, cx);
+                    let state =
+                        self.markdown_views
+                            .borrow_mut()
+                            .get_or_create(key.clone(), markdown, cx);
                     // An anchor link asks where its heading was painted.
                     state.update(cx, |state, cx| state.set_hit_testable(true, cx));
                     let view = view.clone();
@@ -408,16 +429,80 @@ impl CodeWorkbenchView {
                                 this.open_markdown_link(url.as_ref(), window, cx);
                             });
                         });
-                    rendered_blocks.push(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(px(15.0))
-                            .line_height(relative(1.65))
-                            .text_color(palette.text)
-                            .child(tv)
-                            .into_any_element(),
-                    );
+                    let is_scrollable_table = self.settings.markdown_tables
+                        == preferences::MarkdownTablesOption::Scroll
+                        && markdown_contains_table(markdown);
+                    if is_scrollable_table {
+                        let scroll_state = window.use_keyed_state(
+                            SharedString::from(format!("md-table-scroll:{key}")),
+                            cx,
+                            |_, _| {
+                                (
+                                    gpui_kit::ScrollHandle::new(),
+                                    Rc::new(Cell::new(None::<(Pixels, Pixels)>)),
+                                )
+                            },
+                        );
+                        let (table_scroll, drag_state) = scroll_state.read(cx).clone();
+                        let drag_down = drag_state.clone();
+                        let scroll_down = table_scroll.clone();
+                        let drag_move = drag_state.clone();
+                        let scroll_move = table_scroll.clone();
+                        let drag_up = drag_state.clone();
+                        let drag_up_out = drag_state;
+                        rendered_blocks.push(
+                            div()
+                                .id(SharedString::from(format!("md-table-scroll-wrap:{key}")))
+                                .w_full()
+                                .min_w_0()
+                                .track_scroll(&table_scroll)
+                                .text_size(px(15.0))
+                                .line_height(relative(1.65))
+                                .text_color(palette.text)
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    move |ev: &MouseDownEvent, _, cx| {
+                                        drag_down
+                                            .set(Some((ev.position.x, scroll_down.offset().x)));
+                                        cx.stop_propagation();
+                                    },
+                                )
+                                .on_mouse_move(move |ev: &MouseMoveEvent, window, _| {
+                                    let Some((start_x, start_offset_x)) = drag_move.get() else {
+                                        return;
+                                    };
+                                    if ev.pressed_button != Some(MouseButton::Middle) {
+                                        drag_move.set(None);
+                                        return;
+                                    }
+                                    let max_x = scroll_move.max_offset().x;
+                                    let next_x = (start_offset_x + (ev.position.x - start_x))
+                                        .clamp(-max_x, px(0.0));
+                                    scroll_move.set_offset(point(next_x, scroll_move.offset().y));
+                                    window.refresh();
+                                })
+                                .on_mouse_up(MouseButton::Middle, move |_, _, _| {
+                                    drag_up.set(None);
+                                })
+                                .on_mouse_up_out(MouseButton::Middle, move |_, _, _| {
+                                    drag_up_out.set(None);
+                                })
+                                .child(tv)
+                                .overflow_x_scrollbar()
+                                .into_any_element(),
+                        );
+                    } else {
+                        rendered_blocks.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(15.0))
+                                .line_height(relative(1.65))
+                                .text_color(palette.text)
+                                .child(tv)
+                                .into_any_element(),
+                        );
+                    }
                     idx += 1;
                 }
                 MarkdownSegment::Image { url, .. } if is_inline_remote_item(url) => {

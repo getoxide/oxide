@@ -253,7 +253,11 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
 
     let item_class = AnyClass::get(c"NSDraggingItem")
         .ok_or_else(|| std::io::Error::other("NSDraggingItem is not available in this AppKit"))?;
-    let frame = content.bounds();
+    let event_point = event.locationInWindow();
+    let frame = objc2_foundation::NSRect::new(
+        objc2_foundation::NSPoint::new(event_point.x - 16.0, event_point.y - 16.0),
+        objc2_foundation::NSSize::new(32.0, 32.0),
+    );
     let mut items: Vec<Retained<NSObject>> = Vec::with_capacity(paths.len());
     for path in paths {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
@@ -263,9 +267,14 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
         // instance of it with a +1 retain count.
         let allocated: Allocated<NSObject> = unsafe { msg_send![item_class, alloc] };
         // SAFETY: `initWithPasteboardWriter:` initializes the allocated `NSDraggingItem` and
-        // returns it; `writer` outlives the call.
-        let item: Retained<NSObject> =
+        // returns it (or nil on failure); `writer` outlives the call.
+        let item: Option<Retained<NSObject>> =
             unsafe { msg_send![allocated, initWithPasteboardWriter: &*writer] };
+        let Some(item) = item else {
+            return Err(std::io::Error::other(
+                "AppKit failed to create an NSDraggingItem for the file",
+            ));
+        };
         // SAFETY: `setDraggingFrame:` takes the item's frame by value, and `frame` is a valid
         // `NSRect` that outlives the call.
         let _: () = unsafe { msg_send![&*item, setDraggingFrame: frame] };
@@ -306,8 +315,8 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
 
     // SAFETY: `content` is a valid `NSView` on the main thread, `items_array`, `event` and
     // `source` are valid objects that outlive the call, and `source` conforms to
-    // `NSDraggingSource`.
-    let session: Retained<NSObject> = unsafe {
+    // `NSDraggingSource`. AppKit retains the session and source for the duration of the drag.
+    let session: Option<Retained<NSObject>> = unsafe {
         msg_send![
             &*content,
             beginDraggingSessionWithItems: &*items_array,
@@ -315,9 +324,11 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
             source: &*source
         ]
     };
-    // AppKit keeps the session alive for the duration of the drag; dropping this reference only
-    // releases Oxide's own.
-    drop(session);
+    if session.is_none() {
+        return Err(std::io::Error::other(
+            "AppKit failed to begin the external file dragging session",
+        ));
+    }
     Ok(())
 }
 
