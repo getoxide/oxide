@@ -22,6 +22,15 @@ pub trait System: Send + Sync + 'static {
     fn open_path(&self, _path: &Path) {}
     /// Shows a file or folder in Finder or File Explorer.
     fn reveal_in_finder(&self, _path: &Path) {}
+    /// Starts an OS-level external file drag for `paths`, so applications outside Oxide (browsers,
+    /// file managers, the desktop) can accept the dropped files. A host that cannot starts one
+    /// answers with [`io::ErrorKind::Unsupported`].
+    fn start_external_file_drag(&self, _paths: &[std::path::PathBuf]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "external file drag is unavailable",
+        ))
+    }
     /// Whether [`System::prevent_idle_sleep`] can work on this computer.
     fn can_prevent_idle_sleep(&self) -> bool {
         false
@@ -124,6 +133,12 @@ impl Core {
     /// Opens an existing local file or folder with the OS default application.
     pub fn open_local_path(&self, path: &Path) {
         self.system().open_path(dunce::simplified(path));
+    }
+
+    /// Hands `paths` to the OS as an external file drag, so applications outside Oxide can accept
+    /// the dropped files.
+    pub fn start_external_file_drag(&self, paths: &[std::path::PathBuf]) -> io::Result<()> {
+        self.system().start_external_file_drag(paths)
     }
 
     /// What the Footer shows, from one reading of the process table and of the listening ports

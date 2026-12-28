@@ -37,4 +37,8 @@ impl System for HostSystem {
     fn reveal_in_finder(&self, path: &std::path::Path) {
         os::reveal_in_file_manager(path);
     }
+
+    fn start_external_file_drag(&self, paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+        os::start_external_file_drag(paths)
+    }
 }

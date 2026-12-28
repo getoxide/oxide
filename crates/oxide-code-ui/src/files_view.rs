@@ -21,7 +21,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
-use oxide_core::{FileEntry, FolderWatcher, TerminalSshHost};
+use oxide_core::{FileEntry, FolderWatcher, TerminalSshHost, diag};
 
 mod file_drop;
 
@@ -29,7 +29,7 @@ use self::file_drop::FileDrag;
 use crate::spawn_watch_poll;
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::assets::file_icons::{file_icon_path, folder_icon_path};
-use oxide_ui::bridge::run_core;
+use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::drag::DraggedFilePath;
 use oxide_ui::paths::readable_path;
 use oxide_ui::theme::OxideTheme;
@@ -1882,6 +1882,19 @@ impl Render for FilesView {
                                                     is_dir: drag.is_dir,
                                                 })
                                             })
+                                            // Leaving the window with a local row hands the file to the
+                                            // OS as an external drag; an SSH path has nowhere to go.
+                                            .external_drag_payload(|drag: &DraggedFilePath, window, cx| {
+                                                if drag.ssh_connection_key.is_some() {
+                                                    return None;
+                                                }
+                                                start_external_drag_for_path(&drag.full_path, cx);
+                                                // The OS session takes the drag out of the window; ending
+                                                // the in-window drag keeps its ghost from following the
+                                                // pointer afterwards.
+                                                cx.stop_active_drag(window);
+                                                None
+                                            })
                                             .on_click(cx.listener(
                                                 move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                                                     this.focus_handle.focus(window, cx);
@@ -2023,6 +2036,17 @@ impl Render for FilesView {
                     .child(Scrollbar::vertical(&self.scroll_handle))
                     .into_any_element()
             })
+    }
+}
+
+/// Offers `path` to the OS as an external file drag, for a file row whose drag left the window.
+/// A failure is logged and the drag simply ends; it never breaks the view.
+fn start_external_drag_for_path(path: &std::path::Path, cx: &App) {
+    let result = CoreGlobal::read(cx)
+        .core
+        .start_external_file_drag(&[path.to_path_buf()]);
+    if let Err(err) = result {
+        diag::best_effort::<(), _>("start the external file drag", Err(err));
     }
 }
 
