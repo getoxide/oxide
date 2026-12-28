@@ -287,12 +287,10 @@ impl Render for ImageInspectionState {
         } else {
             (f32::from(viewport.height) - 160.0).max(240.0)
         };
-        let fit_scale = self.compute_fit_scale(canvas_w, canvas_h);
         let effective_scale = self.effective_scale(canvas_w, canvas_h);
         let is_fit = matches!(self.zoom_mode, ImageZoomMode::Fit);
         let is_100 =
             matches!(self.zoom_mode, ImageZoomMode::Custom(zoom) if (zoom - 1.0).abs() < 0.01);
-        let is_zoomed_beyond_fit = effective_scale > fit_scale + 0.01;
         let zoom_pct = (effective_scale * 100.0).round() as u32;
         let (base_w, base_h) = match self.natural_size {
             Some((width, height)) if width > 0 && height > 0 => (width as f32, height as f32),
@@ -452,9 +450,7 @@ impl Render for ImageInspectionState {
                     .overflow_hidden()
                     .bg(canvas_background)
                     .when(self.panning.is_some(), |element| element.cursor_grabbing())
-                    .when(self.panning.is_none() && is_zoomed_beyond_fit, |element| {
-                        element.cursor_grab()
-                    })
+                    .when(self.panning.is_none(), |element| element.cursor_grab())
                     .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
                         let delta = event.delta;
                         if !delta.is_finite() || delta.abs() <= f32::EPSILON {
@@ -507,8 +503,8 @@ impl Render for ImageInspectionState {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            let (canvas_w, canvas_h) = this.measured_canvas_size();
                             if event.click_count >= 2 {
+                                let (canvas_w, canvas_h) = this.measured_canvas_size();
                                 let fit = this.compute_fit_scale(canvas_w, canvas_h);
                                 if matches!(this.zoom_mode, ImageZoomMode::Fit) {
                                     this.pan = point(px(0.0), px(0.0));
@@ -519,16 +515,13 @@ impl Render for ImageInspectionState {
                                 cx.stop_propagation();
                                 return;
                             }
-                            let fit = this.compute_fit_scale(canvas_w, canvas_h);
-                            if this.effective_scale(canvas_w, canvas_h) > fit + 0.01 {
-                                this.panning = Some(PanDrag {
-                                    button: MouseButton::Left,
-                                    start_pos: event.position,
-                                    start_pan: this.pan,
-                                });
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
+                            this.panning = Some(PanDrag {
+                                button: MouseButton::Left,
+                                start_pos: event.position,
+                                start_pan: this.pan,
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
                         }),
                     )
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
