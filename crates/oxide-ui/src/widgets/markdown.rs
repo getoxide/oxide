@@ -32,6 +32,7 @@ use super::loading::render_image_loading_placeholder;
 use super::release_tags::ReleaseTag;
 use crate::assets::LucideIcon;
 use crate::links::open_external_link;
+use crate::preferences::MarkdownTablesOption;
 use crate::theme::{OxideTheme, mix_hsla};
 
 /// Context needed to render GitHub Markdown with authenticated private images and external links.
@@ -2207,7 +2208,11 @@ fn github_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
 }
 
 /// Obsidian-inspired reading typography and surface styles for Code workspace Markdown previews.
-pub fn obsidian_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
+/// `tables` is what a table wider than the preview does.
+pub fn obsidian_markdown_text_view_style(
+    tables: MarkdownTablesOption,
+    cx: &App,
+) -> BaseTextViewStyle {
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
     let base_font = px(15.0);
@@ -2226,14 +2231,19 @@ pub fn obsidian_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
         .rounded(theme.radius)
         .border_1()
         .border_color(palette.border);
-    table.overflow.x = Some(Overflow::Scroll);
+    let mut table_cell = StyleRefinement::default().px_3().py_2();
+    match tables {
+        MarkdownTablesOption::Scroll => table.overflow.x = Some(Overflow::Scroll),
+        // Without scrolling, the text view stops shrinking a column at 4rem and clips the columns
+        // that no longer fit. With no minimum a column shrinks to its cell padding, so only a
+        // table with dozens of columns is still clipped.
+        MarkdownTablesOption::Wrap => table_cell = table_cell.min_w_0(),
+    }
 
     let table_head = StyleRefinement::default()
         .bg(palette.surface)
         .text_color(palette.text_bright)
         .font_semibold();
-
-    let table_cell = StyleRefinement::default().px_3().py_2();
 
     themed_text_view_style(cx)
         .with_paragraph_gap(rems(0.85))
@@ -3883,10 +3893,9 @@ After
         use crate::theme::{Appearance, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 
         cx.update(gpui_kit::init);
-        let styles: [fn(&App) -> BaseTextViewStyle; 2] = [
-            github_markdown_text_view_style,
-            obsidian_markdown_text_view_style,
-        ];
+        let styles: [fn(&App) -> BaseTextViewStyle; 2] = [github_markdown_text_view_style, |cx| {
+            obsidian_markdown_text_view_style(MarkdownTablesOption::Scroll, cx)
+        }];
         for theme_name in [THEME_OXIDE_DARK, THEME_OXIDE_LIGHT] {
             cx.update(|cx| {
                 crate::theme::apply_theme(

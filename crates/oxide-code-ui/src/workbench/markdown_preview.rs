@@ -271,7 +271,7 @@ impl CodeWorkbenchView {
                     && !(self.project_id.is_some() && is_github_image_url(url)))
         };
 
-        let md_style = obsidian_markdown_text_view_style(cx);
+        let md_style = obsidian_markdown_text_view_style(self.settings.markdown_tables, cx);
         let inline_code_style = obsidian_inline_code_style(cx);
         let blockquote_style = obsidian_blockquote_style(cx);
         let list_style = obsidian_list_style(cx);
@@ -546,6 +546,8 @@ impl CodeWorkbenchView {
 
         let reading_column = v_flex().w_full().items_center().px_6().py_7().child(
             v_flex()
+                .id("markdown-reading-column")
+                .test_support()
                 .w_full()
                 .max_w(rems(48.0))
                 .min_w_0()

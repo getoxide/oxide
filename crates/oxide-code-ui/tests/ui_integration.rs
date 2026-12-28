@@ -3604,6 +3604,94 @@ fn code_workbench_markdown_gfm_frontmatter_and_live_theme_changes(cx: &mut TestA
     .unwrap();
 }
 
+/// The right edge of the Markdown reading column, and of the widest-reaching text starting with
+/// `cell` in it, with how many such texts show.
+fn markdown_table_reach(window: &mut Window, cx: &mut gpui_kit::App) -> (f32, f32, usize) {
+    window.render_frame(cx);
+    let column_right = f32::from(window.find("markdown-reading-column").bounds().right());
+    let cells: Vec<f32> = gpui_kit::base::test_support::texts(window)
+        .iter()
+        .filter(|text| text.text().starts_with("cell") && text.visible())
+        .map(|text| f32::from(text.bounds().right()))
+        .collect();
+    let reach = cells.iter().copied().fold(0.0, f32::max);
+    (column_right, reach, cells.len())
+}
+
+#[gpui_kit::test]
+fn markdown_tables_scroll_or_wrap_to_the_reading_column(cx: &mut TestAppContext) {
+    use oxide_ui::preferences::{CodeEditorSettings, MarkdownTablesOption, set_code_editor};
+
+    const WIDE_COLUMNS: usize = 18;
+    let prose =
+        "cell with a sentence long enough to need several lines in a narrow column ".repeat(3);
+    let sentences = format!(
+        "| cell a | cell b | cell c |\n| --- | --- | --- |\n| {prose} | {prose} | {prose} |\n"
+    );
+    let row = |text: &str| format!("|{}\n", format!(" {text} |").repeat(WIDE_COLUMNS));
+    let many_columns = format!("{}{}{}", row("cell"), row("---"), row("cell value"));
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-tables");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("sentences.md"), sentences).expect("write sentences");
+    std::fs::write(repo_dir.join("columns.md"), many_columns).expect("write columns");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+
+    // Narrower than the reading column, and wider than its cap.
+    for width in [640., 1600.] {
+        let (project_id, root) = (project.id, project.path.clone());
+        let (handle, wb) = open_test_window(cx, width, 1400., move |_, cx| {
+            cx.new(|cx| CodeWorkbenchView::new(project_id, root, Rc::new(|_, _| {}), cx))
+        });
+        for (file, cells) in [("sentences.md", 6), ("columns.md", WIDE_COLUMNS * 2)] {
+            cx.update_window(handle, |_, window, cx| {
+                wb.update(cx, |view, cx| {
+                    view.open_file(file.to_string(), true, window, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            // The choice applies to the open preview, in both directions.
+            for tables in [
+                MarkdownTablesOption::Scroll,
+                MarkdownTablesOption::Wrap,
+                MarkdownTablesOption::Scroll,
+            ] {
+                set_code_editor(
+                    &storage,
+                    &CodeEditorSettings {
+                        markdown_tables: tables,
+                        ..CodeEditorSettings::default()
+                    },
+                );
+                cx.update_window(handle, |_, window, cx| {
+                    wb.update(cx, |view, cx| view.reload_settings(window, cx));
+                    let (column_right, reach, shown) = markdown_table_reach(window, cx);
+                    let case =
+                        format!("{file} at {width}: {reach} of {column_right}, {shown} cells");
+                    assert!(shown > 0, "{case}");
+                    match tables {
+                        MarkdownTablesOption::Scroll => {
+                            assert!(reach > column_right || shown < cells, "scroll, {case}");
+                        }
+                        MarkdownTablesOption::Wrap => {
+                            assert!(reach <= column_right, "wrap, {case}");
+                            assert_eq!(shown, cells, "wrap, {case}");
+                        }
+                    }
+                })
+                .unwrap();
+            }
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn code_workbench_folder_markdown_relative_link_opens_inside_folder(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
