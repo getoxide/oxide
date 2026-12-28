@@ -2235,7 +2235,8 @@ pub fn obsidian_markdown_text_view_style(
     match tables {
         MarkdownTablesOption::Scroll => table.overflow.x = Some(Overflow::Scroll),
         // Without scrolling, the text view stops shrinking a column at 4rem and clips the columns
-        // that no longer fit. No minimum keeps every column in view.
+        // that no longer fit. With no minimum a column shrinks to its cell padding, so only a
+        // table with dozens of columns is still clipped.
         MarkdownTablesOption::Wrap => table_cell = table_cell.min_w_0(),
     }
 

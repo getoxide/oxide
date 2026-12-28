@@ -546,6 +546,8 @@ impl CodeWorkbenchView {
 
         let reading_column = v_flex().w_full().items_center().px_6().py_7().child(
             v_flex()
+                .id("markdown-reading-column")
+                .test_support()
                 .w_full()
                 .max_w(rems(48.0))
                 .min_w_0()

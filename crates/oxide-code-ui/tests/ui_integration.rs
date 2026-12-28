@@ -3608,10 +3608,7 @@ fn code_workbench_markdown_gfm_frontmatter_and_live_theme_changes(cx: &mut TestA
 /// `cell` in it, with how many such texts show.
 fn markdown_table_reach(window: &mut Window, cx: &mut gpui_kit::App) -> (f32, f32, usize) {
     window.render_frame(cx);
-    let preview = window.find("markdown-preview").bounds();
-    let rem = f32::from(window.rem_size());
-    let column = (f32::from(preview.size.width) - 3.0 * rem).min(48.0 * rem);
-    let column_right = f32::from(preview.center().x) + column / 2.0;
+    let column_right = f32::from(window.find("markdown-reading-column").bounds().right());
     let cells: Vec<f32> = gpui_kit::base::test_support::texts(window)
         .iter()
         .filter(|text| text.text().starts_with("cell") && text.visible())
@@ -3678,6 +3675,7 @@ fn markdown_tables_scroll_or_wrap_to_the_reading_column(cx: &mut TestAppContext)
                     let (column_right, reach, shown) = markdown_table_reach(window, cx);
                     let case =
                         format!("{file} at {width}: {reach} of {column_right}, {shown} cells");
+                    assert!(shown > 0, "{case}");
                     match tables {
                         MarkdownTablesOption::Scroll => {
                             assert!(reach > column_right || shown < cells, "scroll, {case}");
