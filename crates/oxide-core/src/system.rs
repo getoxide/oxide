@@ -31,6 +31,18 @@ pub trait System: Send + Sync + 'static {
     fn prevent_idle_sleep(&self) -> io::Result<SleepAssertion> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// Keeps the computer from sleeping on idle and, when `keep_display_on` is true, the display
+    /// from sleeping too, until what it returns is dropped (ADR-0034). A host that cannot keep
+    /// the display awake answers with [`io::ErrorKind::Unsupported`] when asked to.
+    fn prevent_idle_sleep_with_display(&self, keep_display_on: bool) -> io::Result<SleepAssertion> {
+        if keep_display_on {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot prevent display sleep",
+            ));
+        }
+        self.prevent_idle_sleep()
+    }
     /// The processes of the current user. It reads only, so every host gets the real table
     /// unless a test replaces it.
     fn process_table(&self) -> io::Result<Vec<ProcessRow>> {
@@ -97,6 +109,16 @@ impl Core {
     /// Keeps the computer from sleeping on idle until what it returns is dropped.
     pub fn prevent_idle_sleep(&self) -> io::Result<SleepAssertion> {
         self.system().prevent_idle_sleep()
+    }
+
+    /// Keeps the computer from sleeping on idle and, when `keep_display_on` is true, the display
+    /// from sleeping too, until what it returns is dropped.
+    pub fn prevent_idle_sleep_with_display(
+        &self,
+        keep_display_on: bool,
+    ) -> io::Result<SleepAssertion> {
+        self.system()
+            .prevent_idle_sleep_with_display(keep_display_on)
     }
 
     /// Opens an existing local file or folder with the OS default application.

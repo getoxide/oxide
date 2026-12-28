@@ -10,7 +10,7 @@ use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::Power::{
-    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
@@ -25,14 +25,21 @@ pub fn idle_sleep_preventable() -> bool {
     true
 }
 
-pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+pub fn prevent_idle_sleep_with_display(
+    keep_display_on: bool,
+) -> std::io::Result<IdleSleepAssertion> {
     let (release, released) = mpsc::channel::<()>();
     let (answer, answered) = mpsc::channel();
     let holder = std::thread::Builder::new()
         .name("oxide-oxygen".into())
         .spawn(move || {
+            let flags = if keep_display_on {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+            } else {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            };
             // SAFETY: takes flags only and changes the calling thread's execution state.
-            let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+            let previous = unsafe { SetThreadExecutionState(flags) };
             diag::best_effort("answer the sleep request", answer.send(previous != 0));
             if previous != 0 {
                 // Returns once the assertion is dropped.
@@ -48,6 +55,10 @@ pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
         release: Some(release),
         holder: Some(holder),
     })
+}
+
+pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+    prevent_idle_sleep_with_display(false)
 }
 
 impl Drop for IdleSleepAssertion {

@@ -45,11 +45,22 @@ pub fn idle_sleep_preventable() -> bool {
         && crate::command::find_in(&path, tool.as_os_str(), None).is_some()
 }
 
-pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+/// The `--what` argument for `systemd-inhibit`: `sleep:idle` also keeps the display awake.
+fn inhibit_what(keep_display_on: bool) -> &'static str {
+    if keep_display_on {
+        "--what=sleep:idle"
+    } else {
+        "--what=sleep"
+    }
+}
+
+pub fn prevent_idle_sleep_with_display(
+    keep_display_on: bool,
+) -> std::io::Result<IdleSleepAssertion> {
     let mut command = crate::command::os_command("systemd-inhibit");
     command
         .args([
-            "--what=sleep",
+            inhibit_what(keep_display_on),
             "--who=Oxide",
             "--why=Oxygen is on",
             "--mode=block",
@@ -68,6 +79,10 @@ pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
         _ => Err(std::io::Error::other("systemd-inhibit has no pipes")),
     };
     echoed.map(|()| held)
+}
+
+pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+    prevent_idle_sleep_with_display(false)
 }
 
 impl Drop for IdleSleepAssertion {
@@ -200,3 +215,14 @@ pub fn configure_hybrid_window() {}
 
 /// Linux does not flash a global macOS-style menu bar.
 pub fn flash_menu_bar_title(_title: &str) {}
+
+#[cfg(test)]
+mod tests {
+    use super::inhibit_what;
+
+    #[test]
+    fn inhibit_what_asks_for_idle_sleep_only_when_the_display_is_not_kept() {
+        assert_eq!(inhibit_what(false), "--what=sleep");
+        assert_eq!(inhibit_what(true), "--what=sleep:idle");
+    }
+}

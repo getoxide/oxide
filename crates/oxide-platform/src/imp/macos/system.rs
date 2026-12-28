@@ -44,8 +44,14 @@ pub fn idle_sleep_preventable() -> bool {
     true
 }
 
-pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
-    let kind = NSString::from_str("PreventUserIdleSystemSleep");
+pub fn prevent_idle_sleep_with_display(
+    keep_display_on: bool,
+) -> std::io::Result<IdleSleepAssertion> {
+    let kind = NSString::from_str(if keep_display_on {
+        "PreventUserIdleDisplaySleep"
+    } else {
+        "PreventUserIdleSystemSleep"
+    });
     let name = NSString::from_str("Oxide Oxygen");
     let mut id = 0;
     // SAFETY: both strings outlive the call, which copies them, and `id` is a valid out pointer.
@@ -63,6 +69,10 @@ pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
         )));
     }
     Ok(IdleSleepAssertion(id))
+}
+
+pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
+    prevent_idle_sleep_with_display(false)
 }
 
 impl Drop for IdleSleepAssertion {

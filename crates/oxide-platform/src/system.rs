@@ -135,13 +135,28 @@ pub fn idle_sleep_preventable() -> bool {
 
 /// Takes an idle system sleep assertion (ADR-0034), never a display one.
 ///
-/// - macOS: an IOKit power assertion named after Oxide, which `pmset -g assertions` lists.
-/// - Windows: `SetThreadExecutionState` with `ES_SYSTEM_REQUIRED`, held by a thread of its own.
-/// - Linux: a `systemd-inhibit --what=sleep` child that ends when its input does.
-///
 /// It can wait on the system's power service, so call it off the UI thread.
 pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
     imp::prevent_idle_sleep().map(|held| IdleSleepAssertion { _held: held })
+}
+
+/// Takes an idle system sleep assertion (ADR-0034), keeping the display awake as well when
+/// `keep_display_on` is true. Dropping it lets the computer sleep again, and so does Oxide
+/// ending, however it ends.
+///
+/// - macOS: an IOKit power assertion named after Oxide, which `pmset -g assertions` lists:
+///   `PreventUserIdleSystemSleep`, or `PreventUserIdleDisplaySleep` when `keep_display_on`.
+/// - Windows: `SetThreadExecutionState` with `ES_SYSTEM_REQUIRED`, plus `ES_DISPLAY_REQUIRED`
+///   when `keep_display_on`, held by a thread of its own.
+/// - Linux: a `systemd-inhibit` child that ends when its input does: `--what=sleep`, or
+///   `--what=sleep:idle` when `keep_display_on`.
+///
+/// It can wait on the system's power service, so call it off the UI thread.
+pub fn prevent_idle_sleep_with_display(
+    keep_display_on: bool,
+) -> std::io::Result<IdleSleepAssertion> {
+    imp::prevent_idle_sleep_with_display(keep_display_on)
+        .map(|held| IdleSleepAssertion { _held: held })
 }
 
 /// Applies platform-native window chrome and drag-and-drop integrations to open Oxide windows.
