@@ -188,10 +188,8 @@ fn files_view_bubbles_git_statuses_and_dims_ignored(cx: &mut TestAppContext) {
             v.git_status_for("target", true),
             Some(GitFileStatus::Ignored)
         );
-        assert_eq!(
-            v.git_status_for("target/debug/oxide", false),
-            Some(GitFileStatus::Ignored)
-        );
+        // Children of an ignored directory are not dimmed; only direct `Ignored` matches are.
+        assert_eq!(v.git_status_for("target/debug/oxide", false), None);
     });
 }
 
