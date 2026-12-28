@@ -1,5 +1,8 @@
 //! Reusable native image inspection with fit/actual-size zoom, cursor anchoring and pan.
 //!
+//! [`ImageInspectionState`] renders itself in a **Code workspace** tab. The image lightbox places the
+//! same viewport and zoom controls on its own layer, so the two never drift apart.
+//!
 //! Pixel geometry is limited to measured viewports, natural raster dimensions and cursor deltas.
 //! Layout minima and inspection spacing are resolved from `rem`.
 
@@ -7,25 +10,38 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, ThemeStyled as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Bounds, Context, FocusHandle, Image, ImageSource, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
-    canvas, div, img, point, px, rems,
+    AnyElement, App, Bounds, Context, Div, EventEmitter, FocusHandle, Image, ImageSource,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement as _, PinchEvent, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollEvent, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, TestSupportExt as _, Window, canvas, div, img, point, px, rems, size,
 };
 
-use crate::theme::OxideTheme;
+use crate::theme::{OxidePalette, OxideTheme};
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
 const PAN_STEP_PX: f32 = 40.0;
+/// How far the pointer may travel between press and release for a click on the background: beyond
+/// it, the gesture was a drag.
+const CLICK_SLOP_PX: f32 = 4.0;
+/// The room a tab keeps free around a fitted image, both sides together: the zoom controls float
+/// over the bottom.
+const TAB_FIT_INSET_REMS: Size<f32> = Size {
+    width: 2.5,
+    height: 6.0,
+};
+/// The same for the lightbox, whose caption floats over the top as well.
+const LIGHTBOX_FIT_INSET_REMS: Size<f32> = Size {
+    width: 3.0,
+    height: 6.5,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ImageZoomMode {
@@ -38,6 +54,31 @@ struct PanDrag {
     button: MouseButton,
     start_pos: Point<Pixels>,
     start_pan: Point<Pixels>,
+}
+
+/// Where the image is inspected, which decides its colors and the room left around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectionSurface {
+    /// A **Code workspace** tab, in the app theme's colors.
+    Tab,
+    /// The image lightbox, dark in both themes.
+    Lightbox,
+}
+
+/// What the owner of an [`ImageInspectionState`] may react to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageInspectionEvent {
+    /// The user clicked beside the image. Releasing a drag there is not a click.
+    BackgroundClicked,
+}
+
+/// An image on its way between its place in the page and its place in the viewport, in window
+/// coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ImageFlight {
+    pub(crate) image: Bounds<Pixels>,
+    /// The part of the window the image shows through.
+    pub(crate) clip: Bounds<Pixels>,
 }
 
 /// Computes the pan that keeps the source pixel under `cursor_rel` stationary across a zoom.
@@ -70,12 +111,16 @@ pub struct ImageInspectionState {
     zoom_mode: ImageZoomMode,
     pan: Point<Pixels>,
     panning: Option<PanDrag>,
-    show_footer: bool,
+    /// Where a left press began beside the image: it may turn out to be a click there.
+    background_press: Option<Point<Pixels>>,
+    surface: InspectionSurface,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
-    canvas_margin: Cell<Option<Pixels>>,
+    fit_inset: Cell<Size<Pixels>>,
     focus_handle: FocusHandle,
     focus_on_next_render: Cell<bool>,
 }
+
+impl EventEmitter<ImageInspectionEvent> for ImageInspectionState {}
 
 impl ImageInspectionState {
     pub fn new(
@@ -97,6 +142,17 @@ impl ImageInspectionState {
         Self::with_source(id, ImageSource::Render(image), natural_size, cx)
     }
 
+    /// Creates the inspection state behind the image lightbox.
+    pub(crate) fn for_lightbox(
+        source: ImageSource,
+        natural_size: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut state = Self::with_source("lightbox", source, natural_size, cx);
+        state.surface = InspectionSurface::Lightbox;
+        state
+    }
+
     fn with_source(
         id: impl Into<SharedString>,
         source: ImageSource,
@@ -110,17 +166,14 @@ impl ImageInspectionState {
             zoom_mode: ImageZoomMode::Fit,
             pan: point(px(0.0), px(0.0)),
             panning: None,
-            show_footer: false,
+            background_press: None,
+            surface: InspectionSurface::Tab,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
-            canvas_margin: Cell::new(None),
+            // Render resolves the actual rem-based inset before any measured viewport is used.
+            fit_inset: Cell::new(size(px(40.0), px(40.0))),
             focus_handle: cx.focus_handle(),
             focus_on_next_render: Cell::new(false),
         }
-    }
-
-    pub fn with_footer(mut self, show: bool) -> Self {
-        self.show_footer = show;
-        self
     }
 
     /// Replaces the image while preserving zoom and pan when natural dimensions match.
@@ -167,6 +220,11 @@ impl ImageInspectionState {
         self.focus_on_next_render.set(true);
     }
 
+    /// Whether the focus was asked for since the last call.
+    pub(crate) fn take_focus_request(&self) -> bool {
+        self.focus_on_next_render.replace(false)
+    }
+
     pub fn zoom_percentage(&self) -> u32 {
         let (canvas_w, canvas_h) = self.measured_canvas_size();
         let scale = self.effective_scale(canvas_w, canvas_h);
@@ -192,21 +250,71 @@ impl ImageInspectionState {
         )
     }
 
-    fn canvas_margin_px(&self) -> f32 {
-        // First-frame fallback: 2.5 rem at Oxide's standard 16 px base. Render replaces it with
-        // the actual rem-resolved margin before any measured viewport is used.
-        self.canvas_margin.get().map_or(40.0, f32::from)
-    }
-
     fn compute_fit_scale(&self, canvas_w: f32, canvas_h: f32) -> f32 {
-        let margin = self.canvas_margin_px();
-        let usable_w = (canvas_w - margin).max(1.0);
-        let usable_h = (canvas_h - margin).max(1.0);
+        let (usable_w, usable_h) = self.usable_size(canvas_w, canvas_h);
         match self.natural_size {
             Some((width, height)) if width > 0 && height > 0 => (usable_w / width as f32)
                 .min(usable_h / height as f32)
                 .min(1.0),
             _ => 1.0,
+        }
+    }
+
+    fn usable_size(&self, canvas_w: f32, canvas_h: f32) -> (f32, f32) {
+        let inset = self.fit_inset.get();
+        (
+            (canvas_w - f32::from(inset.width)).max(1.0),
+            (canvas_h - f32::from(inset.height)).max(1.0),
+        )
+    }
+
+    fn known_natural_size(&self) -> Option<(f32, f32)> {
+        self.natural_size
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .map(|(width, height)| (width as f32, height as f32))
+    }
+
+    /// Where the image rests at the current zoom and pan, in window coordinates.
+    pub(crate) fn image_bounds(&self) -> Bounds<Pixels> {
+        let (canvas_w, canvas_h) = self.measured_canvas_size();
+        let scale = self.effective_scale(canvas_w, canvas_h);
+        let (base_w, base_h) = self
+            .known_natural_size()
+            .unwrap_or_else(|| self.usable_size(canvas_w, canvas_h));
+        let (width, height) = ((base_w * scale).max(1.0), (base_h * scale).max(1.0));
+        let origin = self.canvas_bounds.get().origin;
+        Bounds::new(
+            point(
+                origin.x + self.pan.x + px((canvas_w - width) * 0.5),
+                origin.y + self.pan.y + px((canvas_h - height) * 0.5),
+            ),
+            size(px(width), px(height)),
+        )
+    }
+
+    /// Gives the viewport its place before the first layout measures it, so that nothing is drawn
+    /// at a guessed position.
+    pub(crate) fn place_viewport(&self, bounds: Bounds<Pixels>) {
+        self.canvas_bounds.set(bounds);
+    }
+
+    fn resolve_fit_inset(&self, window: &Window) {
+        let inset = match self.surface {
+            InspectionSurface::Tab => TAB_FIT_INSET_REMS,
+            InspectionSurface::Lightbox => LIGHTBOX_FIT_INSET_REMS,
+        };
+        let rem = window.rem_size();
+        self.fit_inset.set(size(
+            rems(inset.width).to_pixels(rem),
+            rems(inset.height).to_pixels(rem),
+        ));
+    }
+
+    /// The palette of the controls: the lightbox is dark whatever the theme.
+    fn palette(&self, cx: &App) -> OxidePalette {
+        match self.surface {
+            InspectionSurface::Tab => OxideTheme::read(cx).palette,
+            InspectionSurface::Lightbox => OxidePalette::dark(),
         }
     }
 
@@ -221,6 +329,7 @@ impl ImageInspectionState {
         self.zoom_mode = ImageZoomMode::Fit;
         self.pan = point(px(0.0), px(0.0));
         self.panning = None;
+        self.background_press = None;
         cx.notify();
     }
 
@@ -265,346 +374,146 @@ impl ImageInspectionState {
     }
 }
 
-impl Render for ImageInspectionState {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.focus_on_next_render.replace(false) {
-            self.focus_handle.focus(window, cx);
-        }
-
-        let theme = cx.theme();
-        let palette = OxideTheme::read(cx).palette;
-        let viewport = window.viewport_size();
-        self.canvas_margin
-            .set(Some(rems(2.5).to_pixels(window.rem_size())));
-        let stored_bounds = self.canvas_bounds.get();
-        let canvas_w = if f32::from(stored_bounds.size.width) > 1.0 {
-            f32::from(stored_bounds.size.width)
-        } else {
-            f32::from(viewport.width).max(320.0)
-        };
-        let canvas_h = if f32::from(stored_bounds.size.height) > 1.0 {
-            f32::from(stored_bounds.size.height)
-        } else {
-            (f32::from(viewport.height) - 160.0).max(240.0)
-        };
-        let fit_scale = self.compute_fit_scale(canvas_w, canvas_h);
-        let effective_scale = self.effective_scale(canvas_w, canvas_h);
-        let is_fit = matches!(self.zoom_mode, ImageZoomMode::Fit);
-        let is_100 =
-            matches!(self.zoom_mode, ImageZoomMode::Custom(zoom) if (zoom - 1.0).abs() < 0.01);
-        let is_zoomed_beyond_fit = effective_scale > fit_scale + 0.01;
-        let zoom_pct = (effective_scale * 100.0).round() as u32;
-        let (base_w, base_h) = match self.natural_size {
-            Some((width, height)) if width > 0 && height > 0 => (width as f32, height as f32),
-            _ => {
-                let margin = self.canvas_margin_px();
-                ((canvas_w - margin).max(1.0), (canvas_h - margin).max(1.0))
+impl ImageInspectionState {
+    /// The keys that work wherever the focus is inside the inspected image's surface.
+    pub(crate) fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "+" | "=" => {
+                self.step_zoom(1.25, cx);
+                cx.stop_propagation();
             }
-        };
-        let display_w = (base_w * effective_scale).max(1.0);
-        let display_h = (base_h * effective_scale).max(1.0);
-        let image_left = canvas_w * 0.5 + f32::from(self.pan.x) - display_w * 0.5;
-        let image_top = canvas_h * 0.5 + f32::from(self.pan.y) - display_h * 0.5;
-        let bounds_cell = Rc::clone(&self.canvas_bounds);
-        let canvas_background = palette.background;
+            "-" => {
+                self.step_zoom(0.8, cx);
+                cx.stop_propagation();
+            }
+            "0" => {
+                self.reset_to_fit(cx);
+                cx.stop_propagation();
+            }
+            "1" => {
+                self.set_actual_size(cx);
+                cx.stop_propagation();
+            }
+            key @ ("left" | "right" | "up" | "down") => {
+                let (canvas_w, canvas_h) = self.measured_canvas_size();
+                let is_zoomed = self.effective_scale(canvas_w, canvas_h)
+                    > self.compute_fit_scale(canvas_w, canvas_h) + 0.01;
+                if is_zoomed {
+                    match key {
+                        "left" => self.pan.x += px(PAN_STEP_PX),
+                        "right" => self.pan.x -= px(PAN_STEP_PX),
+                        "up" => self.pan.y += px(PAN_STEP_PX),
+                        "down" => self.pan.y -= px(PAN_STEP_PX),
+                        _ => {}
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            _ => {}
+        }
+    }
 
-        v_flex()
-            .id(self.control_id("inspection"))
-            .track_focus(&self.focus_handle)
-            .when(self.focus_handle.is_focused(window), |el| {
-                el.focus_ring_style(window, cx)
+    /// Reports a click beside the image, unless the pointer moved in between or ended on the image.
+    fn finish_background_press(&mut self, released: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(pressed) = self.background_press.take() else {
+            return;
+        };
+        let moved = (f32::from(released.x) - f32::from(pressed.x))
+            .hypot(f32::from(released.y) - f32::from(pressed.y));
+        if moved <= CLICK_SLOP_PX && !self.image_bounds().contains(&released) {
+            cx.emit(ImageInspectionEvent::BackgroundClicked);
+        }
+    }
+
+    /// The area the image is inspected in, filling its parent. During a `flight` the image is
+    /// drawn where the flight puts it.
+    pub(crate) fn render_viewport(
+        &mut self,
+        flight: Option<ImageFlight>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.resolve_fit_inset(window);
+        if f32::from(self.canvas_bounds.get().size.width) <= 1.0 {
+            // Only the first frame of a tab gets here: the measurement below replaces the guess.
+            let window_size = window.viewport_size();
+            self.canvas_bounds.set(Bounds::new(
+                Point::default(),
+                size(
+                    window_size.width.max(px(320.0)),
+                    (window_size.height - px(160.0)).max(px(240.0)),
+                ),
+            ));
+        }
+        let canvas_bounds = self.canvas_bounds.get();
+        let ImageFlight { image, clip } = flight.unwrap_or_else(|| ImageFlight {
+            image: self.image_bounds(),
+            clip: canvas_bounds,
+        });
+        let (canvas_w, canvas_h) = self.measured_canvas_size();
+        let is_zoomed_beyond_fit = self.effective_scale(canvas_w, canvas_h)
+            > self.compute_fit_scale(canvas_w, canvas_h) + 0.01;
+        let is_lightbox = self.surface == InspectionSurface::Lightbox;
+        let page_background = OxideTheme::read(cx).palette.background;
+        let is_dark = self.palette(cx).is_dark;
+        let bounds_cell = Rc::clone(&self.canvas_bounds);
+
+        let viewport = div()
+            .id(self.control_id("inspection-viewport"))
+            .test_support()
+            .aria_label(if is_dark {
+                "Image viewport · Dark backdrop"
+            } else {
+                "Image viewport · Light backdrop"
             })
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                match event.keystroke.key.as_str() {
-                    "+" | "=" => {
-                        this.step_zoom(1.25, cx);
-                        cx.stop_propagation();
-                    }
-                    "-" => {
-                        this.step_zoom(0.8, cx);
-                        cx.stop_propagation();
-                    }
-                    "0" => {
-                        this.reset_to_fit(cx);
-                        cx.stop_propagation();
-                    }
-                    "1" => {
-                        this.set_actual_size(cx);
-                        cx.stop_propagation();
-                    }
-                    key @ ("left" | "right" | "up" | "down") => {
-                        let (cw, ch) = this.measured_canvas_size();
-                        let is_zoomed =
-                            this.effective_scale(cw, ch) > this.compute_fit_scale(cw, ch) + 0.01;
-                        if is_zoomed {
-                            match key {
-                                "left" => this.pan.x += px(PAN_STEP_PX),
-                                "right" => this.pan.x -= px(PAN_STEP_PX),
-                                "up" => this.pan.y += px(PAN_STEP_PX),
-                                "down" => this.pan.y -= px(PAN_STEP_PX),
-                                _ => {}
-                            }
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }
-                    _ => {}
-                }
-            }))
+            .overflow_hidden()
+            .when(!is_lightbox, |element| element.bg(page_background))
             .child(
-                h_flex()
-                    .w_full()
-                    .h_8()
-                    .flex_shrink_0()
-                    .px_3()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .overflow_x_scrollbar()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new(self.control_id("zoom-out"))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Minus)
-                                    .tooltip("Zoom out (-)")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.step_zoom(0.8, cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new(self.control_id("zoom-readout"))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("{zoom_pct}%"))
-                                    .tooltip("Fit to view (0)")
-                                    .on_click(cx.listener(|this, _, _, cx| this.reset_to_fit(cx))),
-                            )
-                            .child(
-                                Button::new(self.control_id("zoom-in"))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Plus)
-                                    .tooltip("Zoom in (+)")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.step_zoom(1.25, cx)),
-                                    ),
-                            )
-                            .child(div().w(px(1.0)).h_3p5().bg(palette.border).mx_1())
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .p(px(2.0))
-                                    .gap(px(2.0))
-                                    .rounded(theme.radius)
-                                    .bg(palette.background)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .child(
-                                        Button::new(self.control_id("fit"))
-                                            .xsmall()
-                                            .ghost()
-                                            .selected(is_fit)
-                                            .label("Fit")
-                                            .tooltip("Fit to view (0)")
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.reset_to_fit(cx)),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new(self.control_id("zoom-100"))
-                                            .xsmall()
-                                            .ghost()
-                                            .selected(is_100)
-                                            .label("1:1")
-                                            .tooltip("Actual size (100%) (1)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_actual_size(cx)
-                                            })),
-                                    ),
-                            ),
-                    ),
+                canvas(
+                    move |bounds, window, _| {
+                        let previous = bounds_cell.replace(bounds);
+                        let resized = |now: Pixels, before: Pixels| {
+                            (f32::from(now) - f32::from(before)).abs() > 0.5
+                        };
+                        if resized(bounds.size.width, previous.size.width)
+                            || resized(bounds.size.height, previous.size.height)
+                        {
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
             )
             .child(
                 div()
-                    .id(self.control_id("inspection-viewport"))
-                    .test_support()
-                    .aria_label(if palette.is_dark {
-                        "Image viewport · Dark backdrop"
-                    } else {
-                        "Image viewport · Light backdrop"
-                    })
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .w_full()
+                    .absolute()
+                    .left(clip.origin.x - canvas_bounds.origin.x)
+                    .top(clip.origin.y - canvas_bounds.origin.y)
+                    .w(clip.size.width)
+                    .h(clip.size.height)
                     .overflow_hidden()
-                    .bg(canvas_background)
-                    .when(self.panning.is_some(), |element| element.cursor_grabbing())
-                    .when(self.panning.is_none() && is_zoomed_beyond_fit, |element| {
-                        element.cursor_grab()
-                    })
-                    .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
-                        let delta = event.delta;
-                        if !delta.is_finite() || delta.abs() <= f32::EPSILON {
-                            return;
-                        }
-                        let (canvas_w, canvas_h) = this.measured_canvas_size();
-                        let old_scale = this.effective_scale(canvas_w, canvas_h);
-                        let factor = (1.0 + delta).max(0.01);
-                        this.zoom_at_window_position(old_scale * factor, event.position, cx);
-                        cx.stop_propagation();
-                    }))
-                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                        let is_zoom_modifier = event.modifiers.control || event.modifiers.platform;
-                        match event.delta {
-                            ScrollDelta::Pixels(delta) if !is_zoom_modifier => {
-                                if f32::from(delta.x).abs() <= f32::EPSILON
-                                    && f32::from(delta.y).abs() <= f32::EPSILON
-                                {
-                                    return;
-                                }
-                                this.pan = point(this.pan.x + delta.x, this.pan.y + delta.y);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            _ => {
-                                let delta_y = f32::from(event.delta.pixel_delta(px(32.0)).y);
-                                if delta_y.abs() <= f32::EPSILON {
-                                    return;
-                                }
-                                let (canvas_w, canvas_h) = this.measured_canvas_size();
-                                let old_scale = this.effective_scale(canvas_w, canvas_h);
-                                let new_scale = old_scale * (delta_y * 0.0025).exp();
-                                this.zoom_at_window_position(new_scale, event.position, cx);
-                                cx.stop_propagation();
-                            }
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.panning = Some(PanDrag {
-                                button: MouseButton::Middle,
-                                start_pos: event.position,
-                                start_pan: this.pan,
-                            });
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            let (canvas_w, canvas_h) = this.measured_canvas_size();
-                            if event.click_count >= 2 {
-                                let fit = this.compute_fit_scale(canvas_w, canvas_h);
-                                if matches!(this.zoom_mode, ImageZoomMode::Fit) {
-                                    this.pan = point(px(0.0), px(0.0));
-                                    this.set_custom_zoom(if fit >= 0.99 { 2.0 } else { 1.0 }, cx);
-                                } else {
-                                    this.reset_to_fit(cx);
-                                }
-                                cx.stop_propagation();
-                                return;
-                            }
-                            let fit = this.compute_fit_scale(canvas_w, canvas_h);
-                            if this.effective_scale(canvas_w, canvas_h) > fit + 0.01 {
-                                this.panning = Some(PanDrag {
-                                    button: MouseButton::Left,
-                                    start_pos: event.position,
-                                    start_pan: this.pan,
-                                });
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        let Some(drag) = this.panning else {
-                            return;
-                        };
-                        if event.pressed_button == Some(drag.button) {
-                            this.pan = point(
-                                drag.start_pan.x + (event.position.x - drag.start_pos.x),
-                                drag.start_pan.y + (event.position.y - drag.start_pos.y),
-                            );
-                        } else {
-                            this.panning = None;
-                        }
-                        cx.notify();
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Middle,
-                        cx.listener(|this, _, _, cx| {
-                            if this.panning.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Middle,
-                        cx.listener(|this, _, _, cx| {
-                            if this.panning.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if this.panning.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if this.panning.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, window, _| {
-                                let prev = bounds_cell.get();
-                                bounds_cell.set(bounds);
-                                if (f32::from(bounds.size.width) - f32::from(prev.size.width)).abs()
-                                    > 0.5
-                                    || (f32::from(bounds.size.height) - f32::from(prev.size.height))
-                                        .abs()
-                                        > 0.5
-                                {
-                                    window.refresh();
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
                     .child(
                         div()
                             .id(self.control_id("inspection-content"))
                             .test_support()
                             .absolute()
-                            .left(px(image_left))
-                            .top(px(image_top))
-                            .w(px(display_w))
-                            .h(px(display_h))
+                            .left(image.origin.x - clip.origin.x)
+                            .top(image.origin.y - clip.origin.y)
+                            .w(image.size.width)
+                            .h(image.size.height)
+                            // A transparent image or diagram is drawn for the page's background,
+                            // not for the dark one here.
+                            .when(
+                                is_lightbox && self.known_natural_size().is_some(),
+                                |element| element.bg(page_background),
+                            )
                             .child(
                                 img(self.source.clone())
                                     .id(self.control_id("animated-image"))
@@ -613,30 +522,266 @@ impl Render for ImageInspectionState {
                                     .object_fit(ObjectFit::Contain),
                             ),
                     ),
-            )
-            .when(self.show_footer, |root| {
-                root.child(
-                    h_flex()
-                        .w_full()
-                        .h_7()
-                        .flex_shrink_0()
-                        .px_3()
-                        .justify_between()
-                        .items_center()
-                        .border_t_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("Pinch or scroll wheel to zoom · Two-finger scroll or drag to pan · Double-click to reset")
-                        .child(if is_fit {
-                            format!("Fit ({zoom_pct}%)")
-                        } else {
-                            format!("{zoom_pct}%")
-                        }),
-                )
+            );
+        Self::with_gestures(viewport, cx)
+            .when(self.panning.is_some(), |element| element.cursor_grabbing())
+            .when(self.panning.is_none() && is_zoomed_beyond_fit, |element| {
+                element.cursor_grab()
             })
+            .into_any_element()
     }
+
+    fn with_gestures<E: InteractiveElement>(viewport: E, cx: &mut Context<Self>) -> E {
+        viewport
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                let delta = event.delta;
+                if !delta.is_finite() || delta.abs() <= f32::EPSILON {
+                    return;
+                }
+                let (canvas_w, canvas_h) = this.measured_canvas_size();
+                let old_scale = this.effective_scale(canvas_w, canvas_h);
+                let factor = (1.0 + delta).max(0.01);
+                this.zoom_at_window_position(old_scale * factor, event.position, cx);
+                cx.stop_propagation();
+            }))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let is_zoom_modifier = event.modifiers.control || event.modifiers.platform;
+                match event.delta {
+                    ScrollDelta::Pixels(delta) if !is_zoom_modifier => {
+                        if f32::from(delta.x).abs() <= f32::EPSILON
+                            && f32::from(delta.y).abs() <= f32::EPSILON
+                        {
+                            return;
+                        }
+                        this.pan = point(this.pan.x + delta.x, this.pan.y + delta.y);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {
+                        let delta_y = f32::from(event.delta.pixel_delta(px(32.0)).y);
+                        if delta_y.abs() <= f32::EPSILON {
+                            return;
+                        }
+                        let (canvas_w, canvas_h) = this.measured_canvas_size();
+                        let old_scale = this.effective_scale(canvas_w, canvas_h);
+                        let new_scale = old_scale * (delta_y * 0.0025).exp();
+                        this.zoom_at_window_position(new_scale, event.position, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.panning = Some(PanDrag {
+                        button: MouseButton::Middle,
+                        start_pos: event.position,
+                        start_pan: this.pan,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.background_press =
+                        (!this.image_bounds().contains(&event.position)).then_some(event.position);
+                    let (canvas_w, canvas_h) = this.measured_canvas_size();
+                    if event.click_count >= 2 {
+                        let fit = this.compute_fit_scale(canvas_w, canvas_h);
+                        if matches!(this.zoom_mode, ImageZoomMode::Fit) {
+                            this.pan = point(px(0.0), px(0.0));
+                            this.set_custom_zoom(if fit >= 0.99 { 2.0 } else { 1.0 }, cx);
+                        } else {
+                            this.reset_to_fit(cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let fit = this.compute_fit_scale(canvas_w, canvas_h);
+                    if this.effective_scale(canvas_w, canvas_h) > fit + 0.01 {
+                        this.panning = Some(PanDrag {
+                            button: MouseButton::Left,
+                            start_pos: event.position,
+                            start_pan: this.pan,
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let Some(drag) = this.panning else {
+                    return;
+                };
+                if event.pressed_button == Some(drag.button) {
+                    this.pan = point(
+                        drag.start_pan.x + (event.position.x - drag.start_pos.x),
+                        drag.start_pan.y + (event.position.y - drag.start_pos.y),
+                    );
+                } else {
+                    this.panning = None;
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    if this.panning.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    if this.panning.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if this.panning.take().is_some() {
+                        cx.notify();
+                    }
+                    this.finish_background_press(event.position, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.background_press = None;
+                    if this.panning.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
+    /// The zoom controls: one small group that floats over the image.
+    pub(crate) fn render_zoom_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette(cx);
+        let is_fit = matches!(self.zoom_mode, ImageZoomMode::Fit);
+        let is_actual_size =
+            matches!(self.zoom_mode, ImageZoomMode::Custom(zoom) if (zoom - 1.0).abs() < 0.01);
+        media_overlay(&palette, cx)
+            .id(self.control_id("zoom-controls"))
+            .test_support()
+            .gap_0p5()
+            .p_0p5()
+            .child(
+                media_button(self.control_id("zoom-out"), &palette, false, cx)
+                    .icon(IconName::Minus)
+                    .accessibility_label("Zoom out")
+                    .tooltip("Zoom out (-)")
+                    .on_click(cx.listener(|this, _, _, cx| this.step_zoom(0.8, cx))),
+            )
+            .child(
+                media_button(self.control_id("zoom-readout"), &palette, false, cx)
+                    // Wide enough for four characters, so the group keeps still while zooming.
+                    .min_w(rems(3.25))
+                    .label(format!("{}%", self.zoom_percentage()))
+                    .tooltip("Fit to view (0)")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_to_fit(cx))),
+            )
+            .child(
+                media_button(self.control_id("zoom-in"), &palette, false, cx)
+                    .icon(IconName::Plus)
+                    .accessibility_label("Zoom in")
+                    .tooltip("Zoom in (+)")
+                    .on_click(cx.listener(|this, _, _, cx| this.step_zoom(1.25, cx))),
+            )
+            .child(
+                media_button(self.control_id("fit"), &palette, is_fit, cx)
+                    .ml_2()
+                    .label("Fit")
+                    .aria_selected(is_fit)
+                    .tooltip("Fit to view (0)")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_to_fit(cx))),
+            )
+            .child(
+                media_button(self.control_id("zoom-100"), &palette, is_actual_size, cx)
+                    .label("1:1")
+                    .aria_selected(is_actual_size)
+                    .tooltip("Actual size (1)")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_actual_size(cx))),
+            )
+            .into_any_element()
+    }
+}
+
+/// The surface of anything that floats over an image: opaque enough to stay readable over a white
+/// image and a black one.
+pub(crate) fn media_overlay(palette: &OxidePalette, cx: &App) -> Div {
+    h_flex()
+        .occlude()
+        .flex_shrink_0()
+        .items_center()
+        .rounded(cx.theme().radius_lg)
+        .bg(palette.media_overlay())
+        .text_color(palette.text)
+}
+
+/// A quiet button on a [`media_overlay`], in the colors of `palette` rather than of the theme.
+pub(crate) fn media_button(
+    id: impl Into<SharedString>,
+    palette: &OxidePalette,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    let foreground = if selected {
+        palette.text_bright
+    } else {
+        palette.text_muted
+    };
+    Button::new(id.into())
+        .small()
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(foreground)
+                .hover_foreground(palette.text_bright)
+                .hover(palette.element_hover)
+                .active(palette.border_focused),
+        )
+        .selected(selected)
+}
+
+impl Render for ImageInspectionState {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.take_focus_request() {
+            self.focus_handle.focus(window, cx);
+        }
+        let viewport = self.render_viewport(None, window, cx);
+        let controls = self.render_zoom_controls(cx);
+
+        div()
+            .id(self.control_id("inspection"))
+            .track_focus(&self.focus_handle)
+            .when(self.focus_handle.is_focused(window), |el| {
+                el.focus_ring_style(window, cx)
+            })
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .on_key_down(cx.listener(|this, event, _, cx| this.handle_key(event, cx)))
+            .child(viewport)
+            .child(floating_controls(controls))
+    }
+}
+
+/// Centers the zoom controls over the bottom of the surface they are placed in.
+pub(crate) fn floating_controls(controls: AnyElement) -> Div {
+    h_flex()
+        .absolute()
+        .bottom_3()
+        .left_0()
+        .right_0()
+        .justify_center()
+        .child(controls)
 }
 
 #[cfg(test)]
