@@ -414,11 +414,13 @@ impl OxygenItem {
                             })
                     }),
             )
-            .child(panel::footer_band(cx).child(if this.keep_display_on {
-                "The display stays on while Oxygen keeps the computer awake."
-            } else {
-                "The display can still sleep."
-            }))
+            .child(panel::footer_band(cx).child(div().flex_1().min_w_0().child(
+                if this.keep_display_on {
+                    "The display stays on while Oxygen keeps the computer awake."
+                } else {
+                    "The display can still sleep."
+                },
+            )))
     }
 }
 
