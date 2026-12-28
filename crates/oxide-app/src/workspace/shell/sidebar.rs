@@ -54,6 +54,9 @@ impl Render for DragSidebarFiles {
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
+/// Height of the Files sheet when a double-click on its handle collapsed it to the header bar.
+const FILES_COLLAPSED_HEIGHT: f32 = 36.0;
+
 /// Opacity of black laid over the sidebar surface to tint the Files sheet, and of its upward
 /// shadow, in the dark and light themes.
 const FILES_SHEET_TINT: (f32, f32) = (0.14, 0.035);
@@ -1511,6 +1514,7 @@ impl WorkspaceShell {
     ) -> impl IntoElement {
         let (
             files_fraction,
+            files_collapsed,
             folded_projects,
             folded_ssh_hosts,
             entries,
@@ -1521,6 +1525,7 @@ impl WorkspaceShell {
             let m = self.model.read(cx);
             (
                 m.files_fraction(),
+                m.files_collapsed(),
                 m.folded_projects.clone(),
                 m.folded_ssh_hosts.clone(),
                 sidebar_entries(&m.tabs, &m.projects),
@@ -2800,8 +2805,14 @@ impl WorkspaceShell {
                             .relative()
                             .w_full()
                             .flex_shrink_0()
-                            .h(relative(files_fraction))
-                            .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
+                            .when(files_collapsed, |el| {
+                                el.h(px(FILES_COLLAPSED_HEIGHT))
+                                    .min_h(px(FILES_COLLAPSED_HEIGHT))
+                            })
+                            .when(!files_collapsed, |el| {
+                                el.h(relative(files_fraction))
+                                    .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
+                            })
                             .border_t_1()
                             .border_color(palette.border)
                             // The Files view is a sheet resting on the Terminals list: a hair
@@ -2837,7 +2848,7 @@ impl WorkspaceShell {
                                     })
                                     .on_double_click(move |_, _, cx| {
                                         model_for_files_reset
-                                            .update(cx, |m, cx| m.set_files_fraction(None, cx));
+                                            .update(cx, |m, cx| m.toggle_files_snap(cx));
                                     }),
                             ),
                     ),

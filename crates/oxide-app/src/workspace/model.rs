@@ -113,6 +113,8 @@ pub struct WorkspaceModel {
     pub sidebar_width: Option<f32>,
     /// The Files view's share of the sidebar's height; `None` is [`DEFAULT_FILES_FRACTION`].
     pub files_fraction: Option<f32>,
+    /// Whether the Files view is collapsed to its header bar, by a double-click on its handle.
+    pub files_collapsed: bool,
     pub tools_width: Option<f32>,
     pub layouts: ProjectLayouts,
     pub last_half: BTreeMap<u32, Half>,
@@ -238,6 +240,7 @@ impl WorkspaceModel {
             show_settings: false,
             sidebar_width,
             files_fraction,
+            files_collapsed: false,
             tools_width,
             layouts,
             last_half,
@@ -564,18 +567,40 @@ impl WorkspaceModel {
         self.files_fraction.unwrap_or(DEFAULT_FILES_FRACTION)
     }
 
-    /// Sets the Files view's share of the sidebar's height; `None` restores the default.
+    /// Whether the Files view is collapsed to its header bar.
+    pub fn files_collapsed(&self) -> bool {
+        self.files_collapsed
+    }
+
+    /// Sets the Files view's share of the sidebar's height; `None` restores the default. Any
+    /// drag or reset expands the Files view out of its collapsed state.
     pub fn set_files_fraction(&mut self, fraction: Option<f32>, cx: &mut Context<Self>) {
         let fraction = fraction
             .filter(|f| f.is_finite())
             .map(|f| (f.clamp(MIN_FILES_FRACTION, MAX_FILES_FRACTION) * 1000.0).round() / 1000.0);
-        if self.files_fraction == fraction {
+        if self.files_fraction == fraction && !self.files_collapsed {
             return;
         }
         self.files_fraction = fraction;
+        self.files_collapsed = false;
         if fraction.is_some() {
             self.schedule_layout_save(cx);
         } else {
+            preferences::set_files_fraction(&CoreGlobal::read(cx).storage, None);
+        }
+        cx.notify();
+    }
+
+    /// Double-click on the Files handle: collapse the Files view to its header bar while it
+    /// rests at the default height, and restore the default height otherwise.
+    pub fn toggle_files_snap(&mut self, cx: &mut Context<Self>) {
+        let at_default =
+            !self.files_collapsed && (self.files_fraction() - DEFAULT_FILES_FRACTION).abs() < 0.01;
+        if at_default {
+            self.files_collapsed = true;
+        } else {
+            self.files_collapsed = false;
+            self.files_fraction = None;
             preferences::set_files_fraction(&CoreGlobal::read(cx).storage, None);
         }
         cx.notify();
@@ -1895,5 +1920,49 @@ mod tests {
             m.tabs[0].status = None;
             assert!(!m.select_next_attention_terminal(cx));
         });
+    }
+
+    #[gpui_kit::test]
+    async fn files_snap_toggle_cycles_between_default_and_collapsed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage.clone(), cx);
+        });
+
+        let model = cx.new(WorkspaceModel::new);
+        cx.run_until_parked();
+
+        model.update(cx, |m, cx| {
+            // At the default fraction: the first double-click collapses the sheet.
+            m.toggle_files_snap(cx);
+            assert!(m.files_collapsed);
+
+            // Collapsed: the next double-click restores the default.
+            m.toggle_files_snap(cx);
+            assert!(!m.files_collapsed);
+            assert_eq!(m.files_fraction, None);
+            assert_eq!(m.files_fraction(), DEFAULT_FILES_FRACTION);
+
+            // Dragged to a custom fraction: the toggle restores the default instead of collapsing.
+            m.set_files_fraction(Some(0.3), cx);
+            assert!(!m.files_collapsed);
+            m.toggle_files_snap(cx);
+            assert!(!m.files_collapsed);
+            assert_eq!(m.files_fraction, None);
+
+            // Dragging while collapsed expands the sheet back out.
+            m.toggle_files_snap(cx);
+            assert!(m.files_collapsed);
+            m.set_files_fraction(Some(0.4), cx);
+            assert!(!m.files_collapsed);
+            assert_eq!(m.files_fraction, Some(0.4));
+        });
+        cx.run_until_parked();
     }
 }
