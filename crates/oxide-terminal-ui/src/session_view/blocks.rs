@@ -1,6 +1,7 @@
 //! The Command blocks, oldest first.
 
 use std::cell::RefCell;
+use std::f32::consts::GOLDEN_RATIO;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -351,8 +352,13 @@ impl TerminalSessionView {
                                     .occlude(true)
                                     .child(
                                         // The $ hangs in the gutter, so the command keeps its output's text edge.
+                                        // Text has no baseline to align on, so the parts share the
+                                        // line height that keeps them on the command's first line.
                                         h_flex()
-                                            .items_baseline()
+                                            .items_start()
+                                            .line_height(
+                                                px((term_font_size * GOLDEN_RATIO).round()),
+                                            )
                                             .gap(px(8.))
                                             .pl(px(14.))
                                             .pr(px(20.))
@@ -361,6 +367,7 @@ impl TerminalSessionView {
                                             .text_size(px(term_font_size))
                                             .child(
                                                 div()
+                                                    .debug_selector(|| "block-prompt".into())
                                                     .flex_none()
                                                     .w(px(8.))
                                                     .mr(px(4.))
@@ -369,6 +376,7 @@ impl TerminalSessionView {
                                             )
                                             .child(
                                                 div()
+                                                    .debug_selector(|| "block-command".into())
                                                     .flex_1()
                                                     .min_w_0()
                                                     .font_semibold()
@@ -378,6 +386,7 @@ impl TerminalSessionView {
                                             .when(!status_text.is_empty(), |row| {
                                                 row.child(
                                                     div()
+                                                        .debug_selector(|| "block-status".into())
                                                         .flex_none()
                                                         .text_size(px(11.))
                                                         .text_color(status_color)

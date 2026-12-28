@@ -194,7 +194,7 @@ impl TerminalSessionView {
 
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(1, composer::COMPOSER_MAX_ROWS)
                 .submit_on_enter(true)
                 .placeholder("")
         });
