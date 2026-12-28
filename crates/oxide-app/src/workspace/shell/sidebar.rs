@@ -51,10 +51,12 @@ impl Render for DragSidebarFiles {
     }
 }
 
-/// Neither sidebar pane shrinks below this, however small the window gets.
+/// The Terminals pane never shrinks below this, however small the window gets; the Files sheet
+/// may be dragged down to its collapsed height instead.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
-/// Height of the Files sheet when a double-click on its handle collapsed it to the header bar.
+/// Height of the Files sheet when a double-click on its handle collapsed it to the header bar,
+/// and the smallest height the sheet can be dragged to.
 const FILES_COLLAPSED_HEIGHT: f32 = 36.0;
 
 /// Opacity of black laid over the sidebar surface to tint the Files sheet, and of its upward
@@ -2647,7 +2649,8 @@ impl WorkspaceShell {
                             return;
                         }
                         let y: f32 = ev.event.position.y.into();
-                        let fraction = (top + height - y) / height;
+                        let fraction =
+                            ((top + height - y) / height).max(FILES_COLLAPSED_HEIGHT / height);
                         model_for_files_drag
                             .update(cx, |m, cx| m.set_files_fraction(Some(fraction), cx));
                     })
@@ -2811,7 +2814,7 @@ impl WorkspaceShell {
                             })
                             .when(!files_collapsed, |el| {
                                 el.h(relative(files_fraction))
-                                    .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
+                                    .min_h(px(FILES_COLLAPSED_HEIGHT))
                             })
                             .border_t_1()
                             .border_color(palette.border)

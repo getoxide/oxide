@@ -34,8 +34,9 @@ pub const DEFAULT_MERGED_PR_LINGER_SECS: u64 = 5;
 /// Supported linger durations (in seconds) exposed in Settings -> GitHub.
 pub const MERGED_PR_LINGER_OPTIONS: &[u64] = &[0, 3, 5, 10, 15, 30];
 
-/// The smallest and largest share of the sidebar's height the Files view can take.
-pub const MIN_FILES_FRACTION: f32 = 0.15;
+/// The smallest and largest share of the sidebar's height the Files view can take. The minimum
+/// is low enough that the sheet can be dragged all the way down to its collapsed height.
+pub const MIN_FILES_FRACTION: f32 = 0.04;
 pub const MAX_FILES_FRACTION: f32 = 0.85;
 
 const SIDEBAR_PANEL: &str = "sidebar";
