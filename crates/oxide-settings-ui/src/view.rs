@@ -37,8 +37,8 @@ use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{
     self, AUTO_SAVE_DELAY_OPTIONS, AutoIndentOption, AutoSaveOption,
     CURSOR_SURROUNDING_LINES_OPTIONS, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
-    MERGED_PR_LINGER_OPTIONS, RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
-    footer_shown, set_footer_shown,
+    MERGED_PR_LINGER_OPTIONS, MarkdownTablesOption, RenderWhitespaceOption, TAB_SIZE_OPTIONS,
+    WordWrapOption, footer_shown, set_footer_shown,
 };
 use oxide_ui::shortcuts::{
     ParsedShortcut, SETTINGS_CONTEXT, SHORTCUT_RECORDER_CONTEXT, SHORTCUT_SPECS, SettingsTab,
@@ -267,6 +267,7 @@ struct FontRoleSelects {
 struct CodeSelects {
     tab_size: SelectEntity,
     word_wrap: SelectEntity,
+    markdown_tables: SelectEntity,
     line_numbers: SelectEntity,
     render_whitespace: SelectEntity,
     auto_indent: SelectEntity,
@@ -519,6 +520,10 @@ const WORD_WRAP: &[(WordWrapOption, &str)] = &[
     (WordWrapOption::WordWrapColumn, "At column"),
     (WordWrapOption::Bounded, "Bounded"),
 ];
+const MARKDOWN_TABLES: &[(MarkdownTablesOption, &str)] = &[
+    (MarkdownTablesOption::Scroll, "Scroll"),
+    (MarkdownTablesOption::Wrap, "Wrap"),
+];
 const LINE_NUMBERS: &[(LineNumbersOption, &str)] = &[
     (LineNumbersOption::On, "On"),
     (LineNumbersOption::Off, "Off"),
@@ -713,6 +718,13 @@ impl SettingsView {
                 window,
                 cx,
             ),
+            markdown_tables: new_select(
+                enum_options(MARKDOWN_TABLES),
+                &enum_value(&s.markdown_tables),
+                false,
+                window,
+                cx,
+            ),
             line_numbers: new_select(
                 enum_options(LINE_NUMBERS),
                 &enum_value(&s.line_numbers),
@@ -902,6 +914,13 @@ impl SettingsView {
             window,
             cx,
             |c, v| c.word_wrap = v,
+        );
+        Self::bind_code_select::<MarkdownTablesOption>(
+            &mut subscriptions,
+            &code_selects.markdown_tables,
+            window,
+            cx,
+            |c, v| c.markdown_tables = v,
         );
         Self::bind_code_select::<LineNumbersOption>(
             &mut subscriptions,
@@ -1473,6 +1492,12 @@ impl SettingsView {
         };
         set(&sel.tab_size, s.tab_size.to_string().into(), window, cx);
         set(&sel.word_wrap, enum_value(&s.word_wrap), window, cx);
+        set(
+            &sel.markdown_tables,
+            enum_value(&s.markdown_tables),
+            window,
+            cx,
+        );
         set(&sel.line_numbers, enum_value(&s.line_numbers), window, cx);
         set(
             &sel.render_whitespace,
@@ -2341,6 +2366,15 @@ impl SettingsView {
                     "Cursor surrounding lines",
                     Some("Minimum lines kept visible above and below the cursor."),
                     &sel.cursor_surrounding_lines,
+                    120.0,
+                ),
+                Self::select_row(
+                    p,
+                    "Markdown tables",
+                    Some(
+                        "In the Markdown preview, scroll wide tables sideways or wrap their text to fit.",
+                    ),
+                    &sel.markdown_tables,
                     120.0,
                 ),
             ],

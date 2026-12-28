@@ -271,7 +271,7 @@ impl CodeWorkbenchView {
                     && !(self.project_id.is_some() && is_github_image_url(url)))
         };
 
-        let md_style = obsidian_markdown_text_view_style(cx);
+        let md_style = obsidian_markdown_text_view_style(self.settings.markdown_tables, cx);
         let inline_code_style = obsidian_inline_code_style(cx);
         let blockquote_style = obsidian_blockquote_style(cx);
         let list_style = obsidian_list_style(cx);

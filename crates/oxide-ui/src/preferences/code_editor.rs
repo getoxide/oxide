@@ -27,6 +27,17 @@ pub enum WordWrapOption {
     Bounded,
 }
 
+/// What a table wider than the Markdown preview does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MarkdownTablesOption {
+    /// Columns keep a readable width and the table scrolls sideways.
+    #[default]
+    Scroll,
+    /// Columns shrink to fit the preview and their text wraps.
+    Wrap,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LineNumbersOption {
@@ -104,6 +115,8 @@ pub struct CodeEditorSettings {
     pub cursor_surrounding_lines: u16,
     pub scroll_beyond_last_line: bool,
     pub line_height: f32,
+    #[serde(default)]
+    pub markdown_tables: MarkdownTablesOption,
 }
 
 impl Default for CodeEditorSettings {
@@ -131,6 +144,7 @@ impl Default for CodeEditorSettings {
             cursor_surrounding_lines: DEFAULT_CURSOR_SURROUNDING_LINES,
             scroll_beyond_last_line: false,
             line_height: 0.0,
+            markdown_tables: MarkdownTablesOption::Scroll,
         }
     }
 }
@@ -272,6 +286,29 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&enabled).expect("serialize"))
                 .expect("roundtrip");
         assert!(roundtrip.format_on_save);
+    }
+
+    #[test]
+    fn markdown_tables_default_to_scroll_and_roundtrip() {
+        let mut stored =
+            serde_json::to_value(CodeEditorSettings::default()).expect("serialize defaults");
+        stored
+            .as_object_mut()
+            .expect("an object")
+            .remove("markdownTables")
+            .expect("the option is stored as markdownTables");
+        let legacy: CodeEditorSettings =
+            serde_json::from_value(stored).expect("deserialize legacy settings");
+        assert_eq!(legacy.markdown_tables, MarkdownTablesOption::Scroll);
+
+        let wrapped = CodeEditorSettings {
+            markdown_tables: MarkdownTablesOption::Wrap,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&wrapped).expect("serialize");
+        assert_eq!(json["markdownTables"], "wrap");
+        let roundtrip: CodeEditorSettings = serde_json::from_value(json).expect("roundtrip");
+        assert_eq!(roundtrip, wrapped);
     }
 
     #[test]
