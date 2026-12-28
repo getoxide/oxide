@@ -186,7 +186,8 @@ impl ImageInspectionState {
     }
 
     fn set_standard_size(&mut self, cx: &mut Context<Self>) {
-        self.set_view(ImageView::standard(), cx);
+        let view = self.framing().standard_view();
+        self.set_view(view, cx);
     }
 
     fn step_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {

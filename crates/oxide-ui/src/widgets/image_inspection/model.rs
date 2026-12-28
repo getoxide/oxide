@@ -21,16 +21,6 @@ pub(super) struct ImageView {
     pan: Point<Pixels>,
 }
 
-impl ImageView {
-    /// The standard size (100%), centred.
-    pub(super) fn standard() -> Self {
-        Self {
-            zoom: Some(1.0),
-            pan: Point::default(),
-        }
-    }
-}
-
 /// An [`ImageView`] within the limits: what is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Placement {
@@ -104,6 +94,11 @@ impl Framing {
             is_opening: self.is_opening(zoom),
             can_move: limit.x > px(0.0) || limit.y > px(0.0),
         }
+    }
+
+    /// The standard size (100%), centred.
+    pub(super) fn standard_view(&self) -> ImageView {
+        self.zoom_to(ImageView::default(), 1.0, Point::default())
     }
 
     /// Zooms to `zoom`, keeping the point of the image at `anchor` (from the centre of the view) in
@@ -206,7 +201,7 @@ mod tests {
         // 2000 × 1500 is 3000 × 2250 at 100%. Doubling it around (50, 40) moves the centre from
         // (10, -20) to (-30, -80).
         let framing = Framing::new(CANVAS, Some((2000, 1500)));
-        let view = framing.pan_by(ImageView::standard(), at(10.0, -20.0));
+        let view = framing.pan_by(framing.standard_view(), at(10.0, -20.0));
         let zoomed = framing.place(framing.zoom_to(view, 2.0, at(50.0, 40.0)));
         assert!((zoomed.pan.x - px(-30.0)).abs() < px(0.01));
         assert!((zoomed.pan.y - px(-80.0)).abs() < px(0.01));
@@ -215,9 +210,9 @@ mod tests {
     #[test]
     fn the_image_moves_exactly_as_when_part_of_it_is_hidden() {
         let framing = Framing::new(CANVAS, Some((2000, 100)));
-        let placement = framing.place(ImageView::standard());
+        let placement = framing.place(framing.standard_view());
         assert!(placement.can_move, "3000 wide in a view of 1000");
-        let moved = framing.place(framing.pan_by(ImageView::standard(), at(5000.0, 5000.0)));
+        let moved = framing.place(framing.pan_by(framing.standard_view(), at(5000.0, 5000.0)));
         assert_eq!(moved.pan, at(1000.0, 0.0));
         assert!(!framing.place(ImageView::default()).can_move);
     }
@@ -226,7 +221,7 @@ mod tests {
     fn a_view_without_a_size_yet_does_not_break_the_geometry() {
         for canvas in [Size::default(), size(px(1000.0), px(0.0))] {
             let framing = Framing::new(canvas, None);
-            let view = framing.pan_by(ImageView::standard(), at(50.0, 50.0));
+            let view = framing.pan_by(framing.standard_view(), at(50.0, 50.0));
             let placement = framing.place(framing.zoom_by(view, f32::NAN, at(1.0, 1.0)));
             assert!(placement.zoom.is_finite());
             assert!(f32::from(placement.pan.x + placement.pan.y).is_finite());

@@ -687,6 +687,18 @@ fn resizing_the_window_keeps_the_image_within_the_limits(cx: &mut TestAppContext
     }
 }
 
+/// For an image that fits, "1:1" and "Fit" are the same size, so they also resize alike.
+#[gpui_kit::test]
+fn one_to_one_at_the_opening_size_still_follows_the_window(cx: &mut TestAppContext) {
+    let viewer = Viewer::tab(cx, "small.png", &png(510, 140));
+    viewer.click(cx, "zoom-100");
+    cx.simulate_window_resize(viewer.handle, size(px(500.), px(500.)));
+    cx.run_until_parked();
+    let (view, image) = (viewer.view(cx), viewer.image(cx));
+    assert!((view.size.width - image.size.width).abs() <= px(1.));
+    assert!(viewer.zoom_out_is_disabled(cx));
+}
+
 #[gpui_kit::test]
 fn the_keyboard_still_works_after_the_zoom_out_button_disables_itself(cx: &mut TestAppContext) {
     let viewer = Viewer::local_image(cx, 510, 140);
