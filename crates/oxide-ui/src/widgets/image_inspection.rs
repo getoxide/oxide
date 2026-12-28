@@ -1,7 +1,9 @@
-//! Reusable native image inspection with fit/actual-size zoom, cursor anchoring and pan.
+//! Reusable native image inspection: input, focus and drawing. The size, zoom and movement rules
+//! live in [`model`].
 //!
 //! Pixel geometry is limited to measured viewports, natural raster dimensions and cursor deltas.
-//! Layout minima and inspection spacing are resolved from `rem`.
+
+mod model;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -9,56 +11,30 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, ThemeStyled as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, ThemeStyled as _,
+    h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Bounds, Context, FocusHandle, Image, ImageSource, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
-    canvas, div, img, point, px, rems,
+    App, Bounds, Context, FocusHandle, Image, ImageFormat, ImageSource, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement as _, PinchEvent, Pixels, Point, Render, RenderImage, SMOOTH_SVG_SCALE_FACTOR,
+    ScrollDelta, ScrollEvent, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, TestSupportExt as _, Window, canvas, div, img, point, px, size,
 };
 
+use self::model::{Framing, ImageView, Placement};
 use crate::theme::OxideTheme;
 
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 8.0;
 const PAN_STEP_PX: f32 = 40.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ImageZoomMode {
-    Fit,
-    Custom(f32),
-}
-
+/// A drag in progress. `pan` follows the pointer past the edges of the image, so the image starts
+/// moving back only when the pointer is back where it stopped.
 #[derive(Clone, Copy)]
 struct PanDrag {
     button: MouseButton,
-    start_pos: Point<Pixels>,
-    start_pan: Point<Pixels>,
-}
-
-/// Computes the pan that keeps the source pixel under `cursor_rel` stationary across a zoom.
-pub fn zoom_around_cursor(
-    old_scale: f32,
-    new_scale: f32,
-    old_pan: Point<Pixels>,
-    cursor_rel: Point<Pixels>,
-) -> Point<Pixels> {
-    if old_scale <= f32::EPSILON {
-        return old_pan;
-    }
-    let ratio = new_scale / old_scale;
-    let cursor_x = f32::from(cursor_rel.x);
-    let cursor_y = f32::from(cursor_rel.y);
-    let pan_x = f32::from(old_pan.x);
-    let pan_y = f32::from(old_pan.y);
-    point(
-        px(cursor_x - (cursor_x - pan_x) * ratio),
-        px(cursor_y - (cursor_y - pan_y) * ratio),
-    )
+    position: Point<Pixels>,
+    pan: Point<Pixels>,
 }
 
 /// Retained image-inspection behavior. Owners embed the entity and may replace its image without
@@ -67,12 +43,12 @@ pub struct ImageInspectionState {
     id: SharedString,
     source: ImageSource,
     natural_size: Option<(u32, u32)>,
-    zoom_mode: ImageZoomMode,
-    pan: Point<Pixels>,
+    /// Dimensions of the decoded image, for a file that does not declare its own.
+    decoded_size: Cell<Option<(u32, u32)>>,
+    view: ImageView,
     panning: Option<PanDrag>,
     show_footer: bool,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
-    canvas_margin: Cell<Option<Pixels>>,
     focus_handle: FocusHandle,
     focus_on_next_render: Cell<bool>,
 }
@@ -107,12 +83,11 @@ impl ImageInspectionState {
             id: id.into(),
             source,
             natural_size,
-            zoom_mode: ImageZoomMode::Fit,
-            pan: point(px(0.0), px(0.0)),
+            decoded_size: Cell::new(None),
+            view: ImageView::default(),
             panning: None,
             show_footer: false,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
-            canvas_margin: Cell::new(None),
             focus_handle: cx.focus_handle(),
             focus_on_next_render: Cell::new(false),
         }
@@ -152,6 +127,7 @@ impl ImageInspectionState {
         let same_dimensions = self.natural_size == natural_size && natural_size.is_some();
         self.source = source;
         self.natural_size = natural_size;
+        self.decoded_size.set(None);
         if !same_dimensions {
             self.reset_to_fit(cx);
         } else {
@@ -167,97 +143,123 @@ impl ImageInspectionState {
         self.focus_on_next_render.set(true);
     }
 
+    /// The zoom, where 100% is the standard size.
     pub fn zoom_percentage(&self) -> u32 {
-        let (canvas_w, canvas_h) = self.measured_canvas_size();
-        let scale = self.effective_scale(canvas_w, canvas_h);
-        (scale * 100.0).round() as u32
+        self.placement().percentage()
     }
 
+    /// Distance of the image's centre from the centre of the viewport.
     pub fn pan(&self) -> Point<Pixels> {
-        self.pan
+        self.placement().pan
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
-    /// Uses the exact measured viewport after layout; the fallback only covers the first frame.
-    fn measured_canvas_size(&self) -> (f32, f32) {
-        let bounds = self.canvas_bounds.get();
-        let width = f32::from(bounds.size.width);
-        let height = f32::from(bounds.size.height);
-        (
-            if width > 1.0 { width } else { 320.0 },
-            if height > 1.0 { height } else { 240.0 },
+    fn framing(&self) -> Framing {
+        Framing::new(
+            self.canvas_bounds.get().size,
+            self.natural_size.or(self.decoded_size.get()),
         )
     }
 
-    fn canvas_margin_px(&self) -> f32 {
-        // First-frame fallback: 2.5 rem at Oxide's standard 16 px base. Render replaces it with
-        // the actual rem-resolved margin before any measured viewport is used.
-        self.canvas_margin.get().map_or(40.0, f32::from)
+    fn placement(&self) -> Placement {
+        self.framing().place(self.view)
     }
 
-    fn compute_fit_scale(&self, canvas_w: f32, canvas_h: f32) -> f32 {
-        let margin = self.canvas_margin_px();
-        let usable_w = (canvas_w - margin).max(1.0);
-        let usable_h = (canvas_h - margin).max(1.0);
-        match self.natural_size {
-            Some((width, height)) if width > 0 && height > 0 => (usable_w / width as f32)
-                .min(usable_h / height as f32)
-                .min(1.0),
-            _ => 1.0,
-        }
-    }
-
-    fn effective_scale(&self, canvas_w: f32, canvas_h: f32) -> f32 {
-        match self.zoom_mode {
-            ImageZoomMode::Fit => self.compute_fit_scale(canvas_w, canvas_h),
-            ImageZoomMode::Custom(zoom) => zoom,
-        }
+    fn set_view(&mut self, view: ImageView, cx: &mut Context<Self>) {
+        self.view = view;
+        let placement = self.placement();
+        self.panning = self
+            .panning
+            .filter(|_| placement.can_move)
+            .map(|drag| PanDrag {
+                pan: placement.pan,
+                ..drag
+            });
+        cx.notify();
     }
 
     fn reset_to_fit(&mut self, cx: &mut Context<Self>) {
-        self.zoom_mode = ImageZoomMode::Fit;
-        self.pan = point(px(0.0), px(0.0));
-        self.panning = None;
-        cx.notify();
+        self.set_view(ImageView::default(), cx);
     }
 
-    fn set_custom_zoom(&mut self, next: f32, cx: &mut Context<Self>) {
-        self.zoom_mode = ImageZoomMode::Custom(next.clamp(MIN_ZOOM, MAX_ZOOM));
-        cx.notify();
-    }
-
-    fn set_actual_size(&mut self, cx: &mut Context<Self>) {
-        self.pan = point(px(0.0), px(0.0));
-        self.set_custom_zoom(1.0, cx);
+    fn set_standard_size(&mut self, cx: &mut Context<Self>) {
+        self.set_view(ImageView::standard(), cx);
     }
 
     fn step_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let (canvas_w, canvas_h) = self.measured_canvas_size();
-        let old_scale = self.effective_scale(canvas_w, canvas_h);
-        let new_scale = (old_scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.pan = zoom_around_cursor(old_scale, new_scale, self.pan, point(px(0.0), px(0.0)));
-        self.zoom_mode = ImageZoomMode::Custom(new_scale);
-        cx.notify();
+        let view = self.framing().zoom_by(self.view, factor, Point::default());
+        self.set_view(view, cx);
     }
 
     fn zoom_at_window_position(
         &mut self,
-        new_scale: f32,
+        factor: f32,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let bounds = self.canvas_bounds.get();
-        let (canvas_w, canvas_h) = self.measured_canvas_size();
-        let old_scale = self.effective_scale(canvas_w, canvas_h);
-        let clamped_scale = new_scale.clamp(MIN_ZOOM, MAX_ZOOM);
-        let center = bounds.center();
-        let cursor_rel = point(position.x - center.x, position.y - center.y);
-        self.pan = zoom_around_cursor(old_scale, clamped_scale, self.pan, cursor_rel);
-        self.zoom_mode = ImageZoomMode::Custom(clamped_scale);
+        let anchor = position - self.canvas_bounds.get().center();
+        let view = self.framing().zoom_by(self.view, factor, anchor);
+        self.set_view(view, cx);
+    }
+
+    fn pan_by(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
+        let view = self.framing().pan_by(self.view, delta);
+        self.set_view(view, cx);
+    }
+
+    fn start_drag(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let placement = self.placement();
+        if placement.can_move {
+            self.panning = Some(PanDrag {
+                button: event.button,
+                position: event.position,
+                pan: placement.pan,
+            });
+            cx.notify();
+        }
+    }
+
+    fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.panning.take() else {
+            return;
+        };
+        if event.pressed_button == Some(drag.button) {
+            drag.pan += event.position - drag.position;
+            drag.position = event.position;
+            self.view = self.framing().pan_to(self.view, drag.pan);
+            self.panning = Some(drag);
+        }
         cx.notify();
+    }
+
+    /// Reads the dimensions of the drawn image when the file does not declare them, such as an SVG
+    /// with neither a size nor a `viewBox`. The limits need them to know where the image ends.
+    fn measure_undeclared_size(&self, window: &mut Window, cx: &mut App) {
+        if self.natural_size.is_some() || self.decoded_size.get().is_some() {
+            return;
+        }
+        let (decoded, is_vector) = match &self.source {
+            ImageSource::Render(image) => (Some(Arc::clone(image)), true),
+            ImageSource::Image(image) => (
+                Arc::clone(image).use_render_image(window, cx),
+                image.format() == ImageFormat::Svg,
+            ),
+            _ => (None, false),
+        };
+        // GPUI rasterizes vectors at a multiple of their size.
+        let scale = if is_vector {
+            SMOOTH_SVG_SCALE_FACTOR
+        } else {
+            1.0
+        };
+        self.decoded_size.set(decoded.map(|image| {
+            let size = image.size(0);
+            let side = |pixels: i32| (pixels as f32 / scale).round().max(1.0) as u32;
+            (side(size.width.0), side(size.height.0))
+        }));
     }
 
     fn control_id(&self, control: &str) -> SharedString {
@@ -271,40 +273,28 @@ impl Render for ImageInspectionState {
             self.focus_handle.focus(window, cx);
         }
 
+        self.measure_undeclared_size(window, cx);
+
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
-        let viewport = window.viewport_size();
-        self.canvas_margin
-            .set(Some(rems(2.5).to_pixels(window.rem_size())));
-        let stored_bounds = self.canvas_bounds.get();
-        let canvas_w = if f32::from(stored_bounds.size.width) > 1.0 {
-            f32::from(stored_bounds.size.width)
-        } else {
-            f32::from(viewport.width).max(320.0)
-        };
-        let canvas_h = if f32::from(stored_bounds.size.height) > 1.0 {
-            f32::from(stored_bounds.size.height)
-        } else {
-            (f32::from(viewport.height) - 160.0).max(240.0)
-        };
-        let fit_scale = self.compute_fit_scale(canvas_w, canvas_h);
-        let effective_scale = self.effective_scale(canvas_w, canvas_h);
-        let is_fit = matches!(self.zoom_mode, ImageZoomMode::Fit);
-        let is_100 =
-            matches!(self.zoom_mode, ImageZoomMode::Custom(zoom) if (zoom - 1.0).abs() < 0.01);
-        let is_zoomed_beyond_fit = effective_scale > fit_scale + 0.01;
-        let zoom_pct = (effective_scale * 100.0).round() as u32;
-        let (base_w, base_h) = match self.natural_size {
-            Some((width, height)) if width > 0 && height > 0 => (width as f32, height as f32),
-            _ => {
-                let margin = self.canvas_margin_px();
-                ((canvas_w - margin).max(1.0), (canvas_h - margin).max(1.0))
-            }
-        };
-        let display_w = (base_w * effective_scale).max(1.0);
-        let display_h = (base_h * effective_scale).max(1.0);
-        let image_left = canvas_w * 0.5 + f32::from(self.pan.x) - display_w * 0.5;
-        let image_top = canvas_h * 0.5 + f32::from(self.pan.y) - display_h * 0.5;
+        if self.canvas_bounds.get().size == Size::default() {
+            // First frame only: the layout below replaces this estimate with the measured viewport.
+            let viewport = window.viewport_size();
+            self.canvas_bounds.set(Bounds {
+                origin: Point::default(),
+                size: size(
+                    viewport.width.max(px(320.0)),
+                    (viewport.height - px(160.0)).max(px(240.0)),
+                ),
+            });
+        }
+        let placement = self.placement();
+        let zoom_pct = placement.percentage();
+        let is_fit = placement.is_opening;
+        let is_standard = !is_fit && zoom_pct == 100;
+        let canvas_size = self.canvas_bounds.get().size;
+        let image_left = (canvas_size.width - placement.size.width) / 2.0 + placement.pan.x;
+        let image_top = (canvas_size.height - placement.size.height) / 2.0 + placement.pan.y;
         let bounds_cell = Rc::clone(&self.canvas_bounds);
         let canvas_background = palette.background;
 
@@ -332,24 +322,19 @@ impl Render for ImageInspectionState {
                         cx.stop_propagation();
                     }
                     "1" => {
-                        this.set_actual_size(cx);
+                        this.set_standard_size(cx);
                         cx.stop_propagation();
                     }
-                    key @ ("left" | "right" | "up" | "down") => {
-                        let (cw, ch) = this.measured_canvas_size();
-                        let is_zoomed =
-                            this.effective_scale(cw, ch) > this.compute_fit_scale(cw, ch) + 0.01;
-                        if is_zoomed {
-                            match key {
-                                "left" => this.pan.x += px(PAN_STEP_PX),
-                                "right" => this.pan.x -= px(PAN_STEP_PX),
-                                "up" => this.pan.y += px(PAN_STEP_PX),
-                                "down" => this.pan.y -= px(PAN_STEP_PX),
-                                _ => {}
-                            }
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
+                    key @ ("left" | "right" | "up" | "down") if this.placement().can_move => {
+                        let step = px(PAN_STEP_PX);
+                        let delta = match key {
+                            "left" => point(step, px(0.0)),
+                            "right" => point(-step, px(0.0)),
+                            "up" => point(px(0.0), step),
+                            _ => point(px(0.0), -step),
+                        };
+                        this.pan_by(delta, cx);
+                        cx.stop_propagation();
                     }
                     _ => {}
                 }
@@ -377,6 +362,7 @@ impl Render for ImageInspectionState {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::Minus)
+                                    .disabled(placement.is_opening)
                                     .tooltip("Zoom out (-)")
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.step_zoom(0.8, cx)),
@@ -425,11 +411,11 @@ impl Render for ImageInspectionState {
                                         Button::new(self.control_id("zoom-100"))
                                             .xsmall()
                                             .ghost()
-                                            .selected(is_100)
+                                            .selected(is_standard)
                                             .label("1:1")
-                                            .tooltip("Actual size (100%) (1)")
+                                            .tooltip("Standard size (100%) (1)")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_actual_size(cx)
+                                                this.set_standard_size(cx)
                                             })),
                                     ),
                             ),
@@ -451,19 +437,19 @@ impl Render for ImageInspectionState {
                     .w_full()
                     .overflow_hidden()
                     .bg(canvas_background)
-                    .when(self.panning.is_some(), |element| element.cursor_grabbing())
-                    .when(self.panning.is_none() && is_zoomed_beyond_fit, |element| {
-                        element.cursor_grab()
+                    .when(placement.can_move, |element| {
+                        if self.panning.is_some() {
+                            element.cursor_grabbing()
+                        } else {
+                            element.cursor_grab()
+                        }
                     })
                     .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
                         let delta = event.delta;
                         if !delta.is_finite() || delta.abs() <= f32::EPSILON {
                             return;
                         }
-                        let (canvas_w, canvas_h) = this.measured_canvas_size();
-                        let old_scale = this.effective_scale(canvas_w, canvas_h);
-                        let factor = (1.0 + delta).max(0.01);
-                        this.zoom_at_window_position(old_scale * factor, event.position, cx);
+                        this.zoom_at_window_position((1.0 + delta).max(0.01), event.position, cx);
                         cx.stop_propagation();
                     }))
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -475,19 +461,16 @@ impl Render for ImageInspectionState {
                                 {
                                     return;
                                 }
-                                this.pan = point(this.pan.x + delta.x, this.pan.y + delta.y);
+                                this.pan_by(delta, cx);
                                 cx.stop_propagation();
-                                cx.notify();
                             }
                             _ => {
                                 let delta_y = f32::from(event.delta.pixel_delta(px(32.0)).y);
                                 if delta_y.abs() <= f32::EPSILON {
                                     return;
                                 }
-                                let (canvas_w, canvas_h) = this.measured_canvas_size();
-                                let old_scale = this.effective_scale(canvas_w, canvas_h);
-                                let new_scale = old_scale * (delta_y * 0.0025).exp();
-                                this.zoom_at_window_position(new_scale, event.position, cx);
+                                let factor = (delta_y * 0.0025).exp();
+                                this.zoom_at_window_position(factor, event.position, cx);
                                 cx.stop_propagation();
                             }
                         }
@@ -495,55 +478,29 @@ impl Render for ImageInspectionState {
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.panning = Some(PanDrag {
-                                button: MouseButton::Middle,
-                                start_pos: event.position,
-                                start_pan: this.pan,
-                            });
+                            this.start_drag(event, cx);
                             cx.stop_propagation();
-                            cx.notify();
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            let (canvas_w, canvas_h) = this.measured_canvas_size();
                             if event.click_count >= 2 {
-                                let fit = this.compute_fit_scale(canvas_w, canvas_h);
-                                if matches!(this.zoom_mode, ImageZoomMode::Fit) {
-                                    this.pan = point(px(0.0), px(0.0));
-                                    this.set_custom_zoom(if fit >= 0.99 { 2.0 } else { 1.0 }, cx);
-                                } else {
-                                    this.reset_to_fit(cx);
-                                }
+                                let anchor = event.position - this.canvas_bounds.get().center();
+                                let view = this.framing().toggle_zoom(this.view, anchor);
+                                this.panning = None;
+                                this.set_view(view, cx);
                                 cx.stop_propagation();
                                 return;
                             }
-                            let fit = this.compute_fit_scale(canvas_w, canvas_h);
-                            if this.effective_scale(canvas_w, canvas_h) > fit + 0.01 {
-                                this.panning = Some(PanDrag {
-                                    button: MouseButton::Left,
-                                    start_pos: event.position,
-                                    start_pan: this.pan,
-                                });
+                            this.start_drag(event, cx);
+                            if this.panning.is_some() {
                                 cx.stop_propagation();
-                                cx.notify();
                             }
                         }),
                     )
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        let Some(drag) = this.panning else {
-                            return;
-                        };
-                        if event.pressed_button == Some(drag.button) {
-                            this.pan = point(
-                                drag.start_pan.x + (event.position.x - drag.start_pos.x),
-                                drag.start_pan.y + (event.position.y - drag.start_pos.y),
-                            );
-                        } else {
-                            this.panning = None;
-                        }
-                        cx.notify();
+                        this.drag_to(event, cx);
                     }))
                     .on_mouse_up(
                         MouseButton::Middle,
@@ -579,16 +536,14 @@ impl Render for ImageInspectionState {
                     )
                     .child(
                         canvas(
-                            move |bounds, window, _| {
-                                let prev = bounds_cell.get();
-                                bounds_cell.set(bounds);
-                                if (f32::from(bounds.size.width) - f32::from(prev.size.width)).abs()
-                                    > 0.5
-                                    || (f32::from(bounds.size.height) - f32::from(prev.size.height))
-                                        .abs()
-                                        > 0.5
+                            move |bounds, window, cx| {
+                                let previous = bounds_cell.replace(bounds).size;
+                                if (bounds.size.width - previous.width).abs() > px(0.5)
+                                    || (bounds.size.height - previous.height).abs() > px(0.5)
                                 {
-                                    window.refresh();
+                                    // A refresh requested while drawing is ignored, so ask for it
+                                    // once this frame is done.
+                                    window.defer(cx, |window, _| window.refresh());
                                 }
                             },
                             |_, _, _, _| {},
@@ -601,10 +556,10 @@ impl Render for ImageInspectionState {
                             .id(self.control_id("inspection-content"))
                             .test_support()
                             .absolute()
-                            .left(px(image_left))
-                            .top(px(image_top))
-                            .w(px(display_w))
-                            .h(px(display_h))
+                            .left(image_left)
+                            .top(image_top)
+                            .w(placement.size.width)
+                            .h(placement.size.height)
                             .child(
                                 img(self.source.clone())
                                     .id(self.control_id("animated-image"))
@@ -636,19 +591,5 @@ impl Render for ImageInspectionState {
                         }),
                 )
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zoom_around_cursor_keeps_cursor_anchor_stationary() {
-        let old_pan = point(px(10.0), px(-20.0));
-        let cursor = point(px(50.0), px(40.0));
-        let new_pan = zoom_around_cursor(1.0, 2.0, old_pan, cursor);
-        assert!((f32::from(new_pan.x) - (-30.0)).abs() < 0.01);
-        assert!((f32::from(new_pan.y) - (-80.0)).abs() < 0.01);
     }
 }
