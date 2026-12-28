@@ -5333,3 +5333,154 @@ async fn combined_decset_and_decrst_routes_alt_screen_in_terminal_session(
         assert_eq!(v.model.blocks[0].output, "MAIN_BEFOREMAIN_AFTER");
     });
 }
+
+/// Opens an idle Terminal whose history holds `command`, with `typed` in the command line.
+fn suggestion_window<'a>(
+    command: &str,
+    typed: &str,
+    cx: &'a mut gpui_kit::TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Entity<TerminalSessionView>,
+    &'a mut gpui_kit::VisualTestContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+    let (view, window) = cx.add_window_view(|window, cx| {
+        TerminalSessionView::new(
+            105,
+            None,
+            None,
+            None,
+            false,
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _| {}),
+            window,
+            cx,
+        )
+    });
+    window.run_until_parked();
+    view.update_in(window, |v, window, cx| {
+        v.model.history.push(CommandHistory {
+            command: command.to_string(),
+            at: 0,
+            exit_code: Some(0),
+        });
+        v.focus_composer(window, cx);
+    });
+    window.simulate_input(typed);
+    window.run_until_parked();
+    (temp, view, window)
+}
+
+/// The command line is as tall while `command` is suggested as once it is accepted, so all of
+/// the suggestion is on screen and accepting it moves nothing.
+fn assert_suggestion_fits(command: &str, typed: &str, cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, view, window) = suggestion_window(command, typed, cx);
+    let suggested = window.debug_bounds("terminal-composer").expect("composer");
+    let ghost = window.debug_bounds("command-suggestion").expect("ghost");
+    assert!(
+        ghost.top() >= suggested.top() && ghost.bottom() <= suggested.bottom(),
+        "the suggestion {ghost:?} is outside the command line {suggested:?}"
+    );
+    window.simulate_keystrokes("right");
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), command);
+    });
+    let accepted = window.debug_bounds("terminal-composer").expect("composer");
+    assert_eq!(
+        suggested, accepted,
+        "accepting the suggestion moved the command line"
+    );
+}
+
+#[gpui_kit::test]
+async fn multi_line_suggestion_is_shown_whole(cx: &mut gpui_kit::TestAppContext) {
+    assert_suggestion_fits("cd ~/project\ngit pull", "c", cx);
+}
+
+#[gpui_kit::test]
+async fn wrapping_suggestion_is_shown_whole(cx: &mut gpui_kit::TestAppContext) {
+    assert_suggestion_fits(&format!("echo {}", "word ".repeat(80).trim_end()), "e", cx);
+}
+
+#[gpui_kit::test]
+async fn suggestion_taller_than_the_command_line_stops_at_its_limit(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    assert_suggestion_fits(&vec!["echo line"; 20].join("\n"), "e", cx);
+}
+
+#[gpui_kit::test]
+async fn multi_line_command_block_keeps_its_prompt_on_the_first_line(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_temp, view, window) = suggestion_window("true", "", cx);
+    let mut bounds_of = |command: &str| {
+        view.update(window, |v, cx| {
+            let mut block = CommandBlock::new("blk-lines".into(), command.into(), 24, 80);
+            block.ended = true;
+            block.exit_code = Some(0);
+            v.model.blocks = vec![block];
+            cx.notify();
+        });
+        window.run_until_parked();
+        ["block-prompt", "block-command", "block-status"]
+            .map(|part| window.debug_bounds(part).expect("block part drawn"))
+    };
+    let [prompt, command, status] = bounds_of("cd ~/project");
+    let from_top = [prompt.top() - command.top(), status.top() - command.top()];
+    let [prompt, lines, status] = bounds_of("cd ~/project\ngit pull\ngit status");
+    assert_eq!(lines.size.height, command.size.height * 3.);
+    assert_eq!(
+        [prompt.top() - lines.top(), status.top() - lines.top()],
+        from_top,
+        "the prompt and status left the first line of the command"
+    );
+}
+
+#[gpui_kit::test]
+async fn wrapping_suggestion_with_an_indented_line_is_shown_whole(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let indented = format!("{}{}", " ".repeat(40), "word ".repeat(215).trim_end());
+    assert_suggestion_fits(&format!("if true; then\n{indented}\nfi"), "i", cx);
+}
+
+/// The room a suggestion takes is only lent to it: the shell keeps its size while the user types.
+#[gpui_kit::test]
+async fn a_suggestion_does_not_resize_the_shell(cx: &mut gpui_kit::TestAppContext) {
+    let (_temp, view, window) = suggestion_window("echo one\necho two\necho three", "", cx);
+    let resizes = attach_resize_sink(&view, window);
+    let rows = view.read_with(window, |v, _| v.model.pty_rows);
+    let output_height = |window: &mut gpui_kit::VisualTestContext| {
+        window
+            .debug_bounds("terminal-composer")
+            .expect("composer")
+            .top()
+    };
+    let idle = output_height(window);
+    for typed in ["e", "c"] {
+        window.simulate_input(typed);
+        window.run_until_parked();
+        assert!(output_height(window) < idle, "the suggestion takes room");
+    }
+    window.simulate_input("x");
+    window.run_until_parked();
+    assert_eq!(output_height(window), idle, "no suggestion is left");
+    assert_eq!(*resizes.lock_recover(), Vec::new());
+
+    // A window resized meanwhile reaches the shell once the suggestion is gone.
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.simulate_resize(gpui_kit::size(px(1920.), px(700.)));
+    window.run_until_parked();
+    assert_eq!(*resizes.lock_recover(), Vec::new());
+    window.simulate_input("x");
+    window.run_until_parked();
+    assert!(view.read_with(window, |v, _| v.model.pty_rows) < rows);
+    assert_eq!(resizes.lock_recover().len(), 1);
+}
