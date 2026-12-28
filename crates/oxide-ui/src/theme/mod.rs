@@ -10,6 +10,13 @@ use crate::preferences;
 /// up with it.
 pub const BOTTOM_BAR_HEIGHT: f32 = 41.0;
 
+/// Height of the window's titlebar, which holds the window buttons.
+pub const TITLEBAR_HEIGHT: f32 = if cfg!(target_os = "macos") {
+    40.0
+} else {
+    34.0
+};
+
 pub const DEFAULT_UI_FONT: &str = "Inter";
 pub const DEFAULT_MONO_FONT: &str = "JetBrains Mono";
 pub const DEFAULT_TERMINAL_FONT_SIZE: u16 = 13;
@@ -586,7 +593,21 @@ pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
 }
 
+/// How much of the page the lightbox hides behind its image.
+const LIGHTBOX_SCRIM_OPACITY: f32 = 0.80;
+const MEDIA_OVERLAY_OPACITY: f32 = 0.92;
+
 impl OxidePalette {
+    /// What darkens the page behind the image lightbox, whatever the theme.
+    pub fn lightbox_scrim() -> Hsla {
+        with_alpha(Self::dark().background, LIGHTBOX_SCRIM_OPACITY)
+    }
+
+    /// The background of controls and text that float over an image.
+    pub fn media_overlay(&self) -> Hsla {
+        with_alpha(self.elevated, MEDIA_OVERLAY_OPACITY)
+    }
+
     pub fn tint(&self, color: Hsla, share: f32) -> Hsla {
         with_alpha(color, share)
     }
