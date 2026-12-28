@@ -56,7 +56,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 security-framework = "3.7.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = "5.19.0"
+zbus = "5.19.1"
 
 [target.'cfg(windows)'.dependencies]
 base64 = { workspace = true }
