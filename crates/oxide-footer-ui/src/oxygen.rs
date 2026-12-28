@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -84,6 +85,8 @@ pub(super) struct OxygenItem {
     /// The mode the arrow keys are on in the open popover.
     highlighted: usize,
     mode: OxygenMode,
+    /// Whether the display is kept on too while the computer is kept awake.
+    keep_display_on: bool,
     /// Held while the computer is kept awake; dropping it lets it sleep.
     assertion: Option<SleepAssertion>,
     /// Since when the assertion has been held.
@@ -113,6 +116,7 @@ impl OxygenItem {
     ) -> Self {
         let core = CoreGlobal::read(cx);
         let mode = preferences::oxygen_mode(&core.storage);
+        let keep_display_on = preferences::oxygen_keep_display_on(&core.storage);
         let unsupported = !core.core.can_prevent_idle_sleep();
         // The shell passes the Terminals as they change, so nothing is polled.
         let _subscriptions = [
@@ -127,6 +131,7 @@ impl OxygenItem {
             open: false,
             highlighted: 0,
             mode,
+            keep_display_on,
             assertion: None,
             lit_since: None,
             lit_count: 0,
@@ -143,6 +148,24 @@ impl OxygenItem {
         preferences::set_oxygen_mode(&CoreGlobal::read(cx).storage, mode);
         self.mode = mode;
         self.refused = false;
+        self.sync(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_keep_display_on(&mut self, keep_display_on: bool, cx: &mut Context<Self>) {
+        preferences::set_oxygen_keep_display_on(&CoreGlobal::read(cx).storage, keep_display_on);
+        self.keep_display_on = keep_display_on;
+        self.refused = false;
+        // The held or pending assertion was taken with the old flag, so it is given up and
+        // re-acquired with the new one; dropping a pending request gives its answer up too.
+        self.taking = None;
+        self.lit_since = None;
+        if let Some(assertion) = self.assertion.take() {
+            // Releasing it can wait on the OS (a child to end on Linux, a thread on Windows).
+            cx.background_executor()
+                .spawn(async move { drop(assertion) })
+                .detach();
+        }
         self.sync(cx);
         cx.notify();
     }
@@ -166,10 +189,11 @@ impl OxygenItem {
             && self.taking.is_none()
         {
             let core = Arc::clone(&CoreGlobal::read(cx).core);
+            let keep_display_on = self.keep_display_on;
             self.taking = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
                 let taken = cx
                     .background_executor()
-                    .spawn(async move { core.prevent_idle_sleep() })
+                    .spawn(async move { core.prevent_idle_sleep_with_display(keep_display_on) })
                     .await;
                 // The window may be gone, and the assertion is then dropped with it.
                 let _updated = this.update(cx, |this, cx| {
@@ -352,7 +376,49 @@ impl OxygenItem {
                         }),
                 ),
             )
-            .child(panel::footer_band(cx).child("The display can still sleep."))
+            .child(panel::divider(cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(panel::ROW_TEXT))
+                                    .text_color(palette.text_bright)
+                                    .child("Keep display on"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(panel::DETAIL_TEXT))
+                                    .text_color(palette.text_muted)
+                                    .child("Also prevent the display from turning off."),
+                            ),
+                    )
+                    .child({
+                        let toggled = item.clone();
+                        Switch::new("footer-oxygen-keep-display-on")
+                            .accessibility_id("footer-oxygen-keep-display-on")
+                            .checked(this.keep_display_on)
+                            .small()
+                            .color(palette.accent)
+                            .on_click(move |next, _, cx| {
+                                toggled.update(cx, |this, cx| this.set_keep_display_on(*next, cx));
+                            })
+                    }),
+            )
+            .child(panel::footer_band(cx).child(if this.keep_display_on {
+                "The display stays on while Oxygen keeps the computer awake."
+            } else {
+                "The display can still sleep."
+            }))
     }
 }
 

@@ -180,6 +180,20 @@ pub fn set_oxygen_mode(storage: &UiStorage, mode: OxygenMode) {
     storage.write(keys::OXYGEN, &mode);
 }
 
+/// The stored "keep display on" preference, which [`crate::storage::keys`] does not yet name.
+const OXYGEN_KEEP_DISPLAY_ON_KEY: &str = "oxide:oxygen-keep-display-on:v1";
+
+/// Whether Oxygen also keeps the display from turning off; off until turned on.
+pub fn oxygen_keep_display_on(storage: &UiStorage) -> bool {
+    storage
+        .read::<bool>(OXYGEN_KEEP_DISPLAY_ON_KEY)
+        .unwrap_or(false)
+}
+
+pub fn set_oxygen_keep_display_on(storage: &UiStorage, keep_display_on: bool) {
+    storage.write(OXYGEN_KEEP_DISPLAY_ON_KEY, &keep_display_on);
+}
+
 /// Whether Local servers lists those started outside Oxide; off until turned on.
 pub fn servers_outside_oxide(storage: &UiStorage) -> bool {
     storage
