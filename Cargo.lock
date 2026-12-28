@@ -5866,6 +5866,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-sys 0.101.0",
+ "x11rb",
  "zbus 5.19.0",
 ]
 
