@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogEntrance, DialogId};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
@@ -709,6 +709,24 @@ fn decode_data_url_image_with_meta(data_url: &str) -> Option<DecodedImageMeta> {
         len,
         natural_size,
     ))
+}
+
+/// The button around an image or diagram in a document that opens it in the image viewer. It draws
+/// nothing of its own except the keyboard focus ring, so the content is part of the page. It must
+/// not clip its content: the ring is painted outside its bounds.
+pub fn viewer_button(
+    id: impl Into<SharedString>,
+    accessibility_label: impl Into<SharedString>,
+    cx: &App,
+) -> Button {
+    Button::new(id.into())
+        .custom(ButtonCustomVariant::new(cx))
+        .accessibility_label(accessibility_label)
+        .tooltip("View full size")
+        .p_0()
+        .h_auto()
+        .rounded_none()
+        .cursor_pointer()
 }
 
 /// Retained Lightbox chrome around the shared native image inspection surface.
