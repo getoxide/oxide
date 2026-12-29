@@ -79,6 +79,13 @@ impl TerminalLineCache {
         self.rows.clear();
     }
 
+    /// The first shaped span of a cached row, to tell whether the row was shaped again.
+    #[cfg(test)]
+    pub(crate) fn first_shaped_span(&self, row: u32) -> Option<Rc<ShapedLine>> {
+        let row = self.rows.get(&row)?;
+        row.text_spans.first().map(|span| Rc::clone(&span.shaped))
+    }
+
     #[cfg(test)]
     pub fn cached_row_count(&self) -> usize {
         self.rows.len()
@@ -4151,12 +4158,12 @@ mod tests {
             window.run_until_parked();
             // Block, underline and bar, one column in from the start of the second row.
             for (style, expected) in [
-                ("[2 q", [1., 1., 1., 1.]),
-                ("[4 q", [1., 1.9, 1., 0.1]),
-                ("[6 q", [1., 1., 0.3, 1.]),
+                ("\x1b[2 q", [1., 1., 1., 1.]),
+                ("\x1b[4 q", [1., 1.9, 1., 0.1]),
+                ("\x1b[6 q", [1., 1., 0.3, 1.]),
             ] {
                 grid.update(window, |grid, cx| {
-                    grid.output(format!("{style}[2;2H").as_bytes(), cx)
+                    grid.output(format!("{style}\x1b[2;2H").as_bytes(), cx)
                 });
                 window.run_until_parked();
                 assert_eq!(cursor_cells(window), [expected], "{theme_name} {style:?}");
@@ -4191,20 +4198,20 @@ mod tests {
         let letter = || under(Some("a"), None, 1.);
         let cases = [
             ("an empty cell", "", under(None, None, 1.)),
-            ("a letter", "a[1G", letter()),
-            ("a wide character", "中[1G", under(Some("中"), None, 2.)),
-            ("box drawing", "─[1G", under(None, Some('─'), 1.)),
-            ("dim text", "[2ma[1G", letter()),
-            ("inverse text", "[7ma[1G", letter()),
-            ("underlined text", "[4ma[1G", letter()),
+            ("a letter", "a\x1b[1G", letter()),
+            ("a wide character", "中\x1b[1G", under(Some("中"), None, 2.)),
+            ("box drawing", "─\x1b[1G", under(None, Some('─'), 1.)),
+            ("dim text", "\x1b[2ma\x1b[1G", letter()),
+            ("inverse text", "\x1b[7ma\x1b[1G", letter()),
+            ("underlined text", "\x1b[4ma\x1b[1G", letter()),
             (
                 "an underlined space",
-                "[4m [1G",
+                "\x1b[4m \x1b[1G",
                 under(Some(" "), None, 1.),
             ),
             (
                 "the second half of a wide character",
-                "中[2G",
+                "中\x1b[2G",
                 Under {
                     inverse: false,
                     ..under(Some("中"), None, 1.)
@@ -4238,7 +4245,7 @@ mod tests {
             gpui_kit::init(cx);
             oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
         });
-        let (grid, window) = cx.add_window_view(|_, cx| CursorGrid::new(b"abc[1G", cx));
+        let (grid, window) = cx.add_window_view(|_, cx| CursorGrid::new(b"abc\x1b[1G", cx));
         grid.update(window, |grid, cx| {
             grid.selection = Some(((0, 0), (0, 2)));
             cx.notify();

@@ -305,6 +305,46 @@ impl vt100::Callbacks for TerminalQueryHandler {
 /// cannot hold the previous frame indefinitely.
 pub(crate) const SYNC_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 
+/// Whether `bytes` only move, hide, show or reshape the cursor, so every cell stays as it was.
+/// Anything else, including a sequence cut in two by a read, counts as a change.
+pub(super) fn only_moves_cursor(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some((&first, tail)) = rest.split_first() {
+        rest = match first {
+            // BEL, backspace, carriage return.
+            0x07 | 0x08 | b'\r' => tail,
+            0x1b => {
+                let Some(sequence) = tail.strip_prefix(b"[") else {
+                    return false;
+                };
+                let Some(end) = sequence
+                    .iter()
+                    .position(|byte| (0x40..=0x7e).contains(byte))
+                else {
+                    return false;
+                };
+                let (params, after) = sequence.split_at(end);
+                let numbers =
+                    |params: &[u8]| params.iter().all(|&b| b.is_ascii_digit() || b == b';');
+                let moves = match after[0] {
+                    b'A'..=b'H' | b'a' | b'd' | b'e' | b'f' | b'`' => numbers(params),
+                    // Show and hide the cursor.
+                    b'h' | b'l' => params == b"?25",
+                    // Cursor style.
+                    b'q' => params.strip_suffix(b" ").is_some_and(numbers),
+                    _ => false,
+                };
+                if !moves {
+                    return false;
+                }
+                &after[1..]
+            }
+            _ => return false,
+        };
+    }
+    !bytes.is_empty()
+}
+
 /// Feeds `bytes` to `parser`. Returns the replies to the queries in them and whether the program
 /// now holds its output back (synchronized output).
 pub(super) fn feed_parser_with_callbacks(
@@ -334,7 +374,10 @@ pub(super) fn feed_parser_with_callbacks(
             cb.sync_revision = cb.sync_revision.wrapping_add(1);
         }
         cb.sync_output = sync_output;
-        cb.sync_revision = cb.sync_revision.wrapping_add(1);
+        // The shaped rows of a Command block stay while only its cursor moves.
+        if !only_moves_cursor(bytes) {
+            cb.sync_revision = cb.sync_revision.wrapping_add(1);
+        }
     }
     let normalized = oxide_core::normalize_vt_sequences(bytes);
     parser.process(&normalized);
@@ -349,4 +392,48 @@ pub(super) fn feed_parser_with_callbacks(
         }
     }
     (std::mem::take(&mut cb.replies), cb.sync_output)
+}
+
+#[cfg(test)]
+mod cursor_move_tests {
+    use super::only_moves_cursor;
+
+    #[test]
+    fn only_moves_cursor_accepts_moves_and_nothing_that_touches_a_cell() {
+        for moves in [
+            "\x08",
+            "\r",
+            "\x07",
+            "\x1b[A",
+            "\x1b[12C",
+            "\x1b[3;14H",
+            "\x1b[5G",
+            "\x1b[2d",
+            "\x1b[?25l\x1b[1;2f\x1b[?25h",
+            "\x1b[6 q",
+        ] {
+            assert!(only_moves_cursor(moves.as_bytes()), "{moves:?}");
+        }
+        for changes in [
+            "",
+            "a",
+            "\n",
+            "\x1b[K",
+            "\x1b[2J",
+            "\x1b[1;31m",
+            "\x1b[3S",
+            "\x1b[@",
+            "\x1b[P",
+            "\x1b[?1049h",
+            "\x1b[?2026h",
+            "\x1bM",
+            "\x1bc",
+            "\x1b[",
+            "\x1b",
+            "\x1b[3Cx",
+            "\x1b]0;title\x07",
+        ] {
+            assert!(!only_moves_cursor(changes.as_bytes()), "{changes:?}");
+        }
+    }
 }

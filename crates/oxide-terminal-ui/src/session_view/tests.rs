@@ -5547,7 +5547,7 @@ fn show_program(
     output: &str,
 ) {
     match place {
-        CursorPlace::FullScreen => draw(view, window, &format!("[?1049h{output}")),
+        CursorPlace::FullScreen => draw(view, window, &format!("\x1b[?1049h{output}")),
         CursorPlace::RunningBlock => {
             start_and_wait(view, window, "vim");
             draw(view, window, output);
@@ -5592,7 +5592,7 @@ async fn the_cursor_is_redrawn_in_the_same_frame_as_the_text(cx: &mut gpui_kit::
         let before = painted_cursor(window);
         let (_, paints, renders) = frames_drawn();
 
-        draw(&view, window, "[4D");
+        draw(&view, window, "\x1b[4D");
 
         let after = painted_cursor(window);
         assert_eq!(after.len(), 1, "{place:?}");
@@ -5627,10 +5627,10 @@ async fn a_hidden_cursor_and_a_finished_command_show_none(cx: &mut gpui_kit::Tes
         let (view, window) = hosted_view(cx);
         show_program(place, &view, window, "abc");
 
-        draw(&view, window, "[?25l");
+        draw(&view, window, "\x1b[?25l");
         assert_eq!(painted_cursor(window), [], "{place:?} hidden");
 
-        draw(&view, window, "[?25h");
+        draw(&view, window, "\x1b[?25h");
         assert_eq!(painted_cursor(window).len(), 1, "{place:?} shown again");
     }
 
@@ -5640,4 +5640,51 @@ async fn a_hidden_cursor_and_a_finished_command_show_none(cx: &mut gpui_kit::Tes
     window.executor().advance_clock(Duration::from_millis(100));
     window.run_until_parked();
     assert_eq!(painted_cursor(window), []);
+}
+
+#[gpui_kit::test]
+async fn moving_the_cursor_alone_keeps_a_running_blocks_shaped_rows(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = hosted_view(cx);
+    show_program(
+        CursorPlace::RunningBlock,
+        &view,
+        window,
+        "abcdef
+second row",
+    );
+    let shaped = |window: &mut gpui_kit::VisualTestContext| {
+        view.read_with(window, |view, _| {
+            let block = view.model.blocks.last().expect("a block");
+            block
+                .line_cache
+                .borrow()
+                .first_shaped_span(0)
+                .expect("row 0")
+        })
+    };
+    let first = shaped(window);
+
+    // What a shell or an editor prints for arrows, Home, End and a row up and down.
+    for output in [
+        "\x1b[3D",
+        "\x1b[C",
+        "\x08\x08",
+        "\r",
+        "\x1b[1;4H",
+        "\x1b[B",
+        "\x1b[A",
+        "\x1b[5G",
+        "\x1b[?25l\x1b[1;2H\x1b[?25h",
+        "\x1b[6 q",
+    ] {
+        let before = painted_cursor(window);
+        draw(&view, window, output);
+        assert!(Rc::ptr_eq(&first, &shaped(window)), "{output:?}");
+        assert_ne!(painted_cursor(window), before, "{output:?}");
+    }
+
+    draw(&view, window, "\x1b[1GX");
+    assert!(!Rc::ptr_eq(&first, &shaped(window)), "new text is shaped");
 }

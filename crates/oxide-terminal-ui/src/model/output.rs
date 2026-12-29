@@ -10,7 +10,7 @@ use oxide_core::{AltScreenFilter, BlockEvent, LockExt as _, pull_request_link};
 
 use super::block::{OUTPUT_LIMIT, build_finished_block_screen, compact_finished_block, nz};
 use super::history::update_shared_history_exit_code;
-use super::query::{TerminalColors, feed_parser_with_callbacks};
+use super::query::{TerminalColors, feed_parser_with_callbacks, only_moves_cursor};
 use super::ssh::ActiveSshSession;
 use super::{Effect, PullRequestSighting, TerminalModel, is_gh_pr_mutation, now_ms};
 use crate::agent_icons::{
@@ -507,7 +507,9 @@ impl TerminalModel {
                             block.has_visible_output = has_visible;
                             block.screen_cache = None;
                             block.metrics_dirty = true;
-                            block.line_cache.borrow_mut().clear();
+                            if !only_moves_cursor(split.main.as_bytes()) {
+                                block.line_cache.borrow_mut().clear();
+                            }
                             if split.main.len() >= OUTPUT_LIMIT {
                                 let start = split
                                     .main
