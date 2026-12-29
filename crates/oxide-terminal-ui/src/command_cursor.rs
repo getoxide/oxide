@@ -68,6 +68,8 @@ struct CommandCursorState {
     link: Rc<CursorLink>,
     motion: RefCell<CursorMotion>,
     context: RefCell<Option<FieldContext>>,
+    /// Where the field was, when last followed.
+    place: Cell<Option<Bounds<Pixels>>>,
     /// How far the field was scrolled when last painted.
     scroll: Cell<Option<Point<Pixels>>>,
     /// The field's text and the cursor's byte in it, when last followed.
@@ -106,6 +108,7 @@ impl CommandCursor {
             link,
             motion: RefCell::default(),
             context: RefCell::default(),
+            place: Cell::new(None),
             scroll: Cell::new(None),
             text: RefCell::default(),
             hiding: Cell::new(false),
@@ -215,7 +218,11 @@ impl CommandCursorState {
             font: (font.clone(), font_size),
         };
         let mut motion = self.motion.borrow_mut();
-        if self.context.borrow().as_ref() != Some(&context) {
+        let moved = self
+            .place
+            .replace(Some(input))
+            .is_some_and(|before| field_moved(before, input));
+        if moved || self.context.borrow().as_ref() != Some(&context) {
             motion.reset();
             self.context.replace(Some(context.clone()));
         }
@@ -374,6 +381,14 @@ impl CommandCursorState {
         self.composer
             .update(cx, |field, _| field.set_editor_style(style));
     }
+}
+
+/// Whether the command line itself moved. A field that only grows or shrinks keeps one of its
+/// horizontal edges where it was.
+fn field_moved(before: Bounds<Pixels>, after: Bounds<Pixels>) -> bool {
+    let differ = |a: Pixels, b: Pixels| (a - b).abs() > px(1.);
+    differ(before.left(), after.left())
+        || (differ(before.top(), after.top()) && differ(before.bottom(), after.bottom()))
 }
 
 /// A shape counted from the field, in the window.

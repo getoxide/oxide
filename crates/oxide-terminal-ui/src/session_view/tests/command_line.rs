@@ -226,8 +226,8 @@ async fn running_a_command_mid_slide_brings_the_cursor_back_in_place(
         });
     });
     window.run_until_parked();
-    let back = caret(window);
-    assert!(frames(window, 80).iter().all(|at| *at == back), "no slide");
+    let back = stays(window);
+    assert!(back.origin.x < px(100.), "at the start of the emptied line: {back:?}");
 }
 
 #[gpui_kit::test]
@@ -883,6 +883,98 @@ async fn the_wheel_during_a_move_puts_the_cursor_in_place(cx: &mut gpui_kit::Tes
     assert_ne!(scrolled(&view, window), offset, "the wheel scrolled the field");
     let seen = frames(window, 96);
     assert_eq!(seen, vec![shown; seen.len()], "no slide");
+}
+
+/// Checks the cursor stays where it is for the frames a slide would take.
+#[track_caller]
+fn stays(window: &mut Window) -> Painted {
+    let at = caret(window);
+    let seen = frames(window, 256);
+    assert_eq!(seen, vec![at; seen.len()], "no slide");
+    at
+}
+
+#[gpui_kit::test]
+async fn a_command_line_that_moves_takes_its_cursor_with_it_at_once(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    let size = window.update(|window, _| window.viewport_size());
+    // At rest: the command line is at the bottom of the window, so it moves with it.
+    window.simulate_resize(gpui_kit::size(size.width, size.height - px(100.)));
+    window.run_until_parked();
+    let up = stays(window);
+    assert_eq!(up, Painted::new(point(end.origin.x, end.origin.y - px(100.)), end.size));
+
+    // In the middle of a slide, down and then narrower.
+    for to in [size, gpui_kit::size(size.width - px(200.), size.height)] {
+        window.simulate_keystrokes("home");
+        next_frame(window, 24);
+        window.simulate_resize(to);
+        window.run_until_parked();
+        let home = stays(window);
+        assert!(home.origin.x < end.origin.x);
+        window.simulate_keystrokes("end");
+        next_frame(window, 250);
+        next_frame(window, 16);
+    }
+}
+
+#[gpui_kit::test]
+async fn typing_onto_a_new_row_slides_as_the_command_line_grows_upwards(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "echo");
+    let top = |view: &View, window: &mut Window| {
+        view.read_with(window, |view, cx| view.composer.read(cx).input_bounds().top())
+    };
+    let was = top(&view, window);
+    window.simulate_keystrokes("shift-enter");
+    window.run_until_parked();
+    let first = caret(window);
+    assert!(top(&view, window) < was, "the field grew upwards");
+    assert_ne!(frames(window, 96).last(), Some(&first), "it slides");
+}
+
+#[gpui_kit::test]
+async fn coming_back_to_the_window_shows_the_cursor_in_place(cx: &mut gpui_kit::TestAppContext) {
+    let (_view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    window.simulate_keystrokes("home");
+    next_frame(window, 24);
+    window.deactivate_window();
+    window.run_until_parked();
+    window.update(|window, _| window.activate_window());
+    window.run_until_parked();
+    // The field shows its caret again once its blink restarts.
+    next_frame(window, 1);
+    assert!(stays(window).origin.x < end.origin.x);
+}
+
+#[gpui_kit::test]
+async fn the_history_search_taking_the_keyboard_mid_slide_brings_the_cursor_back_in_place(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    window.simulate_keystrokes("home");
+    next_frame(window, 24);
+    window.update(|window, cx| view.update(cx, |view, cx| view.open_history_modal(window, cx)));
+    window.run_until_parked();
+    // Its own field draws the only cursor, and not on the command line.
+    next_frame(window, 1);
+    for _ in 0..32 {
+        next_frame(window, 8);
+        let shown = carets(window);
+        assert!(shown.iter().all(|at| at.origin.y < end.origin.y), "{shown:?}");
+    }
+    window.simulate_keystrokes("escape");
+    window.run_until_parked();
+    next_frame(window, 1);
+    let back = stays(window);
+    assert_eq!(back.origin.y, end.origin.y);
+    assert!(back.origin.x < end.origin.x);
 }
 
 #[gpui_kit::test]
