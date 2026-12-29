@@ -267,9 +267,7 @@ fn the_show_footer_switch_hides_the_footer_stops_the_reads_and_is_remembered(
     let harness = harness(cx);
 
     harness.update(cx, |window, cx| window.click("titlebar-open-settings", cx));
-    harness.update(cx, |window, cx| {
-        window.click("settings-show-footer-switch", cx)
-    });
+    harness.update(cx, |window, cx| window.click("settings-ShowFooter", cx));
     harness.update(cx, |window, _| {
         assert!(window.try_find("workspace-footer").is_none());
     });
@@ -288,9 +286,7 @@ fn the_show_footer_switch_hides_the_footer_stops_the_reads_and_is_remembered(
     .expect("update window");
     assert_eq!(harness.processes.reads(), reads, "read while hidden");
 
-    harness.update(cx, |window, cx| {
-        window.click("settings-show-footer-switch", cx)
-    });
+    harness.update(cx, |window, cx| window.click("settings-ShowFooter", cx));
     harness.update(cx, |window, _| {
         assert!(window.try_find("workspace-footer").is_some());
     });
@@ -746,9 +742,7 @@ fn show_local_servers_in_the_command_palette_opens_the_popover(cx: &mut TestAppC
     for hidden in [false, true] {
         if hidden {
             harness.update(cx, |window, cx| window.click("titlebar-open-settings", cx));
-            harness.update(cx, |window, cx| {
-                window.click("settings-show-footer-switch", cx)
-            });
+            harness.update(cx, |window, cx| window.click("settings-ShowFooter", cx));
         }
         press(&harness, cx, palette);
         cx.simulate_input(harness.handle, "Show local servers");
@@ -895,9 +889,7 @@ fn stop_is_reached_from_the_list_of_a_hidden_footer(cx: &mut TestAppContext) {
     let harness = harness(cx);
     let shells = harness.local_servers(cx);
     harness.update(cx, |window, cx| window.click("titlebar-open-settings", cx));
-    harness.update(cx, |window, cx| {
-        window.click("settings-show-footer-switch", cx)
-    });
+    harness.update(cx, |window, cx| window.click("settings-ShowFooter", cx));
     let palette = if cfg!(target_os = "macos") {
         "cmd-shift-p"
     } else {

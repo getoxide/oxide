@@ -322,8 +322,10 @@ impl WorkspaceModel {
         .detach();
     }
 
+    /// Settings hide the sidebar, so from there this closes them and shows it.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.show_sidebar = !self.show_sidebar;
+        let show_settings = std::mem::take(&mut self.show_settings);
+        self.show_sidebar = show_settings || !self.show_sidebar;
         cx.notify();
     }
 

@@ -145,6 +145,7 @@ actions!(
         TerminalTabPrev,
         SettingsTab,
         SettingsTabPrev,
+        SearchSettings,
         TerminalZoomIn,
         TerminalZoomOut,
         TerminalZoomReset,
@@ -156,6 +157,8 @@ pub const WORKSPACE_CONTEXT: &str = "OxideWorkspace";
 pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
 pub const CODE_CONTEXT: &str = "OxideCode";
 pub const SETTINGS_CONTEXT: &str = "OxideSettings";
+/// The workspace while Settings cover it, wherever the focus is.
+pub const SETTINGS_OPEN_CONTEXT: &str = "OxideSettingsOpen";
 pub const SHORTCUT_RECORDER_CONTEXT: &str = "OxideShortcutRecorder";
 pub const COMMAND_PALETTE_CONTEXT: &str = "OxideCommandPalette";
 pub const PICKER_CLONE_GITHUB_CONTEXT: &str = "OxidePickerCloneGithub";
@@ -1713,7 +1716,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
-    // Settings intercepts Tab / Shift+Tab so section rail entry and exit stay deterministic.
+    // Settings intercepts Tab / Shift+Tab so moving in and out of the page stays deterministic.
     let settings_ctx = KeyBindingContextPredicate::parse(&format!(
         "{SETTINGS_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
     ))
@@ -1951,6 +1954,26 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
             keystroke,
             action,
             KeyBindingContextPredicate::parse(COMMAND_PALETTE_CONTEXT)
+                .ok()
+                .map(Rc::new),
+            false,
+            None,
+            cx,
+        ) {
+            bindings.push(binding);
+        }
+    }
+
+    // While Settings are open, the platform's Find shortcut goes to their search field. A text field
+    // is a deeper context, where Find in file is bound too, so it needs its own binding.
+    for context in [
+        format!("{SETTINGS_OPEN_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"),
+        format!("{SETTINGS_OPEN_CONTEXT} > Input"),
+    ] {
+        if let Ok(binding) = KeyBinding::load(
+            "secondary-f",
+            Box::new(SearchSettings),
+            KeyBindingContextPredicate::parse(&context)
                 .ok()
                 .map(Rc::new),
             false,
