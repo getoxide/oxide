@@ -4,6 +4,82 @@ use super::*;
 use gpui_kit::base::text::TextViewState;
 use gpui_kit::component::scroll::ScrollbarMode;
 
+/// Pre-parsed Markdown preview state cached per tab so 144 Hz scroll repaints
+/// do not re-run frontmatter extraction, segment splitting, ID hashing, or
+/// table chunking on every frame.
+struct CachedMarkdownPreview {
+    source_hash: u64,
+    source_len: usize,
+    source: String,
+    is_dark: bool,
+    tables_mode: preferences::MarkdownTablesOption,
+    metadata: Vec<(String, String)>,
+    items: std::sync::Arc<[oxide_ui::widgets::markdown::LocalMarkdownItem]>,
+    segments: Vec<MarkdownSegment>,
+    segment_ids: Vec<MarkdownSegmentId>,
+    table_parts: Vec<Vec<(bool, SharedString)>>,
+}
+
+impl CachedMarkdownPreview {
+    fn build(
+        source: &str,
+        source_hash: u64,
+        is_dark: bool,
+        tables_mode: preferences::MarkdownTablesOption,
+    ) -> Self {
+        let document = extract_frontmatter(source);
+        let items = cached_local_markdown_items(&document.markdown);
+        let segments: Vec<MarkdownSegment> = items
+            .iter()
+            .map(|item| item.segment_for_theme(is_dark))
+            .collect();
+        let segment_ids = markdown_segment_ids(&segments);
+        let table_parts = segments
+            .iter()
+            .map(|segment| {
+                if tables_mode == preferences::MarkdownTablesOption::Scroll
+                    && let MarkdownSegment::Text(markdown) = segment
+                {
+                    let parts = split_markdown_tables(markdown);
+                    if parts.iter().any(|(is_table, _)| *is_table) {
+                        return parts
+                            .into_iter()
+                            .map(|(is_table, part)| (is_table, SharedString::from(part)))
+                            .collect();
+                    }
+                }
+                Vec::new()
+            })
+            .collect();
+        Self {
+            source_hash,
+            source_len: source.len(),
+            source: source.to_string(),
+            is_dark,
+            tables_mode,
+            metadata: document.metadata,
+            items,
+            segments,
+            segment_ids,
+            table_parts,
+        }
+    }
+
+    fn matches(
+        &self,
+        source: &str,
+        source_hash: u64,
+        is_dark: bool,
+        tables_mode: preferences::MarkdownTablesOption,
+    ) -> bool {
+        self.is_dark == is_dark
+            && self.tables_mode == tables_mode
+            && self.source_hash == source_hash
+            && self.source_len == source.len()
+            && self.source == source
+    }
+}
+
 /// Splits `markdown` into ordered `(is_table, chunk)` pieces: each GFM table
 /// (a header row followed by a `|---|` rule, extended over the pipe rows below
 /// it) is one `true` piece, and the prose around it is `false` pieces. Empty
@@ -313,13 +389,50 @@ impl CodeWorkbenchView {
         {
             window.request_animation_frame();
         }
-        let document = extract_frontmatter(&tab.preview_state.content);
-        let items = cached_local_markdown_items(&document.markdown);
-        let segments: Vec<MarkdownSegment> = items
-            .iter()
-            .map(|item| item.segment_for_theme(palette.is_dark))
-            .collect();
-        let segment_ids = markdown_segment_ids(&segments);
+        let source = &tab.preview_state.content;
+        let source_hash = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            source.hash(&mut hasher);
+            hasher.finish()
+        };
+        let is_dark = palette.is_dark;
+        let tables_mode = self.settings.markdown_tables;
+        let prepared_state = window.use_keyed_state(
+            SharedString::from(format!("md-preview-prepared:{}", tab.path)),
+            cx,
+            |_, _| {
+                Rc::new(CachedMarkdownPreview::build(
+                    source,
+                    source_hash,
+                    is_dark,
+                    tables_mode,
+                ))
+            },
+        );
+        let prepared = {
+            let needs_rebuild =
+                !prepared_state
+                    .read(cx)
+                    .matches(source, source_hash, is_dark, tables_mode);
+            if needs_rebuild {
+                let rebuilt = Rc::new(CachedMarkdownPreview::build(
+                    source,
+                    source_hash,
+                    is_dark,
+                    tables_mode,
+                ));
+                prepared_state.update(cx, |slot, _| {
+                    *slot = Rc::clone(&rebuilt);
+                });
+                rebuilt
+            } else {
+                Rc::clone(prepared_state.read(cx))
+            }
+        };
+        let items = &prepared.items;
+        let segments = &prepared.segments;
+        let segment_ids = &prepared.segment_ids;
 
         let is_inline_remote_item = |url: &str| {
             parse_shields_badge(url).is_some()
@@ -469,13 +582,7 @@ impl CodeWorkbenchView {
                     // `Scroll` mode gives every table block its own horizontal
                     // scroll container; `Wrap` mode, and documents without a
                     // table, keep the whole segment as one plain block.
-                    let mut table_parts: Vec<(bool, String)> = Vec::new();
-                    if self.settings.markdown_tables == preferences::MarkdownTablesOption::Scroll {
-                        let parts = split_markdown_tables(markdown);
-                        if parts.iter().any(|(is_table, _)| *is_table) {
-                            table_parts = parts;
-                        }
-                    }
+                    let table_parts = &prepared.table_parts[idx];
                     if table_parts.is_empty() {
                         let state = self
                             .markdown_views
@@ -495,12 +602,11 @@ impl CodeWorkbenchView {
                                 .into_any_element(),
                         );
                     } else {
-                        for (part_ix, (is_table, part)) in table_parts.iter().enumerate() {
+                        for (part_ix, (is_table, part_markdown)) in table_parts.iter().enumerate() {
                             let part_key = SharedString::from(format!("{key}:{part_ix}"));
-                            let part_markdown = SharedString::from(part.as_str());
                             let state = self.markdown_views.borrow_mut().get_or_create(
                                 part_key.clone(),
-                                &part_markdown,
+                                part_markdown,
                                 cx,
                             );
                             // An anchor link asks where its heading was painted.
@@ -702,14 +808,14 @@ impl CodeWorkbenchView {
         }
 
         let theme = cx.theme();
-        let metadata = (!document.metadata.is_empty()).then(|| {
-            let label = document
+        let metadata = (!prepared.metadata.is_empty()).then(|| {
+            let label = prepared
                 .metadata
                 .iter()
                 .map(|(key, value)| format!("{key}: {value}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let entry_count = document.metadata.len();
+            let entry_count = prepared.metadata.len();
             v_flex()
                 .id("markdown-frontmatter")
                 .test_support()
@@ -739,37 +845,41 @@ impl CodeWorkbenchView {
                         )
                         .child("Properties"),
                 )
-                .children(document.metadata.into_iter().enumerate().map(
-                    |(row_ix, (key, value))| {
-                        h_flex()
-                            .w_full()
-                            .px_3()
-                            .py_1p5()
-                            .gap_3()
-                            .items_start()
-                            .text_xs()
-                            .when(row_ix + 1 < entry_count, |row| {
-                                row.border_b_1()
-                                    .border_color(palette.tint(palette.border, 0.55))
-                            })
-                            .child(
-                                div()
-                                    .w(rems(9.5))
-                                    .flex_shrink_0()
-                                    .truncate()
-                                    .font_medium()
-                                    .text_color(palette.text_muted)
-                                    .child(key),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(palette.text)
-                                    .child(value),
-                            )
-                    },
-                ))
+                .children(
+                    prepared
+                        .metadata
+                        .iter()
+                        .enumerate()
+                        .map(|(row_ix, (key, value))| {
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_1p5()
+                                .gap_3()
+                                .items_start()
+                                .text_xs()
+                                .when(row_ix + 1 < entry_count, |row| {
+                                    row.border_b_1()
+                                        .border_color(palette.tint(palette.border, 0.55))
+                                })
+                                .child(
+                                    div()
+                                        .w(rems(9.5))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_medium()
+                                        .text_color(palette.text_muted)
+                                        .child(key.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(palette.text)
+                                        .child(value.clone()),
+                                )
+                        }),
+                )
                 .into_any_element()
         });
 
