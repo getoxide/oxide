@@ -861,6 +861,8 @@ impl TerminalSessionView {
         }
         if trimmed == "clear" {
             self.model.clear_blocks();
+            // An emptied command line has its cursor in place at once.
+            self.command_cursor.reset();
             self.composer.update(cx, |input, cx| {
                 input.set_value("", window, cx);
             });

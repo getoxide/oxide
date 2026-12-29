@@ -481,3 +481,46 @@ async fn another_field_keeps_its_own_cursor(cx: &mut gpui_kit::TestAppContext) {
         assert_eq!(caret(window), home, "it does not slide");
     }
 }
+
+#[gpui_kit::test]
+async fn clearing_the_output_puts_the_emptied_command_lines_cursor_in_place(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "clear");
+    let end = caret(window);
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    assert_eq!(
+        view.read_with(window, |view, cx| view.composer.read(cx).value()),
+        ""
+    );
+    let start = caret(window);
+    assert!(start.origin.x < end.origin.x);
+    assert!(frames(window, 96).iter().all(|at| *at == start), "no slide");
+}
+
+#[gpui_kit::test]
+async fn typing_and_moving_by_a_word_slide(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = command_line(cx, "echo hello");
+    let end = caret(window);
+    window.simulate_input("!");
+    window.run_until_parked();
+    // The letter is in the field in the frame of the key, while the cursor is still on its way.
+    assert_eq!(
+        view.read_with(window, |view, cx| view.composer.read(cx).value()),
+        "echo hello!"
+    );
+    assert_eq!(caret(window), end);
+    let typed = *frames(window, 96).last().unwrap();
+    assert!(typed.origin.x > end.origin.x);
+
+    window.simulate_keystrokes(if TerminalOs::current() == TerminalOs::MacOs {
+        "alt-left"
+    } else {
+        "ctrl-left"
+    });
+    window.run_until_parked();
+    assert_eq!(caret(window), typed, "starts where it was");
+    let word = *frames(window, 96).last().unwrap();
+    assert!(word.origin.x < typed.origin.x);
+}
