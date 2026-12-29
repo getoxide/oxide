@@ -569,6 +569,32 @@ async fn a_slanted_cursor_and_its_letters_have_the_same_outline(cx: &mut gpui_ki
     }
 }
 
+#[gpui_kit::test]
+async fn a_stretched_bar_or_underline_leaves_the_letters_it_covers_readable(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for style in ["\x1b[6 q", "\x1b[4 q"] {
+        let rows = vec!["m".repeat(60); 12].join("\r\n");
+        let (view, window) = program(cx, CursorPlace::FullScreen, &rows);
+        window.update(|_, cx| set_cursor_movement(CursorMovement::Elastic, cx));
+        answer(&view, window, &format!("{style}\x1b[1;1H"));
+        window.executor().advance_clock(Duration::from_millis(300));
+        next_frame(window, 100);
+        window.simulate_keystrokes("end");
+        answer(&view, window, "\x1b[10;40H");
+
+        next_frame(window, 40);
+
+        let glyphs = PAINTED_GLYPHS.with(|glyphs| glyphs.borrow().clone());
+        let inverse = window.update(|_, cx| OxideTheme::read(cx).palette.terminal_bg);
+        assert!(!glyphs.is_empty(), "{style:?}");
+        assert!(
+            glyphs.iter().all(|(_, color)| *color == inverse),
+            "{style:?}"
+        );
+    }
+}
+
 /// The rectangle around everything the cursor painted, on a full screen, where nothing else
 /// has its colour.
 fn outline(window: &mut Window) -> Painted {

@@ -1867,9 +1867,9 @@ impl Element for TerminalGridElement {
                             )
                         };
                         let under = block.then(|| glyph(cell_row, cell_col, cell));
+                        // Whatever the cursor's style: a stretched bar is as wide as a block.
                         let transit = track
                             .as_ref()
-                            .filter(|_| block)
                             .and_then(|track| track.borrow().transit(hidden_at.is_some(), now))
                             .map(|(from, to)| {
                                 // The cursor stands on the live screen at both ends.
