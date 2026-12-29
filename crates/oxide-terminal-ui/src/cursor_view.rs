@@ -161,7 +161,7 @@ impl CursorTrack {
             .filter(|_| held || self.motion.is_moving(now))
     }
 
-    fn forget(&mut self) {
+    pub(crate) fn forget(&mut self) {
         self.motion.reset();
         self.last = None;
     }

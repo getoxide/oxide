@@ -408,6 +408,28 @@ async fn a_resting_cursor_the_program_hides_on_its_own_is_gone_at_once(
 }
 
 #[gpui_kit::test]
+async fn a_held_cursor_whose_row_goes_into_the_scrollback_is_not_shown(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = program(cx, CursorPlace::RunningBlock, &"r\r\n".repeat(200));
+    answer(&view, window, "\x1b[5;1H");
+    // Scrolled up a little, so the view stays put while output goes on below.
+    let cursor_at_the_tail = cursor(window);
+    window.simulate_event(ScrollEvent {
+        position: cursor_at_the_tail.origin,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(24.))),
+        ..Default::default()
+    });
+    window.run_until_parked();
+    assert_ne!(cursor(window), cursor_at_the_tail, "scrolled");
+    window.update(|_, cx| view.read(cx).note_user_input(cx));
+
+    answer(&view, window, &format!("\x1b[?25l{}", "x\r\n".repeat(300)));
+
+    assert_eq!(painted_cursor(window), []);
+}
+
+#[gpui_kit::test]
 async fn a_moving_block_draws_the_letters_it_covers_in_the_inverse_colour(
     cx: &mut gpui_kit::TestAppContext,
 ) {

@@ -1844,19 +1844,28 @@ impl Element for TerminalGridElement {
                         seen.filter(|_| !hidden)
                             .map(|seen| (seen.bounds, seen.style, None))
                     };
-                    let frame = drawn.map(|(cell, style, hidden_at)| {
+                    let frame = drawn.and_then(|(cell, style, hidden_at)| {
                         // A cursor the program has just hidden stays where it was.
                         let (cell_row, cell_col) = (
                             ((cell.origin.y - row_origin_y) / layout.line_height).round() as u32
                                 + start_row,
                             ((cell.origin.x - bounds.origin.x) / layout.cell_width).round() as u16,
                         );
+                        // Output can have pushed the row of a held cursor into the
+                        // scrollback: its character is no longer on the live screen.
+                        let Some(cursor_screen_row) = cell_row.checked_sub(scrollback_len) else {
+                            if let Some(track) = &track {
+                                track.borrow_mut().forget();
+                            }
+                            return None;
+                        };
                         let block = is_block_cursor(style);
-                        let mut glyph = |row: u32, col: u16, at: Bounds<Pixels>| {
+                        let mut glyph = |screen_row: u32, col: u16, at: Bounds<Pixels>| {
+                            let row = scrollback_len.saturating_add(screen_row);
                             let selected = cell_in_selection(row, col, self.selection);
                             glyph_under_cursor(
                                 screen,
-                                u16::try_from(row - scrollback_len).unwrap_or(u16::MAX),
+                                u16::try_from(screen_row).unwrap_or(u16::MAX),
                                 col,
                                 at,
                                 bounds.origin.x,
@@ -1866,7 +1875,7 @@ impl Element for TerminalGridElement {
                                 window,
                             )
                         };
-                        let under = block.then(|| glyph(cell_row, cell_col, cell));
+                        let under = block.then(|| glyph(cursor_screen_row, cell_col, cell));
                         // Whatever the cursor's style: a stretched bar is as wide as a block.
                         let transit = track
                             .as_ref()
@@ -1900,19 +1909,19 @@ impl Element for TerminalGridElement {
                                                 y(screen_row + 1) - y(screen_row),
                                             ),
                                         );
-                                        glyph(scrollback_len + screen_row, col, at)
+                                        glyph(screen_row, col, at)
                                     })
                                     .collect()
                             })
                             .unwrap_or_default();
-                        CursorFrame {
+                        Some(CursorFrame {
                             cell,
                             style,
                             under,
                             track: track.clone(),
                             transit,
                             hidden_at,
-                        }
+                        })
                     });
                     link.publish(frame);
                 }
