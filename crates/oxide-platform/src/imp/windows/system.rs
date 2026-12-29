@@ -366,7 +366,7 @@ mod hdrop_drag {
     }
 
     unsafe extern "system" fn hdrop_query_get_data(
-        this: *mut HdropDataObject,
+        _this: *mut HdropDataObject,
         format_etc: *const FORMATETC,
     ) -> HRESULT {
         // SAFETY: OLE passes a valid `format_etc`; the dereference only reads `cfFormat`.
@@ -547,7 +547,7 @@ mod hdrop_drag {
 
     /// Runs the OLE drag-and-drop session: builds the `IDataObject`/`IDropSource`, calls
     /// `DoDragDrop`, and releases everything. Blocks until the user drops or cancels.
-    fn run(paths: &[PathBuf]) -> std::io::Result<()> {
+    pub(super) fn run(paths: &[PathBuf]) -> std::io::Result<()> {
         let payload = encode_hdrop_bytes(paths);
 
         // SAFETY: `OleInitialize` is called once on this thread with a null reserved pointer.
