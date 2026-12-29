@@ -1,7 +1,7 @@
 //! Oxide Titanium theme system, typography preferences, and `gpui-kit` Theme synchronization.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Hsla, Rgba, WindowAppearance, px, rgb};
+use gpui_kit::{App, Global, Hsla, Pixels, Rgba, WindowAppearance, px, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::preferences;
@@ -9,6 +9,13 @@ use crate::preferences;
 /// Height of the Terminal's bottom prompt and status bar and of the other bottom bars that line
 /// up with it.
 pub const BOTTOM_BAR_HEIGHT: f32 = 41.0;
+
+/// Height of the window's titlebar, which holds the window buttons.
+pub const TITLEBAR_HEIGHT: Pixels = if cfg!(target_os = "macos") {
+    px(40.0)
+} else {
+    gpui_kit::component::TITLE_BAR_HEIGHT
+};
 
 pub const DEFAULT_UI_FONT: &str = "Inter";
 pub const DEFAULT_MONO_FONT: &str = "JetBrains Mono";
@@ -29,7 +36,7 @@ const SELECTION_OPACITY: f32 = 0.60;
 const BASE_REM_SIZE: f32 = 16.0;
 const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
 
-pub fn ui_rem_size(ui_font_size: u16) -> gpui_kit::Pixels {
+pub fn ui_rem_size(ui_font_size: u16) -> Pixels {
     px(BASE_REM_SIZE * (f32::from(ui_font_size) / DEFAULT_UI_FONT_SIZE))
 }
 
@@ -586,7 +593,21 @@ pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
 }
 
+/// How much of the page the lightbox hides behind its image.
+const LIGHTBOX_SCRIM_OPACITY: f32 = 0.80;
+const MEDIA_OVERLAY_OPACITY: f32 = 0.92;
+
 impl OxidePalette {
+    /// What darkens the page behind the image lightbox, whatever the theme.
+    pub fn lightbox_scrim() -> Hsla {
+        with_alpha(Self::dark().background, LIGHTBOX_SCRIM_OPACITY)
+    }
+
+    /// The background of controls and text that float over an image.
+    pub fn media_overlay(&self) -> Hsla {
+        with_alpha(self.elevated, MEDIA_OVERLAY_OPACITY)
+    }
+
     pub fn tint(&self, color: Hsla, share: f32) -> Hsla {
         with_alpha(color, share)
     }

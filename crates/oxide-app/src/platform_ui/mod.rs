@@ -18,7 +18,7 @@ use gpui_kit::{
 use oxide_terminal_ui::session_view::{SshUploadStatusSnapshot, format_ssh_upload_bytes};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
-use oxide_ui::theme::OxideTheme;
+use oxide_ui::theme::{OxideTheme, TITLEBAR_HEIGHT};
 use oxide_ui::widgets::loading::ButtonLoadingExt as _;
 
 /// Trailing inset of the macOS titlebar buttons, matching the traffic lights' leading margin.
@@ -73,7 +73,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
     let ssh_upload_popover_open = props.ssh_upload_popover_open;
 
     let mut bar = TitleBar::new()
-        .when(cfg!(target_os = "macos"), |b| b.h(px(40.0)))
+        .h(TITLEBAR_HEIGHT)
         .bg(cx.theme().title_bar)
         .border_b_1()
         .border_color(cx.theme().title_bar_border);

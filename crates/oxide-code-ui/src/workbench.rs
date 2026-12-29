@@ -130,10 +130,8 @@ use oxide_ui::shortcuts::{
 use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::image_inspection::ImageInspectionState;
-use oxide_ui::widgets::images::{
-    DecodedRasterImage, decode_raster_image, is_github_image_url, open_local_image_lightbox,
-    open_local_rendered_image_lightbox,
-};
+use oxide_ui::widgets::image_lightbox::{ImageLightbox, ImageOrigin};
+use oxide_ui::widgets::images::{DecodedRasterImage, decode_raster_image, is_github_image_url};
 use oxide_ui::widgets::loading::ButtonLoadingExt as _;
 use oxide_ui::widgets::markdown::{
     MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,

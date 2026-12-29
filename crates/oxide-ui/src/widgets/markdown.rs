@@ -23,10 +23,10 @@ use gpui_kit::{
 };
 use oxide_core::{GithubTarget, LockExt as _, PullRequestLabel, SignedImage};
 
+use super::image_lightbox::{ImageLightbox, ImageOrigin};
 use super::images::{
-    GithubImageCache, ImageEntry, is_github_image_url, open_image_lightbox,
-    open_local_image_lightbox, request_cached_image_for_target, resolve_signed_url,
-    retry_cached_image_for_target,
+    GithubImageCache, ImageEntry, is_github_image_url, request_cached_image_for_target,
+    resolve_signed_url, retry_cached_image_for_target,
 };
 use super::loading::render_image_loading_placeholder;
 use super::release_tags::ReleaseTag;
@@ -2861,6 +2861,8 @@ pub fn render_markdown_image(
             let on_github = md.on_github;
             let img_id = SharedString::from(format!("{base_id}-img-{seg_idx}"));
             let image_element_id = format!("{img_id}-content");
+            let origin = ImageOrigin::default();
+            let probe = origin.probe(format!("{img_id}-origin"));
             let (button_max_w, image_content) = if let Some((nat_w, nat_h)) = natural_size
                 && nat_w > 0
                 && nat_h > 0
@@ -2909,27 +2911,18 @@ pub fn render_markdown_image(
                 .bg(palette.background)
                 .overflow_hidden()
                 .on_click(move |_, window, cx| {
-                    if on_github {
-                        open_image_lightbox(
-                            Arc::clone(&img_for_click),
-                            natural_size,
-                            alt_for_click.clone(),
-                            url_for_click.clone(),
-                            window,
-                            cx,
-                        );
+                    let lightbox = ImageLightbox::new(Arc::clone(&img_for_click), natural_size)
+                        .caption(alt_for_click.clone())
+                        .origin(origin.clone());
+                    let lightbox = if on_github {
+                        lightbox.browser_url(url_for_click.clone())
                     } else {
-                        open_local_image_lightbox(
-                            Arc::clone(&img_for_click),
-                            natural_size,
-                            alt_for_click.clone(),
-                            url_for_click.clone(),
-                            window,
-                            cx,
-                        );
-                    }
+                        lightbox
+                    };
+                    lightbox.open(window, cx);
                 })
                 .child(image_content)
+                .child(probe)
                 .child(
                     div()
                         .absolute()

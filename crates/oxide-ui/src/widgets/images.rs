@@ -1,31 +1,14 @@
-//! GitHub image & avatar fetching cache (`Core::fetch_github_image`) and redesigned Image Lightbox.
+//! GitHub image & avatar fetching cache (`Core::fetch_github_image`).
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{DialogEntrance, DialogId};
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
-};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
-    App, AppContext as _, Context, Entity, Global, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, RenderImage, SharedString, Styled as _, Task,
-    TestSupportExt as _, Window, div, px, rems,
-};
+use gpui_kit::{App, AppContext as _, Context, Entity, Global, Image, ImageFormat, Task};
 use oxide_core::SignedImage;
 
-use crate::assets::LucideIcon;
 use crate::bridge::CoreGlobal;
-use crate::links::open_external_link;
-use crate::theme::OxideTheme;
-use crate::widgets::image_inspection::ImageInspectionState;
-pub use crate::widgets::image_inspection::zoom_around_cursor;
 
 /// Maximum concurrent `fetch_github_image` calls (each holds a blocking thread & HTTP request).
 pub const MAX_IMAGE_FETCHES: usize = 4;
@@ -562,8 +545,59 @@ fn parse_tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (dimensions.0 > 0 && dimensions.1 > 0).then_some(dimensions)
 }
 
-/// Parses natural pixel dimensions `(width, height)` from every GPUI-supported raster format.
+/// Parses natural pixel dimensions `(width, height)` from every GPUI-supported raster format, as the
+/// image is shown: GPUI turns a still image by its EXIF orientation, which can swap the two.
 pub fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
+    let (width, height) = parse_stored_dimensions(format, bytes)?;
+    if is_shown_sideways(format, bytes) {
+        Some((height, width))
+    } else {
+        Some((width, height))
+    }
+}
+
+/// Whether GPUI swaps the sides of the image when it decodes it.
+fn is_shown_sideways(format: ImageFormat, bytes: &[u8]) -> bool {
+    use ::image::ImageDecoder as _;
+    use ::image::metadata::Orientation;
+
+    // GPUI ignores the orientation of an animation. Bit 1 of the VP8X flags marks one.
+    let is_animated_webp = format == ImageFormat::Webp
+        && bytes.get(12..16) == Some(b"VP8X")
+        && bytes.get(20).is_some_and(|flags| flags & 0b10 != 0);
+    if format == ImageFormat::Gif || is_animated_webp {
+        return false;
+    }
+    let Some(codec_format) = codec_format(format) else {
+        return false;
+    };
+    let orientation = ::image::ImageReader::with_format(std::io::Cursor::new(bytes), codec_format)
+        .into_decoder()
+        .and_then(|mut decoder| decoder.orientation());
+    matches!(
+        orientation,
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    )
+}
+
+fn codec_format(format: ImageFormat) -> Option<::image::ImageFormat> {
+    match format {
+        ImageFormat::Png => Some(::image::ImageFormat::Png),
+        ImageFormat::Jpeg => Some(::image::ImageFormat::Jpeg),
+        ImageFormat::Gif => Some(::image::ImageFormat::Gif),
+        ImageFormat::Webp => Some(::image::ImageFormat::WebP),
+        ImageFormat::Bmp => Some(::image::ImageFormat::Bmp),
+        ImageFormat::Ico => Some(::image::ImageFormat::Ico),
+        ImageFormat::Tiff => Some(::image::ImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+/// The dimensions in the file's header, before any orientation.
+fn parse_stored_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
     match format {
         ImageFormat::Png => {
             if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR"
@@ -674,16 +708,8 @@ pub fn decode_raster_image(
     format: ImageFormat,
     bytes: Vec<u8>,
 ) -> Result<DecodedRasterImage, String> {
-    let codec_format = match format {
-        ImageFormat::Png => ::image::ImageFormat::Png,
-        ImageFormat::Jpeg => ::image::ImageFormat::Jpeg,
-        ImageFormat::Gif => ::image::ImageFormat::Gif,
-        ImageFormat::Webp => ::image::ImageFormat::WebP,
-        ImageFormat::Bmp => ::image::ImageFormat::Bmp,
-        ImageFormat::Ico => ::image::ImageFormat::Ico,
-        ImageFormat::Tiff => ::image::ImageFormat::Tiff,
-        _ => return Err("This image format is not a supported raster preview.".to_string()),
-    };
+    let codec_format = codec_format(format)
+        .ok_or_else(|| "This image format is not a supported raster preview.".to_string())?;
     ::image::ImageReader::with_format(std::io::Cursor::new(&bytes), codec_format)
         .decode()
         .map_err(|error| error.to_string())?;
@@ -709,250 +735,6 @@ fn decode_data_url_image_with_meta(data_url: &str) -> Option<DecodedImageMeta> {
         len,
         natural_size,
     ))
-}
-
-/// Retained Lightbox chrome around the shared native image inspection surface.
-struct ImageLightboxView {
-    inspection: Entity<ImageInspectionState>,
-    title: SharedString,
-    url: String,
-    opens_in_browser: bool,
-    dialog_id: Rc<Cell<Option<DialogId>>>,
-}
-
-impl Render for ImageLightboxView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let palette = OxideTheme::read(cx).palette;
-        let viewport = window.viewport_size();
-        // Viewport-derived dialog geometry is physical; fixed chrome remains on the rem scale.
-        let canvas_h = (f32::from(viewport.height) * 0.72).max(280.0);
-        let inspection_chrome = f32::from(rems(3.75).to_pixels(window.rem_size()));
-        let natural_size = self.inspection.read(cx).natural_size();
-        let url = self.url.clone();
-        let opens_in_browser = self.opens_in_browser;
-        let dialog_id = Rc::clone(&self.dialog_id);
-
-        v_flex()
-            .id("github-image-lightbox")
-            .test_support()
-            .w_full()
-            .overflow_hidden()
-            .rounded(theme.radius_lg)
-            .child(
-                h_flex()
-                    .w_full()
-                    .h_11()
-                    .flex_shrink_0()
-                    .px_3()
-                    .gap_2()
-                    .justify_between()
-                    .items_center()
-                    .bg(palette.surface)
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Icon::new(LucideIcon::Eye)
-                                    .small()
-                                    .text_color(palette.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child(self.title.clone()),
-                            )
-                            .when_some(natural_size, |row, (width, height)| {
-                                row.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(theme.radius)
-                                        .bg(palette.background)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(format!("{width} × {height}")),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_shrink_0()
-                            .when(opens_in_browser, |row| {
-                                let url = url.clone();
-                                row.child(
-                                    Button::new("lightbox-open-browser")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::ExternalLink)
-                                        .label("Open in browser")
-                                        .on_click(move |_, window, cx| {
-                                            open_external_link(&url, window, cx);
-                                        }),
-                                )
-                            })
-                            .child(
-                                // One physical pixel is intentional for the toolbar hairline.
-                                div().w(px(1.0)).h_4().bg(palette.border),
-                            )
-                            .child(
-                                Button::new("lightbox-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .tooltip("Close (Esc)")
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(id) = dialog_id.get() {
-                                            window.close_dialog_by_id(id, cx);
-                                        } else {
-                                            window.close_dialog(cx);
-                                        }
-                                    }),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(canvas_h + inspection_chrome))
-                    .child(self.inspection.clone()),
-            )
-    }
-}
-
-enum LightboxImage {
-    Image(Arc<Image>),
-    Rendered(Arc<RenderImage>),
-}
-
-/// Opens a large centered Image Lightbox dialog for an issue/PR/comment image.
-pub fn open_image_lightbox(
-    image: Arc<Image>,
-    natural_size: Option<(u32, u32)>,
-    alt: String,
-    url: String,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    open_image_lightbox_inner(
-        LightboxImage::Image(image),
-        natural_size,
-        alt,
-        url,
-        true,
-        window,
-        cx,
-    );
-}
-
-/// Opens the same Image Lightbox for a local file, without a browser action.
-pub fn open_local_image_lightbox(
-    image: Arc<Image>,
-    natural_size: Option<(u32, u32)>,
-    alt: String,
-    path: String,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    open_image_lightbox_inner(
-        LightboxImage::Image(image),
-        natural_size,
-        alt,
-        path,
-        false,
-        window,
-        cx,
-    );
-}
-
-/// Opens the Image Lightbox for an SVG already rasterized off the UI thread.
-pub fn open_local_rendered_image_lightbox(
-    image: Arc<RenderImage>,
-    natural_size: Option<(u32, u32)>,
-    alt: String,
-    path: String,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    open_image_lightbox_inner(
-        LightboxImage::Rendered(image),
-        natural_size,
-        alt,
-        path,
-        false,
-        window,
-        cx,
-    );
-}
-
-fn open_image_lightbox_inner(
-    image: LightboxImage,
-    natural_size: Option<(u32, u32)>,
-    alt: String,
-    url: String,
-    opens_in_browser: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let vp = window.viewport_size();
-    // Physical exception: the dialog is clamped against the measured native window, not rem zoom.
-    let dialog_w = (f32::from(vp.width) * 0.88).clamp(480.0, 1200.0);
-    let title: SharedString = if alt.trim().is_empty() {
-        "Image preview".into()
-    } else {
-        alt.into()
-    };
-    let dialog_id = Rc::new(Cell::new(None));
-    let inspection = cx.new(|cx| match image {
-        LightboxImage::Image(image) => {
-            ImageInspectionState::new("lightbox", image, natural_size, cx).with_footer(true)
-        }
-        LightboxImage::Rendered(image) => {
-            ImageInspectionState::new_rendered("lightbox", image, natural_size, cx)
-                .with_footer(true)
-        }
-    });
-    inspection.update(cx, |state, _| state.focus_on_next_render());
-    let view = cx.new(|_| ImageLightboxView {
-        inspection,
-        title,
-        url,
-        opens_in_browser,
-        dialog_id: Rc::clone(&dialog_id),
-    });
-
-    let view_for_dialog = view;
-    let opened_id = window.open_dialog(cx, move |dialog, _, _| {
-        let view_for_content = view_for_dialog.clone();
-        dialog
-            .p_0()
-            .gap_0()
-            .min_h_0()
-            .w(px(dialog_w))
-            .centered()
-            .overlay(true)
-            .overlay_closable(true)
-            .keyboard(true)
-            .close_button(false)
-            .entrance(DialogEntrance::Fade)
-            .on_ok(|_, _, _| false)
-            .content(move |content, _, _| content.p_0().gap_0().child(view_for_content.clone()))
-    });
-    dialog_id.set(Some(opened_id));
 }
 
 #[cfg(test)]
