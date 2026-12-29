@@ -826,6 +826,9 @@ impl CodeWorkbenchView {
         let Some(removed) = self.model.remove(rel_path) else {
             return;
         };
+        for diagram in removed.preview_state.mermaid_diagrams.values() {
+            diagram.release_textures(cx);
+        }
         let key = self.dirty_key(rel_path);
         CoreGlobal::read(cx).core.set_editor_dirty(key, false);
         let srv = self.server_language_for(&removed.effective_language());

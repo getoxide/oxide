@@ -9,6 +9,9 @@ pub enum FileViewMode {
     Split,
 }
 
+/// The size of body text in the Markdown preview, in pixels.
+pub(crate) const MARKDOWN_BODY_FONT_SIZE: f32 = 15.0;
+
 // Bound the retained GPUI tree to 2,500 cells while still parsing the complete source for totals.
 pub const DELIMITED_PREVIEW_ROW_LIMIT: usize = 100;
 pub const DELIMITED_PREVIEW_COLUMN_LIMIT: usize = 25;
