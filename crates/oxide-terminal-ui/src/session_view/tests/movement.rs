@@ -150,7 +150,8 @@ async fn output_that_arrives_on_its_own_moves_the_cursor_at_once(
 async fn a_paste_a_click_a_drop_and_tab_let_the_next_move_slide(cx: &mut gpui_kit::TestAppContext) {
     let (view, window) = program(cx, CursorPlace::FullScreen, "abcdefghij");
     let start = cursor(window);
-    let inputs: [(&str, fn(&View, &mut Window)); 5] = [
+    type Input = fn(&View, &mut Window);
+    let inputs: [(&str, Input); 5] = [
         ("paste", |view, window| {
             window.update(|window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string("x".into()));
