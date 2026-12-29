@@ -133,7 +133,9 @@ impl CursorMotion {
         }
         let duration = match movement {
             CursorMovement::Instant => None,
-            CursorMovement::Smooth => Some(SMOOTH_DURATION),
+            CursorMovement::Smooth | CursorMovement::Elastic | CursorMovement::Snappy => {
+                Some(SMOOTH_DURATION)
+            }
         };
         self.slide = self
             .at(now)
