@@ -15,6 +15,7 @@ use gpui_kit::{
 use oxide_core::diag;
 
 use super::box_drawing::{custom_cell_quads, is_custom_cell_char};
+use super::cursor_view::{CursorFrame, CursorFrameSlot, CursorGlyph};
 use oxide_ui::theme::OxideTheme;
 
 pub type TerminalResizeCallback = Rc<dyn Fn(u16, u16, &mut App)>;
@@ -55,11 +56,9 @@ pub struct TerminalLineCache {
     failed: bool,
     soften_default_fg: bool,
     is_dark: bool,
-    cursor: Option<(u32, u16)>,
-    cursor_style: vt100::CursorStyle,
     /// Layout, parser revision, and whether the cache was shaped from the live screen or a frozen
     /// synchronized frame. A source switch must invalidate the keyed rows even when their layout
-    /// and cursor are unchanged.
+    /// is unchanged.
     screen_layout: (u32, u16, u16, bool, u64, bool),
     rows: HashMap<u32, CachedTerminalRow>,
 }
@@ -73,7 +72,6 @@ struct CachedTerminalRow {
     bg_runs: Vec<(u16, u16, Hsla)>,
     custom_cells: Vec<(u16, char, Hsla)>,
     text_spans: Vec<ShapedSpan>,
-    cursor_overlay: Option<(u16, vt100::CursorStyle)>,
 }
 
 impl TerminalLineCache {
@@ -269,6 +267,7 @@ pub struct TerminalGridElement {
     soften_default_fg: bool,
     failed: bool,
     show_cursor: bool,
+    cursor_frame: Option<CursorFrameSlot>,
     fill_height: bool,
     measure_only: bool,
     start_row: u32,
@@ -306,6 +305,7 @@ impl TerminalGridElement {
             soften_default_fg: false,
             failed: false,
             show_cursor: false,
+            cursor_frame: None,
             fill_height: false,
             measure_only: false,
             start_row: 0,
@@ -450,6 +450,16 @@ impl TerminalGridElement {
     pub fn show_cursor(mut self, show: bool) -> Self {
         self.show_cursor = show;
         self
+    }
+
+    /// Publishes the cursor it finds to `slot` for the cursor view to draw: the grid draws none.
+    pub(crate) fn cursor_frame(mut self, slot: CursorFrameSlot) -> Self {
+        self.cursor_frame = Some(slot);
+        self
+    }
+
+    pub(crate) fn fills_height(&self) -> bool {
+        self.fill_height
     }
 
     /// Lays out and reports its size in cells through `on_resize`, drawing nothing.
@@ -920,30 +930,148 @@ pub fn encode_mouse_event(
     Some(bytes)
 }
 
+/// The colours a grid draws its cells with.
+struct GridColors {
+    fg_default: Hsla,
+    bg_default: Hsla,
+    ansi: [Hsla; 16],
+    selection_bg: Hsla,
+}
+
+impl GridColors {
+    /// A cell's foreground and background, with inverse, dim and selection applied.
+    fn of_cell(&self, cell: Option<&vt100::Cell>, selected: bool) -> (Hsla, Hsla) {
+        let (mut fg, mut bg) = cell.map_or((self.fg_default, self.bg_default), |cell| {
+            (
+                resolve_vt_color(cell.fgcolor(), self.fg_default, &self.ansi),
+                resolve_vt_color(cell.bgcolor(), self.bg_default, &self.ansi),
+            )
+        });
+        if cell.is_some_and(vt100::Cell::inverse) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if cell.is_some_and(vt100::Cell::dim) {
+            let mut rgb_val: Rgba = fg.to_rgb();
+            rgb_val.a *= 0.65;
+            fg = rgb_val.into();
+        }
+        if selected {
+            bg = self.selection_bg;
+        }
+        (fg, bg)
+    }
+}
+
+fn is_block_cursor(style: vt100::CursorStyle) -> bool {
+    !matches!(
+        style,
+        vt100::CursorStyle::BlinkVerticalBar
+            | vt100::CursorStyle::SteadyVerticalBar
+            | vt100::CursorStyle::BlinkUnderline
+            | vt100::CursorStyle::SteadyUnderline
+    )
+}
+
+/// Shapes the character at the cursor in the inverse colour, the way its row draws it. On the
+/// second half of a wide character, that character keeps its colour and shows above the cursor.
 #[allow(clippy::too_many_arguments)]
-fn paint_cursor_overlay(
+fn glyph_under_cursor(
+    screen: &vt100::Screen,
+    row: u16,
     col: u16,
-    style: vt100::CursorStyle,
-    origin_x: Pixels,
-    y0: Pixels,
-    y1: Pixels,
-    cell_width: Pixels,
-    color: Hsla,
+    cursor: Bounds<Pixels>,
+    selected: bool,
+    colors: &GridColors,
+    layout: &GridLayoutState,
     window: &mut Window,
-) {
-    let x0 = col_x(origin_x, cell_width, col);
-    let x1 = col_x(origin_x, cell_width, col + 1);
-    let bounds = match style {
-        vt100::CursorStyle::BlinkVerticalBar | vt100::CursorStyle::SteadyVerticalBar => {
-            Bounds::new(point(x0, y0), size(px(2.), y1 - y0))
-        }
-        vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline => {
-            let h = px(2.);
-            Bounds::new(point(x0, y1 - h), size(x1 - x0, h))
-        }
-        _ => return,
+) -> CursorGlyph {
+    let here = screen.cell(row, col);
+    let lead = col
+        .checked_sub(1)
+        .filter(|_| here.is_some_and(vt100::Cell::is_wide_continuation))
+        .and_then(|previous| screen.cell(row, previous))
+        .filter(|previous| previous.is_wide());
+    let second_half = lead.is_some();
+    let cell = lead.or(here);
+    let (color, x) = if second_half {
+        (
+            colors.of_cell(cell, selected).0,
+            cursor.origin.x - layout.cell_width,
+        )
+    } else {
+        (colors.bg_default, cursor.origin.x)
     };
-    window.paint_quad(fill(bounds, color));
+    let wide = cell.is_some_and(vt100::Cell::is_wide);
+    let mut text = cell
+        .filter(|cell| cell.has_contents())
+        .map_or(" ", vt100::Cell::contents);
+    if text.chars().all(|ch| ch.is_ascii_control()) {
+        text = " ";
+    }
+
+    let mut chars = text.chars();
+    let single = chars.next().filter(|_| chars.next().is_none());
+    let mut glyph = CursorGlyph {
+        extent: cursor,
+        beside: None,
+        text: None,
+        custom: None,
+    };
+    if let Some(ch) = single.filter(|&ch| !wide && is_custom_cell_char(ch)) {
+        glyph.custom = Some((ch, color));
+        return glyph;
+    }
+    if wide && !second_half {
+        let beside = Bounds::new(point(cursor.right(), cursor.top()), cursor.size);
+        // The selection is read for the cursor's cell only, which the character starts on.
+        let background = colors
+            .of_cell(screen.cell(row, col.saturating_add(1)), selected)
+            .1;
+        glyph.beside = Some((beside, background));
+        glyph.extent.size.width = cursor.size.width * 2.;
+    }
+    let underline = cell
+        .is_some_and(vt100::Cell::underline)
+        .then_some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(color),
+            wavy: false,
+        });
+    if text.trim().is_empty() && underline.is_none() {
+        return glyph;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: layout.font_family.clone(),
+            features: terminal_font_features(),
+            fallbacks: None,
+            weight: if cell.is_some_and(vt100::Cell::bold) {
+                FontWeight::BOLD
+            } else {
+                layout.font_weight
+            },
+            style: if cell.is_some_and(vt100::Cell::italic) {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+        },
+        color,
+        background_color: None,
+        underline,
+        strikethrough: None,
+    };
+    let force_width = (!wide && text.is_ascii()).then_some(layout.cell_width);
+    let line = window.text_system().shape_line(
+        text.to_string().into(),
+        layout.font_size,
+        &[run],
+        force_width,
+    );
+    let y_shift = baseline_y_shift(layout.baseline_delta, line.ascent, line.descent);
+    glyph.text = Some((Rc::new(line), point(x, cursor.origin.y + y_shift)));
+    glyph
 }
 
 fn baseline_y_shift(baseline_delta: Pixels, span_ascent: Pixels, span_descent: Pixels) -> Pixels {
@@ -1177,6 +1305,12 @@ impl Element for TerminalGridElement {
         };
 
         window.paint_quad(fill(bounds, bg_default));
+        let colors = GridColors {
+            fg_default,
+            bg_default,
+            ansi: palette.terminal_ansi,
+            selection_bg: palette.terminal_selection_bg,
+        };
 
         let visible = window.content_mask().bounds;
         let (revision, frozen) = self.screen.revision();
@@ -1203,14 +1337,8 @@ impl Element for TerminalGridElement {
                 };
                 let row_origin_y = bounds.origin.y + px(subpixel_shift);
                 let cols = screen_cols.get();
-                let (cursor_row, cursor_col) = screen.cursor_position();
-                let cursor_style = screen.cursor_style();
                 let mouse_mode = screen.mouse_protocol_mode();
 
-                let active_cursor = (self.show_cursor && !screen.hide_cursor()).then_some((
-                    scrollback_len.saturating_add(u32::from(cursor_row)),
-                    cursor_col,
-                ));
                 let screen_layout = (
                     scrollback_len,
                     screen_rows.get(),
@@ -1231,8 +1359,6 @@ impl Element for TerminalGridElement {
                         || guard.failed != self.failed
                         || guard.soften_default_fg != self.soften_default_fg
                         || guard.is_dark != palette.is_dark
-                        || guard.cursor != active_cursor
-                        || guard.cursor_style != cursor_style
                         || guard.screen_layout != screen_layout
                     {
                         guard.rows.clear();
@@ -1241,8 +1367,6 @@ impl Element for TerminalGridElement {
                         guard.failed = self.failed;
                         guard.soften_default_fg = self.soften_default_fg;
                         guard.is_dark = palette.is_dark;
-                        guard.cursor = active_cursor;
-                        guard.cursor_style = cursor_style;
                         guard.screen_layout = screen_layout;
                     }
                 }
@@ -1301,25 +1425,12 @@ impl Element for TerminalGridElement {
                                     cx,
                                 );
                             }
-                            if let Some((col, style)) = cached.cursor_overlay {
-                                paint_cursor_overlay(
-                                    col,
-                                    style,
-                                    bounds.origin.x,
-                                    y0,
-                                    y1,
-                                    layout.cell_width,
-                                    palette.terminal_cursor,
-                                    window,
-                                );
-                            }
                             continue;
                         }
 
                         let mut bg_runs: Vec<(u16, u16, Hsla)> = Vec::new();
                         let mut custom_cells: Vec<(u16, char, Hsla)> = Vec::new();
                         let mut text_spans: Vec<ShapedSpan> = Vec::new();
-                        let mut cursor_overlay: Option<(u16, vt100::CursorStyle)> = None;
 
                         let mut line_text = String::new();
                         let mut runs: Vec<TextRun> = Vec::new();
@@ -1337,7 +1448,6 @@ impl Element for TerminalGridElement {
 
                         for col in 0..cols {
                             let selected = cell_in_selection(row, col, self.selection);
-                            let is_cursor = active_cursor == Some((row, col));
 
                             let cell = screen.cell(grid_row, col);
                             let mut ch_str_override = None;
@@ -1390,20 +1500,6 @@ impl Element for TerminalGridElement {
 
                             if selected {
                                 bg = palette.terminal_selection_bg;
-                            }
-                            if is_cursor {
-                                match cursor_style {
-                                    vt100::CursorStyle::BlinkVerticalBar
-                                    | vt100::CursorStyle::SteadyVerticalBar
-                                    | vt100::CursorStyle::BlinkUnderline
-                                    | vt100::CursorStyle::SteadyUnderline => {
-                                        cursor_overlay = Some((col, cursor_style));
-                                    }
-                                    _ => {
-                                        bg = palette.terminal_cursor;
-                                        fg = bg_default;
-                                    }
-                                }
                             }
                             if bg != bg_default {
                                 if let Some((_, end_col, last_bg)) = bg_runs.last_mut()
@@ -1593,19 +1689,6 @@ impl Element for TerminalGridElement {
                         for span in &text_spans {
                             paint_text_span(span, bounds.origin.x, y0, row_h, layout, window, cx);
                         }
-                        if let Some((col, style)) = cursor_overlay {
-                            paint_cursor_overlay(
-                                col,
-                                style,
-                                bounds.origin.x,
-                                y0,
-                                y1,
-                                layout.cell_width,
-                                palette.terminal_cursor,
-                                window,
-                            );
-                        }
-
                         if let Some(cache) = &self.line_cache {
                             cache.borrow_mut().rows.insert(
                                 row,
@@ -1613,13 +1696,44 @@ impl Element for TerminalGridElement {
                                     bg_runs,
                                     custom_cells,
                                     text_spans,
-                                    cursor_overlay,
                                 },
                             );
                         }
                     }
                 });
                 screen.set_scrollback(0);
+                if let Some(slot) = &self.cursor_frame {
+                    let rows = start_row..start_row.saturating_add(visible_rows);
+                    let shown = bounds.intersect(&visible);
+                    let frame = (self.show_cursor && !screen.hide_cursor())
+                        .then(|| {
+                            let (cursor_row, col) = screen.cursor_position();
+                            let row = scrollback_len.saturating_add(u32::from(cursor_row));
+                            if col >= cols || !rows.contains(&row) {
+                                return None;
+                            }
+                            let y0 = row_y(row_origin_y, layout.line_height, row - start_row);
+                            let y1 = row_y(row_origin_y, layout.line_height, row - start_row + 1);
+                            if y0 >= shown.bottom() || y1 <= shown.top() {
+                                return None;
+                            }
+                            let x0 = col_x(bounds.origin.x, layout.cell_width, col);
+                            let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
+                            let cell =
+                                Bounds::new(point(x0, y0), size(x1 - x0, (y1 - y0).max(px(1.))));
+                            let style = screen.cursor_style();
+                            let under = is_block_cursor(style).then(|| {
+                                let selected = cell_in_selection(row, col, self.selection);
+                                glyph_under_cursor(
+                                    screen, cursor_row, col, cell, selected, &colors, layout,
+                                    window,
+                                )
+                            });
+                            Some(CursorFrame { cell, style, under })
+                        })
+                        .flatten();
+                    slot.replace(frame);
+                }
                 (
                     scrollback_len,
                     start_row,
@@ -3314,6 +3428,8 @@ impl Osc8Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor_view::{TerminalCursorView, cursor_layer, painted_cursor};
+    use gpui_kit::AppContext as _;
     use std::num::NonZeroU16;
 
     fn nz(v: u16) -> NonZeroU16 {
@@ -3702,19 +3818,6 @@ mod tests {
             .collect()
     }
 
-    /// The start column of every background run in a cached row.
-    fn cached_row_bg_runs(cache: &LineShapeCache, row: u32) -> Vec<u16> {
-        cache
-            .borrow()
-            .rows
-            .get(&row)
-            .unwrap_or_else(|| panic!("row {row} should be cached"))
-            .bg_runs
-            .iter()
-            .map(|&(start, _, _)| start)
-            .collect()
-    }
-
     /// The cell width the grid measures for the terminal font, the unit every glyph is locked to.
     fn terminal_cell_width(window: &Window, cx: &App) -> Pixels {
         let theme = OxideTheme::read(cx);
@@ -3968,58 +4071,88 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn moving_the_cursor_reshapes_the_row_so_the_block_follows_it(
+    async fn moving_the_cursor_moves_the_block_without_reshaping_the_row(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use gpui_kit::{IntoElement, Render};
-
         cx.update(|cx| {
             gpui_kit::init(cx);
             oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
         });
+        let (grid, window) = cx.add_window_view(|_, cx| CursorGrid::new(b"abc", cx));
+        window.run_until_parked();
 
-        struct GridHarness {
-            screen: Rc<RefCell<vt100::Screen>>,
-            line_cache: LineShapeCache,
+        let cell_width = window.update(|window, cx| terminal_cell_width(window, cx));
+        let columns = |window: &mut gpui_kit::VisualTestContext| {
+            painted_cursor(window)
+                .iter()
+                .map(|cursor| (f32::from(cursor.origin.x) / f32::from(cell_width)).round())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(columns(window), [3.0]);
+        let shaped = first_shaped_span(&grid.read_with(window, |grid, _| grid.line_cache.clone()));
+
+        // Ctrl+arrow style word moves land the cursor elsewhere on the same row.
+        grid.update(window, |grid, cx| grid.output(b"\x1b[6G", cx));
+        window.run_until_parked();
+
+        assert_eq!(columns(window), [5.0]);
+        let line_cache = grid.read_with(window, |grid, _| grid.line_cache.clone());
+        assert!(
+            Rc::ptr_eq(&shaped, &first_shaped_span(&line_cache)),
+            "moving the cursor must not shape the row again"
+        );
+    }
+
+    fn first_shaped_span(cache: &LineShapeCache) -> Rc<ShapedLine> {
+        Rc::clone(&cache.borrow().rows[&0].text_spans[0].shaped)
+    }
+
+    /// A one-row grid with its cursor view, as the Terminal lays them out.
+    struct CursorGrid {
+        parser: vt100::Parser,
+        screen: Rc<RefCell<vt100::Screen>>,
+        line_cache: LineShapeCache,
+        cursor: gpui_kit::Entity<TerminalCursorView>,
+        _follow: gpui_kit::Subscription,
+    }
+
+    impl CursorGrid {
+        fn new(bytes: &[u8], cx: &mut gpui_kit::Context<Self>) -> Self {
+            let mut parser = vt100::Parser::new(nz(3), nz(20), 0);
+            parser.process(bytes);
+            let cursor = cx.new(|_| TerminalCursorView::default());
+            Self {
+                screen: Rc::new(RefCell::new(parser.screen().clone())),
+                parser,
+                line_cache: Rc::default(),
+                _follow: TerminalCursorView::follow(&cursor, cx),
+                cursor,
+            }
         }
 
-        impl Render for GridHarness {
-            fn render(
-                &mut self,
-                _: &mut Window,
-                _: &mut gpui_kit::Context<Self>,
-            ) -> impl IntoElement {
+        fn output(&mut self, bytes: &[u8], cx: &mut gpui_kit::Context<Self>) {
+            self.parser.process(bytes);
+            *self.screen.borrow_mut() = self.parser.screen().clone();
+            cx.notify();
+        }
+    }
+
+    impl gpui_kit::Render for CursorGrid {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            cursor_layer(
+                &self.cursor,
                 TerminalGridElement::new("cursor-grid", Rc::clone(&self.screen))
                     .start_row(0)
                     .content_rows(1)
                     .show_cursor(true)
-                    .line_cache(Rc::clone(&self.line_cache))
-            }
+                    .line_cache(Rc::clone(&self.line_cache)),
+                cx,
+            )
         }
-
-        let mut parser = vt100::Parser::new(nz(3), nz(20), 0);
-        parser.process(b"abc");
-        let screen = Rc::new(RefCell::new(parser.screen().clone()));
-        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
-
-        let (view, window) = cx.add_window_view(|_, _| GridHarness {
-            screen: Rc::clone(&screen),
-            line_cache: Rc::clone(&line_cache),
-        });
-        window.run_until_parked();
-
-        // The block cursor fills its cell, so the cached row carries one background run
-        // exactly where the cursor sits.
-        assert_eq!(cached_row_bg_runs(&line_cache, 0), vec![3u16]);
-
-        // Ctrl+arrow style word moves land the cursor elsewhere on the same row; the
-        // cached row has to be rebuilt or the block stays where it was.
-        parser.process(b"\x1b[6G");
-        *screen.borrow_mut() = parser.screen().clone();
-        view.update(window, |_, cx| cx.notify());
-        window.run_until_parked();
-
-        assert_eq!(cached_row_bg_runs(&line_cache, 0), vec![5u16]);
     }
 
     #[test]

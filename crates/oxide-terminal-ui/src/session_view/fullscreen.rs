@@ -10,6 +10,7 @@ use gpui_kit::{
 use oxide_core::diag;
 
 use super::TerminalSessionView;
+use crate::cursor_view::cursor_layer;
 use crate::grid_element::TerminalGridElement;
 use oxide_ui::bridge::CoreGlobal;
 use oxide_ui::widgets::menu::context_menu_item;
@@ -88,7 +89,8 @@ impl TerminalSessionView {
                     },
                 ))
             })
-            .child(
+            .child(cursor_layer(
+                &self.cursor_view,
                 TerminalGridElement::new(("terminal-alt-grid", self.model.tab_id), screen)
                     .fill_height(true)
                     .scroll_offset_px(self.fullscreen_scroll_offset_px)
@@ -185,7 +187,8 @@ impl TerminalSessionView {
                             .local_path_check(opens)
                         },
                     ),
-            )
+                cx,
+            ))
             .into_any_element()
     }
 }

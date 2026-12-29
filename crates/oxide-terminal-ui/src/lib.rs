@@ -20,6 +20,7 @@ pub mod agent_icons;
 pub mod box_drawing;
 pub mod branch_chip;
 pub mod completion_menu;
+mod cursor_view;
 pub mod grid_element;
 pub mod history;
 pub mod history_modal;

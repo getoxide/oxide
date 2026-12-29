@@ -31,6 +31,7 @@ use oxide_core::{TerminalBranch, TerminalPlace, diag};
 
 use self::links::{PathVerdictCache, TerminalLinkHint};
 use super::completion_menu::CompletionMenu;
+use super::cursor_view::TerminalCursorView;
 use super::grid_element::{DragViewportGeometry, MouseTrackState, TerminalMouseTrack};
 use super::history_modal::TerminalHistoryModal;
 #[cfg(any(test, feature = "test-support"))]
@@ -145,6 +146,8 @@ pub struct TerminalSessionView {
     link_hint_anchor: Rc<Cell<Option<(u32, u16)>>>,
     link_hover_state: Rc<Cell<bool>>,
     mouse_track: MouseTrackState,
+    /// Draws the cursor of the program on screen: the full-screen one or the running block's.
+    cursor_view: Entity<TerminalCursorView>,
     scroll_handle: ScrollHandle,
     /// Whether incoming inline PTY output should keep `scroll_handle` pinned to the bottom.
     follow_output: bool,
@@ -203,8 +206,10 @@ impl TerminalSessionView {
         let branch_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches…"));
         let focus_handle = cx.focus_handle();
+        let cursor_view = cx.new(|_| TerminalCursorView::default());
 
         let _subscriptions = vec![
+            TerminalCursorView::follow(&cursor_view, cx),
             cx.on_focus(&focus_handle, window, |this, window, cx| {
                 if window.is_window_active() {
                     this.send_focus_report(true, cx);
@@ -315,6 +320,7 @@ impl TerminalSessionView {
             link_hint_anchor: Rc::new(Cell::new(None)),
             link_hover_state: Rc::new(Cell::new(false)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
+            cursor_view,
             scroll_handle: ScrollHandle::new(),
             follow_output: true,
             completion: None,
