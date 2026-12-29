@@ -5,7 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, FocusHandle, Image, ImageFormat, Point, ScrollDelta, ScrollHandle,
+    AnyWindowHandle, FocusHandle, Image, ImageFormat, Point, ScrollDelta, ScrollHandle, Size,
     TestAppContext, WindowBounds, WindowOptions,
 };
 use oxide_core::Core;
@@ -15,9 +15,11 @@ use super::*;
 const LIGHTBOX: &str = "github-image-lightbox";
 const IMAGE: &str = "lightbox-inspection-content";
 const NATURAL_SIZE: (u32, u32) = (510, 140);
-/// How far any edge of the image may move in the first frame, out of some 200 points: about what
+/// The size it opens at: 1.5 logical pixels per image pixel.
+const OPENING_SIZE: Size<Pixels> = size(px(765.0), px(210.0));
+/// How far any edge of the image may move in the first frame, out of some 590 points: about what
 /// it moves in the frames after it.
-const FIRST_STEP: f32 = 32.0;
+const FIRST_STEP: f32 = 72.0;
 
 /// A scrolling page with one image, drawn 255 × 70 at the end of a tall spacer.
 struct Page {
@@ -212,11 +214,16 @@ fn names_every_control_and_reaches_it_with_the_keyboard(cx: &mut TestAppContext)
     let fixture = Fixture::with_page(cx, "Chart", Some("https://github.com/a/b/c.png"));
     fixture.open(cx);
 
+    // At the opening size there is nothing to zoom out to.
+    fixture.update(cx, |window, cx| {
+        assert_eq!(window.find("lightbox-zoom-out").disabled(), Some(true));
+        window.press("=", cx);
+    });
     let controls = [
         ("lightbox-open-browser", "Open in browser"),
         ("lightbox-close", "Close"),
         ("lightbox-zoom-out", "Zoom out"),
-        ("lightbox-zoom-readout", "100%"),
+        ("lightbox-zoom-readout", "125%"),
         ("lightbox-zoom-in", "Zoom in"),
         ("lightbox-fit", "Fit"),
         ("lightbox-zoom-100", "1:1"),
@@ -231,16 +238,37 @@ fn names_every_control_and_reaches_it_with_the_keyboard(cx: &mut TestAppContext)
         // The keys work from any control, and the focus stays inside the lightbox.
         window.press("=", cx);
         window.render_frame(cx);
-        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
+        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("156%"));
         assert_eq!(window.find("lightbox-fit").selected(), Some(false));
         window.press("1", cx);
         window.render_frame(cx);
-        assert_eq!(window.find("lightbox-zoom-100").selected(), Some(true));
-        assert_eq!(window.find("lightbox-fit").selected(), Some(false));
-        window.press("0", cx);
-        window.render_frame(cx);
+        // This image fits at 100%, so 1:1 is also its opening size.
+        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("100%"));
         assert_eq!(window.find("lightbox-fit").selected(), Some(true));
     });
+}
+
+#[gpui_kit::test]
+fn the_keys_still_work_after_zoom_out_disables_itself_under_the_focus(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.open(cx);
+    fixture.update(cx, |window, cx| {
+        window.press("=", cx);
+        window.render_frame(cx);
+        window.press("tab", cx);
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("lightbox-zoom-out").focused(), Some(true));
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("lightbox-zoom-out").disabled(), Some(true));
+        window.press("=", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
+        window.press("escape", cx);
+    });
+    fixture.settle(cx);
+    assert!(!fixture.is_open(cx));
 }
 
 #[gpui_kit::test]
@@ -307,7 +335,7 @@ fn the_image_grows_from_its_place_and_returns_to_it(cx: &mut TestAppContext) {
     }
     fixture.settle(cx);
     let resting = fixture.bounds(cx, IMAGE);
-    assert_eq!(resting.size, size(px(510.0), px(140.0)));
+    assert_eq!(resting.size, OPENING_SIZE);
 
     fixture.click(cx, "lightbox-close");
     fixture.frame(cx, 0);
@@ -394,7 +422,7 @@ fn closing_while_opening_turns_back_at_once(cx: &mut TestAppContext) {
         fixture.frame(cx, 15);
     }
     let halfway = fixture.bounds(cx, IMAGE).size.width;
-    assert!(halfway < px(510.0));
+    assert!(halfway < OPENING_SIZE.width);
 
     let beside = point(px(20.0), px(400.0));
     fixture.drag(cx, beside, beside);
@@ -413,7 +441,7 @@ fn reduced_motion_opens_and_closes_without_movement(cx: &mut TestAppContext) {
     fixture.frame(cx, 0);
     assert_eq!(
         fixture.bounds(cx, IMAGE).size,
-        size(px(510.0), px(140.0)),
+        OPENING_SIZE,
         "the first frame is the final one"
     );
     fixture.click(cx, "lightbox-close");

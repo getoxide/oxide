@@ -337,7 +337,7 @@ impl Render for ImageLightboxView {
         let in_flight = self.closing || progress < 1.0;
         let placement = self.placement;
         let (viewport, controls) = self.inspection.update(cx, |inspection, cx| {
-            inspection.place_viewport(stage);
+            inspection.place_viewport(stage, window, cx);
             let viewport = (!in_flight || origin_known).then(|| {
                 let flight = in_flight.then(|| {
                     let resting = inspection.image_bounds();
@@ -348,7 +348,7 @@ impl Render for ImageLightboxView {
                         },
                         |place| ImageFlight {
                             image: between(
-                                fitted(place.bounds, inspection.natural_size()),
+                                fitted(place.bounds, inspection.image_size()),
                                 resting,
                                 progress,
                             ),
@@ -356,7 +356,7 @@ impl Render for ImageLightboxView {
                         },
                     )
                 });
-                inspection.render_viewport(flight, window, cx)
+                inspection.render_viewport(flight, cx)
             });
             (viewport, inspection.render_zoom_controls(cx))
         });
