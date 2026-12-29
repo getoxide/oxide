@@ -320,8 +320,8 @@ mod tests {
                 },
             )
             .unwrap_or_else(|error| panic!("measure: {error}"));
-        // The advances in Inter.ttf add up to 144.56 before kerning; in Arial, to 134.28.
-        assert!((width - 144.56).abs() < 2.0, "{width}");
+        // 142.35 in the bundled Inter, 143.65 in an installed Inter 4, 134.28 in Arial.
+        assert!((width - 142.35).abs() < 2.0, "{width}");
     }
 
     /// The bundled fonts are variable: a text system that loads only their default instance draws
