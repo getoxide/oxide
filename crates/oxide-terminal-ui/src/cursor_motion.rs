@@ -111,14 +111,16 @@ struct Slide {
 pub(crate) struct CursorMotion {
     target: Option<CursorTarget>,
     slide: Option<Slide>,
-    /// The shape last returned, which a new move starts from.
-    on_screen: Option<Quad>,
+    /// Whether a shape was ever returned: there is nothing to slide from before.
+    shown: bool,
 }
 
 impl CursorMotion {
-    /// Sends the cursor to `target`: by a slide from the shape on screen when `animate` says
-    /// the move may be seen and `movement` slides, at once otherwise. The target it already
-    /// heads to changes nothing.
+    /// Sends the cursor to `target`: by a slide when `animate` says the move may be seen and
+    /// `movement` slides, at once otherwise. The slide starts from where the cursor is at `now`,
+    /// which is the shape on screen or, during a slide, the one the next frame was about to
+    /// draw: starting from an older frame's would stall a cursor moved at every frame. The target
+    /// it already heads to changes nothing.
     pub(crate) fn move_to(
         &mut self,
         target: CursorTarget,
@@ -134,8 +136,8 @@ impl CursorMotion {
             CursorMovement::Smooth => Some(SMOOTH_DURATION),
         };
         self.slide = self
-            .on_screen
-            .filter(|_| animate)
+            .at(now)
+            .filter(|_| animate && self.shown)
             .zip(duration)
             .map(|(from, duration)| Slide {
                 from,
@@ -147,20 +149,24 @@ impl CursorMotion {
 
     /// The shape to draw at `now`, or none before the first target.
     pub(crate) fn shape(&mut self, now: Instant) -> Option<Quad> {
+        let shape = self.at(now)?;
+        if !self.is_moving(now) {
+            self.slide = None;
+        }
+        self.shown = true;
+        Some(shape)
+    }
+
+    fn at(&self, now: Instant) -> Option<Quad> {
         let to = Quad::from(self.target?.shape);
-        let shape = match self.slide {
+        Some(match self.slide {
             Some(slide) if self.is_moving(now) => {
                 let elapsed = now.saturating_duration_since(slide.started);
                 let time = elapsed.as_secs_f32() / slide.duration.as_secs_f32();
                 slide.from.towards(&to, ease(time))
             }
-            _ => {
-                self.slide = None;
-                to
-            }
-        };
-        self.on_screen = Some(shape);
-        Some(shape)
+            _ => to,
+        })
     }
 
     /// Whether the cursor has not yet come to rest at `now`.
@@ -169,9 +175,10 @@ impl CursorMotion {
             .is_some_and(|slide| now.saturating_duration_since(slide.started) < slide.duration)
     }
 
-    /// The shape last drawn and the one it heads to.
+    /// The ends of the slide the cursor is on, or twice the place it rests at.
     pub(crate) fn path(&self) -> Option<(Quad, Quad)> {
-        Some((self.on_screen?, Quad::from(self.target?.shape)))
+        let to = Quad::from(self.target?.shape);
+        Some((self.slide.map_or(to, |slide| slide.from), to))
     }
 
     /// Forgets where the cursor was, so its next target is taken at once.
@@ -326,11 +333,32 @@ mod tests {
         let mut motion = resting(start);
         motion.move_to(block(0., 10.), CursorMovement::Smooth, true, start);
         let shown = at(&mut motion, ms(start, 40));
-        motion.move_to(block(3., 0.), CursorMovement::Smooth, true, ms(start, 45));
-        assert_eq!(at(&mut motion, ms(start, 45)), shown);
-        let halfway = at(&mut motion, ms(start, 85));
+        motion.move_to(block(3., 0.), CursorMovement::Smooth, true, ms(start, 40));
+        assert_eq!(at(&mut motion, ms(start, 40)), shown);
+        let halfway = at(&mut motion, ms(start, 80));
         assert!(halfway.x < shown.x && halfway.y > 0. && halfway.y < 60.);
-        assert_eq!(at(&mut motion, ms(start, 125)), block(3., 0.).shape);
+        assert_eq!(at(&mut motion, ms(start, 120)), block(3., 0.).shape);
+    }
+
+    /// A held key moves the cursor again before each frame is drawn.
+    #[test]
+    fn a_cursor_moved_again_before_every_frame_still_advances() {
+        let start = Instant::now();
+        let mut motion = resting(start);
+        let mut shown = 0.;
+        for press in 1..=10 {
+            let now = ms(start, press * 33);
+            motion.move_to(block(0., press as f32), CursorMovement::Smooth, true, now);
+            let x = at(&mut motion, now).x;
+            assert!(press == 1 || x > shown, "press {press}: {x} after {shown}");
+            // It never falls more than a few columns behind.
+            assert!(
+                press as f32 * CELL.0 - x < 3. * CELL.0,
+                "press {press}: {x}"
+            );
+            shown = x;
+        }
+        assert_eq!(at(&mut motion, ms(start, 410)), block(0., 10.).shape);
     }
 
     #[test]
