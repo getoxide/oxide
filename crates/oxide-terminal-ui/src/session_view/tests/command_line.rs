@@ -227,7 +227,10 @@ async fn running_a_command_mid_slide_brings_the_cursor_back_in_place(
     });
     window.run_until_parked();
     let back = stays(window);
-    assert!(back.origin.x < px(100.), "at the start of the emptied line: {back:?}");
+    assert!(
+        back.origin.x < px(100.),
+        "at the start of the emptied line: {back:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -848,9 +851,7 @@ async fn a_row_added_past_the_last_one_shown_puts_the_cursor_in_place(
 }
 
 #[gpui_kit::test]
-async fn a_move_in_a_scrolled_field_that_does_not_scroll_slides(
-    cx: &mut gpui_kit::TestAppContext,
-) {
+async fn a_move_in_a_scrolled_field_that_does_not_scroll_slides(cx: &mut gpui_kit::TestAppContext) {
     let (view, window) = scrolled_command_line(cx);
     let end = caret(window);
     assert!(!press(&view, window, "home"));
@@ -880,7 +881,11 @@ async fn the_wheel_during_a_move_puts_the_cursor_in_place(cx: &mut gpui_kit::Tes
     });
     window.run_until_parked();
     let shown = caret(window);
-    assert_ne!(scrolled(&view, window), offset, "the wheel scrolled the field");
+    assert_ne!(
+        scrolled(&view, window),
+        offset,
+        "the wheel scrolled the field"
+    );
     let seen = frames(window, 96);
     assert_eq!(seen, vec![shown; seen.len()], "no slide");
 }
@@ -905,7 +910,10 @@ async fn a_command_line_that_moves_takes_its_cursor_with_it_at_once(
     window.simulate_resize(gpui_kit::size(size.width, size.height - px(100.)));
     window.run_until_parked();
     let up = stays(window);
-    assert_eq!(up, Painted::new(point(end.origin.x, end.origin.y - px(100.)), end.size));
+    assert_eq!(
+        up,
+        Painted::new(point(end.origin.x, end.origin.y - px(100.)), end.size)
+    );
 
     // In the middle of a slide, down and then narrower.
     for to in [size, gpui_kit::size(size.width - px(200.), size.height)] {
@@ -927,7 +935,9 @@ async fn typing_onto_a_new_row_slides_as_the_command_line_grows_upwards(
 ) {
     let (view, window) = command_line(cx, "echo");
     let top = |view: &View, window: &mut Window| {
-        view.read_with(window, |view, cx| view.composer.read(cx).input_bounds().top())
+        view.read_with(window, |view, cx| {
+            view.composer.read(cx).input_bounds().top()
+        })
     };
     let was = top(&view, window);
     window.simulate_keystrokes("shift-enter");
@@ -967,7 +977,10 @@ async fn the_history_search_taking_the_keyboard_mid_slide_brings_the_cursor_back
     for _ in 0..32 {
         next_frame(window, 8);
         let shown = carets(window);
-        assert!(shown.iter().all(|at| at.origin.y < end.origin.y), "{shown:?}");
+        assert!(
+            shown.iter().all(|at| at.origin.y < end.origin.y),
+            "{shown:?}"
+        );
     }
     window.simulate_keystrokes("escape");
     window.run_until_parked();
