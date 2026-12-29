@@ -1022,9 +1022,10 @@ fn glyph_under_cursor(
         beside: None,
         text: None,
         custom: None,
+        color,
     };
     if let Some(ch) = single.filter(|&ch| !wide && is_custom_cell_char(ch)) {
-        glyph.custom = Some((ch, color));
+        glyph.custom = Some(ch);
         return glyph;
     }
     if wide && !second_half {
@@ -4112,6 +4113,152 @@ mod tests {
         );
     }
 
+    /// The cursor's painted quad, in cells from the grid's origin: x, y, width, height.
+    fn cursor_cells(window: &mut gpui_kit::VisualTestContext) -> Vec<[f32; 4]> {
+        let cell_width = window.update(|window, cx| terminal_cell_width(window, cx));
+        let line_height = px(terminal_cell_line_height(13.));
+        painted_cursor(window)
+            .iter()
+            .map(|quad| {
+                let cells = |value: Pixels, unit: Pixels| {
+                    (f32::from(value) / f32::from(unit) * 10.).round() / 10.
+                };
+                [
+                    cells(quad.origin.x, cell_width),
+                    cells(quad.origin.y, line_height),
+                    cells(quad.size.width, cell_width),
+                    cells(quad.size.height, line_height),
+                ]
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    async fn a_cursor_at_rest_has_its_shape_in_both_themes(cx: &mut gpui_kit::TestAppContext) {
+        for theme_name in [
+            oxide_ui::theme::THEME_OXIDE_DARK,
+            oxide_ui::theme::THEME_OXIDE_LIGHT,
+        ] {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                let appearance = oxide_ui::theme::Appearance {
+                    theme_name: theme_name.to_string(),
+                    ..Default::default()
+                };
+                oxide_ui::theme::apply_theme(appearance, cx);
+            });
+            let (grid, window) = cx.add_window_view(|_, cx| CursorGrid::new(b"abc", cx));
+            window.run_until_parked();
+            // Block, underline and bar, one column in from the start of the second row.
+            for (style, expected) in [
+                ("[2 q", [1., 1., 1., 1.]),
+                ("[4 q", [1., 1.9, 1., 0.1]),
+                ("[6 q", [1., 1., 0.3, 1.]),
+            ] {
+                grid.update(window, |grid, cx| {
+                    grid.output(format!("{style}[2;2H").as_bytes(), cx)
+                });
+                window.run_until_parked();
+                assert_eq!(cursor_cells(window), [expected], "{theme_name} {style:?}");
+            }
+        }
+    }
+
+    /// What a block cursor draws again above itself.
+    #[derive(Debug, PartialEq)]
+    struct Under {
+        text: Option<String>,
+        custom: Option<char>,
+        inverse: bool,
+        cells_wide: f32,
+    }
+
+    #[gpui_kit::test]
+    async fn a_block_cursor_draws_the_character_under_it_in_the_inverse_colour(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+        let inverse = cx.update(|cx| OxideTheme::read(cx).palette.terminal_bg);
+        let under = |text: Option<&str>, custom, cells_wide| Under {
+            text: text.map(str::to_string),
+            custom,
+            inverse: true,
+            cells_wide,
+        };
+        let letter = || under(Some("a"), None, 1.);
+        let cases = [
+            ("an empty cell", "", under(None, None, 1.)),
+            ("a letter", "a[1G", letter()),
+            ("a wide character", "中[1G", under(Some("中"), None, 2.)),
+            ("box drawing", "─[1G", under(None, Some('─'), 1.)),
+            ("dim text", "[2ma[1G", letter()),
+            ("inverse text", "[7ma[1G", letter()),
+            ("underlined text", "[4ma[1G", letter()),
+            (
+                "an underlined space",
+                "[4m [1G",
+                under(Some(" "), None, 1.),
+            ),
+            (
+                "the second half of a wide character",
+                "中[2G",
+                Under {
+                    inverse: false,
+                    ..under(Some("中"), None, 1.)
+                },
+            ),
+        ];
+        for (name, bytes, expected) in cases {
+            let (grid, window) = cx.add_window_view(|_, cx| CursorGrid::new(bytes.as_bytes(), cx));
+            window.run_until_parked();
+            let frame = grid
+                .read_with(window, |grid, _| grid.cursor.frame())
+                .unwrap_or_else(|| panic!("{name}: no cursor"));
+            let glyph = frame.under.expect("a block cursor draws what is under it");
+            let drawn = Under {
+                text: glyph.text.as_ref().map(|(line, _)| line.text.to_string()),
+                custom: glyph.custom,
+                inverse: glyph.color == inverse,
+                cells_wide: (glyph.extent.size.width / frame.cell.size.width).round(),
+            };
+            assert_eq!(drawn, expected, "{name}");
+            // The cursor itself is one cell, on a wide character too.
+            assert_eq!(cursor_cells(window)[0][2], 1., "{name}");
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn selected_text_keeps_the_cursor_colour_under_a_block_cursor(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+        let (grid, window) = cx.add_window_view(|_, cx| CursorGrid::new(b"abc[1G", cx));
+        grid.update(window, |grid, cx| {
+            grid.selection = Some(((0, 0), (0, 2)));
+            cx.notify();
+        });
+        window.run_until_parked();
+        assert_eq!(cursor_cells(window), [[0., 0., 1., 1.]]);
+    }
+
+    #[gpui_kit::test]
+    async fn no_cursor_is_drawn_past_the_last_column(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+        // Twenty characters on a twenty column row leave the cursor waiting to wrap.
+        let (_, window) = cx.add_window_view(|_, cx| CursorGrid::new(&[b'a'; 20], cx));
+        window.run_until_parked();
+        assert_eq!(painted_cursor(window), []);
+    }
+
     fn first_shaped_span(cache: &LineShapeCache) -> Rc<ShapedLine> {
         Rc::clone(&cache.borrow().rows[&0].text_spans[0].shaped)
     }
@@ -4122,6 +4269,7 @@ mod tests {
         screen: Rc<RefCell<vt100::Screen>>,
         line_cache: LineShapeCache,
         cursor: TerminalCursor,
+        selection: Option<((u32, u16), (u32, u16))>,
         _follow: gpui_kit::Subscription,
     }
 
@@ -4134,6 +4282,7 @@ mod tests {
                 screen: Rc::new(RefCell::new(parser.screen().clone())),
                 parser,
                 line_cache: Rc::default(),
+                selection: None,
                 _follow: cursor.follow(cx),
                 cursor,
             }
@@ -4155,8 +4304,9 @@ mod tests {
             self.cursor.layer(
                 TerminalGridElement::new("cursor-grid", Rc::clone(&self.screen))
                     .start_row(0)
-                    .content_rows(1)
+                    .content_rows(3)
                     .show_cursor(true)
+                    .selection(self.selection)
                     .line_cache(Rc::clone(&self.line_cache)),
             )
         }

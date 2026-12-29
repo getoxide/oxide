@@ -43,7 +43,10 @@ pub(crate) struct CursorGlyph {
     /// The shaped character, and where its line starts.
     pub text: Option<(Rc<ShapedLine>, Point<Pixels>)>,
     /// A box-drawing or block character, drawn as quads over the cursor's cell.
-    pub custom: Option<(char, Hsla)>,
+    pub custom: Option<char>,
+    /// What the character is drawn in: the inverse colour, except above the cursor on the
+    /// second half of a wide character, which keeps its own.
+    pub color: Hsla,
 }
 
 /// The part of `cell` that a cursor of `style` fills.
@@ -73,8 +76,8 @@ fn paint_cursor(frame: &CursorFrame, color: Hsla, window: &mut Window, cx: &mut 
         bounds: under.extent,
     };
     window.with_content_mask(Some(mask), |window| {
-        if let Some((ch, color)) = under.custom
-            && let Some(quads) = custom_cell_quads(ch, frame.cell, color)
+        if let Some(ch) = under.custom
+            && let Some(quads) = custom_cell_quads(ch, frame.cell, under.color)
         {
             for (bounds, color) in quads {
                 window.paint_quad(fill(bounds, color));
@@ -135,6 +138,11 @@ impl TerminalCursor {
             ),
         );
         if fills { layer.h_full() } else { layer }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frame(&self) -> Option<CursorFrame> {
+        self.frame.borrow().clone()
     }
 
     /// Redraws the cursor alone, as its own animation will.
