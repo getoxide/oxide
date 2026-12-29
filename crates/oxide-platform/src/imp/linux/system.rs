@@ -182,8 +182,7 @@ fn encode_uri_list(paths: &[std::path::PathBuf]) -> String {
             if unreserved {
                 out.push(*byte as char);
             } else {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{byte:02X}");
+                out.push_str(&format!("%{byte:02X}"));
             }
         }
         out.push_str("\r\n");
@@ -257,7 +256,7 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
     .map_err(|e| std::io::Error::other(format!("X11 create_window failed: {e}")))?;
 
     let payload = encode_uri_list(paths);
-    let _ = conn.set_selection_owner(src_win, xdnd_selection, x11rb::CURRENT_TIME);
+    drop(conn.set_selection_owner(src_win, xdnd_selection, x11rb::CURRENT_TIME));
     let grab = conn
         .grab_pointer(
             false,
@@ -273,13 +272,13 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
         .reply()
         .map_err(|e| std::io::Error::other(format!("X11 grab_pointer reply failed: {e}")))?;
     if grab.status != GrabStatus::SUCCESS {
-        let _ = conn.destroy_window(src_win);
-        let _ = conn.flush();
+        drop(conn.destroy_window(src_win));
+        drop(conn.flush());
         return Err(std::io::Error::other(
             "X11 pointer grab refused for XDND drag",
         ));
     }
-    let _ = conn.flush();
+    drop(conn.flush());
 
     let send_client_msg = |target: Window, msg_type: Atom, data: [u32; 5]| {
         let event = ClientMessageEvent {
@@ -290,8 +289,8 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
             type_: msg_type,
             data: ClientMessageData::from(data),
         };
-        let _ = conn.send_event(false, target, EventMask::NO_EVENT, event);
-        let _ = conn.flush();
+        drop(conn.send_event(false, target, EventMask::NO_EVENT, event));
+        drop(conn.flush());
     };
 
     let find_xdnd_target = |root_x: i16, root_y: i16| -> Option<(Window, u32)> {
@@ -359,8 +358,8 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
                 if dropped {
                     continue;
                 }
-                let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
-                let _ = conn.flush();
+                drop(conn.ungrab_pointer(x11rb::CURRENT_TIME));
+                drop(conn.flush());
                 if let Some((target, _)) = current_target {
                     send_client_msg(target, xdnd_drop, [src_win, 0, ev.time, 0, 0]);
                     dropped = true;
@@ -377,7 +376,7 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
                 };
                 let delivered_prop =
                     if req.selection == xdnd_selection && req.target == uri_list_atom {
-                        let _ = conn.change_property(
+                        drop(conn.change_property(
                             PropMode::REPLACE,
                             req.requestor,
                             property,
@@ -385,7 +384,7 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
                             8,
                             payload.len() as u32,
                             payload.as_bytes(),
-                        );
+                        ));
                         property
                     } else {
                         x11rb::NONE
@@ -399,8 +398,8 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
                     target: req.target,
                     property: delivered_prop,
                 };
-                let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
-                let _ = conn.flush();
+                drop(conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify));
+                drop(conn.flush());
             }
             Event::ClientMessage(msg) if msg.type_ == xdnd_action_copy || dropped => {
                 // Target finished reading selection; stop looping on XdndFinished.
@@ -410,21 +409,19 @@ pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result
                     break;
                 }
             }
-            Event::KeyPress(_) => {
-                if !dropped {
-                    if let Some((old_win, _)) = current_target.take() {
-                        send_client_msg(old_win, xdnd_leave, [src_win, 0, 0, 0, 0]);
-                    }
-                    break;
+            Event::KeyPress(_) if !dropped => {
+                if let Some((old_win, _)) = current_target.take() {
+                    send_client_msg(old_win, xdnd_leave, [src_win, 0, 0, 0, 0]);
                 }
+                break;
             }
             _ => {}
         }
     }
 
-    let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
-    let _ = conn.destroy_window(src_win);
-    let _ = conn.flush();
+    drop(conn.ungrab_pointer(x11rb::CURRENT_TIME));
+    drop(conn.destroy_window(src_win));
+    drop(conn.flush());
     Ok(())
 }
 
