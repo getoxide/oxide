@@ -4,7 +4,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use oxide_ui::preferences::{CursorMovement, set_cursor_movement};
 
 use super::*;
-use crate::cursor_view::PAINTED_GLYPHS;
+use crate::cursor_view::{PAINTED_GLYPHS, painted_in_cursor_color};
 
 const PLACES: [CursorPlace; 2] = [CursorPlace::FullScreen, CursorPlace::RunningBlock];
 
@@ -566,5 +566,45 @@ async fn a_slanted_cursor_and_its_letters_have_the_same_outline(cx: &mut gpui_ki
             "{theme}: letters cover {lettered} of {filled}"
         );
         assert_eq!(frames_drawn().1, paints, "{theme}: the text is not painted");
+    }
+}
+
+/// The rectangle around everything the cursor painted, on a full screen, where nothing else
+/// has its colour.
+fn outline(window: &mut Window) -> Painted {
+    painted_in_cursor_color(window)
+        .into_iter()
+        .reduce(|all, part| all.union(&part))
+        .expect("a cursor")
+}
+
+#[gpui_kit::test]
+async fn every_shape_travels_and_rests_with_elastic_and_snappy(cx: &mut gpui_kit::TestAppContext) {
+    let movements = [CursorMovement::Elastic, CursorMovement::Snappy];
+    // A block, a bar and an underline.
+    for style in ["\x1b[2 q", "\x1b[6 q", "\x1b[4 q"] {
+        for movement in movements {
+            let (view, window) = program(cx, CursorPlace::FullScreen, "abcdefghij");
+            window.update(|_, cx| set_cursor_movement(movement, cx));
+            answer(&view, window, &format!("{style}\x1b[3;11H"));
+            // Along the row, down the column, across both.
+            for to in ["\x1b[3;31H", "\x1b[12;31H", "\x1b[3;11H"] {
+                window.executor().advance_clock(Duration::from_millis(300));
+                next_frame(window, 100);
+                let start = outline(window);
+                window.simulate_keystrokes("end");
+                answer(&view, window, to);
+                assert_eq!(outline(window), start, "{movement:?} {style:?} {to:?}");
+
+                assert!(next_frame(window, 30) > 0, "{movement:?} {style:?} {to:?}");
+                let moving = outline(window);
+                assert_ne!(moving, start, "{movement:?} {style:?} {to:?}");
+
+                next_frame(window, 220);
+                assert_eq!(next_frame(window, 16), 0, "{movement:?} {style:?} {to:?}");
+                assert_eq!(painted_in_cursor_color(window).len(), 1);
+                assert_eq!(cursor(window).size, start.size, "{movement:?} {style:?}");
+            }
+        }
     }
 }

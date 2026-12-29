@@ -423,9 +423,20 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// The quads painted in the cursor colour in the window's last frame, in logical pixels.
+/// The cursor's quads in the window's last frame, in logical pixels, a cursor no taller than a
+/// row: a running block's rail has the accent colour too, but it is taller.
 #[cfg(test)]
 pub(crate) fn painted_cursor(window: &mut gpui_kit::VisualTestContext) -> Vec<Bounds<Pixels>> {
+    let mut quads = painted_in_cursor_color(window);
+    quads.retain(|quad| quad.size.height < px(24.));
+    quads
+}
+
+/// Every quad painted in the cursor colour, a stretched cursor included.
+#[cfg(test)]
+pub(crate) fn painted_in_cursor_color(
+    window: &mut gpui_kit::VisualTestContext,
+) -> Vec<Bounds<Pixels>> {
     use gpui_kit::Background;
 
     window.update(|window, cx| {
@@ -436,8 +447,6 @@ pub(crate) fn painted_cursor(window: &mut gpui_kit::VisualTestContext) -> Vec<Bo
             .painted_quads()
             .into_iter()
             .filter(|quad| quad.background == color)
-            // A running block's rail has the accent colour too, but it is taller than a row.
-            .filter(|quad| quad.bounds.size.height.as_f32() / scale < 24.)
             .map(|quad| {
                 Bounds::new(
                     point(logical(quad.bounds.origin.x), logical(quad.bounds.origin.y)),
