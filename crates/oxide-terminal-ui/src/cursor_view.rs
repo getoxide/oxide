@@ -40,6 +40,13 @@ impl CursorLink {
     pub(crate) fn publish(&self, frame: Option<CursorFrame>) {
         self.frame.replace(frame);
     }
+
+    /// Whether the user's last input is recent enough for a move at `now` to follow from it.
+    pub(crate) fn recent_input(&self, now: Instant) -> bool {
+        self.last_input
+            .get()
+            .is_some_and(|at| now.saturating_duration_since(at) <= INPUT_WINDOW)
+    }
 }
 
 /// Everything about a grid but the cursor's cell that decides where the cursor is drawn: a
@@ -109,10 +116,7 @@ impl CursorTrack {
             return None;
         };
         let moved = self.last.is_some_and(|(cell, ..)| cell != seen.cell);
-        let recent = link
-            .last_input
-            .get()
-            .is_some_and(|at| now.saturating_duration_since(at) <= INPUT_WINDOW);
+        let recent = link.recent_input(now);
         let target = CursorTarget {
             shape: rect(cursor_shape(seen.bounds, seen.style)),
             column_width: f32::from(seen.bounds.size.width),
@@ -296,6 +300,11 @@ impl TerminalCursor {
     /// The user pressed a key, pasted, dropped or clicked in the Terminal.
     pub(crate) fn user_input(&self, now: Instant) {
         self.link.last_input.set(Some(now));
+    }
+
+    /// What records the user's input here, for the command line's cursor to follow it too.
+    pub(crate) fn link(&self) -> Rc<CursorLink> {
+        Rc::clone(&self.link)
     }
 
     /// `grid` with the cursor above it, over the same bounds.

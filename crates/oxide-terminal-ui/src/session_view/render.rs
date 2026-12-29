@@ -59,6 +59,10 @@ impl Render for TerminalSessionView {
             }
         }
         let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let show_composer = !self.model.closed && !fullscreen && !self.model.show_running;
+        if !show_composer {
+            self.command_cursor.reset();
+        }
 
         v_flex()
             .id(("terminal-session", self.model.tab_id))
@@ -396,18 +400,15 @@ impl Render for TerminalSessionView {
             })
             // The command line is the next prompt of the Terminal itself: no card or fill, and its $
             // lines up with the $ of the Command blocks above.
-            .when(
-                !self.model.closed && !fullscreen && !self.model.show_running,
-                |col| {
-                    col.child(self.render_composer(
-                        suggestion.as_deref(),
-                        composer_focused,
-                        term_font_size,
-                        &mono_font,
-                        cx,
-                    ))
-                },
-            )
+            .when(show_composer, |col| {
+                col.child(self.render_composer(
+                    suggestion.as_deref(),
+                    composer_focused,
+                    term_font_size,
+                    &mono_font,
+                    cx,
+                ))
+            })
             .when_some(self.link_hint.clone(), |col, hint| {
                 col.child(self.render_link_hint_popover(hint, window, cx))
             })

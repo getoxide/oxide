@@ -1,0 +1,258 @@
+//! The command line's cursor while it moves.
+//!
+//! At rest the cursor is the text field's own. A move the user makes is drawn here instead, over
+//! the field, whose caret is then painted all but transparent, so there is always one cursor.
+//! The field has no switch for that: its caret colour is part of the style its `Input` sets on
+//! every render. So this overrides the style of this one field after the field was laid out and
+//! before it is painted, and hands it back in the frame after the slide ends.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::TextareaState;
+use gpui_kit::{
+    AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Focusable as _, Font,
+    Hsla, IntoElement, ParentElement as _, Pixels, Point, Render, StyleRefinement, Styled as _,
+    Window, canvas, div, point, px, size,
+};
+use oxide_ui::preferences::{CursorMovement, cursor_movement};
+
+use crate::cursor_motion::{CursorMotion, CursorTarget, Quad, Rect};
+use crate::cursor_view::{CursorLink, paint_moving_cursor};
+
+/// The caret colour's alpha while the field's caret is not to be seen. Not zero: the field takes
+/// a transparent colour as unset and paints the caret in the text colour.
+const HIDDEN_ALPHA: f32 = 0.001;
+
+/// Everything about the field but the cursor's place in it that decides where the cursor is
+/// drawn: a change to any of it puts the cursor in place at once.
+#[derive(Clone, PartialEq)]
+struct FieldContext {
+    width: Pixels,
+    line_height: Pixels,
+    font: (Font, Pixels),
+    scroll: Point<Pixels>,
+}
+
+struct CommandCursorState {
+    composer: Entity<TextareaState>,
+    link: Rc<CursorLink>,
+    motion: RefCell<CursorMotion>,
+    context: RefCell<Option<FieldContext>>,
+    /// Whether the field's caret is hidden and the cursor is drawn here.
+    hiding: Cell<bool>,
+}
+
+/// The moving cursor of the command line. Its drawing is a view of its own, so a slide redraws
+/// the cursor alone.
+pub(crate) struct CommandCursor {
+    view: Entity<CommandCursorView>,
+    state: Rc<CommandCursorState>,
+    /// How many times the layer was built.
+    builds: Cell<u16>,
+}
+
+impl CommandCursor {
+    /// The cursor of `composer`, which slides after the input `link` records.
+    pub(crate) fn new(composer: Entity<TextareaState>, link: Rc<CursorLink>, cx: &mut App) -> Self {
+        let state = Rc::new(CommandCursorState {
+            composer,
+            link,
+            motion: RefCell::default(),
+            context: RefCell::default(),
+            hiding: Cell::new(false),
+        });
+        let shared = Rc::clone(&state);
+        Self {
+            view: cx.new(|_| CommandCursorView { state: shared }),
+            state,
+            builds: Cell::new(0),
+        }
+    }
+
+    /// The layer to put over the field, after it: it reads where the field has just put its caret.
+    pub(crate) fn layer(&self) -> Div {
+        // Painted again whenever the field's surroundings are built again, as the Terminal
+        // cursor's view is.
+        self.builds.set(self.builds.get().wrapping_add(1));
+        let cursor = AnyView::from(self.view.clone()).cached(
+            StyleRefinement::default()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .line_height(px(f32::from(self.builds.get())))
+            .child(cursor)
+    }
+
+    /// The command line is not on screen: its cursor is next shown in place.
+    pub(crate) fn reset(&self) {
+        self.state.motion.borrow_mut().reset();
+        self.state.hiding.set(false);
+    }
+}
+
+struct CommandCursorView {
+    state: Rc<CommandCursorState>,
+}
+
+impl Render for CommandCursorView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let follow = Rc::clone(&self.state);
+        let after = Rc::clone(&self.state);
+        canvas(
+            move |_, window, cx| follow.follow(window, cx),
+            move |_, drawn, window, cx| {
+                let Some((outline, clip)) = drawn else {
+                    return;
+                };
+                let color = cx.theme().caret;
+                window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                    paint_moving_cursor(&outline, &[], color, window, cx);
+                });
+                window.request_animation_frame();
+                let after = Rc::clone(&after);
+                window.on_next_frame(move |_, cx| after.hand_back_when_at_rest(cx));
+            },
+        )
+        .size_full()
+    }
+}
+
+impl CommandCursorState {
+    /// Follows the field's caret and, while it is on its way, hides the field's own. Gives what
+    /// to draw instead of it, and the area to draw it in.
+    fn follow(&self, window: &mut Window, cx: &mut App) -> Option<(Quad, Bounds<Pixels>)> {
+        let field = self.composer.read(cx);
+        let focused = field.focus_handle(cx).is_focused(window) && window.is_window_active();
+        let Some(geometry) = field.prepaint_caret_geometry().filter(|_| focused) else {
+            // The field draws no caret either.
+            self.motion.borrow_mut().reset();
+            self.hand_back(cx);
+            return None;
+        };
+        let input = geometry.input_bounds();
+        let style = window.text_style();
+        let font = style.font();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let context = FieldContext {
+            width: input.size.width,
+            line_height: geometry.line_height(),
+            font: (font.clone(), font_size),
+            scroll: geometry.scroll_offset(),
+        };
+        let mut motion = self.motion.borrow_mut();
+        if self.context.borrow().as_ref() != Some(&context) {
+            motion.reset();
+            self.context.replace(Some(context));
+        }
+        // Where the field paints its caret: on whole device pixels across.
+        let caret = geometry.cursor_bounds();
+        let scale = window.scale_factor();
+        let snap = |value: Pixels| (f32::from(value) * scale).round() / scale;
+        let font_id = window.text_system().resolve_font(&font);
+        let column_width = window
+            .text_system()
+            .ch_advance(font_id, font_size)
+            .map_or(f32::from(font_size) * 0.6, f32::from);
+        let target = CursorTarget {
+            // Counted from the field, which grows upwards as the command wraps.
+            shape: Rect {
+                x: snap(caret.origin.x) - f32::from(input.origin.x),
+                y: f32::from(caret.origin.y - input.origin.y),
+                width: (f32::from(caret.size.width) * scale).round().max(1.) / scale,
+                height: f32::from(caret.size.height),
+            },
+            column_width,
+        };
+        let now = cx.background_executor().now();
+        let movement = if cx.reduce_motion() {
+            CursorMovement::Instant
+        } else {
+            cursor_movement(cx)
+        };
+        motion.move_to(target, movement, self.link.recent_input(now), now);
+        let shape = motion.shape(now)?;
+        if motion.is_moving(now) {
+            self.hiding.set(true);
+        }
+        if !self.hiding.get() {
+            return None;
+        }
+        drop(motion);
+        // Again at every frame: the `Input` puts the caret back whenever it is rendered.
+        self.set_caret(cx.theme().caret.opacity(HIDDEN_ALPHA), cx);
+        let outline = Quad {
+            corners: shape.corners.map(|mut corner| {
+                corner.x += f32::from(input.origin.x);
+                corner.y += f32::from(input.origin.y);
+                corner
+            }),
+        };
+        // The field keeps room for the caret right of its text.
+        let clip = Bounds::new(
+            point(input.origin.x - px(1.), input.origin.y),
+            size(input.size.width + px(12.), input.size.height),
+        );
+        Some((outline, clip))
+    }
+
+    /// Runs before a frame is drawn, so the field and this view change over in the same one.
+    fn hand_back_when_at_rest(&self, cx: &mut App) {
+        let now = cx.background_executor().now();
+        if !self.motion.borrow().is_moving(now) {
+            self.hand_back(cx);
+        }
+    }
+
+    fn hand_back(&self, cx: &mut App) {
+        if self.hiding.replace(false) {
+            self.set_caret(cx.theme().caret, cx);
+            self.composer.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn set_caret(&self, caret: Hsla, cx: &mut App) {
+        let style = editor_style(caret, cx);
+        self.composer
+            .update(cx, |field, _| field.set_editor_style(style));
+    }
+}
+
+/// The style `Input` gives its field (`input/input.rs` in gpui-component), with `caret` for its
+/// caret. A multi-line field folds nothing, so it needs no fold icons.
+fn editor_style(caret: Hsla, cx: &App) -> InputEditorStyle {
+    let theme = cx.theme();
+    let highlight = &theme.highlight_theme;
+    InputEditorStyle {
+        foreground: theme.foreground,
+        muted_foreground: theme.muted_foreground,
+        // `Theme::editor_background`, which is private.
+        background: highlight
+            .style
+            .editor_background
+            .unwrap_or_else(|| theme.input_background()),
+        border: theme.border,
+        selection: theme.selection,
+        caret,
+        diagnostics: DiagnosticColors {
+            error: highlight.style.status.error(cx),
+            warning: highlight.style.status.warning(cx),
+            info: highlight.style.status.info(cx),
+            hint: highlight.style.status.hint(cx),
+        },
+        highlight_styles: highlight.clone(),
+        editor_invisible: highlight.style.editor_invisible,
+        editor_active_line: highlight.style.editor_active_line,
+        editor_gutter_background: highlight.style.editor_gutter_background,
+        fold_icon_renderer: None,
+    }
+}

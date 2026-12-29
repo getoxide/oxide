@@ -205,7 +205,9 @@ impl TerminalSessionView {
                                             .text_size(px(term_font_size))
                                             .line_height(px(term_line_height)),
                                     ),
-                            ),
+                            )
+                            // After the editor: it reads where the editor has put its caret.
+                            .child(self.command_cursor.layer()),
                     ),
             )
             .when(!menu_rows.is_empty(), |composer| {

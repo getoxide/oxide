@@ -30,6 +30,7 @@ use gpui_kit::{
 use oxide_core::{TerminalBranch, TerminalPlace, diag};
 
 use self::links::{PathVerdictCache, TerminalLinkHint};
+use super::command_cursor::CommandCursor;
 use super::completion_menu::CompletionMenu;
 use super::cursor_view::TerminalCursor;
 use super::grid_element::{DragViewportGeometry, MouseTrackState, TerminalMouseTrack};
@@ -148,6 +149,8 @@ pub struct TerminalSessionView {
     mouse_track: MouseTrackState,
     /// Draws the cursor of the program on screen: the full-screen one or the running block's.
     cursor: TerminalCursor,
+    /// Draws the command line's cursor while it moves.
+    command_cursor: CommandCursor,
     scroll_handle: ScrollHandle,
     /// Whether incoming inline PTY output should keep `scroll_handle` pinned to the bottom.
     follow_output: bool,
@@ -207,8 +210,24 @@ impl TerminalSessionView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches…"));
         let focus_handle = cx.focus_handle();
         let cursor = TerminalCursor::new(cx);
+        let command_cursor = CommandCursor::new(composer.clone(), cursor.link(), cx);
+
+        // The command line's own key bindings take a key before the Terminal's key listeners
+        // see it, so its keys are recorded here, before any of them.
+        let this = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |_, window, cx| {
+            diag::best_effort(
+                "record a key on the command line",
+                this.read_with(cx, |this, cx| {
+                    if this.composer.focus_handle(cx).is_focused(window) {
+                        this.note_user_input(cx);
+                    }
+                }),
+            );
+        });
 
         let _subscriptions = vec![
+            keys,
             cx.on_focus(&focus_handle, window, |this, window, cx| {
                 if window.is_window_active() {
                     this.send_focus_report(true, cx);
@@ -320,6 +339,7 @@ impl TerminalSessionView {
             link_hover_state: Rc::new(Cell::new(false)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
             cursor,
+            command_cursor,
             scroll_handle: ScrollHandle::new(),
             follow_output: true,
             completion: None,

@@ -31,6 +31,7 @@ use gpui_kit::StatefulInteractiveElement as _;
 use oxide_ui::drag::DraggedGithubLink;
 use oxide_ui::storage::UiStorage;
 
+mod command_line;
 mod movement;
 
 /// A view whose sidebar callback records the last running program it was told about.
