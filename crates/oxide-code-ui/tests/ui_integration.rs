@@ -36,7 +36,8 @@ use oxide_code_ui::workbench::CodeWorkbenchView;
 use oxide_core::{Core, MAX_MEDIA_BYTES};
 use oxide_ui::storage::UiStorage;
 use oxide_ui::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
-use oxide_ui::widgets::images::{GithubImageCache, open_image_lightbox};
+use oxide_ui::widgets::image_lightbox::ImageLightbox;
+use oxide_ui::widgets::images::GithubImageCache;
 use oxide_ui::widgets::release_tags::{ReleaseTag, ReleaseTags};
 
 fn synthetic_raster_bytes(format: image::ImageFormat) -> Vec<u8> {
@@ -271,6 +272,26 @@ fn press_key(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, key: &'
     })
     .expect("press key");
     cx.run_until_parked();
+}
+
+/// The image that a click just opened must start over the one in the page, at `page_image`.
+fn assert_lightbox_starts_over(
+    page_image: Bounds<gpui_kit::Pixels>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    // The first frame asks for the image's place in the page and the next one uses it.
+    window.render_frame(cx);
+    window.render_frame(cx);
+    let image = window.find("lightbox-inspection-content").bounds();
+    let tolerance = px(1.0);
+    assert!(
+        image.left() >= page_image.left() - tolerance
+            && image.top() >= page_image.top() - tolerance
+            && image.right() <= page_image.right() + tolerance
+            && image.bottom() <= page_image.bottom() + tolerance,
+        "the image starts at {image:?}, not over the page's {page_image:?}"
+    );
 }
 
 fn dispatch_middle_mouse(
@@ -1156,19 +1177,24 @@ fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) 
     let bytes = synthetic_raster_bytes(image::ImageFormat::Png);
     let (handle, _) = open_test_window(cx, 1000., 700., |_, cx| cx.new(|_| LightboxHost));
     cx.update_window(handle, |_, window, cx| {
-        open_image_lightbox(
+        ImageLightbox::new(
             Arc::new(GpuiImage::from_bytes(GpuiImageFormat::Png, bytes)),
             Some((2, 3)),
-            "Pixel".to_string(),
-            "https://example.com/pixel.png".to_string(),
-            window,
-            cx,
-        );
+        )
+        .caption("Pixel")
+        .browser_url("https://example.com/pixel.png")
+        .open(window, cx);
     })
     .unwrap();
     cx.run_until_parked();
+    // Let the opening animation finish.
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
 
     cx.update_window(handle, |_, window, cx| {
+        window.simulate_next_frame(cx);
         window.render_frame(cx);
         assert!(window.try_find("github-image-lightbox").is_some());
         window.click("lightbox-zoom-in", cx);
@@ -1213,6 +1239,20 @@ fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) 
         assert_eq!(after_pan, before_pan, "a fully visible image does not move");
 
         window.click("lightbox-close", cx);
+    })
+    .unwrap();
+    // The image returns to the page before the lightbox goes away.
+    for _ in 0..3 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(handle, |_, window, _| {
         assert!(window.try_find("github-image-lightbox").is_none());
     })
     .unwrap();
@@ -2110,6 +2150,7 @@ fn code_workbench_markdown_mermaid_renders_inline_opens_lightbox_and_recovers_er
         let first_diagram = diagrams[0].path().last().expect("diagram ID").clone();
         window.click(first_diagram, cx);
         assert!(window.try_find("github-image-lightbox").is_some());
+        assert_lightbox_starts_over(diagrams[0].bounds(), window, cx);
         window.click("lightbox-zoom-in", cx);
         assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
         window.click("lightbox-close", cx);
@@ -2223,13 +2264,17 @@ fn code_workbench_markdown_loads_local_raster_and_svg_and_opens_lightbox(cx: &mu
         assert!(window.find(vector).visible());
         assert_eq!(window.find(raster).role(), Some(gpui_kit::Role::Button));
         assert_eq!(window.find(vector).role(), Some(gpui_kit::Role::Button));
+        let page_image = window.find(raster).bounds();
         window.click(raster, cx);
+        assert_lightbox_starts_over(page_image, window, cx);
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("github-image-lightbox").is_some());
+        // Only an image in an issue or a pull request has a page to open.
+        assert!(window.try_find("lightbox-open-browser").is_none());
         assert_eq!(window.find("lightbox-zoom-readout").label(), Some("100%"));
         window.click("lightbox-close", cx);
         assert!(window.try_find("github-image-lightbox").is_none());
@@ -2581,8 +2626,9 @@ fn code_workbench_markdown_uses_github_cache_and_chips_other_remote_images(
             window.find(cached_id.clone()).role(),
             Some(gpui_kit::Role::Button)
         );
+        let page_image = window.find(cached_id.clone()).bounds();
         window.click(cached_id.clone(), cx);
-        assert!(window.try_find("github-image-lightbox").is_some());
+        assert_lightbox_starts_over(page_image, window, cx);
         window.click("lightbox-close", cx);
 
         for _ in 0..16 {
@@ -9128,14 +9174,9 @@ fn raster_preview_and_lightbox_keyboard_zoom_pan_and_escape_restore(cx: &mut Tes
                     .label("Inspect")
                     .track_focus(&self.trigger_focus)
                     .on_click(move |_, window, cx| {
-                        oxide_ui::widgets::images::open_local_image_lightbox(
-                            img.clone(),
-                            Some((4, 4)),
-                            "Sample".to_string(),
-                            "sample.png".to_string(),
-                            window,
-                            cx,
-                        );
+                        ImageLightbox::new(img.clone(), Some((4, 4)))
+                            .caption("Sample")
+                            .open(window, cx);
                     }),
             )
         }

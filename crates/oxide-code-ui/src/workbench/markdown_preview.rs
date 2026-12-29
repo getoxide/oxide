@@ -708,7 +708,8 @@ impl CodeWorkbenchView {
             }) => {
                 let image_for_click = std::sync::Arc::clone(image);
                 let natural_size = *natural_size;
-                let lightbox_path = format!("{} · diagram {segment_key}", tab.path);
+                let origin = ImageOrigin::default();
+                let probe = origin.probe(format!("markdown-mermaid-origin:{segment_key}"));
                 Button::new(format!("markdown-mermaid:{segment_key}"))
                     .ghost()
                     .accessibility_label(if palette.is_dark {
@@ -727,20 +728,22 @@ impl CodeWorkbenchView {
                     .bg(palette.background)
                     .overflow_hidden()
                     .on_click(move |_, window, cx| {
-                        open_local_rendered_image_lightbox(
-                            std::sync::Arc::clone(&image_for_click),
-                            natural_size,
-                            "Mermaid diagram".to_string(),
-                            lightbox_path.clone(),
-                            window,
-                            cx,
-                        );
+                        ImageLightbox::new(std::sync::Arc::clone(&image_for_click), natural_size)
+                            .caption("Mermaid diagram")
+                            .origin(origin.clone())
+                            .open(window, cx);
                     })
                     .child(
-                        img(ImageSource::Render(std::sync::Arc::clone(image)))
+                        div()
+                            .relative()
                             .w_full()
-                            .max_h(rems(22.5))
-                            .object_fit(ObjectFit::Contain),
+                            .child(
+                                img(ImageSource::Render(std::sync::Arc::clone(image)))
+                                    .w_full()
+                                    .max_h(rems(22.5))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(probe),
                     )
                     .child(
                         div()
@@ -936,7 +939,8 @@ impl CodeWorkbenchView {
                 let natural_size = *natural_size;
                 let image_for_click = std::sync::Arc::clone(&image);
                 let title = label.clone();
-                let source = path.clone().unwrap_or_else(|| url.to_string());
+                let origin = ImageOrigin::default();
+                let probe = origin.probe(format!("markdown-local-image-origin:{url}:{occurrence}"));
                 let theme = cx.theme();
                 let palette = OxideTheme::read(cx).palette;
 
@@ -990,16 +994,13 @@ impl CodeWorkbenchView {
                         .bg(palette.background)
                 })
                 .on_click(move |_, window, cx| {
-                    open_local_image_lightbox(
-                        std::sync::Arc::clone(&image_for_click),
-                        natural_size,
-                        title.clone(),
-                        source.clone(),
-                        window,
-                        cx,
-                    );
+                    ImageLightbox::new(std::sync::Arc::clone(&image_for_click), natural_size)
+                        .caption(title.clone())
+                        .origin(origin.clone())
+                        .open(window, cx);
                 })
                 .child(image_content)
+                .child(probe)
                 .when(!is_compact, |btn| {
                     btn.child(
                         div()

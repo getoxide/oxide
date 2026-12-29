@@ -54,19 +54,30 @@ pub(super) struct Framing {
 }
 
 impl Framing {
-    /// An image of unknown dimensions counts as one that exactly fills the view.
-    pub(super) fn new(canvas: Size<Pixels>, image: Option<(u32, u32)>) -> Self {
+    /// `inset` is the room to keep free around the image at its opening size, both sides together:
+    /// what floats over the view would hide part of it. A zoomed image uses the whole view.
+    ///
+    /// An image of unknown dimensions counts as one that exactly fills the free room.
+    pub(super) fn new(
+        canvas: Size<Pixels>,
+        inset: Size<Pixels>,
+        image: Option<(u32, u32)>,
+    ) -> Self {
+        let free = size(
+            (canvas.width - inset.width).max(px(1.0)),
+            (canvas.height - inset.height).max(px(1.0)),
+        );
         let standard = match image {
             Some((width, height)) if width > 0 && height > 0 => size(
                 px(width as f32 * STANDARD_SCALE),
                 px(height as f32 * STANDARD_SCALE),
             ),
-            _ => size(canvas.width.max(px(1.0)), canvas.height.max(px(1.0))),
+            _ => free,
         };
         // Before the first layout there is no view to fit the image in.
         let opening_zoom = if canvas.width > px(1.0) && canvas.height > px(1.0) {
-            (canvas.width / standard.width)
-                .min(canvas.height / standard.height)
+            (free.width / standard.width)
+                .min(free.height / standard.height)
                 .min(1.0)
         } else {
             1.0
@@ -181,18 +192,32 @@ mod tests {
 
     #[test]
     fn a_small_image_opens_at_one_and_a_half_logical_pixels_per_image_pixel() {
-        let placement = Framing::new(CANVAS, Some((510, 140))).place(ImageView::default());
+        let placement =
+            Framing::new(CANVAS, Size::default(), Some((510, 140))).place(ImageView::default());
         assert_eq!(placement.size, size(px(765.0), px(210.0)));
         assert_eq!(placement.percentage(), 100);
         assert!(placement.is_opening && !placement.can_move);
     }
 
     #[test]
+    fn only_the_opening_size_leaves_room_for_what_floats_over_the_view() {
+        let framing = Framing::new(CANVAS, size(px(40.0), px(100.0)), Some((2000, 1000)));
+        let opening = framing.place(ImageView::default());
+        assert!((opening.size.width - px(960.0)).abs() < px(0.01));
+        assert!((opening.size.height - px(480.0)).abs() < px(0.01));
+        // 3000 × 1500 at 100%: its edges stop at those of the whole view.
+        let moved = framing.place(framing.pan_by(framing.standard_view(), at(5000.0, 5000.0)));
+        assert_eq!(moved.pan, at(1000.0, 450.0));
+    }
+
+    #[test]
     fn an_image_that_does_not_fit_never_reads_one_hundred_percent() {
-        let placement = Framing::new(CANVAS, Some((668, 100))).place(ImageView::default());
+        let placement =
+            Framing::new(CANVAS, Size::default(), Some((668, 100))).place(ImageView::default());
         assert!((placement.size.width - px(1000.0)).abs() < px(0.01));
         assert_eq!(placement.percentage(), 99);
-        let huge = Framing::new(CANVAS, Some((400_000, 10))).place(ImageView::default());
+        let huge =
+            Framing::new(CANVAS, Size::default(), Some((400_000, 10))).place(ImageView::default());
         assert_eq!(huge.percentage(), 1);
     }
 
@@ -200,7 +225,7 @@ mod tests {
     fn zooming_keeps_the_anchor_in_place() {
         // 2000 × 1500 is 3000 × 2250 at 100%. Doubling it around (50, 40) moves the centre from
         // (10, -20) to (-30, -80).
-        let framing = Framing::new(CANVAS, Some((2000, 1500)));
+        let framing = Framing::new(CANVAS, Size::default(), Some((2000, 1500)));
         let view = framing.pan_by(framing.standard_view(), at(10.0, -20.0));
         let zoomed = framing.place(framing.zoom_to(view, 2.0, at(50.0, 40.0)));
         assert!((zoomed.pan.x - px(-30.0)).abs() < px(0.01));
@@ -209,7 +234,7 @@ mod tests {
 
     #[test]
     fn the_image_moves_exactly_as_when_part_of_it_is_hidden() {
-        let framing = Framing::new(CANVAS, Some((2000, 100)));
+        let framing = Framing::new(CANVAS, Size::default(), Some((2000, 100)));
         let placement = framing.place(framing.standard_view());
         assert!(placement.can_move, "3000 wide in a view of 1000");
         let moved = framing.place(framing.pan_by(framing.standard_view(), at(5000.0, 5000.0)));
@@ -220,7 +245,7 @@ mod tests {
     #[test]
     fn a_view_without_a_size_yet_does_not_break_the_geometry() {
         for canvas in [Size::default(), size(px(1000.0), px(0.0))] {
-            let framing = Framing::new(canvas, None);
+            let framing = Framing::new(canvas, Size::default(), None);
             let view = framing.pan_by(framing.standard_view(), at(50.0, 50.0));
             let placement = framing.place(framing.zoom_by(view, f32::NAN, at(1.0, 1.0)));
             assert!(placement.zoom.is_finite());
@@ -241,7 +266,7 @@ mod tests {
                 ((seed >> 16) as f32 / 65_535.0) * range
             };
             for step in 0..5000 {
-                let framing = Framing::new(canvas, image);
+                let framing = Framing::new(canvas, Size::default(), image);
                 let anchor = at(next(1000.0) - 500.0, next(600.0) - 300.0);
                 view = match next(5.0) as u32 {
                     0 => framing.zoom_by(view, 0.5 + next(1.2), anchor),
@@ -252,7 +277,7 @@ mod tests {
                         view
                     }
                 };
-                let framing = Framing::new(canvas, image);
+                let framing = Framing::new(canvas, Size::default(), image);
                 let placement = framing.place(view);
                 assert!(placement.zoom >= framing.opening_zoom, "{image:?} {step}");
                 for (pan, drawn, visible) in [

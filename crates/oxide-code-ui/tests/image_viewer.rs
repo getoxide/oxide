@@ -9,6 +9,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -22,9 +23,7 @@ use oxide_code_ui::workbench::CodeWorkbenchView;
 use oxide_core::Core;
 use oxide_ui::storage::UiStorage;
 use oxide_ui::widgets::image_inspection::ImageInspectionState;
-use oxide_ui::widgets::images::{
-    open_image_lightbox, open_local_image_lightbox, open_local_rendered_image_lightbox,
-};
+use oxide_ui::widgets::image_lightbox::ImageLightbox;
 
 struct Host;
 
@@ -147,14 +146,11 @@ impl Viewer {
 
     fn local_image(cx: &mut TestAppContext, width: u32, height: u32) -> Self {
         Self::lightbox(cx, move |window, cx| {
-            open_local_image_lightbox(
+            ImageLightbox::new(
                 Arc::new(Image::from_bytes(ImageFormat::Png, png(width, height))),
                 Some((width, height)),
-                "Local".to_string(),
-                "local.png".to_string(),
-                window,
-                cx,
-            );
+            )
+            .open(window, cx);
         })
     }
 
@@ -166,12 +162,23 @@ impl Viewer {
         home: tempfile::TempDir,
     ) -> Self {
         cx.run_until_parked();
-        Self {
+        let viewer = Self {
             handle,
             prefix,
             _core: core,
             _home: home,
+        };
+        if prefix == "lightbox" {
+            // Lets the opening animation end.
+            for _ in 0..8 {
+                cx.executor().advance_clock(Duration::from_millis(50));
+                viewer.act(cx, |window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.render_frame(cx);
+                });
+            }
         }
+        viewer
     }
 
     fn id(&self, control: &str) -> String {
@@ -204,6 +211,17 @@ impl Viewer {
         self.bounds(cx, "inspection-viewport")
     }
 
+    /// The view without the room kept free for what floats over it, 2.5 × 6 rem in a tab and
+    /// 3 × 6.5 rem in the lightbox. An image opens no larger than this.
+    fn free_room(&self, cx: &mut TestAppContext) -> Size<Pixels> {
+        let view = self.view(cx).size;
+        let (width, height) = match self.prefix {
+            "lightbox" => (48., 104.),
+            _ => (40., 96.),
+        };
+        size(view.width - px(width), view.height - px(height))
+    }
+
     fn image(&self, cx: &mut TestAppContext) -> Bounds<Pixels> {
         self.bounds(cx, "inspection-content")
     }
@@ -218,6 +236,16 @@ impl Viewer {
     fn zoom_out_is_disabled(&self, cx: &mut TestAppContext) -> bool {
         let id = self.id("zoom-out");
         self.act(cx, |window, _| window.find(id).disabled() == Some(true))
+    }
+
+    /// Which of "Fit" and "1:1" the viewer marks as the current size.
+    fn selected_sizes(&self, cx: &mut TestAppContext) -> Vec<&'static str> {
+        let mut sizes = vec!["fit", "zoom-100"];
+        sizes.retain(|control| {
+            let id = self.id(control);
+            self.act(cx, |window, _| window.find(id).selected() == Some(true))
+        });
+        sizes
     }
 
     fn pinch(&self, cx: &mut TestAppContext, position: Point<Pixels>, delta: f32) {
@@ -410,14 +438,12 @@ fn a_local_image_opens_at_the_standard_size(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_github_image_opens_at_the_standard_size(cx: &mut TestAppContext) {
     let viewer = Viewer::lightbox(cx, |window, cx| {
-        open_image_lightbox(
+        ImageLightbox::new(
             Arc::new(Image::from_bytes(ImageFormat::Png, png(510, 140))),
             Some((510, 140)),
-            "Remote".to_string(),
-            "https://example.com/remote.png".to_string(),
-            window,
-            cx,
-        );
+        )
+        .browser_url("https://example.com/remote.png")
+        .open(window, cx);
     });
     check_small_image(cx, &viewer, "GitHub image");
 }
@@ -429,14 +455,7 @@ fn a_rendered_diagram_opens_at_the_standard_size(cx: &mut TestAppContext) {
             .svg_renderer()
             .render_single_frame(svg(510, 140).as_bytes(), 1.0)
             .expect("render diagram");
-        open_local_rendered_image_lightbox(
-            diagram,
-            Some((510, 140)),
-            "Mermaid diagram".to_string(),
-            "diagram".to_string(),
-            window,
-            cx,
-        );
+        ImageLightbox::new(diagram, Some((510, 140))).open(window, cx);
     });
     check_small_image(cx, &viewer, "rendered diagram");
 }
@@ -495,9 +514,8 @@ fn a_mermaid_tab_keeps_the_same_limits(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_large_image_opens_at_the_largest_size_that_shows_all_of_it(cx: &mut TestAppContext) {
     let viewer = Viewer::local_image(cx, 2000, 1500);
-    let view = viewer.view(cx);
     let opening = viewer.image(cx);
-    let height = f32::from(view.size.height);
+    let height = f32::from(viewer.free_room(cx).height);
     assert_size(opening.size, height * 4. / 3., height, "opening size");
     assert_eq!(
         viewer.percentage(cx),
@@ -508,11 +526,13 @@ fn a_large_image_opens_at_the_largest_size_that_shows_all_of_it(cx: &mut TestApp
     viewer.click(cx, "zoom-100");
     assert_eq!(viewer.percentage(cx), "100%");
     assert_size(viewer.image(cx).size, 3000., 2250., "1:1");
+    assert_eq!(viewer.selected_sizes(cx), ["zoom-100"]);
     assert!(!viewer.zoom_out_is_disabled(cx));
     viewer.assert_within_limits(cx, "1:1");
 
     viewer.click(cx, "fit");
     assert_same_place(viewer.image(cx), opening, "Fit");
+    assert_eq!(viewer.selected_sizes(cx), ["fit"]);
     assert!(viewer.zoom_out_is_disabled(cx));
 }
 
@@ -694,11 +714,11 @@ fn resizing_the_window_keeps_the_image_within_the_limits(cx: &mut TestAppContext
         cx.run_until_parked();
         viewer.assert_within_limits(cx, "resize at the opening size");
         assert!(viewer.zoom_out_is_disabled(cx));
-        let (view, image) = (viewer.view(cx), viewer.image(cx));
+        let (room, image) = (viewer.free_room(cx), viewer.image(cx).size);
         assert!(
-            (view.size.width - image.size.width).abs() <= px(1.)
-                || (view.size.height - image.size.height).abs() <= px(1.),
-            "{width} × {height}: image {image:?} does not fill {view:?}"
+            (room.width - image.width).abs() <= px(1.)
+                || (room.height - image.height).abs() <= px(1.),
+            "{width} × {height}: image {image:?} does not fill {room:?}"
         );
     }
     assert_same_place(viewer.image(cx), opening, "back to the first window size");
@@ -720,8 +740,8 @@ fn one_to_one_at_the_opening_size_still_follows_the_window(cx: &mut TestAppConte
     viewer.click(cx, "zoom-100");
     cx.simulate_window_resize(viewer.handle, size(px(500.), px(500.)));
     cx.run_until_parked();
-    let (view, image) = (viewer.view(cx), viewer.image(cx));
-    assert!((view.size.width - image.size.width).abs() <= px(1.));
+    let (room, image) = (viewer.free_room(cx), viewer.image(cx).size);
+    assert!((room.width - image.width).abs() <= px(1.));
     assert!(viewer.zoom_out_is_disabled(cx));
 }
 
@@ -739,17 +759,19 @@ fn the_keyboard_still_works_after_the_zoom_out_button_disables_itself(cx: &mut T
 #[gpui_kit::test]
 fn an_image_without_declared_dimensions_cannot_leave_the_view(cx: &mut TestAppContext) {
     let viewer = Viewer::lightbox(cx, |window, cx| {
-        open_local_image_lightbox(
+        ImageLightbox::new(
             Arc::new(Image::from_bytes(ImageFormat::Png, png(510, 140))),
             None,
-            "Unknown".to_string(),
-            "unknown.png".to_string(),
-            window,
-            cx,
-        );
+        )
+        .open(window, cx);
     });
     cx.run_until_parked();
     assert_size(viewer.image(cx).size, 765., 210., "decoded size");
+    let dimensions = viewer.act(cx, |window, _| {
+        let dimensions = window.find("lightbox-dimensions");
+        dimensions.label().map(ToString::to_string)
+    });
+    assert_eq!(dimensions.as_deref(), Some("510 × 140"));
     for _ in 0..4 {
         viewer.click(cx, "zoom-in");
     }
