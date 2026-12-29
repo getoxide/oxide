@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::text::TextView;
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -33,13 +34,13 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Axis, Bounds, ClipboardItem, Context,
-    DragMoveEvent, ElementId, Empty, Entity, EntityInputHandler as _, FocusHandle, Focusable as _,
-    FontWeight, HighlightStyle, Hsla, ImageFormat, ImageSource, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement as _, Pixels, Point, Render, RenderImage, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, SvgRenderer,
-    Task, TestSupportExt as _, WeakEntity, Window, canvas, deferred, div, img, point, px, relative,
-    rems,
+    DevicePixels, DragMoveEvent, ElementId, Empty, Entity, EntityInputHandler as _, FocusHandle,
+    Focusable as _, FontWeight, HighlightStyle, Hsla, ImageFormat, ImageSource,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render, RenderImage,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
+    SvgRenderer, SvgSize, Task, TestSupportExt as _, WeakEntity, Window, canvas, deferred, div,
+    img, point, px, relative, rems,
 };
 use lsp_types::{DiagnosticSeverity as LspSeverity, Documentation, SignatureHelpTriggerKind};
 use oxide_code::brackets::{
@@ -88,15 +89,16 @@ use super::lsp::{
     SignatureHelpRequest, WorkspaceEditApplier, active_parameter_byte_range,
     server_binary_display_name, server_language_display_name, should_trigger_signature_help,
 };
-use super::mermaid::{MermaidCacheKey, cache_key, render_cached};
+use super::mermaid::{MermaidCacheKey, MermaidSvg, cache_key, render_cached};
 use super::preview::{
-    FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, find_markdown_heading,
-    markdown_image_format, normalize_markdown_image, normalize_markdown_link, svg_dimensions,
+    FileViewMode, MARKDOWN_BODY_FONT_SIZE, MarkdownLink, PreviewCapability, extract_frontmatter,
+    find_markdown_heading, markdown_image_format, normalize_markdown_image,
+    normalize_markdown_link, svg_dimensions,
 };
 use super::preview_render::human_readable_size;
 use super::preview_state::{
-    LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState, RasterLoad,
-    RasterPreviewError, cancel_smooth_scroll, middle_scroll_velocity,
+    InlineRaster, LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState,
+    RasterLoad, RasterPreviewError, cancel_smooth_scroll, middle_scroll_velocity,
     render_middle_scroll_indicator, smooth_scroll_anchor_y, start_smooth_scroll,
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
@@ -130,7 +132,9 @@ use oxide_ui::storage::keys;
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::image_inspection::ImageInspectionState;
 use oxide_ui::widgets::image_lightbox::{ImageLightbox, ImageOrigin};
-use oxide_ui::widgets::images::{DecodedRasterImage, decode_raster_image, is_github_image_url};
+use oxide_ui::widgets::images::{
+    DecodedRasterImage, decode_raster_image, is_github_image_url, viewer_button,
+};
 use oxide_ui::widgets::loading::ButtonLoadingExt as _;
 use oxide_ui::widgets::markdown::{
     MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,

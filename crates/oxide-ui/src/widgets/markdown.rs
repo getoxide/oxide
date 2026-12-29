@@ -26,7 +26,7 @@ use oxide_core::{GithubTarget, LockExt as _, PullRequestLabel, SignedImage};
 use super::image_lightbox::{ImageLightbox, ImageOrigin};
 use super::images::{
     GithubImageCache, ImageEntry, is_github_image_url, request_cached_image_for_target,
-    resolve_signed_url, retry_cached_image_for_target,
+    resolve_signed_url, retry_cached_image_for_target, viewer_button,
 };
 use super::loading::render_image_loading_placeholder;
 use super::release_tags::ReleaseTag;
@@ -2892,24 +2892,14 @@ pub fn render_markdown_image(
                     .into_any_element();
                 (None, el)
             };
-            let button = Button::new(img_id)
-                .ghost()
-                .accessibility_label(if alt_for_click.trim().is_empty() {
-                    "View image full size".to_string()
-                } else {
-                    format!("View {} full size", alt_for_click)
-                })
-                .tooltip("View full size")
-                .p_0()
-                .h_auto()
-                .relative()
+            let label = if alt_for_click.trim().is_empty() {
+                "View image full size".to_string()
+            } else {
+                format!("View {} full size", alt_for_click)
+            };
+            let button = viewer_button(img_id, label, cx)
                 .w_full()
                 .when_some(button_max_w, |btn, max_w| btn.max_w(max_w))
-                .rounded(radius)
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.background)
-                .overflow_hidden()
                 .on_click(move |_, window, cx| {
                     let lightbox = ImageLightbox::new(Arc::clone(&img_for_click), natural_size)
                         .caption(alt_for_click.clone())
@@ -2922,24 +2912,7 @@ pub fn render_markdown_image(
                     lightbox.open(window, cx);
                 })
                 .child(image_content)
-                .child(probe)
-                .child(
-                    div()
-                        .absolute()
-                        .right_2()
-                        .bottom_2()
-                        .px_1()
-                        .py_0p5()
-                        .rounded(radius)
-                        .bg(palette.tint(palette.background, 0.82))
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            Icon::new(LucideIcon::Maximize2)
-                                .xsmall()
-                                .text_color(palette.text_muted),
-                        ),
-                );
+                .child(probe);
             h_flex()
                 .w_full()
                 .min_w_0()

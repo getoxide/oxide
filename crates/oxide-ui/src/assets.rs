@@ -231,8 +231,15 @@ const STATUS_ICONS: &[(&str, &[u8])] = &[
 #[derive(Default, Clone, Copy)]
 pub struct OxideAssets;
 
+/// The font GPUI's SVG renderer loads from the application as its sans-serif fallback.
+const SVG_SANS_SERIF_FONT: &str = "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf";
+
 impl AssetSource for OxideAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        // Text in SVGs is drawn with the fonts of the system, which may not include Inter.
+        if path == SVG_SANS_SERIF_FONT {
+            return Ok(Some(Cow::Borrowed(FONT_INTER_REGULAR)));
+        }
         if let Some(bytes) = file_icons::load_svg(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
@@ -296,6 +303,28 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// Without it, the text of an SVG falls back to any installed font where Inter is missing.
+    #[test]
+    fn svg_text_is_drawn_with_the_bundled_inter() {
+        let font = OxideAssets.load("fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        assert!(font.is_ok_and(|bytes| bytes.as_deref() == Some(FONT_INTER_REGULAR)));
+
+        // Fails if GPUI stops asking for that path on a machine without Inter.
+        let width = gpui_kit::SvgRenderer::new(std::sync::Arc::new(OxideAssets))
+            .measure_text_width(
+                "Break down tickets",
+                &gpui_kit::SvgTextFont {
+                    family: "Inter",
+                    weight: "400",
+                    style: "normal",
+                    size: 16.0,
+                },
+            )
+            .unwrap_or_else(|error| panic!("measure: {error}"));
+        // 142.35 in the bundled Inter, 143.65 in an installed Inter 4, 134.28 in Arial.
+        assert!((width - 142.35).abs() < 2.0, "{width}");
     }
 
     /// The bundled fonts are variable: a text system that loads only their default instance draws

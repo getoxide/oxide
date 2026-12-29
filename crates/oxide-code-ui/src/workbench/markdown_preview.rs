@@ -312,7 +312,7 @@ fn render_preview_mermaid(
             let Some(tab) = this.active_tab() else {
                 return div().into_any_element();
             };
-            CodeWorkbenchView::render_local_mermaid_diagram(tab, segment_id, source, cx)
+            CodeWorkbenchView::render_local_mermaid_diagram(tab, segment_id, source, workbench, cx)
         })
         .unwrap_or_else(|_| div().into_any_element())
 }
@@ -577,7 +577,7 @@ impl Render for MarkdownPreviewSurface {
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(15.0))
+                        .text_size(px(MARKDOWN_BODY_FONT_SIZE))
                         .line_height(relative(1.65))
                         .text_color(palette.text)
                         .child(tv)
@@ -705,7 +705,7 @@ impl Render for MarkdownPreviewSurface {
                                             .flex_none()
                                             .w_auto()
                                             .min_w_full()
-                                            .text_size(px(15.0))
+                                            .text_size(px(MARKDOWN_BODY_FONT_SIZE))
                                             .line_height(relative(1.65))
                                             .text_color(palette.text)
                                             .child(tv),
@@ -723,7 +723,7 @@ impl Render for MarkdownPreviewSurface {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(15.0))
+                            .text_size(px(MARKDOWN_BODY_FONT_SIZE))
                             .line_height(relative(1.65))
                             .text_color(palette.text)
                             .child(tv)
@@ -1224,6 +1224,7 @@ impl CodeWorkbenchView {
         tab: &EditorTab,
         segment_id: MarkdownSegmentId,
         source: &str,
+        view: &WeakEntity<Self>,
         cx: &App,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -1231,66 +1232,69 @@ impl CodeWorkbenchView {
         let segment_key = segment_id.key();
         match tab.preview_state.mermaid_diagrams.get(&segment_id) {
             Some(LocalMermaidDiagram::Loaded {
+                rendered,
                 image,
-                natural_size,
+                inline,
                 ..
             }) => {
                 let image_for_click = std::sync::Arc::clone(image);
-                let natural_size = *natural_size;
+                let natural_size = rendered.natural_size;
                 let origin = ImageOrigin::default();
                 let probe = origin.probe(format!("markdown-mermaid-origin:{segment_key}"));
-                Button::new(format!("markdown-mermaid:{segment_key}"))
-                    .ghost()
-                    .accessibility_label(if palette.is_dark {
+                let drawn = inline.image.as_ref().unwrap_or(image);
+                let content = img(ImageSource::Render(std::sync::Arc::clone(drawn)));
+                let content = match natural_size {
+                    Some((width, height)) if width > 0 && height > 0 => {
+                        let path = tab.path.clone();
+                        let view = view.clone();
+                        let requested = inline.requested;
+                        div()
+                            .w_full()
+                            .aspect_ratio(width as f32 / height as f32)
+                            .child(content.size_full())
+                            .on_prepaint(move |bounds, window, cx| {
+                                let size = bounds.size.map(|length| {
+                                    let pixels = f32::from(length) * window.scale_factor();
+                                    DevicePixels((pixels.round() as i32).max(1))
+                                });
+                                if requested == Some(size) {
+                                    return;
+                                }
+                                cx.defer(move |cx| {
+                                    let _updated = view.update(cx, |this, cx| {
+                                        this.request_mermaid_raster(&path, segment_id, size, cx);
+                                    });
+                                });
+                            })
+                            .into_any_element()
+                    }
+                    _ => content.w_full().into_any_element(),
+                };
+                let button = viewer_button(
+                    format!("markdown-mermaid:{segment_key}"),
+                    if palette.is_dark {
                         "Mermaid diagram · Dark theme"
                     } else {
                         "Mermaid diagram · Light theme"
-                    })
-                    .tooltip("View full size")
-                    .p_3()
-                    .h_auto()
-                    .relative()
+                    },
+                    cx,
+                )
+                .w_full()
+                .when_some(rendered.inline_width(), |button, width| {
+                    button.max_w(px(width))
+                })
+                .on_click(move |_, window, cx| {
+                    ImageLightbox::new(std::sync::Arc::clone(&image_for_click), natural_size)
+                        .caption("Mermaid diagram")
+                        .origin(origin.clone())
+                        .open(window, cx);
+                })
+                .child(content)
+                .child(probe);
+                h_flex()
                     .w_full()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.background)
-                    .overflow_hidden()
-                    .on_click(move |_, window, cx| {
-                        ImageLightbox::new(std::sync::Arc::clone(&image_for_click), natural_size)
-                            .caption("Mermaid diagram")
-                            .origin(origin.clone())
-                            .open(window, cx);
-                    })
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .child(
-                                img(ImageSource::Render(std::sync::Arc::clone(image)))
-                                    .w_full()
-                                    .max_h(rems(22.5))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .child(probe),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .right_2()
-                            .bottom_2()
-                            .px_1()
-                            .py_0p5()
-                            .rounded(theme.radius)
-                            .bg(palette.tint(palette.background, 0.85))
-                            .border_1()
-                            .border_color(palette.border)
-                            .child(
-                                Icon::new(LucideIcon::Maximize2)
-                                    .xsmall()
-                                    .text_color(palette.text_muted),
-                            ),
-                    )
+                    .justify_center()
+                    .child(button)
                     .into_any_element()
             }
             Some(LocalMermaidDiagram::Failed { error, .. }) => v_flex()
@@ -1470,19 +1474,10 @@ impl CodeWorkbenchView {
                 let title = label.clone();
                 let origin = ImageOrigin::default();
                 let probe = origin.probe(format!("markdown-local-image-origin:{url}:{occurrence}"));
-                let theme = cx.theme();
-                let palette = OxideTheme::read(cx).palette;
-
-                let is_compact = hints.width.is_some_and(|w| w <= 192)
-                    || hints.height.is_some_and(|h| h <= 192)
-                    || (hints.width.is_none()
-                        && natural_size.is_some_and(|(w, h)| w <= 192 && h <= 192));
-
-                let max_height = f32::from(theme.font_size) * 28.0;
+                let max_height = f32::from(cx.theme().font_size) * 28.0;
                 let hint_width = hints.width.filter(|width| *width > 0);
                 let hint_height = hints.height.filter(|height| *height > 0);
                 let frame = local_image_frame(hint_width, hint_height, natural_size, max_height);
-                let border_width = if is_compact { 0.0 } else { 2.0 };
                 let img_el = img(ImageSource::Image(image))
                     .id(format!("markdown-local-image-content:{url}:{occurrence}"))
                     .object_fit(ObjectFit::Contain);
@@ -1502,25 +1497,14 @@ impl CodeWorkbenchView {
                         .into_any_element(),
                 };
 
-                let button = Button::new(SharedString::from(format!(
-                    "markdown-local-image:{url}:{occurrence}"
-                )))
-                .ghost()
-                .accessibility_label(format!("View {label} full size"))
-                .tooltip("View full size")
-                .p_0()
-                .h_auto()
-                .relative()
+                let button = viewer_button(
+                    format!("markdown-local-image:{url}:{occurrence}"),
+                    format!("View {label} full size"),
+                    cx,
+                )
                 .map(|btn| match frame {
-                    Some(frame) => btn.w_full().max_w(px(frame.max_width + border_width)),
+                    Some(frame) => btn.w_full().max_w(px(frame.max_width)),
                     None => btn.max_w_full(),
-                })
-                .rounded(theme.radius_lg)
-                .overflow_hidden()
-                .when(!is_compact, |btn| {
-                    btn.border_1()
-                        .border_color(palette.border)
-                        .bg(palette.background)
                 })
                 .on_click(move |_, window, cx| {
                     ImageLightbox::new(std::sync::Arc::clone(&image_for_click), natural_size)
@@ -1529,26 +1513,7 @@ impl CodeWorkbenchView {
                         .open(window, cx);
                 })
                 .child(image_content)
-                .child(probe)
-                .when(!is_compact, |btn| {
-                    btn.child(
-                        div()
-                            .absolute()
-                            .right_2()
-                            .bottom_2()
-                            .px_1()
-                            .py_0p5()
-                            .rounded(theme.radius)
-                            .bg(palette.tint(palette.background, 0.85))
-                            .border_1()
-                            .border_color(palette.border)
-                            .child(
-                                Icon::new(LucideIcon::Maximize2)
-                                    .xsmall()
-                                    .text_color(palette.text_muted),
-                            ),
-                    )
-                });
+                .child(probe);
 
                 h_flex()
                     .w_full()
@@ -1603,6 +1568,11 @@ impl CodeWorkbenchView {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::{VisualTestContext, size};
+
+    use super::*;
     use super::{LocalImageFrame, local_image_frame, split_markdown_tables};
 
     #[test]
@@ -1640,6 +1610,60 @@ mod tests {
                 (true, "| b |\n| - |\n| 2 |\n".to_string()),
             ]
         );
+    }
+
+    /// A raster with exactly the pixels it covers is sharp on every display.
+    #[gpui_kit::test]
+    fn mermaid_diagrams_are_rasterized_at_the_size_they_have_in_the_page(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let folder = temp.path().join("project");
+        std::fs::create_dir_all(&folder).expect("create folder");
+        std::fs::write(
+            folder.join("README.md"),
+            "```mermaid\nflowchart LR\n  A[Collect the ideas] --> B[Write the spec] --> C[Build the change] --> D[Review the diff]\n```\n",
+        )
+        .expect("write README");
+        let project = core
+            .add_project(folder.to_str().expect("utf8 path"))
+            .expect("add project");
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, oxide_ui::storage::UiStorage::in_memory(), cx);
+        });
+        let window = cx.add_window(|_, cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        });
+        let view = window.root(cx).expect("view");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_file("README.md".to_string(), true, window, cx);
+            });
+        });
+        let mut aspects = Vec::new();
+        for pane_width in [500.0, 380.0] {
+            cx.simulate_resize(size(px(pane_width), px(600.0)));
+            cx.run_until_parked();
+            let scale = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.scale_factor()
+            });
+            cx.run_until_parked();
+            let raster = view.read_with(cx, |view, _| {
+                let tab = view.active_tab().expect("tab");
+                let diagram = tab.preview_state.mermaid_diagrams.values().next();
+                let Some(LocalMermaidDiagram::Loaded { inline, .. }) = diagram else {
+                    panic!("the diagram is not loaded");
+                };
+                inline.image.as_ref().expect("raster").size(0)
+            });
+            // The reading column has 24 pixels of padding on each side.
+            assert_eq!(raster.width.0 as f32, (pane_width - 48.0) * scale);
+            aspects.push(raster.width.0 as f32 / raster.height.0 as f32);
+        }
+        assert!((aspects[0] / aspects[1] - 1.0).abs() < 0.02, "{aspects:?}");
     }
 
     #[test]

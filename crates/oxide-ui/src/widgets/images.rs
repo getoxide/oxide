@@ -5,7 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use gpui_kit::{App, AppContext as _, Context, Entity, Global, Image, ImageFormat, Task};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, Global, Image, ImageFormat, SharedString, Styled as _,
+    Task,
+};
 use oxide_core::SignedImage;
 
 use crate::bridge::CoreGlobal;
@@ -735,6 +739,24 @@ fn decode_data_url_image_with_meta(data_url: &str) -> Option<DecodedImageMeta> {
         len,
         natural_size,
     ))
+}
+
+/// The button around an image or diagram in a document that opens it in the image viewer. It draws
+/// nothing of its own except the keyboard focus ring, so the content is part of the page. It must
+/// not clip its content: the ring is painted outside its bounds.
+pub fn viewer_button(
+    id: impl Into<SharedString>,
+    accessibility_label: impl Into<SharedString>,
+    cx: &App,
+) -> Button {
+    Button::new(id.into())
+        .custom(ButtonCustomVariant::new(cx))
+        .accessibility_label(accessibility_label)
+        .tooltip("View full size")
+        .p_0()
+        .h_auto()
+        .rounded_none()
+        .cursor_pointer()
 }
 
 #[cfg(test)]

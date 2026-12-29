@@ -29,7 +29,7 @@ fn decode_local_markdown_image(
     ))
 }
 
-type RenderedMermaidFrame = (std::sync::Arc<RenderImage>, Option<(u32, u32)>);
+type RenderedMermaidFrame = (std::sync::Arc<RenderImage>, MermaidSvg);
 
 fn render_mermaid_frame(
     source: &str,
@@ -40,7 +40,7 @@ fn render_mermaid_frame(
     let image = renderer
         .render_single_frame(rendered.svg.as_bytes(), 1.0)
         .map_err(|error| error.to_string())?;
-    Ok((image, rendered.natural_size))
+    Ok((image, rendered))
 }
 
 impl CodeWorkbenchView {
@@ -258,7 +258,8 @@ impl CodeWorkbenchView {
                             .map_err(|error| error.to_string())?;
                         Ok::<_, String>((image, natural_size))
                     } else {
-                        render_mermaid_frame(&source, palette, &renderer)
+                        let (image, rendered) = render_mermaid_frame(&source, palette, &renderer)?;
+                        Ok((image, rendered.natural_size))
                     }
                 })
                 .await;
@@ -329,7 +330,9 @@ impl CodeWorkbenchView {
                 return;
             };
             if !tab.preview_capability.is_markdown() {
-                tab.preview_state.mermaid_diagrams.clear();
+                for (_, diagram) in tab.preview_state.mermaid_diagrams.drain() {
+                    diagram.release_textures(cx);
+                }
                 return;
             }
             let document = extract_frontmatter(&tab.preview_state.content);
@@ -349,9 +352,13 @@ impl CodeWorkbenchView {
             tab.preview_state
                 .mermaid_diagrams
                 .retain(|segment_id, diagram| {
-                    requested
+                    let kept = requested
                         .get(segment_id)
-                        .is_some_and(|(_, key)| *key == diagram.key())
+                        .is_some_and(|(_, key)| *key == diagram.key());
+                    if !kept {
+                        diagram.release_textures(cx);
+                    }
+                    kept
                 });
             for (segment_id, (source, key)) in requested {
                 if tab.preview_state.mermaid_diagrams.contains_key(&segment_id) {
@@ -412,10 +419,11 @@ impl CodeWorkbenchView {
                     return;
                 }
                 let state = match result {
-                    Ok((image, natural_size)) => LocalMermaidDiagram::Loaded {
+                    Ok((image, rendered)) => LocalMermaidDiagram::Loaded {
                         key,
+                        rendered,
                         image,
-                        natural_size,
+                        inline: InlineRaster::default(),
                     },
                     Err(error) => LocalMermaidDiagram::Failed { key, error },
                 };
@@ -424,6 +432,69 @@ impl CodeWorkbenchView {
             });
         })
         .detach();
+    }
+
+    /// Rasterizes a diagram again, off the UI thread, at the size it has in the page.
+    pub(super) fn request_mermaid_raster(
+        &mut self,
+        markdown_path: &str,
+        segment_id: MarkdownSegmentId,
+        size: gpui_kit::Size<DevicePixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(LocalMermaidDiagram::Loaded {
+            key,
+            rendered,
+            inline,
+            ..
+        }) = self
+            .model
+            .tab_mut(markdown_path)
+            .and_then(|tab| tab.preview_state.mermaid_diagrams.get_mut(&segment_id))
+        else {
+            return;
+        };
+        if inline.task.is_some() || inline.requested == Some(size) {
+            return;
+        }
+        inline.requested = Some(size);
+        let key = *key;
+        let svg = std::sync::Arc::clone(&rendered.svg);
+        let markdown_path = markdown_path.to_string();
+        let renderer = cx.svg_renderer();
+        inline.task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let parsed = renderer.parse_svg(svg.as_bytes())?;
+                    renderer.render_parsed(&parsed, SvgSize::ExactSize(size))
+                })
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(LocalMermaidDiagram::Loaded {
+                    key: current_key,
+                    image: first_drawn,
+                    inline,
+                    ..
+                }) = this
+                    .model
+                    .tab_mut(&markdown_path)
+                    .and_then(|tab| tab.preview_state.mermaid_diagrams.get_mut(&segment_id))
+                else {
+                    return;
+                };
+                if *current_key != key {
+                    return;
+                }
+                inline.task = None;
+                // The SVG was already rasterized once, so on an error the page keeps that image.
+                if let Ok(image) = result {
+                    let replaced = inline.image.replace(image);
+                    let replaced = replaced.unwrap_or_else(|| std::sync::Arc::clone(first_drawn));
+                    cx.drop_image(replaced, None);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub(super) fn reconcile_markdown_images(&mut self, rel_path: &str, cx: &mut Context<Self>) {

@@ -2701,6 +2701,7 @@ fn markdown_comment_wide_image_hugs_aspect_ratio_without_vertical_letterboxing(
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let cached_id = format!("markdown-remote-image:{github_url}-img-0");
+        assert_frameless(window, &cached_id.clone().into(), cx);
         let bounds = window.find(cached_id).bounds();
         assert!(
             bounds.size.width > px(300.) && bounds.size.width <= px(540.),
@@ -2714,6 +2715,181 @@ fn markdown_comment_wide_image_hugs_aspect_ratio_without_vertical_letterboxing(
         );
     })
     .unwrap();
+}
+
+/// Checks that an image or diagram is part of the page: nothing filled or bordered is painted over
+/// its bounds, at rest or under the pointer.
+fn assert_frameless(window: &mut Window, id: &gpui_kit::SharedString, cx: &mut gpui_kit::App) {
+    for state in ["rest", "hover"] {
+        if state == "hover" {
+            window.hover(id.clone(), cx);
+            window.render_frame(cx);
+        }
+        let bounds = window
+            .find(id.clone())
+            .bounds()
+            .scale(window.scale_factor());
+        let inside = |quad: &gpui_kit::Quad| {
+            quad.bounds.origin.x >= bounds.origin.x
+                && quad.bounds.origin.y >= bounds.origin.y
+                && quad.bounds.right() <= bounds.right()
+                && quad.bounds.bottom() <= bounds.bottom()
+        };
+        let boxes = window
+            .painted_quads()
+            .into_iter()
+            .filter(inside)
+            .filter(|quad| {
+                !quad.background.is_transparent()
+                    || (quad.border_color.a > 0.0
+                        && [
+                            quad.border_widths.top,
+                            quad.border_widths.right,
+                            quad.border_widths.bottom,
+                            quad.border_widths.left,
+                        ]
+                        .iter()
+                        .any(|width| width.0 > 0.0))
+            })
+            .count();
+        assert_eq!(boxes, 0, "{id} has a box or a button over it at {state}");
+    }
+}
+
+/// Whether a border is painted just outside an element.
+fn has_focus_ring(window: &Window, id: &gpui_kit::SharedString) -> bool {
+    let bounds = window
+        .find(id.clone())
+        .bounds()
+        .scale(window.scale_factor());
+    let reach = 4.0 * window.scale_factor();
+    window.painted_quads().into_iter().any(|quad| {
+        let outside = [
+            bounds.origin.x.0 - quad.bounds.origin.x.0,
+            bounds.origin.y.0 - quad.bounds.origin.y.0,
+            quad.bounds.right().0 - bounds.right().0,
+            quad.bounds.bottom().0 - bounds.bottom().0,
+        ];
+        quad.border_widths.top.0 > 0.0
+            && quad.border_color.a > 0.0
+            && outside.iter().all(|gap| *gap > 0.0 && *gap <= reach)
+    })
+}
+
+#[gpui_kit::test]
+fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-mermaid-size");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let steps = [
+        "Idea",
+        "Write spec",
+        "Break down tickets",
+        "Build",
+        "Verify",
+        "Review the diff",
+        "Ship",
+    ];
+    let chain = |direction: &str| {
+        let boxes: Vec<String> = steps
+            .iter()
+            .enumerate()
+            .map(|(ix, step)| format!("N{ix}[{step}]"))
+            .collect();
+        format!(
+            "```mermaid\nflowchart {direction}\n  {}\n```\n",
+            boxes.join(" --> ")
+        )
+    };
+    std::fs::write(
+        repo_dir.join("README.md"),
+        format!(
+            "{}\n```mermaid\nflowchart LR\n  A[One] --> B[Two]\n```\n\n{}",
+            chain("LR"),
+            chain("TD")
+        ),
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let mut wide_aspects = Vec::new();
+    for (pane_width, theme_name, label) in [
+        (1100.0, THEME_OXIDE_DARK, "Mermaid diagram · Dark theme"),
+        (540.0, THEME_OXIDE_LIGHT, "Mermaid diagram · Light theme"),
+    ] {
+        let appearance = oxide_ui::theme::Appearance {
+            theme_name: theme_name.to_string(),
+            ..Default::default()
+        };
+        cx.update(|cx| oxide_ui::theme::apply_theme(appearance, cx));
+        let (project_id, project_path) = (project.id, project.path.clone());
+        let (handle, wb) = open_test_window(cx, pane_width, 420., move |_, cx| {
+            cx.new(|cx| CodeWorkbenchView::new(project_id, project_path, Rc::new(|_, _| {}), cx))
+        });
+        cx.update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.open_file("README.md".to_string(), true, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let column = window.find("markdown-reading-column").bounds();
+            // Only blocks near the viewport are drawn, so the tall diagram comes last.
+            let diagrams = window.find_all_by_label(label);
+            assert_eq!(diagrams.len(), 3);
+            let [wide, small, tall] = [0, 1, 2].map(|ix| diagrams[ix].bounds());
+
+            // The column has 24 pixels of padding on each side and 28 above its first block.
+            assert_eq!(column.size.width, px(pane_width).min(px(768.)));
+            assert_eq!(wide.size.width, column.size.width - px(48.));
+            assert!(
+                wide.size.height < wide.size.width * 0.12,
+                "a flat diagram has empty bands: {:?}",
+                wide.size
+            );
+            wide_aspects.push(wide.size.width / wide.size.height);
+            assert!(
+                tall.size.height > px(420.),
+                "shrunk to fit: {:?}",
+                tall.size
+            );
+            assert!(tall.size.width < px(300.), "enlarged: {:?}", tall.size);
+            assert!(small.size.width < px(200.), "enlarged: {:?}", small.size);
+            assert_eq!(wide.top(), column.top() + px(28.));
+            assert_eq!(small.top() - wide.bottom(), px(12.));
+            assert_eq!(tall.top() - small.bottom(), px(12.));
+
+            let id = gpui_kit::SharedString::from(
+                diagrams[0].path().last().expect("diagram ID").to_string(),
+            );
+            assert_frameless(window, &id, cx);
+            assert!(!has_focus_ring(window, &id));
+
+            for _ in 0..16 {
+                if window.find(id.clone()).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            window.render_frame(cx);
+            assert_eq!(window.find(id.clone()).focused(), Some(true));
+            assert!(has_focus_ring(window, &id));
+            window.press("enter", cx);
+            assert!(window.try_find("github-image-lightbox").is_some());
+        })
+        .unwrap();
+    }
+    assert!(
+        (wide_aspects[0] - wide_aspects[1]).abs() < 0.3,
+        "proportions changed with the pane: {wide_aspects:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -2782,16 +2958,15 @@ fn markdown_local_images_hug_their_aspect_ratio_without_letterboxing(cx: &mut Te
                 .size;
             let (width, height) = (f32::from(size.width), f32::from(size.height));
             assert!(width > 48.0 && width <= 540.0, "{name}: {size:?}");
-            // The frame's one-pixel border is the only space around the image.
-            let (inner_width, inner_height) = (width - 2.0, height - 2.0);
             assert!(
-                (inner_height - inner_width / aspect).abs() <= 1.0,
+                (height - width / aspect).abs() <= 1.0,
                 "{name} should hug its {aspect}:1 image, got {size:?}"
             );
             if name == "small" {
-                assert_eq!((inner_width, inner_height), (240.0, 200.0), "{name}");
+                assert_eq!((width, height), (240.0, 200.0), "{name}");
             }
         }
+        assert_frameless(window, &"markdown-local-image:wide.svg:0".into(), cx);
     })
     .unwrap();
 }
