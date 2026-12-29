@@ -201,7 +201,7 @@ impl ImageLightboxView {
 
     fn render_header(&self, palette: &OxidePalette, cx: &Context<Self>) -> Div {
         let caption = self.caption.clone();
-        let natural_size = self.inspection.read(cx).natural_size();
+        let image_size = self.inspection.read(cx).image_size();
         let browser_url = self.browser_url.clone();
         h_flex()
             .absolute()
@@ -252,7 +252,7 @@ impl ImageLightboxView {
                             })
                             .child(caption),
                     )
-                    .when_some(natural_size, |row, (width, height)| {
+                    .when_some(image_size, |row, (width, height)| {
                         let dimensions = SharedString::from(format!("{width} × {height}"));
                         row.child(
                             div()

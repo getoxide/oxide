@@ -238,6 +238,16 @@ impl Viewer {
         self.act(cx, |window, _| window.find(id).disabled() == Some(true))
     }
 
+    /// Which of "Fit" and "1:1" the viewer marks as the current size.
+    fn selected_sizes(&self, cx: &mut TestAppContext) -> Vec<&'static str> {
+        let mut sizes = vec!["fit", "zoom-100"];
+        sizes.retain(|control| {
+            let id = self.id(control);
+            self.act(cx, |window, _| window.find(id).selected() == Some(true))
+        });
+        sizes
+    }
+
     fn pinch(&self, cx: &mut TestAppContext, position: Point<Pixels>, delta: f32) {
         self.act(cx, |window, cx| {
             window.dispatch_event(
@@ -516,11 +526,13 @@ fn a_large_image_opens_at_the_largest_size_that_shows_all_of_it(cx: &mut TestApp
     viewer.click(cx, "zoom-100");
     assert_eq!(viewer.percentage(cx), "100%");
     assert_size(viewer.image(cx).size, 3000., 2250., "1:1");
+    assert_eq!(viewer.selected_sizes(cx), ["zoom-100"]);
     assert!(!viewer.zoom_out_is_disabled(cx));
     viewer.assert_within_limits(cx, "1:1");
 
     viewer.click(cx, "fit");
     assert_same_place(viewer.image(cx), opening, "Fit");
+    assert_eq!(viewer.selected_sizes(cx), ["fit"]);
     assert!(viewer.zoom_out_is_disabled(cx));
 }
 
@@ -755,6 +767,11 @@ fn an_image_without_declared_dimensions_cannot_leave_the_view(cx: &mut TestAppCo
     });
     cx.run_until_parked();
     assert_size(viewer.image(cx).size, 765., 210., "decoded size");
+    let dimensions = viewer.act(cx, |window, _| {
+        let dimensions = window.find("lightbox-dimensions");
+        dimensions.label().map(ToString::to_string)
+    });
+    assert_eq!(dimensions.as_deref(), Some("510 × 140"));
     for _ in 0..4 {
         viewer.click(cx, "zoom-in");
     }
