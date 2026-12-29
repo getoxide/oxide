@@ -98,6 +98,30 @@ pub fn reveal_in_file_manager(path: &Path) {
     imp::reveal_in_file_manager(path);
 }
 
+/// Starts an OS-level external file drag session for `paths`, so other applications (browsers,
+/// file managers, the desktop) can accept the dropped files.
+///
+/// - macOS: begins an AppKit dragging session from the key window's content view, with each path
+///   as a `file://` URL on the drag pasteboard. Fails when there is no key window, no content
+///   view, or no current event.
+/// - Linux: fails with `Unsupported`. Starting an outgoing drag needs an XDND (X11) selection
+///   transfer or a Wayland data-control session, neither of which the display server
+///   integration exposes.
+/// - Windows: fails with `Unsupported`. Starting an outgoing drag needs an OLE drag-and-drop
+///   session (`DoDragDrop` with an `IDataObject` carrying `CF_HDROP`), which this platform
+///   layer's COM bindings cannot construct.
+///
+/// Fails with `InvalidInput` when `paths` is empty.
+pub fn start_external_file_drag(paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+    if paths.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot start an external file drag with no paths",
+        ));
+    }
+    imp::start_external_file_drag(paths)
+}
+
 /// The file manager's name for menu labels: "Finder", "File Explorer", or "File Manager".
 pub fn file_manager_name() -> &'static str {
     imp::file_manager_name()
@@ -133,15 +157,31 @@ pub fn idle_sleep_preventable() -> bool {
     imp::idle_sleep_preventable()
 }
 
-/// Takes an idle system sleep assertion (ADR-0034), never a display one.
-///
-/// - macOS: an IOKit power assertion named after Oxide, which `pmset -g assertions` lists.
-/// - Windows: `SetThreadExecutionState` with `ES_SYSTEM_REQUIRED`, held by a thread of its own.
-/// - Linux: a `systemd-inhibit --what=sleep` child that ends when its input does.
+/// Takes an idle system sleep assertion (ADR-0034). To also keep the display on, call
+/// [`prevent_idle_sleep_with_display`] with `true`.
 ///
 /// It can wait on the system's power service, so call it off the UI thread.
 pub fn prevent_idle_sleep() -> std::io::Result<IdleSleepAssertion> {
     imp::prevent_idle_sleep().map(|held| IdleSleepAssertion { _held: held })
+}
+
+/// Takes an idle system sleep assertion (ADR-0034), keeping the display awake as well when
+/// `keep_display_on` is true. Dropping it lets the computer sleep again, and so does Oxide
+/// ending, however it ends.
+///
+/// - macOS: an IOKit power assertion named after Oxide, which `pmset -g assertions` lists:
+///   `PreventUserIdleSystemSleep`, or `PreventUserIdleDisplaySleep` when `keep_display_on`.
+/// - Windows: `SetThreadExecutionState` with `ES_SYSTEM_REQUIRED`, plus `ES_DISPLAY_REQUIRED`
+///   when `keep_display_on`, held by a thread of its own.
+/// - Linux: a `systemd-inhibit` child that ends when its input does: `--what=sleep`, or
+///   `--what=sleep:idle` when `keep_display_on`.
+///
+/// It can wait on the system's power service, so call it off the UI thread.
+pub fn prevent_idle_sleep_with_display(
+    keep_display_on: bool,
+) -> std::io::Result<IdleSleepAssertion> {
+    imp::prevent_idle_sleep_with_display(keep_display_on)
+        .map(|held| IdleSleepAssertion { _held: held })
 }
 
 /// Applies platform-native window chrome and drag-and-drop integrations to open Oxide windows.
@@ -229,8 +269,9 @@ pub fn flash_menu_bar_title(title: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        APPIMAGE_ENV_VARS, emit_dropped_paths, resolve_relaunch_bundle, strip_appimage_env,
-        subscribe_dropped_files, windows_update_args, write_dropped_image_bytes,
+        APPIMAGE_ENV_VARS, emit_dropped_paths, resolve_relaunch_bundle, start_external_file_drag,
+        strip_appimage_env, subscribe_dropped_files, windows_update_args,
+        write_dropped_image_bytes,
     };
     use std::path::PathBuf;
 
@@ -238,6 +279,12 @@ mod tests {
     fn windows_update_args_use_passive_update_and_restart_only_when_requested() {
         assert_eq!(windows_update_args(false), &["/P", "/UPDATE"]);
         assert_eq!(windows_update_args(true), &["/P", "/UPDATE", "/R"]);
+    }
+
+    #[test]
+    fn start_external_file_drag_rejects_empty_paths() {
+        let err = start_external_file_drag(&[]).expect_err("empty paths must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

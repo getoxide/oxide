@@ -802,6 +802,7 @@ fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
         url: None,
         required: true,
         timed_out: false,
+        queued: false,
         run_id: None,
     });
 
@@ -1173,6 +1174,7 @@ fn rerun_takes_the_place_of_merge_while_a_timeout_holds_the_pull_request(
         url: None,
         required: name == "gate",
         timed_out,
+        queued: false,
         run_id: Some(7),
     };
     let mut detail = sample_pr_detail(10, "PR Ten", "Body");

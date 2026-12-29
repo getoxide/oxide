@@ -8,7 +8,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -21,10 +21,12 @@ use oxide_core::{Core, SleepAssertion};
 use oxide_terminal_ui::status::TerminalStatus;
 use oxide_ui::storage::UiStorage;
 
-/// A power service that counts the assertions held right now.
+/// A power service that counts the assertions held right now and remembers the display flag the
+/// most recent one was taken with.
 #[derive(Default)]
 struct FakePower {
     held: Arc<AtomicUsize>,
+    keep_display_on: Arc<AtomicBool>,
     unavailable: bool,
 }
 
@@ -36,22 +38,35 @@ impl Drop for Held {
     }
 }
 
+impl FakePower {
+    fn take(&self, keep_display_on: bool) -> io::Result<SleepAssertion> {
+        if self.unavailable {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.keep_display_on
+            .store(keep_display_on, Ordering::SeqCst);
+        self.held.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Held(Arc::clone(&self.held))))
+    }
+}
+
 impl oxide_core::System for FakePower {
     fn can_prevent_idle_sleep(&self) -> bool {
         !self.unavailable
     }
 
     fn prevent_idle_sleep(&self) -> io::Result<SleepAssertion> {
-        if self.unavailable {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        self.held.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(Held(Arc::clone(&self.held))))
+        self.take(false)
+    }
+
+    fn prevent_idle_sleep_with_display(&self, keep_display_on: bool) -> io::Result<SleepAssertion> {
+        self.take(keep_display_on)
     }
 }
 
 struct Harness {
     held: Arc<AtomicUsize>,
+    keep_display_on: Arc<AtomicBool>,
     storage: UiStorage,
     handle: AnyWindowHandle,
     shell: Entity<WorkspaceShell>,
@@ -93,11 +108,13 @@ fn harness_with(cx: &mut TestAppContext, unavailable: bool, storage: UiStorage) 
         ..FakePower::default()
     };
     let held = Arc::clone(&power.held);
+    let keep_display_on = Arc::clone(&power.keep_display_on);
     core.set_system(Arc::new(power));
     cx.update(|cx| init_app(&core, storage.clone(), cx));
     let (handle, shell) = open_window(cx);
     Harness {
         held,
+        keep_display_on,
         storage,
         handle,
         shell,
@@ -291,6 +308,32 @@ fn the_oxygen_mode_is_remembered_across_launches(cx: &mut TestAppContext) {
 
     let second = harness_with(cx, false, first.storage.clone());
     second.assert_shows(cx, "Always", true);
+}
+
+#[gpui_kit::test]
+fn the_keep_display_on_toggle_is_passed_to_the_assertion_and_remembered(cx: &mut TestAppContext) {
+    let first = harness(cx);
+    // Off by default: the first assertion is taken without the display.
+    first.pick(cx, 1);
+    first.assert_shows(cx, "Always", true);
+    assert!(!first.keep_display_on.load(Ordering::SeqCst));
+
+    // The toggle lives in the popover and turns the display setting on.
+    first.update(cx, |window, cx| window.click("footer-oxygen", cx));
+    first.update(cx, |window, _| {
+        assert!(window.try_find("footer-oxygen-keep-display-on").is_some());
+    });
+    first.update(cx, |window, cx| {
+        window.click("footer-oxygen-keep-display-on", cx)
+    });
+    first.assert_shows(cx, "Always", true);
+    assert!(first.keep_display_on.load(Ordering::SeqCst));
+
+    // The next launch reads the stored preference and asks for the display too.
+    let second = harness_with(cx, false, first.storage.clone());
+    second.pick(cx, 1);
+    second.assert_shows(cx, "Always", true);
+    assert!(second.keep_display_on.load(Ordering::SeqCst));
 }
 
 #[gpui_kit::test]

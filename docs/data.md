@@ -88,6 +88,7 @@ Owner: `oxide-ui` (`crates/oxide-ui/src/storage.rs`, `UiStorage`). One JSON obje
 | `oxide:merged-pr-linger-secs:v1` | u64; seconds a newly merged PR stays visible in the PR list before disappearing (`0`, `3`, `5`, `10`, `15` or `30`; default `5`) | Live | `set_merged_pr_linger_secs`, from Settings -> GitHub |
 | `oxide:shortcuts:v1` | `ShortcutOverrides`: map of shortcut action id to key string | Live | Settings, when the user changes a shortcut |
 | `oxide:oxygen:v1` | `off`, `always` or `while-working`; absent means off | Live; read at launch | The Footer's Oxygen popover, the command palette and Settings |
+| `oxide:oxygen-keep-display-on:v1` | bool; whether Oxygen also keeps the display on while keeping the system awake; absent means false | Live; read at launch | The Footer's Oxygen popover |
 | `oxide:local-servers-others:v1` | bool; absent or `false` means hidden | Live; read at launch | The *Show servers started outside Oxide* switch of the Footer's Local servers and of Settings |
 | `oxide:show-footer:v1` | bool; absent or `true` means shown | Live; read at launch | Settings, when the user switches *Show footer* or resets it |
 | `oxide:restore-session:v1` | bool; absent or `true` means on | Live | `set_restore_session`; turning it off also removes `oxide:session:v2`, every `oxide:terminal-session:` key, every per-Terminal `oxide:terminal-history:` key (preserving global history), and every `oxide:code-tabs:` key |

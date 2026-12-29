@@ -34,8 +34,9 @@ pub const DEFAULT_MERGED_PR_LINGER_SECS: u64 = 5;
 /// Supported linger durations (in seconds) exposed in Settings -> GitHub.
 pub const MERGED_PR_LINGER_OPTIONS: &[u64] = &[0, 3, 5, 10, 15, 30];
 
-/// The smallest and largest share of the sidebar's height the Files view can take.
-pub const MIN_FILES_FRACTION: f32 = 0.15;
+/// The smallest and largest share of the sidebar's height the Files view can take. The minimum
+/// is low enough that the sheet can be dragged all the way down to its collapsed height.
+pub const MIN_FILES_FRACTION: f32 = 0.04;
 pub const MAX_FILES_FRACTION: f32 = 0.85;
 
 const SIDEBAR_PANEL: &str = "sidebar";
@@ -178,6 +179,17 @@ pub(crate) fn oxygen_mode(storage: &UiStorage) -> OxygenMode {
 
 pub(crate) fn set_oxygen_mode(storage: &UiStorage, mode: OxygenMode) {
     storage.write(keys::OXYGEN, &mode);
+}
+
+/// Whether Oxygen also keeps the display from turning off; off until turned on.
+pub fn oxygen_keep_display_on(storage: &UiStorage) -> bool {
+    storage
+        .read::<bool>(keys::OXYGEN_KEEP_DISPLAY_ON)
+        .unwrap_or(false)
+}
+
+pub fn set_oxygen_keep_display_on(storage: &UiStorage, keep_display_on: bool) {
+    storage.write(keys::OXYGEN_KEEP_DISPLAY_ON, &keep_display_on);
 }
 
 /// Oxygen's mode, which the Footer, the command palette and Settings all follow.

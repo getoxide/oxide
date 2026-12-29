@@ -1665,7 +1665,16 @@ impl WorkspaceShell {
         }
     }
 
-    fn on_new_terminal(&mut self, _: &NewTerminal, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        let ssh_key = self
+            .model
+            .read(cx)
+            .selected_tab()
+            .and_then(|t| t.ssh.as_ref().map(|s| s.connection_key.clone()));
+        if let Some(key) = ssh_key {
+            self.open_ssh_terminal_on_host(&key, window, cx);
+            return;
+        }
         self.model.update(cx, |m, cx| {
             let pid = m.selected_project().map(|p| p.id);
             m.open_terminal(pid, cx);

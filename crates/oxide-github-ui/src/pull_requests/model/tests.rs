@@ -206,6 +206,7 @@ fn a_started_rerun_shows_its_failed_jobs_running_until_github_answers() {
         url: None,
         required: false,
         timed_out,
+        queued: false,
         run_id: Some(run_id),
     };
     let mut model = showing(1);

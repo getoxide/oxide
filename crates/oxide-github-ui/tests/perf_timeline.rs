@@ -384,6 +384,7 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
             required: i < 10,
             url: Some(format!("https://github.com/org/repo/runs/{i}")),
             timed_out: false,
+            queued: false,
             run_id: None,
         })
         .collect();
