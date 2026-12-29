@@ -418,6 +418,10 @@ impl Render for ImageLightboxView {
         // to what was laid out last, and a deferred element is laid out after every dialog and
         // notification: on that layer alone the lightbox would take the clicks meant for those
         // drawn above it. Painted here, it would fade together with the dialog's empty surface.
+        //
+        // As under any dialog, a popup nested in another popup of the page would still get the
+        // pointer. Keep nested views out of the lightbox: they are painted from their own record,
+        // which would not follow the content to the other layer.
         let laid_out = Rc::new(RefCell::new(None));
         let to_paint = Rc::clone(&laid_out);
         let layout = canvas(
