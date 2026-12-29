@@ -1800,7 +1800,14 @@ impl Element for TerminalGridElement {
                             }
                             let x0 = col_x(bounds.origin.x, layout.cell_width, col);
                             let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
+                            let wide_at = |col: u16| {
+                                screen
+                                    .cell(cursor_row, col)
+                                    .is_some_and(vt100::Cell::is_wide)
+                            };
                             Some(CursorSeen {
+                                wide_here: wide_at(col),
+                                wide_before: col.checked_sub(2).is_some_and(wide_at),
                                 cell: (row, col),
                                 bounds: Bounds::new(
                                     point(x0, y0),

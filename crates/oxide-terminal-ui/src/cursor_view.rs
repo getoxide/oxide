@@ -67,6 +67,8 @@ pub(crate) struct CursorTrack {
     /// Where the cursor was last shown: its row, scrolled off ones counted, and column.
     last: Option<((u32, u16), Bounds<Pixels>, vt100::CursorStyle)>,
     hidden_since: Option<Instant>,
+    /// Whether a wide character ended just left of the cursor when it was last shown.
+    wide_before: bool,
 }
 
 /// The cursor as the grid sees it in the frame it is painting.
@@ -74,9 +76,24 @@ pub(crate) struct CursorSeen {
     pub cell: (u32, u16),
     pub bounds: Bounds<Pixels>,
     pub style: vt100::CursorStyle,
+    /// Whether the character the cursor stands on is a wide one.
+    pub wide_here: bool,
+    /// Whether a wide character ends just left of the cursor.
+    pub wide_before: bool,
 }
 
 impl CursorTrack {
+    /// Whether the move to `seen` is over one wide character, two columns on the same row: the
+    /// one now on the other side of the cursor, or the one a deletion has just taken away.
+    fn over_wide_character(&self, seen: &CursorSeen) -> bool {
+        self.last.is_some_and(|((row, col), ..)| {
+            let (new_row, new_col) = seen.cell;
+            row == new_row
+                && (new_col == col + 2 && seen.wide_before
+                    || new_col + 2 == col && (seen.wide_here || self.wide_before))
+        })
+    }
+
     /// Takes what the grid sees and says what to draw: the cell and style of the cursor, and
     /// until when if the program has just hidden it. `seen` is `None` when its row is not on
     /// screen.
@@ -113,12 +130,20 @@ impl CursorTrack {
             .last_input
             .get()
             .is_some_and(|at| now.saturating_duration_since(at) <= INPUT_WINDOW);
+        // What *Snappy* counts as one column: the whole of a wide character, when the cursor
+        // crosses one.
+        let columns = if self.over_wide_character(&seen) {
+            2.
+        } else {
+            1.
+        };
         let target = CursorTarget {
             shape: rect(cursor_shape(seen.bounds, seen.style)),
-            column_width: f32::from(seen.bounds.size.width),
+            column_width: columns * f32::from(seen.bounds.size.width),
         };
         self.motion.move_to(target, movement, moved && recent, now);
         self.last = Some((seen.cell, seen.bounds, seen.style));
+        self.wide_before = seen.wide_before;
         Some((seen.bounds, seen.style, None))
     }
 

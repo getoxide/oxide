@@ -484,3 +484,37 @@ async fn newer_text_is_never_under_an_older_cursor(cx: &mut gpui_kit::TestAppCon
         assert!((at + 4.).abs() < 0.2, "{place:?}: the cursor is at {at}");
     }
 }
+
+#[gpui_kit::test]
+async fn snappy_crosses_a_wide_character_at_once_and_slides_further(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = program(cx, CursorPlace::FullScreen, "ab漢cd");
+    window.update(|_, cx| set_cursor_movement(CursorMovement::Snappy, cx));
+    // Back to the first column, two cells a move.
+    answer(&view, window, "\x1b[1G");
+    let start = cursor(window);
+    for (name, key, output, column) in [
+        ("to the wide character", "end", "\x1b[3G", None),
+        ("right over it", "right", "\x1b[5G", Some(4.)),
+        ("left over it", "left", "\x1b[3G", Some(2.)),
+        ("to the end", "end", "\x1b[7G", None),
+        ("typing one", "x", "字", Some(8.)),
+        ("deleting it", "backspace", "\x1b[2D\x1b[K", Some(6.)),
+    ] {
+        window.simulate_keystrokes(key);
+        answer(&view, window, output);
+        match column {
+            Some(column) => {
+                let at = columns_from(window, start);
+                assert!((at - column).abs() < 0.2, "{name}: at {at}, not {column}");
+                assert_eq!(next_frame(window, 16), 0, "{name}");
+            }
+            // Two narrow characters and four columns both slide.
+            None => {
+                assert_eq!(next_frame(window, 56), 1, "{name}");
+                next_frame(window, 100);
+            }
+        }
+    }
+}
