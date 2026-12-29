@@ -260,6 +260,7 @@ impl TerminalSessionView {
     /// Tab completes the command line, or goes to the running program; Shift+Tab goes to the
     /// program only. Neither moves focus out of the Terminal.
     pub(super) fn on_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_user_input(cx);
         if self.model.running || self.model.fullscreen_parser_active() {
             self.cancel_scroll_animations();
             self.snap_fullscreen_to_bottom(cx);

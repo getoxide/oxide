@@ -1,26 +1,156 @@
 //! The Terminal cursor, drawn by a view of its own above the text grid.
 //!
 //! The grid draws the text and publishes where the cursor stands and what is under it
-//! ([`CursorFrame`]); this view paints the only cursor from that. The view is cached, so
-//! redrawing the cursor alone does not lay out or paint the text again.
+//! ([`CursorFrame`]); this view paints the only cursor from that. The view is its own, so
+//! redrawing the cursor alone, as every frame of a slide does, does not lay out or paint the
+//! text again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Hsla, IntoElement,
-    ParentElement as _, Pixels, Point, Render, ShapedLine, StyleRefinement, Styled as _,
-    Subscription, TextAlign, Window, canvas, div, fill, point, px, size,
+    AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, FontWeight, Hsla,
+    IntoElement, ParentElement as _, PathBuilder, Pixels, Point, Render, ShapedLine, SharedString,
+    StyleRefinement, Styled as _, Subscription, TextAlign, Window, canvas, div, fill, point, px,
+    size,
 };
 use oxide_core::diag;
+use oxide_ui::preferences::CursorMovement;
 use oxide_ui::theme::OxideTheme;
 
 use crate::box_drawing::custom_cell_quads;
+use crate::cursor_motion::{CursorMotion, CursorTarget, INPUT_WINDOW, Quad, Rect};
 use crate::grid_element::TerminalGridElement;
 
-/// Where the grid last found the cursor. `None` while there is none to draw: the program
-/// hides it, or its row is scrolled out of view.
-pub(crate) type CursorFrameSlot = Rc<RefCell<Option<CursorFrame>>>;
+/// How long a cursor the program hides stays on screen while it moves: programs hide it around
+/// every update, and one update can arrive in two reads.
+const HIDE_GRACE: Duration = Duration::from_millis(50);
+
+/// What the Terminal, its grid and its cursor view tell each other.
+#[derive(Default)]
+pub(crate) struct CursorLink {
+    /// Where the grid last found the cursor. `None` while there is none to draw: the program
+    /// hides it, or its row is scrolled out of view.
+    frame: RefCell<Option<CursorFrame>>,
+    /// When the user last pressed a key, pasted, dropped or clicked in the Terminal.
+    last_input: Cell<Option<Instant>>,
+}
+
+impl CursorLink {
+    pub(crate) fn publish(&self, frame: Option<CursorFrame>) {
+        self.frame.replace(frame);
+    }
+}
+
+/// Everything about a grid but the cursor's cell that decides where the cursor is drawn: a
+/// change to any of it puts the cursor in place at once.
+#[derive(Clone, PartialEq)]
+pub(crate) struct GridContext {
+    /// Where the grid's first row, scrolled off or not, would be: it moves with scrolling and
+    /// with the layout around the grid.
+    pub origin: Point<Pixels>,
+    pub width: Pixels,
+    pub cell: (Pixels, Pixels),
+    pub font: (SharedString, Pixels, FontWeight),
+    pub size: (u16, u16),
+    pub alternate_screen: bool,
+    /// How many times the program has erased the whole display.
+    pub erases: u64,
+}
+
+/// What a grid keeps of its cursor from one of its frames to the next. It is the grid's element
+/// state, so a Terminal that was not drawn starts over.
+#[derive(Default)]
+pub(crate) struct CursorTrack {
+    motion: CursorMotion,
+    context: Option<GridContext>,
+    /// Where the cursor was last shown: its row, scrolled off ones counted, and column.
+    last: Option<((u32, u16), Bounds<Pixels>, vt100::CursorStyle)>,
+    hidden_since: Option<Instant>,
+}
+
+/// The cursor as the grid sees it in the frame it is painting.
+pub(crate) struct CursorSeen {
+    pub cell: (u32, u16),
+    pub bounds: Bounds<Pixels>,
+    pub style: vt100::CursorStyle,
+}
+
+impl CursorTrack {
+    /// Takes what the grid sees and says what to draw: the cell and style of the cursor, and
+    /// until when if the program has just hidden it. `seen` is `None` when its row is not on
+    /// screen.
+    pub(crate) fn follow(
+        &mut self,
+        context: GridContext,
+        seen: Option<CursorSeen>,
+        hidden: bool,
+        movement: CursorMovement,
+        link: &CursorLink,
+        now: Instant,
+    ) -> Option<(Bounds<Pixels>, vt100::CursorStyle, Option<Instant>)> {
+        if self.context.as_ref() != Some(&context) {
+            *self = Self {
+                context: Some(context),
+                ..Self::default()
+            };
+        }
+        if hidden {
+            let deadline = *self.hidden_since.get_or_insert(now) + HIDE_GRACE;
+            if let Some((_, bounds, style)) = self.last.filter(|_| now < deadline) {
+                return Some((bounds, style, Some(deadline)));
+            }
+            self.forget();
+            return None;
+        }
+        self.hidden_since = None;
+        let Some(seen) = seen else {
+            self.forget();
+            return None;
+        };
+        let moved = self.last.is_some_and(|(cell, ..)| cell != seen.cell);
+        let recent = link
+            .last_input
+            .get()
+            .is_some_and(|at| now.saturating_duration_since(at) <= INPUT_WINDOW);
+        let target = CursorTarget {
+            shape: rect(cursor_shape(seen.bounds, seen.style)),
+            column_width: f32::from(seen.bounds.size.width),
+        };
+        self.motion.move_to(target, movement, moved && recent, now);
+        self.last = Some((seen.cell, seen.bounds, seen.style));
+        Some((seen.bounds, seen.style, None))
+    }
+
+    /// The outline on screen and the one it heads to, while the cursor is not at rest.
+    pub(crate) fn transit(&self, held: bool, now: Instant) -> Option<(Quad, Quad)> {
+        self.motion
+            .path()
+            .filter(|_| held || self.motion.is_moving(now))
+    }
+
+    fn forget(&mut self) {
+        self.motion.reset();
+        self.last = None;
+    }
+}
+
+fn rect(bounds: Bounds<Pixels>) -> Rect {
+    Rect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
+}
+
+fn pixels(rect: Rect) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(rect.x), px(rect.y)),
+        size(px(rect.width), px(rect.height)),
+    )
+}
 
 /// The cursor as the grid found it while painting, in window pixels.
 #[derive(Clone)]
@@ -30,11 +160,19 @@ pub(crate) struct CursorFrame {
     pub style: vt100::CursorStyle,
     /// The character a block cursor draws again above itself.
     pub under: Option<CursorGlyph>,
+    /// The movement, unless the cursor goes straight to its place.
+    pub track: Option<Rc<RefCell<CursorTrack>>>,
+    /// The characters the cursor can cover on its way, while it is not at rest.
+    pub transit: Vec<CursorGlyph>,
+    /// Until when a cursor the program has hidden stays on screen.
+    pub hidden_at: Option<Instant>,
 }
 
 /// The character under a block cursor, ready to draw in the inverse colour.
 #[derive(Clone)]
 pub(crate) struct CursorGlyph {
+    /// The cell the character is drawn from.
+    pub cell: Bounds<Pixels>,
     /// The cells the character covers, which its drawing is clipped to.
     pub extent: Bounds<Pixels>,
     /// The part of a wide character beside the cursor's cell, with that cell's background. A
@@ -64,31 +202,67 @@ pub(crate) fn cursor_shape(cell: Bounds<Pixels>, style: vt100::CursorStyle) -> B
     }
 }
 
+/// Draws a cursor at rest.
 fn paint_cursor(frame: &CursorFrame, color: Hsla, window: &mut Window, cx: &mut App) {
     if let Some((beside, background)) = frame.under.as_ref().and_then(|under| under.beside) {
         window.paint_quad(fill(beside, background));
     }
     window.paint_quad(fill(cursor_shape(frame.cell, frame.style), color));
-    let Some(under) = &frame.under else {
-        return;
-    };
-    let mask = ContentMask {
-        bounds: under.extent,
-    };
+    if let Some(under) = &frame.under {
+        paint_glyph(under, under.extent, window, cx);
+    }
+}
+
+/// Draws a cursor away from its place: `outline` in `color`, and over it the part it covers of
+/// each of `glyphs`, in their inverse colour.
+pub(crate) fn paint_moving_cursor(
+    outline: &Quad,
+    glyphs: &[CursorGlyph],
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let bounds = pixels(outline.bounds());
+    if outline.as_rect().is_some() {
+        window.paint_quad(fill(bounds, color));
+    } else {
+        let corners = outline
+            .corners
+            .map(|corner| point(px(corner.x), px(corner.y)));
+        let mut path = PathBuilder::fill();
+        path.add_polygon(&corners, true);
+        match path.build() {
+            Ok(path) => window.paint_path(path, color),
+            Err(err) => diag::best_effort("outline the terminal cursor", Err::<(), _>(err)),
+        }
+    }
+    for glyph in glyphs {
+        let covered = glyph.extent.intersect(&bounds);
+        if covered.size.width > px(0.) && covered.size.height > px(0.) {
+            paint_glyph(glyph, covered, window, cx);
+        }
+    }
+}
+
+/// Draws the part of `glyph` inside `clip`.
+fn paint_glyph(glyph: &CursorGlyph, clip: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    #[cfg(test)]
+    PAINTED_GLYPHS.with(|painted| painted.borrow_mut().push((clip, glyph.color)));
+    let mask = ContentMask { bounds: clip };
     window.with_content_mask(Some(mask), |window| {
-        if let Some(ch) = under.custom
-            && let Some(quads) = custom_cell_quads(ch, frame.cell, under.color)
+        if let Some(ch) = glyph.custom
+            && let Some(quads) = custom_cell_quads(ch, glyph.cell, glyph.color)
         {
             for (bounds, color) in quads {
                 window.paint_quad(fill(bounds, color));
             }
         }
-        if let Some((line, origin)) = &under.text {
+        if let Some((line, origin)) = &glyph.text {
             diag::best_effort(
                 "paint character under the terminal cursor",
                 line.paint(
                     *origin,
-                    frame.cell.size.height,
+                    glyph.cell.size.height,
                     TextAlign::Left,
                     None,
                     window,
@@ -104,17 +278,22 @@ fn paint_cursor(frame: &CursorFrame, color: Hsla, window: &mut Window, cx: &mut 
 /// be rebuilt, text and all, whenever the cursor alone is redrawn.
 pub(crate) struct TerminalCursor {
     view: Entity<TerminalCursorView>,
-    frame: CursorFrameSlot,
+    link: Rc<CursorLink>,
 }
 
 impl TerminalCursor {
     pub(crate) fn new(cx: &mut App) -> Self {
-        let frame = CursorFrameSlot::default();
-        let slot = Rc::clone(&frame);
+        let link = Rc::<CursorLink>::default();
+        let shared = Rc::clone(&link);
         Self {
-            view: cx.new(|_| TerminalCursorView { frame: slot }),
-            frame,
+            view: cx.new(|_| TerminalCursorView { link: shared }),
+            link,
         }
+    }
+
+    /// The user pressed a key, pasted, dropped or clicked in the Terminal.
+    pub(crate) fn user_input(&self, now: Instant) {
+        self.link.last_input.set(Some(now));
     }
 
     /// Redraws the cursor whenever `cx`'s view redraws, so it is painted in the same frame as
@@ -126,7 +305,7 @@ impl TerminalCursor {
 
     /// `grid` with the cursor above it, over the same bounds.
     pub(crate) fn layer(&self, grid: TerminalGridElement) -> Div {
-        let grid = grid.cursor_frame(Rc::clone(&self.frame));
+        let grid = grid.cursor_link(Rc::clone(&self.link));
         let fills = grid.fills_height();
         let layer = div().relative().w_full().child(grid).child(
             AnyView::from(self.view.clone()).cached(
@@ -142,10 +321,10 @@ impl TerminalCursor {
 
     #[cfg(test)]
     pub(crate) fn frame(&self) -> Option<CursorFrame> {
-        self.frame.borrow().clone()
+        self.link.frame.borrow().clone()
     }
 
-    /// Redraws the cursor alone, as its own animation will.
+    /// Redraws the cursor alone, as its own animation does.
     #[cfg(test)]
     pub(crate) fn redraw(&self, cx: &mut App) {
         self.view.update(cx, |_, cx| cx.notify());
@@ -154,32 +333,60 @@ impl TerminalCursor {
 
 /// Draws the cursor from what the grid published.
 pub(crate) struct TerminalCursorView {
-    frame: CursorFrameSlot,
+    link: Rc<CursorLink>,
 }
 
 impl Render for TerminalCursorView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         CURSOR_RENDERS.with(|renders| renders.set(renders.get() + 1));
-        let slot = Rc::clone(&self.frame);
+        let link = Rc::clone(&self.link);
         // The grid is painted before this canvas, so the frame read here is this frame's.
         canvas(
             |_, _, _| {},
             move |_, (), window, cx| {
-                let Some(frame) = slot.borrow().clone() else {
+                let Some(frame) = link.frame.borrow().clone() else {
                     return;
                 };
-                let color = OxideTheme::read(cx).palette.terminal_cursor;
-                paint_cursor(&frame, color, window, cx);
+                paint_frame(&frame, window, cx);
             },
         )
         .size_full()
     }
 }
 
+fn paint_frame(frame: &CursorFrame, window: &mut Window, cx: &mut App) {
+    #[cfg(test)]
+    PAINTED_GLYPHS.with(|painted| painted.borrow_mut().clear());
+    let color = OxideTheme::read(cx).palette.terminal_cursor;
+    let Some(track) = &frame.track else {
+        paint_cursor(frame, color, window, cx);
+        return;
+    };
+    let now = cx.background_executor().now();
+    let (outline, moving) = {
+        let mut track = track.borrow_mut();
+        if frame.hidden_at.is_some_and(|deadline| now >= deadline) {
+            track.forget();
+            return;
+        }
+        (track.motion.shape(now), track.motion.is_moving(now))
+    };
+    match outline {
+        Some(outline) if moving || frame.hidden_at.is_some() => {
+            paint_moving_cursor(&outline, &frame.transit, color, window, cx);
+            window.request_animation_frame();
+        }
+        _ => paint_cursor(frame, color, window, cx),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
-    pub(crate) static CURSOR_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CURSOR_RENDERS: Cell<usize> = const { Cell::new(0) };
+    /// Where the cursor drew characters in its last frame, and in what colour.
+    pub(crate) static PAINTED_GLYPHS: RefCell<Vec<(Bounds<Pixels>, Hsla)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// The quads painted in the cursor colour in the window's last frame, in logical pixels.

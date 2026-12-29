@@ -137,6 +137,39 @@ fn show_footer_is_read_at_start_up_and_remembered(cx: &mut gpui_kit::TestAppCont
     assert_eq!(storage.read_value(keys::SHOW_FOOTER), Some(json!(true)));
 }
 
+#[gpui_kit::test]
+fn cursor_movement_is_smooth_unless_a_known_value_says_otherwise(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let core = std::sync::Arc::new(oxide_core::Core::open(home.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| {
+        cx.set_global(CoreGlobal {
+            core,
+            storage: storage.clone(),
+        });
+        for (stored, expected) in [
+            (None, CursorMovement::Smooth),
+            (Some(json!("instant")), CursorMovement::Instant),
+            (Some(json!("warp")), CursorMovement::Smooth),
+            (Some(json!(3)), CursorMovement::Smooth),
+        ] {
+            if let Some(value) = stored {
+                storage.write(keys::CURSOR_MOVEMENT, &value);
+            }
+            init_cursor_movement(&storage, cx);
+            assert_eq!(cursor_movement(cx), expected);
+        }
+        set_cursor_movement(CursorMovement::Instant, cx);
+        assert_eq!(cursor_movement(cx), CursorMovement::Instant);
+    });
+    assert_eq!(
+        storage.read_value(keys::CURSOR_MOVEMENT),
+        Some(json!("instant"))
+    );
+}
+
 #[test]
 fn an_invalid_appearance_is_not_stored_and_reads_as_the_default() {
     let storage = UiStorage::in_memory();

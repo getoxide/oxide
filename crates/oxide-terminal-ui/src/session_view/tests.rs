@@ -5490,8 +5490,18 @@ async fn a_suggestion_does_not_resize_the_shell(cx: &mut gpui_kit::TestAppContex
 /// Feeds output and lets the frame it asks for be drawn, past the once-a-frame coalescing.
 fn draw(view: &Entity<TerminalSessionView>, window: &mut gpui_kit::VisualTestContext, bytes: &str) {
     feed(view, window, bytes);
-    window.executor().advance_clock(Duration::from_millis(100));
+    next_frame(window, 100);
+}
+
+/// Lets `millis` pass and draws the frame the window was asked for, if any. Returns how many
+/// asked.
+fn next_frame(window: &mut gpui_kit::VisualTestContext, millis: u64) -> usize {
+    window
+        .executor()
+        .advance_clock(Duration::from_millis(millis));
+    let asked = window.update(|window, cx| window.simulate_next_frame(cx));
     window.run_until_parked();
+    asked
 }
 
 /// A Terminal as the shell shows it: a cached view, which is what lets its cursor redraw alone.

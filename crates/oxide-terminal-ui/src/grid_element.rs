@@ -15,7 +15,11 @@ use gpui_kit::{
 use oxide_core::diag;
 
 use super::box_drawing::{custom_cell_quads, is_custom_cell_char};
-use super::cursor_view::{CursorFrame, CursorFrameSlot, CursorGlyph};
+use super::cursor_motion::{Corner, swept_cells};
+use super::cursor_view::{
+    CursorFrame, CursorGlyph, CursorLink, CursorSeen, CursorTrack, GridContext,
+};
+use oxide_ui::preferences::{CursorMovement, cursor_movement};
 use oxide_ui::theme::OxideTheme;
 
 pub type TerminalResizeCallback = Rc<dyn Fn(u16, u16, &mut App)>;
@@ -243,6 +247,16 @@ impl TerminalScreenSource {
         }
     }
 
+    /// How many times the program had erased the whole display in what is on screen.
+    fn erases(&self) -> u64 {
+        match self {
+            Self::Cached(_) => 0,
+            Self::Live(parser) => oxide_core::LockExt::lock_recover(&**parser)
+                .callbacks()
+                .shown_erases(),
+        }
+    }
+
     fn revision(&self) -> (u64, bool) {
         match self {
             Self::Cached(_) => (0, false),
@@ -274,7 +288,7 @@ pub struct TerminalGridElement {
     soften_default_fg: bool,
     failed: bool,
     show_cursor: bool,
-    cursor_frame: Option<CursorFrameSlot>,
+    cursor_link: Option<Rc<CursorLink>>,
     fill_height: bool,
     measure_only: bool,
     start_row: u32,
@@ -312,7 +326,7 @@ impl TerminalGridElement {
             soften_default_fg: false,
             failed: false,
             show_cursor: false,
-            cursor_frame: None,
+            cursor_link: None,
             fill_height: false,
             measure_only: false,
             start_row: 0,
@@ -459,9 +473,10 @@ impl TerminalGridElement {
         self
     }
 
-    /// Publishes the cursor it finds to `slot` for the cursor view to draw: the grid draws none.
-    pub(crate) fn cursor_frame(mut self, slot: CursorFrameSlot) -> Self {
-        self.cursor_frame = Some(slot);
+    /// Publishes the cursor it finds through `link` for the cursor view to draw: the grid draws
+    /// none.
+    pub(crate) fn cursor_link(mut self, link: Rc<CursorLink>) -> Self {
+        self.cursor_link = Some(link);
         self
     }
 
@@ -985,6 +1000,23 @@ fn is_block_cursor(style: vt100::CursorStyle) -> bool {
     )
 }
 
+/// The cells whose characters a cursor crossing `cells` of the live screen draws over: the first
+/// half of a wide character stands for both.
+fn transit_glyphs(screen: &vt100::Screen, cells: &[(u32, u16)]) -> Vec<(u32, u16)> {
+    let mut leads: Vec<(u32, u16)> = cells
+        .iter()
+        .map(|&(row, col)| {
+            let continues = u16::try_from(row)
+                .ok()
+                .and_then(|row| screen.cell(row, col))
+                .is_some_and(vt100::Cell::is_wide_continuation);
+            (row, col.saturating_sub(u16::from(continues)))
+        })
+        .collect();
+    leads.dedup();
+    leads
+}
+
 /// Shapes the character at the cursor in the inverse colour, the way its row draws it. On the
 /// second half of a wide character, that character keeps its colour and shows above the cursor.
 #[allow(clippy::too_many_arguments)]
@@ -1026,6 +1058,7 @@ fn glyph_under_cursor(
     let mut chars = text.chars();
     let single = chars.next().filter(|_| chars.next().is_none());
     let mut glyph = CursorGlyph {
+        cell: cursor,
         extent: cursor,
         beside: None,
         text: None,
@@ -1313,7 +1346,7 @@ impl Element for TerminalGridElement {
 
     fn paint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         layout: &mut Self::RequestLayoutState,
@@ -1348,6 +1381,23 @@ impl Element for TerminalGridElement {
 
         let visible = window.content_mask().bounds;
         let (revision, frozen) = self.screen.revision();
+        let erases = self.screen.erases();
+        let now = cx.background_executor().now();
+        let movement = if cx.reduce_motion() {
+            CursorMovement::Instant
+        } else {
+            cursor_movement(cx)
+        };
+        // Kept only while the grid is drawn every frame, so a Terminal switched back to starts
+        // over.
+        let track = global_id
+            .filter(|_| self.cursor_link.is_some() && movement != CursorMovement::Instant)
+            .map(|id| {
+                window.with_element_state(id, |track: Option<Rc<RefCell<CursorTrack>>>, _| {
+                    let track = track.unwrap_or_default();
+                    (Rc::clone(&track), track)
+                })
+            });
         let (scrollback_len, start_row, visible_rows, row_origin_y, cols, max_pty_row, mouse_mode) =
             self.screen.with_screen_mut(|screen| {
                 let (screen_rows, screen_cols) = screen.size();
@@ -1736,16 +1786,13 @@ impl Element for TerminalGridElement {
                     }
                 });
                 screen.set_scrollback(0);
-                if let Some(slot) = &self.cursor_frame {
+                if let Some(link) = &self.cursor_link {
                     let rows = start_row..start_row.saturating_add(visible_rows);
                     let shown = bounds.intersect(&visible);
-                    let frame = (self.show_cursor && !screen.hide_cursor())
+                    let (cursor_row, col) = screen.cursor_position();
+                    let row = scrollback_len.saturating_add(u32::from(cursor_row));
+                    let seen = (col < cols && rows.contains(&row))
                         .then(|| {
-                            let (cursor_row, col) = screen.cursor_position();
-                            let row = scrollback_len.saturating_add(u32::from(cursor_row));
-                            if col >= cols || !rows.contains(&row) {
-                                return None;
-                            }
                             let y0 = row_y(row_origin_y, layout.line_height, row - start_row);
                             let y1 = row_y(row_origin_y, layout.line_height, row - start_row + 1);
                             if y0 >= shown.bottom() || y1 <= shown.top() {
@@ -1753,27 +1800,114 @@ impl Element for TerminalGridElement {
                             }
                             let x0 = col_x(bounds.origin.x, layout.cell_width, col);
                             let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
-                            let cell =
-                                Bounds::new(point(x0, y0), size(x1 - x0, (y1 - y0).max(px(1.))));
-                            let style = screen.cursor_style();
-                            let under = is_block_cursor(style).then(|| {
-                                let selected = cell_in_selection(row, col, self.selection);
-                                glyph_under_cursor(
-                                    screen,
-                                    cursor_row,
-                                    col,
-                                    cell,
-                                    bounds.origin.x,
-                                    selected,
-                                    &colors,
-                                    layout,
-                                    window,
-                                )
-                            });
-                            Some(CursorFrame { cell, style, under })
+                            Some(CursorSeen {
+                                cell: (row, col),
+                                bounds: Bounds::new(
+                                    point(x0, y0),
+                                    size(x1 - x0, (y1 - y0).max(px(1.))),
+                                ),
+                                style: screen.cursor_style(),
+                            })
                         })
                         .flatten();
-                    slot.replace(frame);
+                    let hidden = screen.hide_cursor();
+                    let drawn = if !self.show_cursor {
+                        None
+                    } else if let Some(track) = &track {
+                        let context = GridContext {
+                            origin: point(
+                                bounds.origin.x,
+                                row_origin_y - layout.line_height * (start_row as f32),
+                            ),
+                            width: bounds.size.width,
+                            cell: (layout.cell_width, layout.line_height),
+                            font: (
+                                layout.font_family.clone(),
+                                layout.font_size,
+                                layout.font_weight,
+                            ),
+                            size: (screen.size().0.get(), cols),
+                            alternate_screen: screen.alternate_screen(),
+                            erases,
+                        };
+                        track
+                            .borrow_mut()
+                            .follow(context, seen, hidden, movement, link, now)
+                    } else {
+                        seen.filter(|_| !hidden)
+                            .map(|seen| (seen.bounds, seen.style, None))
+                    };
+                    let frame = drawn.map(|(cell, style, hidden_at)| {
+                        // A cursor the program has just hidden stays where it was.
+                        let (cell_row, cell_col) = (
+                            ((cell.origin.y - row_origin_y) / layout.line_height).round() as u32
+                                + start_row,
+                            ((cell.origin.x - bounds.origin.x) / layout.cell_width).round() as u16,
+                        );
+                        let block = is_block_cursor(style);
+                        let mut glyph = |row: u32, col: u16, at: Bounds<Pixels>| {
+                            let selected = cell_in_selection(row, col, self.selection);
+                            glyph_under_cursor(
+                                screen,
+                                u16::try_from(row - scrollback_len).unwrap_or(u16::MAX),
+                                col,
+                                at,
+                                bounds.origin.x,
+                                selected,
+                                &colors,
+                                layout,
+                                window,
+                            )
+                        };
+                        let under = block.then(|| glyph(cell_row, cell_col, cell));
+                        let transit = track
+                            .as_ref()
+                            .filter(|_| block)
+                            .and_then(|track| track.borrow().transit(hidden_at.is_some(), now))
+                            .map(|(from, to)| {
+                                // The cursor stands on the live screen at both ends.
+                                let live_row = i64::from(scrollback_len) - i64::from(start_row);
+                                let live_y = row_origin_y + layout.line_height * (live_row as f32);
+                                let cells = swept_cells(
+                                    &from,
+                                    &to,
+                                    Corner {
+                                        x: f32::from(bounds.origin.x),
+                                        y: f32::from(live_y),
+                                    },
+                                    (f32::from(layout.cell_width), f32::from(layout.line_height)),
+                                    u32::from(screen_rows.get()),
+                                    cols,
+                                );
+                                transit_glyphs(screen, &cells)
+                                    .into_iter()
+                                    .map(|(screen_row, col)| {
+                                        let y = |row: u32| row_y(live_y, layout.line_height, row);
+                                        let x = |col: u16| {
+                                            col_x(bounds.origin.x, layout.cell_width, col)
+                                        };
+                                        let at = Bounds::new(
+                                            point(x(col), y(screen_row)),
+                                            size(
+                                                x(col + 1) - x(col),
+                                                y(screen_row + 1) - y(screen_row),
+                                            ),
+                                        );
+                                        glyph(scrollback_len + screen_row, col, at)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        CursorFrame {
+                            cell,
+                            style,
+                            under,
+                            track: track.clone(),
+                            transit,
+                            hidden_at,
+                        }
+                    });
+                    link.publish(frame);
                 }
                 (
                     scrollback_len,

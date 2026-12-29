@@ -630,6 +630,12 @@ impl TerminalSessionView {
         }
     }
 
+    /// The user pressed a key, pasted, dropped or clicked here: a cursor move that soon follows
+    /// may slide.
+    fn note_user_input(&self, cx: &App) {
+        self.cursor.user_input(cx.background_executor().now());
+    }
+
     fn send_focus_report(&mut self, focused: bool, cx: &mut Context<Self>) {
         self.model.send_focus_report(focused);
         self.apply_effects(cx);

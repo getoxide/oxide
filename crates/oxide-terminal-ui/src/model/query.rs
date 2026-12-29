@@ -145,6 +145,80 @@ pub struct TerminalQueryHandler {
     pub(super) pull_request_links: Vec<String>,
     /// Rows of the main screen a full scrollback has dropped, so they are still counted.
     pub(super) dropped_rows: usize,
+    erase_scan: EraseScan,
+    erases: u64,
+    /// The erases in the frame a synchronized update holds on screen.
+    erases_before_sync: u64,
+}
+
+impl TerminalQueryHandler {
+    /// How many times the program had erased the whole display in what is on screen.
+    pub(crate) fn shown_erases(&self) -> u64 {
+        if self.sync_screen.is_some() {
+            self.erases_before_sync
+        } else {
+            self.erases
+        }
+    }
+}
+
+/// Finds `CSI 2 J` and the full reset in the output, which the parser does not tell of. A
+/// sequence may be split across two reads.
+#[derive(Default)]
+struct EraseScan {
+    state: EraseState,
+}
+
+#[derive(Clone, Copy, Default)]
+enum EraseState {
+    #[default]
+    Text,
+    Escape,
+    /// In `CSI`, with whether its parameters can still be `2` or `?2`, and whether the `2` is in.
+    Csi {
+        matches: bool,
+        two: bool,
+    },
+}
+
+impl EraseScan {
+    /// The number of erases that end in `bytes`.
+    fn count(&mut self, bytes: &[u8]) -> u64 {
+        let mut erases = 0;
+        let mut index = 0;
+        while index < bytes.len() {
+            if matches!(self.state, EraseState::Text) {
+                // Most output has no escape at all.
+                let Some(at) = bytes[index..].iter().position(|&byte| byte == 0x1b) else {
+                    break;
+                };
+                index += at;
+            }
+            let byte = bytes[index];
+            index += 1;
+            self.state = match (self.state, byte) {
+                (_, 0x1b) => EraseState::Escape,
+                (EraseState::Escape, b'[') => EraseState::Csi {
+                    matches: true,
+                    two: false,
+                },
+                (EraseState::Escape, b'c') => {
+                    erases += 1;
+                    EraseState::Text
+                }
+                (EraseState::Csi { matches, two }, 0x20..=0x3f) => EraseState::Csi {
+                    matches: matches && !two && matches!(byte, b'2' | b'?'),
+                    two: two || byte == b'2',
+                },
+                (EraseState::Csi { matches, two }, b'J') => {
+                    erases += u64::from(matches && two);
+                    EraseState::Text
+                }
+                _ => EraseState::Text,
+            };
+        }
+        erases
+    }
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
@@ -380,6 +454,12 @@ pub(super) fn feed_parser_with_callbacks(
         }
     }
     let normalized = oxide_core::normalize_vt_sequences(bytes);
+    let cb = parser.callbacks_mut();
+    let erased = cb.erase_scan.count(&normalized);
+    if cb.sync_screen.is_none() {
+        cb.erases_before_sync = cb.erases;
+    }
+    cb.erases += erased;
     parser.process(&normalized);
     let cb = parser.callbacks_mut();
     if cb.sync_output {

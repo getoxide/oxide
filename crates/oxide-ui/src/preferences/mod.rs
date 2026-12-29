@@ -149,6 +149,57 @@ pub fn set_footer_shown(shown: bool, cx: &mut App) {
     cx.set_global(FooterShown(shown));
 }
 
+/// How the cursor of a Terminal travels to its next place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorMovement {
+    Instant,
+    #[default]
+    Smooth,
+}
+
+impl CursorMovement {
+    /// In the order Settings lists them.
+    pub const ALL: [Self; 2] = [Self::Instant, Self::Smooth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Instant => "Instant",
+            Self::Smooth => "Smooth",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Instant => "Goes straight to the next position.",
+            Self::Smooth => "Slides on every move, like VS Code's editor.",
+        }
+    }
+}
+
+/// The *Cursor movement* setting, which every open Terminal follows.
+pub struct CursorMovementSetting(CursorMovement);
+
+impl Global for CursorMovementSetting {}
+
+/// Reads the stored setting at start-up; an absent or unknown value is *Smooth*.
+pub(crate) fn init_cursor_movement(storage: &UiStorage, cx: &mut App) {
+    let movement = storage.read(keys::CURSOR_MOVEMENT).unwrap_or_default();
+    cx.set_global(CursorMovementSetting(movement));
+}
+
+pub fn cursor_movement(cx: &App) -> CursorMovement {
+    cx.try_global::<CursorMovementSetting>()
+        .map_or_else(CursorMovement::default, |setting| setting.0)
+}
+
+pub fn set_cursor_movement(movement: CursorMovement, cx: &mut App) {
+    CoreGlobal::read(cx)
+        .storage
+        .write(keys::CURSOR_MOVEMENT, &movement);
+    cx.set_global(CursorMovementSetting(movement));
+}
+
 /// When Oxygen keeps the computer awake.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

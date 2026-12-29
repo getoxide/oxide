@@ -66,6 +66,7 @@ impl Render for TerminalSessionView {
             .key_context(TERMINAL_CONTEXT)
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.note_user_input(cx);
                 let m = &event.keystroke.modifiers;
                 let key = event.keystroke.key.as_str();
                 if !this.branch_popover_open
@@ -288,6 +289,8 @@ impl Render for TerminalSessionView {
                     cx.stop_propagation();
                 }
             }))
+            // Every button: the program may take the click to move its cursor.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.note_user_input(cx)))
             .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
                 // Prevent `track_focus` on this container from re-focusing `self.focus_handle`
                 // after `focus_composer` transfers focus to the command line.
