@@ -265,6 +265,13 @@ async fn anything_but_the_cell_changing_puts_the_cursor_in_place(
             answer(view, window, "J\x1b[1;4H");
         },
     );
+    // A shell clearing the screen, on the main screen.
+    moves_at_once(
+        cx,
+        "erase in a running block",
+        CursorPlace::RunningBlock,
+        |view, window| answer(view, window, "\x1b[H\x1b[2J\x1b[3Jabc"),
+    );
     moves_at_once(cx, "resize", CursorPlace::FullScreen, |view, window| {
         window.simulate_resize(gpui_kit::size(px(700.), px(500.)));
         window.run_until_parked();
