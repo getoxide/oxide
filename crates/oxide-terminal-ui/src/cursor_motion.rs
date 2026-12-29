@@ -108,15 +108,15 @@ impl Quad {
                     .map(|(a, b)| a.x + (b.x - a.x) * (middle - a.y) / (b.y - a.y)),
             );
             crossings.sort_by(f32::total_cmp);
-            bands.extend(crossings.chunks_exact(2).filter_map(|pair| match *pair {
-                [left, right] if right > left => Some(Rect {
+            let (spans, _) = crossings.as_chunks::<2>();
+            bands.extend(spans.iter().filter(|[left, right]| right > left).map(
+                |&[left, right]| Rect {
                     x: left,
                     y: top,
                     width: right - left,
                     height,
-                }),
-                _ => None,
-            }));
+                },
+            ));
         }
         bands
     }
