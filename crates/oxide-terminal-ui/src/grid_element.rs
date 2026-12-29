@@ -1800,7 +1800,14 @@ impl Element for TerminalGridElement {
                             }
                             let x0 = col_x(bounds.origin.x, layout.cell_width, col);
                             let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
+                            let wide_at = |col: u16| {
+                                screen
+                                    .cell(cursor_row, col)
+                                    .is_some_and(vt100::Cell::is_wide)
+                            };
                             Some(CursorSeen {
+                                wide_here: wide_at(col),
+                                wide_before: col.checked_sub(2).is_some_and(wide_at),
                                 cell: (row, col),
                                 bounds: Bounds::new(
                                     point(x0, y0),
@@ -1860,9 +1867,9 @@ impl Element for TerminalGridElement {
                             )
                         };
                         let under = block.then(|| glyph(cell_row, cell_col, cell));
+                        // Whatever the cursor's style: a stretched bar is as wide as a block.
                         let transit = track
                             .as_ref()
-                            .filter(|_| block)
                             .and_then(|track| track.borrow().transit(hidden_at.is_some(), now))
                             .map(|(from, to)| {
                                 // The cursor stands on the live screen at both ends.

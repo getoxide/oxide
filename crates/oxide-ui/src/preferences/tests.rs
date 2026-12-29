@@ -137,6 +137,20 @@ fn show_footer_is_read_at_start_up_and_remembered(cx: &mut gpui_kit::TestAppCont
     assert_eq!(storage.read_value(keys::SHOW_FOOTER), Some(json!(true)));
 }
 
+#[test]
+fn cursor_movements_are_listed_with_their_explanations() {
+    let listed = CursorMovement::ALL.map(|movement| (movement.label(), movement.description()));
+    assert_eq!(
+        listed,
+        [
+            ("Instant", "Goes straight to the next position."),
+            ("Smooth", "Slides on every move, like VS Code's editor."),
+            ("Elastic", "Stretches towards where it is going."),
+            ("Snappy", "Instant while you type, slides on longer moves."),
+        ]
+    );
+}
+
 #[gpui_kit::test]
 fn cursor_movement_is_smooth_unless_a_known_value_says_otherwise(
     cx: &mut gpui_kit::TestAppContext,

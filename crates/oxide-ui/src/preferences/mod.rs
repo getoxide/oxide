@@ -156,16 +156,20 @@ pub enum CursorMovement {
     Instant,
     #[default]
     Smooth,
+    Elastic,
+    Snappy,
 }
 
 impl CursorMovement {
     /// In the order Settings lists them.
-    pub const ALL: [Self; 2] = [Self::Instant, Self::Smooth];
+    pub const ALL: [Self; 4] = [Self::Instant, Self::Smooth, Self::Elastic, Self::Snappy];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Instant => "Instant",
             Self::Smooth => "Smooth",
+            Self::Elastic => "Elastic",
+            Self::Snappy => "Snappy",
         }
     }
 
@@ -173,6 +177,8 @@ impl CursorMovement {
         match self {
             Self::Instant => "Goes straight to the next position.",
             Self::Smooth => "Slides on every move, like VS Code's editor.",
+            Self::Elastic => "Stretches towards where it is going.",
+            Self::Snappy => "Instant while you type, slides on longer moves.",
         }
     }
 }

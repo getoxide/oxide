@@ -4,7 +4,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use oxide_ui::preferences::{CursorMovement, set_cursor_movement};
 
 use super::*;
-use crate::cursor_view::PAINTED_GLYPHS;
+use crate::cursor_view::{PAINTED_GLYPHS, painted_in_cursor_color};
 
 const PLACES: [CursorPlace; 2] = [CursorPlace::FullScreen, CursorPlace::RunningBlock];
 
@@ -482,5 +482,155 @@ async fn newer_text_is_never_under_an_older_cursor(cx: &mut gpui_kit::TestAppCon
         );
         let at = columns_from(window, start);
         assert!((at + 4.).abs() < 0.2, "{place:?}: the cursor is at {at}");
+    }
+}
+
+#[gpui_kit::test]
+async fn snappy_crosses_a_wide_character_at_once_and_slides_further(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = program(cx, CursorPlace::FullScreen, "ab漢cd");
+    window.update(|_, cx| set_cursor_movement(CursorMovement::Snappy, cx));
+    // Back to the first column, two cells a move.
+    answer(&view, window, "\x1b[1G");
+    let start = cursor(window);
+    for (name, key, output, column) in [
+        ("to the wide character", "end", "\x1b[3G", None),
+        ("right over it", "right", "\x1b[5G", Some(4.)),
+        ("left over it", "left", "\x1b[3G", Some(2.)),
+        ("to the end", "end", "\x1b[7G", None),
+        ("typing one", "x", "字", Some(8.)),
+        ("deleting it", "backspace", "\x1b[2D\x1b[K", Some(6.)),
+    ] {
+        window.simulate_keystrokes(key);
+        answer(&view, window, output);
+        match column {
+            Some(column) => {
+                let at = columns_from(window, start);
+                assert!((at - column).abs() < 0.2, "{name}: at {at}, not {column}");
+                assert_eq!(next_frame(window, 16), 0, "{name}");
+            }
+            // Two narrow characters and four columns both slide.
+            None => {
+                assert_eq!(next_frame(window, 56), 1, "{name}");
+                next_frame(window, 100);
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn a_slanted_cursor_and_its_letters_have_the_same_outline(cx: &mut gpui_kit::TestAppContext) {
+    for theme in ["Oxide Dark", "Oxide Light"] {
+        // Letters wherever the cursor can pass.
+        let rows = vec!["m".repeat(60); 12].join("\r\n");
+        let (view, window) = program(cx, CursorPlace::FullScreen, &rows);
+        window.update(|_, cx| {
+            let mut appearance = OxideTheme::read(cx).appearance.clone();
+            appearance.theme_name = theme.into();
+            oxide_ui::theme::apply_theme(appearance, cx);
+            set_cursor_movement(CursorMovement::Elastic, cx);
+        });
+        answer(&view, window, "\x1b[1;1H");
+        let (_, paints, _) = frames_drawn();
+        window.simulate_keystrokes("end");
+        answer(&view, window, "\x1b[10;40H");
+        let paints = paints.max(frames_drawn().1);
+
+        next_frame(window, 40);
+
+        let outline = painted_cursor(window);
+        let lefts: Vec<_> = outline.iter().map(|band| band.left()).collect();
+        assert!(
+            lefts.first() < lefts.last(),
+            "{theme}: the outline slants: {lefts:?}"
+        );
+        let glyphs = PAINTED_GLYPHS.with(|glyphs| glyphs.borrow().clone());
+        let inverse = window.update(|_, cx| OxideTheme::read(cx).palette.terminal_bg);
+        let area = |bounds: &Painted| {
+            f32::from(bounds.size.width).max(0.) * f32::from(bounds.size.height).max(0.)
+        };
+        let mut lettered = 0.;
+        for (clip, color) in &glyphs {
+            assert_eq!(*color, inverse, "{theme}");
+            lettered += area(clip);
+            let inside: f32 = outline.iter().map(|band| area(&band.intersect(clip))).sum();
+            assert!(
+                (inside - area(clip)).abs() < 0.5,
+                "{theme}: {clip:?} leaves the outline"
+            );
+        }
+        let filled: f32 = outline.iter().map(area).sum();
+        assert!(
+            (lettered - filled).abs() < 0.02 * filled,
+            "{theme}: letters cover {lettered} of {filled}"
+        );
+        assert_eq!(frames_drawn().1, paints, "{theme}: the text is not painted");
+    }
+}
+
+#[gpui_kit::test]
+async fn a_stretched_bar_or_underline_leaves_the_letters_it_covers_readable(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for style in ["\x1b[6 q", "\x1b[4 q"] {
+        let rows = vec!["m".repeat(60); 12].join("\r\n");
+        let (view, window) = program(cx, CursorPlace::FullScreen, &rows);
+        window.update(|_, cx| set_cursor_movement(CursorMovement::Elastic, cx));
+        answer(&view, window, &format!("{style}\x1b[1;1H"));
+        window.executor().advance_clock(Duration::from_millis(300));
+        next_frame(window, 100);
+        window.simulate_keystrokes("end");
+        answer(&view, window, "\x1b[10;40H");
+
+        next_frame(window, 40);
+
+        let glyphs = PAINTED_GLYPHS.with(|glyphs| glyphs.borrow().clone());
+        let inverse = window.update(|_, cx| OxideTheme::read(cx).palette.terminal_bg);
+        assert!(!glyphs.is_empty(), "{style:?}");
+        assert!(
+            glyphs.iter().all(|(_, color)| *color == inverse),
+            "{style:?}"
+        );
+    }
+}
+
+/// The rectangle around everything the cursor painted, on a full screen, where nothing else
+/// has its colour.
+fn outline(window: &mut Window) -> Painted {
+    painted_in_cursor_color(window)
+        .into_iter()
+        .reduce(|all, part| all.union(&part))
+        .expect("a cursor")
+}
+
+#[gpui_kit::test]
+async fn every_shape_travels_and_rests_with_elastic_and_snappy(cx: &mut gpui_kit::TestAppContext) {
+    let movements = [CursorMovement::Elastic, CursorMovement::Snappy];
+    // A block, a bar and an underline.
+    for style in ["\x1b[2 q", "\x1b[6 q", "\x1b[4 q"] {
+        for movement in movements {
+            let (view, window) = program(cx, CursorPlace::FullScreen, "abcdefghij");
+            window.update(|_, cx| set_cursor_movement(movement, cx));
+            answer(&view, window, &format!("{style}\x1b[3;11H"));
+            // Along the row, down the column, across both.
+            for to in ["\x1b[3;31H", "\x1b[12;31H", "\x1b[3;11H"] {
+                window.executor().advance_clock(Duration::from_millis(300));
+                next_frame(window, 100);
+                let start = outline(window);
+                window.simulate_keystrokes("end");
+                answer(&view, window, to);
+                assert_eq!(outline(window), start, "{movement:?} {style:?} {to:?}");
+
+                assert!(next_frame(window, 30) > 0, "{movement:?} {style:?} {to:?}");
+                let moving = outline(window);
+                assert_ne!(moving, start, "{movement:?} {style:?} {to:?}");
+
+                next_frame(window, 220);
+                assert_eq!(next_frame(window, 16), 0, "{movement:?} {style:?} {to:?}");
+                assert_eq!(painted_in_cursor_color(window).len(), 1);
+                assert_eq!(cursor(window).size, start.size, "{movement:?} {style:?}");
+            }
+        }
     }
 }

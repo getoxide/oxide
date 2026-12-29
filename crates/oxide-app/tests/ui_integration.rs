@@ -10126,7 +10126,12 @@ fn cursor_movement_is_named_checked_and_changed_from_the_keyboard(cx: &mut TestA
     }
     cx.simulate_keystrokes(handle, "right");
 
-    let choices = ["cursor-movement-instant", "cursor-movement-smooth"];
+    let choices = [
+        "cursor-movement-instant",
+        "cursor-movement-smooth",
+        "cursor-movement-elastic",
+        "cursor-movement-snappy",
+    ];
     let expect = |cx: &mut TestAppContext, checked: usize, focused: Option<usize>| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -10149,7 +10154,10 @@ fn cursor_movement_is_named_checked_and_changed_from_the_keyboard(cx: &mut TestA
             choices.map(|id| window.find(id).bounds().top())
         })
         .expect("update window");
-    assert!(top[0] < top[1], "Instant comes first");
+    assert!(
+        top.is_sorted_by(|above, below| above < below),
+        "Instant, Smooth, Elastic, Snappy from the top: {top:?}"
+    );
 
     // Tab from the section's first control reaches the chosen radio; the arrows change it.
     let mut reached = false;
@@ -10172,8 +10180,14 @@ fn cursor_movement_is_named_checked_and_changed_from_the_keyboard(cx: &mut TestA
         storage.read_value(keys::CURSOR_MOVEMENT),
         Some(serde_json::json!("instant"))
     );
-    press_key(cx, handle, "down");
-    expect(cx, 1, Some(1));
+    for (chosen, stored) in [(1, "smooth"), (2, "elastic"), (3, "snappy")] {
+        press_key(cx, handle, "down");
+        expect(cx, chosen, Some(chosen));
+        assert_eq!(
+            storage.read_value(keys::CURSOR_MOVEMENT),
+            Some(serde_json::json!(stored))
+        );
+    }
 }
 
 #[gpui_kit::test]

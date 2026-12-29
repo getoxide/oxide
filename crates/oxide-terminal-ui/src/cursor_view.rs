@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, FontWeight, Hsla,
-    IntoElement, ParentElement as _, PathBuilder, Pixels, Point, Render, ShapedLine, SharedString,
+    IntoElement, ParentElement as _, Pixels, Point, Render, ShapedLine, SharedString,
     StyleRefinement, Styled as _, TextAlign, Window, canvas, div, fill, point, px, size,
 };
 use oxide_core::diag;
@@ -74,6 +74,8 @@ pub(crate) struct CursorTrack {
     /// Where the cursor was last shown: its row, scrolled off ones counted, and column.
     last: Option<((u32, u16), Bounds<Pixels>, vt100::CursorStyle)>,
     hidden_since: Option<Instant>,
+    /// Whether a wide character ended just left of the cursor when it was last shown.
+    wide_before: bool,
 }
 
 /// The cursor as the grid sees it in the frame it is painting.
@@ -81,9 +83,24 @@ pub(crate) struct CursorSeen {
     pub cell: (u32, u16),
     pub bounds: Bounds<Pixels>,
     pub style: vt100::CursorStyle,
+    /// Whether the character the cursor stands on is a wide one.
+    pub wide_here: bool,
+    /// Whether a wide character ends just left of the cursor.
+    pub wide_before: bool,
 }
 
 impl CursorTrack {
+    /// Whether the move to `seen` is over one wide character, two columns on the same row: the
+    /// one now on the other side of the cursor, or the one a deletion has just taken away.
+    fn over_wide_character(&self, seen: &CursorSeen) -> bool {
+        self.last.is_some_and(|((row, col), ..)| {
+            let (new_row, new_col) = seen.cell;
+            row == new_row
+                && (new_col == col + 2 && seen.wide_before
+                    || new_col + 2 == col && (seen.wide_here || self.wide_before))
+        })
+    }
+
     /// Takes what the grid sees and says what to draw: the cell and style of the cursor, and
     /// until when if the program has just hidden it. `seen` is `None` when its row is not on
     /// screen.
@@ -117,12 +134,20 @@ impl CursorTrack {
         };
         let moved = self.last.is_some_and(|(cell, ..)| cell != seen.cell);
         let recent = link.recent_input(now);
+        // What *Snappy* counts as one column: the whole of a wide character, when the cursor
+        // crosses one.
+        let columns = if self.over_wide_character(&seen) {
+            2.
+        } else {
+            1.
+        };
         let target = CursorTarget {
             shape: rect(cursor_shape(seen.bounds, seen.style)),
-            column_width: f32::from(seen.bounds.size.width),
+            column_width: columns * f32::from(seen.bounds.size.width),
         };
         self.motion.move_to(target, movement, moved && recent, now);
         self.last = Some((seen.cell, seen.bounds, seen.style));
+        self.wide_before = seen.wide_before;
         Some((seen.bounds, seen.style, None))
     }
 
@@ -225,24 +250,26 @@ pub(crate) fn paint_moving_cursor(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let bounds = pixels(outline.bounds());
-    if outline.as_rect().is_some() {
-        window.paint_quad(fill(bounds, color));
-    } else {
-        let corners = outline
-            .corners
-            .map(|corner| point(px(corner.x), px(corner.y)));
-        let mut path = PathBuilder::fill();
-        path.add_polygon(&corners, true);
-        match path.build() {
-            Ok(path) => window.paint_path(path, color),
-            Err(err) => diag::best_effort("outline the terminal cursor", Err::<(), _>(err)),
-        }
+    // A slanted outline is drawn as rows of one device pixel, the fill and the letters alike:
+    // content masks are rectangles.
+    let parts = match outline.as_rect() {
+        Some(rect) => vec![rect],
+        None => outline.bands(1. / window.scale_factor()),
+    };
+    for part in &parts {
+        window.paint_quad(fill(pixels(*part), color));
     }
     for glyph in glyphs {
-        let covered = glyph.extent.intersect(&bounds);
-        if covered.size.width > px(0.) && covered.size.height > px(0.) {
-            paint_glyph(glyph, covered, window, cx);
+        let top = f32::from(glyph.extent.top());
+        let bottom = f32::from(glyph.extent.bottom());
+        // The parts go from the top down.
+        let first = parts.partition_point(|part| part.y + part.height <= top);
+        let beside = parts.iter().skip(first).take_while(|part| part.y < bottom);
+        for part in beside {
+            let covered = glyph.extent.intersect(&pixels(*part));
+            if covered.size.width > px(0.) && covered.size.height > px(0.) {
+                paint_glyph(glyph, covered, window, cx);
+            }
         }
     }
 }
@@ -405,9 +432,20 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// The quads painted in the cursor colour in the window's last frame, in logical pixels.
+/// The cursor's quads in the window's last frame, in logical pixels, a cursor no taller than a
+/// row: a running block's rail has the accent colour too, but it is taller.
 #[cfg(test)]
 pub(crate) fn painted_cursor(window: &mut gpui_kit::VisualTestContext) -> Vec<Bounds<Pixels>> {
+    let mut quads = painted_in_cursor_color(window);
+    quads.retain(|quad| quad.size.height < px(24.));
+    quads
+}
+
+/// Every quad painted in the cursor colour, a stretched cursor included.
+#[cfg(test)]
+pub(crate) fn painted_in_cursor_color(
+    window: &mut gpui_kit::VisualTestContext,
+) -> Vec<Bounds<Pixels>> {
     use gpui_kit::Background;
 
     window.update(|window, cx| {
@@ -418,8 +456,6 @@ pub(crate) fn painted_cursor(window: &mut gpui_kit::VisualTestContext) -> Vec<Bo
             .painted_quads()
             .into_iter()
             .filter(|quad| quad.background == color)
-            // A running block's rail has the accent colour too, but it is taller than a row.
-            .filter(|quad| quad.bounds.size.height.as_f32() / scale < 24.)
             .map(|quad| {
                 Bounds::new(
                     point(logical(quad.bounds.origin.x), logical(quad.bounds.origin.y)),
