@@ -253,7 +253,7 @@ pub struct AvailableUpdate {
     pub version: String,
 }
 
-/// What the window shows about updates. The Updates section and the titlebar button read the same state.
+/// What the window shows about updates. The Updates group in Settings and the titlebar button read the same state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateState {
     pub channel: InstallChannel,
@@ -262,7 +262,7 @@ pub struct UpdateState {
     pub current_version: String,
     /// Unix seconds of the last check that reached the feed.
     pub last_checked_at: Option<i64>,
-    /// The last check that finished, successful or not, so the Updates section can say when a check failed.
+    /// The last check that finished, successful or not, so the Updates group in Settings can say when a check failed.
     pub last_check: Option<LastCheck>,
     /// A check is running; it excludes installs and other checks.
     pub checking: bool,
@@ -412,7 +412,7 @@ impl UpdateTracker {
     }
 
     /// A check that could not reach the feed or read its answer. The window stays silent about it;
-    /// only the Updates section shows it. The last answer about what is available is kept.
+    /// only the Updates group in Settings shows it. The last answer about what is available is kept.
     pub(crate) fn record_check_failure(&self, now: i64) -> UpdateState {
         let mut state = self.state.lock_recover();
         state.checking = false;

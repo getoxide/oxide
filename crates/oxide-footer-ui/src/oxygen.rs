@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -20,7 +21,7 @@ use oxide_core::{SleepAssertion, diag};
 use super::{FooterTerminal, Terminals, panel};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::CoreGlobal;
-use oxide_ui::preferences::{self, OxygenMode};
+use oxide_ui::preferences::{self, Oxygen, OxygenMode};
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::step_list_index;
 
@@ -83,7 +84,8 @@ pub(super) struct OxygenItem {
     open: bool,
     /// The mode the arrow keys are on in the open popover.
     highlighted: usize,
-    mode: OxygenMode,
+    /// Whether the display is kept on too while the computer is kept awake.
+    keep_display_on: bool,
     /// Held while the computer is kept awake; dropping it lets it sleep.
     assertion: Option<SleepAssertion>,
     /// Since when the assertion has been held.
@@ -96,7 +98,7 @@ pub(super) struct OxygenItem {
     unsupported: bool,
     /// The last request failed; the next one waits until the assertion is needed anew.
     refused: bool,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Focusable for OxygenItem {
@@ -112,12 +114,18 @@ impl OxygenItem {
         cx: &mut Context<Self>,
     ) -> Self {
         let core = CoreGlobal::read(cx);
-        let mode = preferences::oxygen_mode(&core.storage);
+        let keep_display_on = preferences::oxygen_keep_display_on(&core.storage);
         let unsupported = !core.core.can_prevent_idle_sleep();
         // The shell passes the Terminals as they change, so nothing is polled.
         let _subscriptions = [
             cx.observe(&terminals, |this, _, cx| this.sync(cx)),
             cx.observe(&density, |_, _, cx| cx.notify()),
+            // Settings and the command palette change the mode too; each choice asks anew.
+            cx.observe_global::<Oxygen>(|this, cx| {
+                this.refused = false;
+                this.sync(cx);
+                cx.notify();
+            }),
         ];
         let mut item = Self {
             terminals,
@@ -126,7 +134,7 @@ impl OxygenItem {
             popover_focus: cx.focus_handle(),
             open: false,
             highlighted: 0,
-            mode,
+            keep_display_on,
             assertion: None,
             lit_since: None,
             lit_count: 0,
@@ -139,17 +147,29 @@ impl OxygenItem {
         item
     }
 
-    pub(super) fn set_mode(&mut self, mode: OxygenMode, cx: &mut Context<Self>) {
-        preferences::set_oxygen_mode(&CoreGlobal::read(cx).storage, mode);
-        self.mode = mode;
+    pub(super) fn set_keep_display_on(&mut self, keep_display_on: bool, cx: &mut Context<Self>) {
+        preferences::set_oxygen_keep_display_on(&CoreGlobal::read(cx).storage, keep_display_on);
+        self.keep_display_on = keep_display_on;
         self.refused = false;
+        // The held or pending assertion was taken with the old flag, so it is given up and
+        // re-acquired with the new one; dropping a pending request gives its answer up too.
+        self.taking = None;
+        self.lit_since = None;
+        if let Some(assertion) = self.assertion.take() {
+            // Releasing it can wait on the OS (a child to end on Linux, a thread on Windows).
+            cx.background_executor()
+                .spawn(async move { drop(assertion) })
+                .detach();
+        }
         self.sync(cx);
         cx.notify();
     }
-
     /// Takes or releases the assertion, as the mode and the Terminals now ask.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        if !holds_assertion(self.mode, any_working(self.terminals.read(cx))) {
+        if !holds_assertion(
+            preferences::oxygen(cx),
+            any_working(self.terminals.read(cx)),
+        ) {
             self.taking = None;
             self.refused = false;
             self.lit_since = None;
@@ -166,10 +186,11 @@ impl OxygenItem {
             && self.taking.is_none()
         {
             let core = Arc::clone(&CoreGlobal::read(cx).core);
+            let keep_display_on = self.keep_display_on;
             self.taking = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
                 let taken = cx
                     .background_executor()
-                    .spawn(async move { core.prevent_idle_sleep() })
+                    .spawn(async move { core.prevent_idle_sleep_with_display(keep_display_on) })
                     .await;
                 // The window may be gone, and the assertion is then dropped with it.
                 let _updated = this.update(cx, |this, cx| {
@@ -185,10 +206,12 @@ impl OxygenItem {
                             this.refused = true;
                         }
                     }
+                    preferences::set_oxygen_unavailable(this.unavailable(), cx);
                     cx.notify();
                 });
             }));
         }
+        preferences::set_oxygen_unavailable(self.unavailable(), cx);
     }
 
     fn unavailable(&self) -> bool {
@@ -208,7 +231,7 @@ impl OxygenItem {
                 _ => "Keeping this computer awake".to_string(),
             };
         }
-        match self.mode {
+        match preferences::oxygen(cx) {
             OxygenMode::Off => "Your computer can sleep".to_string(),
             OxygenMode::Always => "Starting…".to_string(),
             OxygenMode::WhileWorking => {
@@ -223,16 +246,17 @@ impl OxygenItem {
 
     fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.open = open;
+        let chosen = preferences::oxygen(cx);
         self.highlighted = OxygenMode::ALL
             .iter()
-            .position(|mode| *mode == self.mode)
+            .position(|mode| *mode == chosen)
             .unwrap_or(0);
         cx.notify();
     }
 
     /// Sets `mode` from the popover, which closes and gives the focus back to the item.
     fn pick(&mut self, mode: OxygenMode, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_mode(mode, cx);
+        preferences::set_oxygen(mode, cx);
         self.set_open(false, cx);
         self.focus_handle.focus(window, cx);
     }
@@ -262,6 +286,7 @@ impl OxygenItem {
         let this = item.read(cx);
         let palette = OxideTheme::read(cx).palette;
         let lit = this.assertion.is_some();
+        let current = preferences::oxygen(cx);
         let keys = item.clone();
         v_flex()
             .id("footer-oxygen-modes")
@@ -285,7 +310,7 @@ impl OxygenItem {
                         .into_iter()
                         .enumerate()
                         .map(|(index, mode)| {
-                            let chosen = mode == this.mode;
+                            let chosen = mode == current;
                             let item = item.clone();
                             let card = h_flex()
                                 .w_full()
@@ -352,7 +377,51 @@ impl OxygenItem {
                         }),
                 ),
             )
-            .child(panel::footer_band(cx).child("The display can still sleep."))
+            .child(panel::divider(cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(panel::ROW_TEXT))
+                                    .text_color(palette.text_bright)
+                                    .child("Keep display on"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(panel::DETAIL_TEXT))
+                                    .text_color(palette.text_muted)
+                                    .child("Also prevent the display from turning off."),
+                            ),
+                    )
+                    .child({
+                        let toggled = item.clone();
+                        Switch::new("footer-oxygen-keep-display-on")
+                            .accessibility_id("footer-oxygen-keep-display-on")
+                            .checked(this.keep_display_on)
+                            .small()
+                            .color(palette.accent)
+                            .on_click(move |next, _, cx| {
+                                toggled.update(cx, |this, cx| this.set_keep_display_on(*next, cx));
+                            })
+                    }),
+            )
+            .child(panel::footer_band(cx).child(div().flex_1().min_w_0().child(
+                if this.keep_display_on {
+                    "The display stays on while Oxygen keeps the computer awake."
+                } else {
+                    "The display can still sleep."
+                },
+            )))
     }
 }
 
@@ -360,10 +429,11 @@ impl Render for OxygenItem {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = OxideTheme::read(cx).palette;
         let lit = self.assertion.is_some();
+        let mode = preferences::oxygen(cx);
         let state = if self.unavailable() {
             "Unavailable"
         } else {
-            self.mode.label()
+            mode.label()
         };
         // The mark lights up once each time the computer starts being kept awake, unless the
         // system asks for less motion.
@@ -392,7 +462,7 @@ impl Render for OxygenItem {
         let density = *self.density.read(cx);
         let show_name = density.show_oxygen_name();
         let show_state =
-            density.show_oxygen_state() && (self.mode != OxygenMode::Off || self.unavailable());
+            density.show_oxygen_state() && (mode != OxygenMode::Off || self.unavailable());
 
         Popover::new("footer-oxygen-popover")
             .anchor(Anchor::BottomLeft)

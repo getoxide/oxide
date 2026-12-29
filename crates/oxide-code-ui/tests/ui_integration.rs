@@ -2805,7 +2805,7 @@ fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut 
     std::fs::write(
         repo_dir.join("README.md"),
         format!(
-            "{}\n{}\n```mermaid\nflowchart LR\n  A[One] --> B[Two]\n```\n",
+            "{}\n```mermaid\nflowchart LR\n  A[One] --> B[Two]\n```\n\n{}",
             chain("LR"),
             chain("TD")
         ),
@@ -2841,11 +2841,14 @@ fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let column = window.find("markdown-reading-column").bounds();
+            // Only blocks near the viewport are drawn, so the tall diagram comes last.
             let diagrams = window.find_all_by_label(label);
             assert_eq!(diagrams.len(), 3);
-            let [wide, tall, small] = [0, 1, 2].map(|ix| diagrams[ix].bounds());
+            let [wide, small, tall] = [0, 1, 2].map(|ix| diagrams[ix].bounds());
 
-            assert_eq!(wide.size.width, column.size.width.min(px(768.)));
+            // The column has 24 pixels of padding on each side and 28 above its first block.
+            assert_eq!(column.size.width, px(pane_width).min(px(768.)));
+            assert_eq!(wide.size.width, column.size.width - px(48.));
             assert!(
                 wide.size.height < wide.size.width * 0.12,
                 "a flat diagram has empty bands: {:?}",
@@ -2859,9 +2862,9 @@ fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut 
             );
             assert!(tall.size.width < px(300.), "enlarged: {:?}", tall.size);
             assert!(small.size.width < px(200.), "enlarged: {:?}", small.size);
-            assert_eq!(wide.top(), column.top());
-            assert_eq!(tall.top() - wide.bottom(), px(12.));
-            assert_eq!(small.top() - tall.bottom(), px(12.));
+            assert_eq!(wide.top(), column.top() + px(28.));
+            assert_eq!(small.top() - wide.bottom(), px(12.));
+            assert_eq!(tall.top() - small.bottom(), px(12.));
 
             let id = gpui_kit::SharedString::from(
                 diagrams[0].path().last().expect("diagram ID").to_string(),
@@ -3904,6 +3907,303 @@ fn markdown_tables_scroll_or_wrap_to_the_reading_column(cx: &mut TestAppContext)
             }
         }
     }
+}
+
+/// Dragging the horizontal scrollbar thumb of a `Scroll`-mode Markdown table
+/// must scroll the table sideways (issue: the bar shows but will not drag).
+///
+/// The grab is deliberately cold — no hover first. A scrollbar hidden by the
+/// platform's auto-hide mode registers no drag handler at all, so a bar that
+/// only becomes grabbable after hovering would let the bug slip through; the
+/// table's scrollbar must respond to the press the moment it is visible.
+#[gpui_kit::test]
+fn markdown_table_horizontal_scrollbar_thumb_drag(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-table-scrollbar");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let row = |text: &str| format!("|{}\n", format!(" {text} |").repeat(18));
+    let many_columns = format!("{}{}{}", row("cell"), row("---"), row("cell value"));
+    std::fs::write(repo_dir.join("columns.md"), many_columns).expect("write columns");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("columns.md".to_string(), true, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // The table wrapper roots the per-table horizontal scroll area; its
+        // bottom edge carries the scrollbar track.
+        let wrapper = window
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element
+                    .path()
+                    .last()
+                    .is_some_and(|id| format!("{id}").starts_with("md-table-scroll-wrap"))
+            })
+            .expect("markdown table scroll wrapper");
+        let wrapper_bounds = wrapper.bounds();
+        assert!(
+            wrapper.visible(),
+            "table scroll wrapper must be painted: {wrapper_bounds:?}"
+        );
+        // The wide table must overflow the reading column in `Scroll` mode
+        // for the horizontal scrollbar to exist at all.
+        let (column_right, reach, shown) = markdown_table_reach(window, cx);
+        assert!(
+            shown < 36 || reach > column_right,
+            "wide table should overflow the reading column: {shown} cells, reach {reach} of {column_right}"
+        );
+
+        let cell_left = |window: &mut Window| -> f32 {
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .filter(|text| text.text().starts_with("cell"))
+                .map(|text| f32::from(text.bounds().left()))
+                .fold(f32::MAX, f32::min)
+        };
+        let before = cell_left(window);
+
+        // Cold grab on the bar's left end, where the thumb sits at offset 0.
+        let bar_point = point(
+            wrapper_bounds.left() + px(10.),
+            wrapper_bounds.bottom() - px(8.),
+        );
+        window.pointer_down(bar_point, MouseButton::Left, cx);
+        window.pointer_move(
+            point(bar_point.x + px(150.), bar_point.y),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_up(
+            point(bar_point.x + px(150.), bar_point.y),
+            MouseButton::Left,
+            cx,
+        );
+
+        let after = cell_left(window);
+        assert!(
+            after < before - 50.0,
+            "dragging the table scrollbar thumb must scroll the table: before={before}, after={after}"
+        );
+    })
+    .unwrap();
+}
+
+/// Middle-click dragging over a `Scroll`-mode Markdown table pans it sideways.
+/// The pan reads the table's own scroll handle, so it only moves while the
+/// table has room to scroll in the drag's direction.
+#[gpui_kit::test]
+fn markdown_table_middle_click_pan(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-table-pan");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let row = |text: &str| format!("|{}\n", format!(" {text} |").repeat(18));
+    let many_columns = format!("{}{}{}", row("cell"), row("---"), row("cell value"));
+    std::fs::write(repo_dir.join("columns.md"), many_columns).expect("write columns");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("columns.md".to_string(), true, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let wrapper = window
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element
+                    .path()
+                    .last()
+                    .is_some_and(|id| format!("{id}").starts_with("md-table-scroll-wrap"))
+            })
+            .expect("markdown table scroll wrapper");
+        let wrapper_bounds = wrapper.bounds();
+
+        let cell_left = |window: &mut Window| -> f32 {
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .filter(|text| text.text().starts_with("cell"))
+                .map(|text| f32::from(text.bounds().left()))
+                .fold(f32::MAX, f32::min)
+        };
+        let before = cell_left(window);
+
+        // Press a cell well inside the table and drag left, staying within
+        // the wrapper so the element move listener keeps firing.
+        let origin = point(
+            wrapper_bounds.left() + px(400.),
+            wrapper_bounds.top() + px(10.),
+        );
+        window.pointer_down(origin, MouseButton::Middle, cx);
+        window.pointer_move(
+            point(origin.x - px(150.), origin.y),
+            Some(MouseButton::Middle),
+            cx,
+        );
+        window.pointer_up(
+            point(origin.x - px(150.), origin.y),
+            MouseButton::Middle,
+            cx,
+        );
+
+        let after = cell_left(window);
+        assert!(
+            after < before - 50.0,
+            "middle-click dragging over the table must pan it sideways: before={before}, after={after}"
+        );
+    })
+    .unwrap();
+}
+
+/// A vertical mouse wheel over a `Scroll`-mode Markdown table must leave the
+/// table's horizontal scroll where it is. The wheel belongs to the document's
+/// vertical scroller; only horizontal trackpad scrolling and dragging the bar
+/// move the table sideways.
+#[gpui_kit::test]
+fn markdown_table_vertical_wheel_does_not_scroll_horizontally(cx: &mut TestAppContext) {
+    use gpui_kit::{PlatformInput, ScrollEvent, ScrollSource, TouchPhase};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-table-vertical-wheel");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let row = |text: &str| format!("|{}\n", format!(" {text} |").repeat(18));
+    let many_columns = format!("{}{}{}", row("cell"), row("---"), row("cell value"));
+    std::fs::write(repo_dir.join("columns.md"), many_columns).expect("write columns");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("columns.md".to_string(), true, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let cell_left = |window: &mut Window| -> f32 {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .filter(|text| text.text().starts_with("cell"))
+            .map(|text| f32::from(text.bounds().left()))
+            .fold(f32::MAX, f32::min)
+    };
+
+    let wheel_center = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let wrapper = window
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element
+                        .path()
+                        .last()
+                        .is_some_and(|id| format!("{id}").starts_with("md-table-scroll-wrap"))
+                })
+                .expect("markdown table scroll wrapper");
+            let wrapper_bounds = wrapper.bounds();
+            assert!(
+                wrapper.visible(),
+                "table scroll wrapper must be painted: {wrapper_bounds:?}"
+            );
+            // The wide table must overflow the reading column, so a wheel that
+            // leaked onto the horizontal axis would be visible.
+            let (column_right, reach, shown) = markdown_table_reach(window, cx);
+            assert!(
+                shown < 36 || reach > column_right,
+                "wide table should overflow the reading column: {shown} cells, reach {reach} of {column_right}"
+            );
+            wrapper_bounds.center()
+        })
+        .unwrap();
+    let before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            cell_left(window)
+        })
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: wheel_center,
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+                modifiers: window.modifiers(),
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+
+    // Let any smooth wheel easing run to completion before measuring.
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let ran = cx
+            .update_window(handle, |_, window, cx| {
+                let count = window.simulate_next_frame(cx);
+                if count > 0 {
+                    window.render_frame(cx);
+                }
+                count
+            })
+            .unwrap();
+        if ran == 0 {
+            break;
+        }
+    }
+    cx.run_until_parked();
+
+    let after = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            cell_left(window)
+        })
+        .unwrap();
+    assert!(
+        (after - before).abs() < 0.5,
+        "vertical wheel over a table must not scroll it sideways: before={before}, after={after}"
+    );
 }
 
 #[gpui_kit::test]

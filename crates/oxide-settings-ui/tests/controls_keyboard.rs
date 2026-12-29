@@ -93,6 +93,7 @@ fn settings_switch_exposes_native_role_and_activates_by_pointer_and_keyboard(
             v_flex().p_4().child(switch(
                 p,
                 "settings-test-switch",
+                "Test switch",
                 self.checked,
                 move |next, _, cx| {
                     view.update(cx, |this, cx| {
@@ -326,7 +327,7 @@ fn settings_controls_focus_traversal_and_disabled_skip(cx: &mut TestAppContext) 
             v_flex()
                 .p_4()
                 .gap_2()
-                .child(switch(p, "trav-switch-1", false, |_, _, _| {}))
+                .child(switch(p, "trav-switch-1", "First", false, |_, _, _| {}))
                 .child(button(
                     p,
                     "trav-btn-enabled",
@@ -347,7 +348,7 @@ fn settings_controls_focus_traversal_and_disabled_skip(cx: &mut TestAppContext) 
                     window,
                     cx,
                 ))
-                .child(switch(p, "trav-switch-2", true, |_, _, _| {}))
+                .child(switch(p, "trav-switch-2", "Second", true, |_, _, _| {}))
         }
     }
 

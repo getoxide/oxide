@@ -72,6 +72,9 @@ icon_assets!(
         RadioTower,
         Gauge,
         Circle,
+        ArrowLeft,
+        Braces,
+        SlidersHorizontal,
     ]
 );
 

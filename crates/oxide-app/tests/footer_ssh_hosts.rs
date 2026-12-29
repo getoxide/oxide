@@ -767,9 +767,7 @@ fn hide_footer(harness: &Harness, cx: &mut TestAppContext) {
         window.refresh();
     };
     harness.update(cx, toggle_settings);
-    harness.update(cx, |window, cx| {
-        window.click("settings-show-footer-switch", cx)
-    });
+    harness.update(cx, |window, cx| window.click("settings-ShowFooter", cx));
     harness.update(cx, |window, _| {
         assert!(window.try_find("workspace-footer").is_none());
     });

@@ -63,6 +63,8 @@ pub(super) fn check_state_word(chk: &oxide_core::PullRequestCheck) -> &'static s
         CheckState::Failure if chk.timed_out => "Timed out",
         CheckState::Success => "Passed",
         CheckState::Failure => "Failed",
+        // A check with no runner yet has not started, so it is not "Running".
+        CheckState::Pending if chk.queued => "Waiting for runner",
         CheckState::Pending => "Running",
         CheckState::Neutral => "Neutral",
         CheckState::Skipped => "Skipped",
@@ -88,7 +90,8 @@ pub(super) fn render_check_icon(
         .size(px(14.0))
         .text_color(color)
         .flex_shrink_0();
-    if state == CheckState::Pending {
+    // Only a check with a runner pulsates: waiting for one is static.
+    if state == CheckState::Pending && !chk.queued {
         div()
             .flex_shrink_0()
             .flex()
