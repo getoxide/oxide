@@ -804,7 +804,7 @@ impl Render for MarkdownPreviewSurface {
         let view_right = view.clone();
         let view_move = view.clone();
         let view_up = view.clone();
-        let view_up_out = view.clone();
+        let view_up_out = view;
         let scroll_anim = self.smooth_scroll.clone();
         let viewport_bounds = scroll_handle.bounds();
 
