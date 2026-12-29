@@ -8,9 +8,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyView, App, Bounds, ContentMask, Context, Div, Entity, Hsla, IntoElement, ParentElement as _,
-    Pixels, Point, Render, ShapedLine, StyleRefinement, Styled as _, Subscription, TextAlign,
-    Window, canvas, div, fill, point, px, size,
+    AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Hsla, IntoElement,
+    ParentElement as _, Pixels, Point, Render, ShapedLine, StyleRefinement, Styled as _,
+    Subscription, TextAlign, Window, canvas, div, fill, point, px, size,
 };
 use oxide_core::diag;
 use oxide_ui::theme::OxideTheme;
@@ -96,19 +96,57 @@ fn paint_cursor(frame: &CursorFrame, color: Hsla, window: &mut Window, cx: &mut 
     });
 }
 
-/// Draws the one cursor of a Terminal from what its grid published.
-#[derive(Default)]
-pub(crate) struct TerminalCursorView {
+/// The one cursor of a Terminal: the view that draws it, and the slot its grid publishes to.
+/// The owner keeps both, so it never reads the view while rendering: a view that read it would
+/// be rebuilt, text and all, whenever the cursor alone is redrawn.
+pub(crate) struct TerminalCursor {
+    view: Entity<TerminalCursorView>,
     frame: CursorFrameSlot,
 }
 
-impl TerminalCursorView {
-    /// Redraws `cursor` whenever `cx`'s view redraws, so it is painted in the same frame as
-    /// the text under it.
-    pub(crate) fn follow<V: 'static>(cursor: &Entity<Self>, cx: &mut Context<V>) -> Subscription {
-        let cursor = cursor.clone();
-        cx.observe_self(move |_, cx| cursor.update(cx, |_, cx| cx.notify()))
+impl TerminalCursor {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        let frame = CursorFrameSlot::default();
+        let slot = Rc::clone(&frame);
+        Self {
+            view: cx.new(|_| TerminalCursorView { frame: slot }),
+            frame,
+        }
     }
+
+    /// Redraws the cursor whenever `cx`'s view redraws, so it is painted in the same frame as
+    /// the text under it.
+    pub(crate) fn follow<V: 'static>(&self, cx: &mut Context<V>) -> Subscription {
+        let view = self.view.clone();
+        cx.observe_self(move |_, cx| view.update(cx, |_, cx| cx.notify()))
+    }
+
+    /// `grid` with the cursor above it, over the same bounds.
+    pub(crate) fn layer(&self, grid: TerminalGridElement) -> Div {
+        let grid = grid.cursor_frame(Rc::clone(&self.frame));
+        let fills = grid.fills_height();
+        let layer = div().relative().w_full().child(grid).child(
+            AnyView::from(self.view.clone()).cached(
+                StyleRefinement::default()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            ),
+        );
+        if fills { layer.h_full() } else { layer }
+    }
+
+    /// Redraws the cursor alone, as its own animation will.
+    #[cfg(test)]
+    pub(crate) fn redraw(&self, cx: &mut App) {
+        self.view.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// Draws the cursor from what the grid published.
+pub(crate) struct TerminalCursorView {
+    frame: CursorFrameSlot,
 }
 
 impl Render for TerminalCursorView {
@@ -131,26 +169,6 @@ impl Render for TerminalCursorView {
     }
 }
 
-/// `grid` with the cursor view above it, over the same bounds.
-pub(crate) fn cursor_layer(
-    cursor: &Entity<TerminalCursorView>,
-    grid: TerminalGridElement,
-    cx: &App,
-) -> Div {
-    let grid = grid.cursor_frame(Rc::clone(&cursor.read(cx).frame));
-    let fills = grid.fills_height();
-    let layer = div().relative().w_full().child(grid).child(
-        AnyView::from(cursor.clone()).cached(
-            StyleRefinement::default()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-        ),
-    );
-    if fills { layer.h_full() } else { layer }
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static CURSOR_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -169,6 +187,8 @@ pub(crate) fn painted_cursor(window: &mut gpui_kit::VisualTestContext) -> Vec<Bo
             .painted_quads()
             .into_iter()
             .filter(|quad| quad.background == color)
+            // A running block's rail has the accent colour too, but it is taller than a row.
+            .filter(|quad| quad.bounds.size.height.as_f32() / scale < 24.)
             .map(|quad| {
                 Bounds::new(
                     point(logical(quad.bounds.origin.x), logical(quad.bounds.origin.y)),

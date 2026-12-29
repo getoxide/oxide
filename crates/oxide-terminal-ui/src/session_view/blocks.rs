@@ -17,7 +17,6 @@ use oxide_core::diag;
 use gpui_kit::SharedString;
 
 use super::TerminalSessionView;
-use crate::cursor_view::cursor_layer;
 use crate::grid_element::{
     TerminalGridElement, TerminalScreenSource, terminal_cell_line_height, terminal_content_metrics,
 };
@@ -563,7 +562,7 @@ impl TerminalSessionView {
                                         let output = div().pl(px(34.)).pr(px(20.)).pb(px(8.));
                                         // Only a running command has a cursor to draw.
                                         el.child(if is_running {
-                                            output.child(cursor_layer(&self.cursor_view, grid, cx))
+                                            output.child(self.cursor.layer(grid))
                                         } else {
                                             output.child(grid)
                                         })

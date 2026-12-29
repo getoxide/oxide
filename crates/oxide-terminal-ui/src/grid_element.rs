@@ -509,6 +509,12 @@ impl TerminalGridElement {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GRID_LAYOUTS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static GRID_PAINTS: Cell<usize> = const { Cell::new(0) };
+}
+
 pub struct GridLayoutState {
     cell_width: Pixels,
     line_height: Pixels,
@@ -1157,6 +1163,8 @@ impl Element for TerminalGridElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        #[cfg(test)]
+        GRID_LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
         let theme = OxideTheme::read(cx);
         let style_spec = theme
             .appearance
@@ -1292,6 +1300,8 @@ impl Element for TerminalGridElement {
         if self.measure_only {
             return;
         }
+        #[cfg(test)]
+        GRID_PAINTS.with(|paints| paints.set(paints.get() + 1));
         let palette = OxideTheme::read(cx).palette;
         let bg_default = if self.failed {
             palette.terminal_failed_bg
@@ -3428,8 +3438,7 @@ impl Osc8Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cursor_view::{TerminalCursorView, cursor_layer, painted_cursor};
-    use gpui_kit::AppContext as _;
+    use crate::cursor_view::{TerminalCursor, painted_cursor};
     use std::num::NonZeroU16;
 
     fn nz(v: u16) -> NonZeroU16 {
@@ -4112,7 +4121,7 @@ mod tests {
         parser: vt100::Parser,
         screen: Rc<RefCell<vt100::Screen>>,
         line_cache: LineShapeCache,
-        cursor: gpui_kit::Entity<TerminalCursorView>,
+        cursor: TerminalCursor,
         _follow: gpui_kit::Subscription,
     }
 
@@ -4120,12 +4129,12 @@ mod tests {
         fn new(bytes: &[u8], cx: &mut gpui_kit::Context<Self>) -> Self {
             let mut parser = vt100::Parser::new(nz(3), nz(20), 0);
             parser.process(bytes);
-            let cursor = cx.new(|_| TerminalCursorView::default());
+            let cursor = TerminalCursor::new(cx);
             Self {
                 screen: Rc::new(RefCell::new(parser.screen().clone())),
                 parser,
                 line_cache: Rc::default(),
-                _follow: TerminalCursorView::follow(&cursor, cx),
+                _follow: cursor.follow(cx),
                 cursor,
             }
         }
@@ -4141,16 +4150,14 @@ mod tests {
         fn render(
             &mut self,
             _: &mut Window,
-            cx: &mut gpui_kit::Context<Self>,
+            _: &mut gpui_kit::Context<Self>,
         ) -> impl gpui_kit::IntoElement {
-            cursor_layer(
-                &self.cursor,
+            self.cursor.layer(
                 TerminalGridElement::new("cursor-grid", Rc::clone(&self.screen))
                     .start_row(0)
                     .content_rows(1)
                     .show_cursor(true)
                     .line_cache(Rc::clone(&self.line_cache)),
-                cx,
             )
         }
     }
