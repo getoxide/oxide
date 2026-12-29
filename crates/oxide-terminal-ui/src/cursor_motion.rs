@@ -278,14 +278,16 @@ fn course(
     Some(Course { durations, easing })
 }
 
-/// The corners of the cursor's shape that face `target` arrive first.
+/// The corners of the cursor's shape that face `target`, along the row or the column, arrive
+/// first. On a diagonal move that is all but the one at the very back: keeping the two beside it
+/// back too would shrink the shape to a needle when the move follows the cell's own diagonal.
 fn elastic_durations(from: &Quad, target: Rect) -> [Duration; 4] {
     let (from, to) = (from.center(), Quad::from(target).center());
     let way = (to.x - from.x, to.y - from.y);
     let (x, y) = (target.width / 2., target.height / 2.);
     // In the order of a quad's corners.
     [(-x, -y), (x, -y), (x, y), (-x, y)].map(|(x, y)| {
-        if x * way.0 + y * way.1 > 0. {
+        if x * way.0 > 0. || y * way.1 > 0. {
             ELASTIC_FRONT
         } else {
             ELASTIC_BACK
@@ -573,16 +575,33 @@ mod tests {
     }
 
     #[test]
-    fn elastic_slants_on_a_diagonal_move() {
-        let start = Instant::now();
-        let mut motion = resting(start);
-        motion.move_to(block(5., 30.), CursorMovement::Elastic, true, start);
-        let quad = motion.shape(ms(start, 40)).expect("a shape");
-        assert_eq!(quad.as_rect(), None);
-        let [top_left, top_right, bottom_right, bottom_left] = quad.corners;
-        // The corners towards the target lead.
-        assert!(bottom_right.x - bottom_left.x > CELL.0);
-        assert!(top_right.y > top_left.y);
+    fn elastic_trails_only_the_corner_at_the_very_back_of_a_diagonal_move() {
+        // Every way across, the last one close to the diagonal of a cell, where keeping back
+        // every corner on the far side of the move would leave a needle.
+        for (row, col, behind) in [(5., 30., 0), (5., 0., 1), (0., 0., 2), (0., 30., 3)] {
+            let start = Instant::now();
+            let mut motion = CursorMotion::default();
+            motion.move_to(block(2., 15.), CursorMovement::Elastic, true, start);
+            motion.shape(start);
+            motion.move_to(block(row, col), CursorMovement::Elastic, true, start);
+            let quad = motion.shape(ms(start, 40)).expect("a shape");
+            // The other three corners are still those of one cell.
+            let cell = Quad::from(block(2., 15.).shape);
+            let travelled: Vec<_> = quad
+                .corners
+                .iter()
+                .zip(cell.corners)
+                .map(|(now, then)| (now.x - then.x).hypot(now.y - then.y))
+                .collect();
+            let front = travelled.get((behind + 2) % 4).copied().expect("a corner");
+            for (ix, way) in travelled.iter().enumerate() {
+                if ix == behind {
+                    assert!(*way < 0.6 * front, "{row} {col}: {travelled:?}");
+                } else {
+                    assert!((way - front).abs() < 1., "{row} {col}: {travelled:?}");
+                }
+            }
+        }
     }
 
     #[test]
