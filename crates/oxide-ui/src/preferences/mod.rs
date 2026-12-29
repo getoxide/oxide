@@ -133,7 +133,7 @@ pub struct FooterShown(bool);
 impl Global for FooterShown {}
 
 /// Reads the stored setting at start-up; the Footer is shown unless it was turned off.
-pub(crate) fn init_footer_shown(storage: &UiStorage, cx: &mut App) {
+fn init_footer_shown(storage: &UiStorage, cx: &mut App) {
     let shown = storage.read::<bool>(keys::SHOW_FOOTER) != Some(false);
     cx.set_global(FooterShown(shown));
 }
@@ -172,22 +172,76 @@ impl OxygenMode {
     }
 }
 
-pub fn oxygen_mode(storage: &UiStorage) -> OxygenMode {
+pub(crate) fn oxygen_mode(storage: &UiStorage) -> OxygenMode {
     storage.read(keys::OXYGEN).unwrap_or_default()
 }
 
-pub fn set_oxygen_mode(storage: &UiStorage, mode: OxygenMode) {
+pub(crate) fn set_oxygen_mode(storage: &UiStorage, mode: OxygenMode) {
     storage.write(keys::OXYGEN, &mode);
 }
 
+/// Oxygen's mode, which the Footer, the command palette and Settings all follow.
+pub struct Oxygen(OxygenMode);
+
+impl Global for Oxygen {}
+
+/// Whether Oxygen cannot keep this computer awake: it never can, or the system just refused.
+pub struct OxygenUnavailable(bool);
+
+impl Global for OxygenUnavailable {}
+
+pub fn oxygen(cx: &App) -> OxygenMode {
+    cx.try_global::<Oxygen>()
+        .map_or_else(OxygenMode::default, |oxygen| oxygen.0)
+}
+
+pub fn set_oxygen(mode: OxygenMode, cx: &mut App) {
+    set_oxygen_mode(&CoreGlobal::read(cx).storage, mode);
+    cx.set_global(Oxygen(mode));
+}
+
+pub fn oxygen_unavailable(cx: &App) -> bool {
+    cx.try_global::<OxygenUnavailable>()
+        .is_some_and(|unavailable| unavailable.0)
+}
+
+/// Says whether Oxygen can keep the computer awake; the Footer, which asks the system, knows.
+pub fn set_oxygen_unavailable(unavailable: bool, cx: &mut App) {
+    if oxygen_unavailable(cx) != unavailable {
+        cx.set_global(OxygenUnavailable(unavailable));
+    }
+}
+
+/// The *Show servers started outside Oxide* setting, which Local servers and Settings follow.
+pub struct ServersOutside(bool);
+
+impl Global for ServersOutside {}
+
+pub fn servers_outside(cx: &App) -> bool {
+    cx.try_global::<ServersOutside>()
+        .is_some_and(|servers| servers.0)
+}
+
+pub fn set_servers_outside(shown: bool, cx: &mut App) {
+    set_servers_outside_oxide(&CoreGlobal::read(cx).storage, shown);
+    cx.set_global(ServersOutside(shown));
+}
+
+/// Reads the stored settings every window follows, at start-up.
+pub(crate) fn init_shared(storage: &UiStorage, cx: &mut App) {
+    init_footer_shown(storage, cx);
+    cx.set_global(Oxygen(oxygen_mode(storage)));
+    cx.set_global(ServersOutside(servers_outside_oxide(storage)));
+}
+
 /// Whether Local servers lists those started outside Oxide; off until turned on.
-pub fn servers_outside_oxide(storage: &UiStorage) -> bool {
+pub(crate) fn servers_outside_oxide(storage: &UiStorage) -> bool {
     storage
         .read::<bool>(keys::LOCAL_SERVERS_OTHERS)
         .unwrap_or(false)
 }
 
-pub fn set_servers_outside_oxide(storage: &UiStorage, shown: bool) {
+pub(crate) fn set_servers_outside_oxide(storage: &UiStorage, shown: bool) {
     storage.write(keys::LOCAL_SERVERS_OTHERS, &shown);
 }
 

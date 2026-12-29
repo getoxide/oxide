@@ -137,6 +137,39 @@ fn show_footer_is_read_at_start_up_and_remembered(cx: &mut gpui_kit::TestAppCont
     assert_eq!(storage.read_value(keys::SHOW_FOOTER), Some(json!(true)));
 }
 
+#[gpui_kit::test]
+fn oxygen_and_outside_servers_are_read_at_start_up_and_remembered(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let core = std::sync::Arc::new(oxide_core::Core::open(home.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    storage.write(keys::OXYGEN, &"always");
+    storage.write(keys::LOCAL_SERVERS_OTHERS, &true);
+
+    cx.update(|cx| {
+        cx.set_global(CoreGlobal {
+            core,
+            storage: storage.clone(),
+        });
+        init_shared(&storage, cx);
+        assert_eq!(oxygen(cx), OxygenMode::Always);
+        assert!(servers_outside(cx));
+        set_oxygen(OxygenMode::WhileWorking, cx);
+        set_servers_outside(false, cx);
+        assert_eq!(oxygen(cx), OxygenMode::WhileWorking);
+        assert!(!servers_outside(cx));
+    });
+    assert_eq!(
+        storage.read_value(keys::OXYGEN),
+        Some(json!("while-working"))
+    );
+    assert_eq!(
+        storage.read_value(keys::LOCAL_SERVERS_OTHERS),
+        Some(json!(false))
+    );
+}
+
 #[test]
 fn an_invalid_appearance_is_not_stored_and_reads_as_the_default() {
     let storage = UiStorage::in_memory();

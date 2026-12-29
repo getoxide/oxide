@@ -59,7 +59,7 @@ pub fn init(core: &Arc<Core>, storage: UiStorage, restart: updates::RestartHook,
 
     let appearance = preferences::appearance(&storage);
     let shortcuts = ShortcutsGlobal::load(&storage);
-    preferences::init_footer_shown(&storage, cx);
+    preferences::init_shared(&storage, cx);
 
     cx.set_global(CoreGlobal {
         core: Arc::clone(core),
