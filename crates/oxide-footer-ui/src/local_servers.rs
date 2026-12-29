@@ -21,7 +21,9 @@ use super::reading::MachineReading;
 use super::{SelectTerminal, Terminals, panel};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core_in};
-use oxide_ui::preferences::{self, FooterShown, footer_shown};
+use oxide_ui::preferences::{
+    FooterShown, ServersOutside, footer_shown, servers_outside, set_servers_outside,
+};
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::step_list_index;
 
@@ -131,11 +133,9 @@ pub(super) struct LocalServersItem {
     /// The last reading of the Footer's shared [`MachineReading`].
     servers: Option<LocalServers>,
     machine: Entity<MachineReading>,
-    /// Whether the servers started outside Oxide are listed; remembered across launches.
-    show_others: bool,
     /// The dialog that holds the list while the Footer is hidden.
     dialog: Option<DialogId>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl Focusable for LocalServersItem {
@@ -157,6 +157,7 @@ impl LocalServersItem {
             cx.observe(&terminal_list, |_, _, cx| cx.notify()),
             cx.observe(&density, |_, _, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|this, cx| this.sync_shown(cx)),
+            cx.observe_global::<ServersOutside>(|_, cx| cx.notify()),
             cx.observe(&machine, |this, machine, cx| {
                 this.servers = machine.read(cx).servers.clone();
                 cx.notify();
@@ -174,7 +175,6 @@ impl LocalServersItem {
             column: 0,
             servers: machine.read(cx).servers.clone(),
             machine,
-            show_others: preferences::servers_outside_oxide(&CoreGlobal::read(cx).storage),
             dialog: None,
             _subscriptions,
         }
@@ -276,7 +276,7 @@ impl LocalServersItem {
         if lines.len() == 1 {
             lines.push(Line::Note("Nothing is running in your Terminals."));
         }
-        if self.show_others {
+        if servers_outside(cx) {
             lines.push(Line::Section("footer-local-servers-other", "Outside Oxide"));
             if servers.others.is_empty() {
                 lines.push(Line::Note("Nothing else is listening."));
@@ -292,12 +292,6 @@ impl LocalServersItem {
             actions: vec![Action::ShowOthers],
         }));
         lines
-    }
-
-    fn set_show_others(&mut self, show: bool, cx: &mut Context<Self>) {
-        self.show_others = show;
-        preferences::set_servers_outside_oxide(&CoreGlobal::read(cx).storage, show);
-        cx.notify();
     }
 
     /// The index among `entries` of the highlighted one.
@@ -411,7 +405,7 @@ impl LocalServersItem {
     fn run(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         // The switch keeps the list open.
         if let Action::ShowOthers = action {
-            self.set_show_others(!self.show_others, cx);
+            set_servers_outside(!servers_outside(cx), cx);
             return;
         }
         // Read before the list is closed, which forgets the last reading.
@@ -509,7 +503,7 @@ impl LocalServersItem {
             .servers
             .as_ref()
             .map_or(0, |servers| port_count(&servers.others));
-        let show_others = this.show_others;
+        let show_others = servers_outside(cx);
         let palette = OxideTheme::read(cx).palette;
         let keys = item.clone();
         let confirm = item.clone();

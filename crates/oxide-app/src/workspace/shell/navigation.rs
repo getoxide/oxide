@@ -68,7 +68,7 @@ impl WorkspaceShell {
             m.sidebar_width,
             m.tools_width,
             m.show_tools() && !m.show_settings,
-            m.show_sidebar,
+            m.show_sidebar && !m.show_settings,
             LayoutPriority::Tools,
             false,
         );
@@ -92,7 +92,7 @@ impl WorkspaceShell {
 
         if m.show_settings {
             landmarks.push(FocusLandmark::Settings);
-            if layout.sidebar_visible && footer_shown(cx) {
+            if footer_shown(cx) {
                 landmarks.push(FocusLandmark::Footer);
             }
             return landmarks;
@@ -176,6 +176,11 @@ impl WorkspaceShell {
         } else {
             None
         }
+    }
+
+    /// Whether the focus is in one of the workspace's regions.
+    pub(super) fn focus_in_workspace(&self, window: &Window, cx: &App) -> bool {
+        self.current_landmark(window, cx).is_some()
     }
 
     pub(super) fn focus_landmark(

@@ -21,9 +21,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Axis, Bounds, Context, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    ScrollHandle, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyContext, KeyDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    Subscription, TestSupportExt as _, WeakFocusHandle, Window, div, px,
 };
 use oxide_code_ui::files_view::FilesView;
 use oxide_code_ui::workbench::CodeWorkbenchView;
@@ -43,7 +43,7 @@ use oxide_github_ui::GithubContext;
 use oxide_github_ui::github_cache::GithubProjectCache;
 use oxide_github_ui::issues::surface::IssuesSurface;
 use oxide_github_ui::pull_requests::surface::PullRequestsSurface;
-use oxide_settings_ui::view::{SettingsSectionId, SettingsView};
+use oxide_settings_ui::view::{SettingsView, navigation_text_width};
 use oxide_terminal_ui::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use oxide_terminal_ui::picker_search::PickerSshHost;
 use oxide_terminal_ui::picker_search::empty_state_projects;
@@ -66,11 +66,11 @@ use oxide_ui::shortcuts::{
     CheckForUpdates, CloseTerminal, DetachTerminal,
     NewRemoteTerminalPicker as NewRemoteTerminalPickerAction, NewTerminal,
     NewTerminalPicker as NewTerminalPickerAction, NextAttentionTerminal, NextTerminal,
-    OpenSettings, PreviousTerminal, QuickOpen, Quit, SaveAllFiles, SaveFile, SelectTerminal1,
-    SelectTerminal2, SelectTerminal3, SelectTerminal4, SelectTerminal5, SelectTerminal6,
-    SelectTerminal7, SelectTerminal8, SelectTerminal9, ShortcutsGlobal, SwitchTerminalBranch,
-    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar,
-    ToggleTools, WORKSPACE_CONTEXT,
+    OpenSettings, PreviousTerminal, QuickOpen, Quit, SETTINGS_OPEN_CONTEXT, SaveAllFiles, SaveFile,
+    SearchSettings, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
+    SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9,
+    ShortcutsGlobal, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
+    ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
 use oxide_ui::theme::{OxidePalette, OxideTheme};
 use oxide_ui::updates::{self, UpdatesGlobal};
@@ -181,6 +181,12 @@ pub struct WorkspaceShell {
     issues_view: Entity<IssuesSurface>,
     prs_view: Entity<PullRequestsSurface>,
     settings_view: Option<Entity<SettingsView>>,
+    /// What held the focus before Settings opened, to give it back when they close.
+    focus_before_settings: Option<WeakFocusHandle>,
+    /// What the closing of Settings focused, until the next frame tells whether it is still there.
+    returned_focus: Option<WeakFocusHandle>,
+    /// What held the focus before the command palette opened.
+    focus_before_palette: Option<WeakFocusHandle>,
     menu_bar: Entity<AppMenuBar>,
     footer: Entity<FooterView>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
@@ -455,6 +461,9 @@ impl WorkspaceShell {
             issues_view,
             prs_view,
             settings_view,
+            focus_before_settings: None,
+            returned_focus: None,
+            focus_before_palette: None,
             menu_bar,
             footer,
             renaming_tab: None,
@@ -1458,6 +1467,25 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// Esc where nothing closer took it: Settings do their own step back, and anything else but a
+    /// Terminal gives the focus back to the workspace.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.model.read(cx).show_settings {
+            let settings = self.ensure_settings_view(window, cx);
+            if !settings.update(cx, |settings, cx| settings.step_back(window, cx)) {
+                self.close_settings(window, cx);
+            }
+            return true;
+        }
+        let terminal_focused = self
+            .active_terminal_view(cx)
+            .is_some_and(|terminal| terminal.read(cx).has_input_focus(window, cx));
+        if !terminal_focused {
+            self.restore_workspace_focus(window, cx);
+        }
+        !terminal_focused
+    }
+
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| m.toggle_sidebar(cx));
     }
@@ -1479,14 +1507,8 @@ impl WorkspaceShell {
         let settings_view = cx.new(|cx| {
             SettingsView::new(
                 Rc::new(move |window, cx| {
-                    let _updated = shell_weak_close.update(cx, |shell, cx| {
-                        shell.model.update(cx, |m, cx| {
-                            if m.show_settings {
-                                m.toggle_settings(cx);
-                            }
-                        });
-                        shell.restore_workspace_focus(window, cx);
-                    });
+                    let _updated =
+                        shell_weak_close.update(cx, |shell, cx| shell.close_settings(window, cx));
                 }),
                 Rc::new(move |window, cx| {
                     let _updated = shell_weak_code.update(cx, |shell, cx| {
@@ -1501,7 +1523,9 @@ impl WorkspaceShell {
             )
         });
         let shell_weak_projects = cx.entity().downgrade();
+        let footer = self.footer.clone();
         settings_view.update(cx, |sv, _| {
+            sv.set_footer(footer.into());
             sv.set_on_projects_changed(Rc::new(move |projects, cx| {
                 let _updated = shell_weak_projects.update(cx, |shell, cx| {
                     shell.model.update(cx, |m, cx| {
@@ -1516,15 +1540,82 @@ impl WorkspaceShell {
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        let opened = self.model.update(cx, |m, cx| {
-            m.toggle_settings(cx);
-            m.show_settings
-        });
-        if opened {
-            let sv = self.ensure_settings_view(window, cx);
-            sv.update(cx, |sv, cx| sv.focus(window, cx));
+        if self.model.read(cx).show_settings {
+            self.close_settings(window, cx);
         } else {
-            self.restore_workspace_focus(window, cx);
+            self.open_settings(|_, _, _| {}, window, cx);
+        }
+    }
+
+    /// Opens Settings, if they are not open yet, and lets `show` pick what they show.
+    pub(super) fn open_settings(
+        &mut self,
+        show: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.ensure_settings_view(window, cx);
+        let before_palette = self.focus_before_palette.take();
+        if !self.model.read(cx).show_settings {
+            self.focus_before_settings = if self.focus_in_workspace(window, cx) {
+                window.focused(cx).map(|focus| focus.downgrade())
+            } else {
+                before_palette
+            };
+            self.model.update(cx, |model, cx| model.toggle_settings(cx));
+            settings.update(cx, |settings, cx| settings.opened(window, cx));
+        }
+        settings.update(cx, |settings, cx| {
+            show(settings, window, cx);
+            settings.focus(window, cx);
+        });
+    }
+
+    /// Closes Settings and gives the focus back to what held it before.
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            if model.show_settings {
+                model.toggle_settings(cx);
+            }
+        });
+        let before = self
+            .focus_before_settings
+            .take()
+            .and_then(|focus| focus.upgrade());
+        match before {
+            Some(focus) => {
+                focus.focus(window, cx);
+                self.returned_focus = Some(focus.downgrade());
+            }
+            None => self.restore_workspace_focus(window, cx),
+        }
+    }
+
+    /// What held the focus before Settings may be gone by the time they close: a closed Terminal, a
+    /// name being edited, a menu. The focus then goes where typing works.
+    fn check_returned_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(returned) = self.returned_focus.take() else {
+            return;
+        };
+        // Runs once this frame is drawn, which is when the focus can be found missing.
+        cx.defer_in(window, move |this, window, cx| {
+            let drawn = returned
+                .upgrade()
+                .is_some_and(|focus| focus.is_rendered(window));
+            if !drawn && !this.model.read(cx).show_settings {
+                this.restore_workspace_focus(window, cx);
+            }
+        });
+    }
+
+    fn on_search_settings(
+        &mut self,
+        _: &SearchSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = &self.settings_view {
+            settings.update(cx, |settings, cx| settings.focus_search(window, cx));
         }
     }
 
@@ -1534,16 +1625,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sv = self.ensure_settings_view(window, cx);
-        sv.update(cx, |settings, cx| {
-            settings.select_section(SettingsSectionId::Updates, window, cx);
-        });
-        self.model.update(cx, |model, cx| {
-            if !model.show_settings {
-                model.toggle_settings(cx);
-            }
-        });
-        sv.update(cx, |sv, cx| sv.focus(window, cx));
+        self.open_settings(SettingsView::show_updates, window, cx);
         updates::check_now(cx);
     }
 
@@ -2382,7 +2464,7 @@ impl Render for WorkspaceShell {
             m.sidebar_width,
             m.tools_width,
             m.show_tools() && !m.show_settings,
-            m.show_sidebar,
+            m.show_sidebar && !m.show_settings,
             LayoutPriority::Tools,
             false,
         );
@@ -2449,14 +2531,27 @@ impl Render for WorkspaceShell {
             let _ = self.ensure_settings_view(window, cx);
         }
 
-        if layout.sidebar_visible && footer_shown(cx) {
+        if (sidebar_visible || settings_open) && footer_shown(cx) {
+            let width = if settings_open {
+                navigation_text_width(cx)
+            } else {
+                layout.sidebar.value
+            };
             self.footer
-                .update(cx, |footer, cx| footer.set_width(layout.sidebar.value, cx));
+                .update(cx, |footer, cx| footer.set_width(width, cx));
+        }
+
+        self.check_returned_focus(window, cx);
+
+        let mut key_context = KeyContext::default();
+        key_context.add(WORKSPACE_CONTEXT);
+        if settings_open {
+            key_context.add(SETTINGS_OPEN_CONTEXT);
         }
 
         v_flex()
             .id("oxide-workspace-root")
-            .key_context(WORKSPACE_CONTEXT)
+            .key_context(key_context)
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().background)
@@ -2464,6 +2559,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_tools))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_search_settings))
             .on_action(cx.listener(Self::on_check_for_updates))
             .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::on_command_palette))
@@ -2515,11 +2611,7 @@ impl Render for WorkspaceShell {
                         cx.stop_propagation();
                         return;
                     }
-                    let terminal_focused = this
-                        .active_terminal_view(cx)
-                        .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx));
-                    if !terminal_focused && !this.model.read(cx).show_settings {
-                        this.restore_workspace_focus(window, cx);
+                    if this.escape(window, cx) {
                         cx.stop_propagation();
                     }
                 }),
@@ -2530,11 +2622,7 @@ impl Render for WorkspaceShell {
                         cx.stop_propagation();
                         return;
                     }
-                    let terminal_focused = this
-                        .active_terminal_view(cx)
-                        .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx));
-                    if !terminal_focused && !this.model.read(cx).show_settings {
-                        this.restore_workspace_focus(window, cx);
+                    if this.escape(window, cx) {
                         cx.stop_propagation();
                     }
                 }
@@ -2554,7 +2642,8 @@ impl Render for WorkspaceShell {
             )
             .child(render_titlebar(
                 TitlebarProps {
-                    sidebar_visible,
+                    // Settings bring their own way back, so nothing offers the sidebar there.
+                    sidebar_visible: sidebar_visible || settings_open,
                     settings_open,
                     dock_visible,
                     ssh_uploads,
