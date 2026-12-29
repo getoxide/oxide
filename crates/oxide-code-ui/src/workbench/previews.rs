@@ -157,15 +157,31 @@ impl CodeWorkbenchView {
             } else {
                 return false;
             };
-        let max_y = f32::from(scroll_handle.max_offset().y.max(px(0.0)));
-        let viewport_h = f32::from(scroll_handle.bounds().size.height);
+        // A virtualized Markdown preview scrolls through its `ListState`, not the `ScrollHandle`
+        // the delimited and Mermaid previews still use.
+        let list_state = tab.preview_state.markdown_list_state.clone();
+        let on_list = tab.preview_capability.is_markdown() && list_state.item_count() > 0;
+        let max_y = if on_list {
+            f32::from(list_state.max_offset_for_scrollbar().y.max(px(0.0)))
+        } else {
+            f32::from(scroll_handle.max_offset().y.max(px(0.0)))
+        };
+        let viewport_h = if on_list {
+            f32::from(list_state.viewport_bounds().size.height)
+        } else {
+            f32::from(scroll_handle.bounds().size.height)
+        };
         let page_step = if viewport_h > 40.0 {
             (viewport_h * 0.85).max(40.0)
         } else {
             320.0
         };
         const LINE_SCROLL_STEP: f32 = 48.0;
-        let base_y = smooth_scroll_anchor_y(&animator, &scroll_handle);
+        let base_y = if on_list {
+            f32::from(list_state.scroll_px_offset_for_scrollbar().y)
+        } else {
+            smooth_scroll_anchor_y(&animator, &scroll_handle)
+        };
         let (target_y, duration_secs) = match key {
             "up" => ((base_y + LINE_SCROLL_STEP).clamp(-max_y, 0.0), 0.12),
             "down" => ((base_y - LINE_SCROLL_STEP).clamp(-max_y, 0.0), 0.12),
@@ -181,6 +197,16 @@ impl CodeWorkbenchView {
             ),
             _ => return false,
         };
+        if on_list {
+            cancel_smooth_scroll(&tab.preview_state.markdown_smooth_scroll);
+            if let Some(tab) = self.active_tab_mut() {
+                tab.preview_state.markdown_middle_scroll = None;
+            }
+            list_state.set_offset_from_scrollbar(point(px(0.0), px(target_y)));
+            window.refresh();
+            cx.notify();
+            return true;
+        }
         if let Some(tab) = self.active_tab_mut() {
             if is_markdown {
                 tab.preview_state.markdown_middle_scroll = None;

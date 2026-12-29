@@ -36,7 +36,19 @@ impl CodeWorkbenchView {
             }
             Some(MarkdownLink::Anchor(slug)) => {
                 if let Some(tab) = self.model.tab(&markdown_path) {
+                    // A virtualized Markdown preview scrolls through its `ListState`; the
+                    // `ScrollHandle` only drives Mermaid errors and delimited previews.
+                    let list_state = tab.preview_state.markdown_list_state.clone();
+                    let on_list =
+                        tab.preview_capability.is_markdown() && list_state.item_count() > 0;
                     if slug.is_empty() {
+                        if on_list {
+                            cancel_smooth_scroll(&tab.preview_state.markdown_smooth_scroll);
+                            list_state.set_offset_from_scrollbar(point(px(0.0), px(0.0)));
+                            window.refresh();
+                            cx.notify();
+                            return;
+                        }
                         start_smooth_scroll(
                             &tab.preview_state.markdown_smooth_scroll,
                             &tab.preview_state.markdown_scroll_handle,
@@ -70,11 +82,39 @@ impl CodeWorkbenchView {
                                 gpui_kit::base::text::CaretAffinity::Downstream,
                             );
                             if let Some(line) = painted {
-                                markdown_preview::scroll_line_to_top(
-                                    &tab.preview_state.markdown_scroll_handle,
-                                    line,
-                                    window,
-                                );
+                                if on_list {
+                                    let max_y = f32::from(
+                                        list_state.max_offset_for_scrollbar().y.max(px(0.0)),
+                                    );
+                                    let target_top = list_state.viewport_bounds().top() + px(24.0);
+                                    let next_y =
+                                        (f32::from(list_state.scroll_px_offset_for_scrollbar().y)
+                                            + (f32::from(target_top) - f32::from(line.top())))
+                                        .clamp(-max_y, 0.0);
+                                    list_state
+                                        .set_offset_from_scrollbar(point(px(0.0), px(next_y)));
+                                } else {
+                                    markdown_preview::scroll_line_to_top(
+                                        &tab.preview_state.markdown_scroll_handle,
+                                        line,
+                                        window,
+                                    );
+                                }
+                                window.refresh();
+                                cx.notify();
+                                return;
+                            }
+                            if on_list {
+                                // The heading is not painted, so the list has to be moved to the
+                                // block that holds it before that block can be measured.
+                                let list_ix = items
+                                    .iter()
+                                    .zip(segment_ids.iter())
+                                    .position(|(_, id)| *id == segment_id)
+                                    .map(|ix| ix + usize::from(!document.metadata.is_empty()))
+                                    .unwrap_or(0);
+                                list_state.scroll_to_reveal_item(list_ix);
+                                window.refresh();
                                 cx.notify();
                                 return;
                             }
