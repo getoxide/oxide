@@ -16,7 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Bounds, Context, FocusHandle, Image, ImageFormat, ImageSource, InteractiveElement as _,
+    Bounds, Context, FocusHandle, Image, ImageFormat, ImageSource, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     ParentElement as _, PinchEvent, Pixels, Point, Render, RenderImage, SMOOTH_SVG_SCALE_FACTOR,
     ScrollDelta, ScrollEvent, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
@@ -44,7 +44,7 @@ pub struct ImageInspectionState {
     source: ImageSource,
     natural_size: Option<(u32, u32)>,
     /// Dimensions of the decoded image, for a file that does not declare its own.
-    decoded_size: Cell<Option<(u32, u32)>>,
+    decoded_size: Option<(u32, u32)>,
     view: ImageView,
     panning: Option<PanDrag>,
     show_footer: bool,
@@ -83,7 +83,7 @@ impl ImageInspectionState {
             id: id.into(),
             source,
             natural_size,
-            decoded_size: Cell::new(None),
+            decoded_size: None,
             view: ImageView::default(),
             panning: None,
             show_footer: false,
@@ -127,7 +127,7 @@ impl ImageInspectionState {
         let same_dimensions = self.natural_size == natural_size && natural_size.is_some();
         self.source = source;
         self.natural_size = natural_size;
-        self.decoded_size.set(None);
+        self.decoded_size = None;
         if !same_dimensions {
             self.reset_to_fit(cx);
         } else {
@@ -160,7 +160,7 @@ impl ImageInspectionState {
     fn framing(&self) -> Framing {
         Framing::new(
             self.canvas_bounds.get().size,
-            self.natural_size.or(self.decoded_size.get()),
+            self.natural_size.or(self.decoded_size),
         )
     }
 
@@ -238,8 +238,8 @@ impl ImageInspectionState {
 
     /// Reads the dimensions of the drawn image when the file does not declare them, such as an SVG
     /// with neither a size nor a `viewBox`. The limits need them to know where the image ends.
-    fn measure_undeclared_size(&self, window: &mut Window, cx: &mut App) {
-        if self.natural_size.is_some() || self.decoded_size.get().is_some() {
+    fn measure_undeclared_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.natural_size.is_some() || self.decoded_size.is_some() {
             return;
         }
         let (decoded, is_vector) = match &self.source {
@@ -256,11 +256,15 @@ impl ImageInspectionState {
         } else {
             1.0
         };
-        self.decoded_size.set(decoded.map(|image| {
+        self.decoded_size = decoded.map(|image| {
             let size = image.size(0);
             let side = |pixels: i32| (pixels as f32 / scale).round().max(1.0) as u32;
             (side(size.width.0), side(size.height.0))
-        }));
+        });
+        if self.decoded_size.is_some() {
+            // What the window drew before this view, such as a status bar, used the old zoom.
+            window.defer(cx, |window, _| window.refresh());
+        }
     }
 
     fn control_id(&self, control: &str) -> SharedString {

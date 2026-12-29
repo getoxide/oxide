@@ -13,13 +13,15 @@ use std::sync::Arc;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Image, ImageFormat,
-    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent,
-    Pixels, PlatformInput, Point, Render, ScrollDelta, ScrollEvent, Size, Styled as _,
-    TestAppContext, TouchPhase, Window, WindowBounds, WindowOptions, div, point, px, size,
+    InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, PinchEvent, Pixels, PlatformInput, Point, Render,
+    ScrollDelta, ScrollEvent, Size, StatefulInteractiveElement as _, Styled as _, TestAppContext,
+    TestSupportExt as _, TouchPhase, Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 use oxide_code_ui::workbench::CodeWorkbenchView;
 use oxide_core::Core;
 use oxide_ui::storage::UiStorage;
+use oxide_ui::widgets::image_inspection::ImageInspectionState;
 use oxide_ui::widgets::images::{
     open_image_lightbox, open_local_image_lightbox, open_local_rendered_image_lightbox,
 };
@@ -42,6 +44,18 @@ fn png(width: u32, height: u32) -> Vec<u8> {
     .write_to(&mut bytes, image::ImageFormat::Png)
     .expect("encode PNG");
     bytes.into_inner()
+}
+
+/// A JPEG stored as `width` × `height` that its EXIF orientation turns by 90°, as phones save photos.
+fn turned_jpeg(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height))
+        .write_to(&mut bytes, image::ImageFormat::Jpeg)
+        .expect("encode JPEG");
+    let mut bytes = bytes.into_inner();
+    let exif = b"\xFF\xE1\x00\x22Exif\0\0MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    bytes.splice(2..2, exif.iter().copied());
+    bytes
 }
 
 fn svg(width: u32, height: u32) -> String {
@@ -152,14 +166,12 @@ impl Viewer {
         home: tempfile::TempDir,
     ) -> Self {
         cx.run_until_parked();
-        let viewer = Self {
+        Self {
             handle,
             prefix,
             _core: core,
             _home: home,
-        };
-        viewer.act(cx, |window, cx| window.render_frame(cx));
-        viewer
+        }
     }
 
     fn id(&self, control: &str) -> String {
@@ -454,6 +466,20 @@ fn an_svg_tab_opens_at_the_standard_size(cx: &mut TestAppContext) {
 fn a_mermaid_tab_keeps_the_same_limits(cx: &mut TestAppContext) {
     let viewer = Viewer::tab(cx, "flow.mmd", b"flowchart LR\n  A[Start] --> B[End]\n");
     let opening = viewer.image(cx);
+    let status = viewer.act(cx, |window, _| {
+        let status = window.find("mermaid-image-status");
+        status.label().expect("image status").to_string()
+    });
+    let mut sides = status
+        .split(" · ")
+        .nth(1)
+        .and_then(|dimensions| dimensions.strip_suffix(" px"))
+        .expect("diagram dimensions")
+        .split(" × ")
+        .map(|side| side.parse::<f32>().expect("side in pixels") * 1.5);
+    let (width, height) = (sides.next().expect("width"), sides.next().expect("height"));
+    assert_eq!(viewer.percentage(cx), "100%");
+    assert_size(opening.size, width, height, "diagram at the standard size");
     assert!(viewer.zoom_out_is_disabled(cx));
     viewer.two_finger_scroll(cx, 60., 40.);
     assert_same_place(viewer.image(cx), opening, "scroll at the opening size");
@@ -729,4 +755,60 @@ fn an_image_without_declared_dimensions_cannot_leave_the_view(cx: &mut TestAppCo
     }
     viewer.two_finger_scroll(cx, 5000., 5000.);
     viewer.assert_within_limits(cx, "unknown dimensions");
+}
+
+/// Shows the zoom above the viewer, as the status bar of the Code workspace does.
+struct ZoomLabel {
+    inspection: Entity<ImageInspectionState>,
+}
+
+impl Render for ZoomLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let zoom = self.inspection.read(cx).zoom_percentage();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("zoom-label")
+                    .test_support()
+                    .aria_label(format!("{zoom}%")),
+            )
+            .child(self.inspection.clone())
+    }
+}
+
+/// The dimensions of such an image are known only while it is drawn, after the rest of the window.
+#[gpui_kit::test]
+fn the_window_learns_the_zoom_of_an_image_without_declared_dimensions(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(home.path()).expect("open core"));
+    cx.update(|cx| oxide_ui::init(&core, UiStorage::in_memory(), |_| false, cx));
+    let image = |width, height| Arc::new(Image::from_bytes(ImageFormat::Png, png(width, height)));
+    let small = image(510, 140);
+    let (handle, host) = open_window(cx, |_, cx| {
+        let inspection = cx.new(|cx| ImageInspectionState::new("image", small, None, cx));
+        cx.new(|_| ZoomLabel { inspection })
+    });
+    let zoom = |cx: &mut TestAppContext, id: &'static str| {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, _| {
+            window.find(id).label().expect("zoom").to_string()
+        })
+        .expect("viewer window")
+    };
+    assert_eq!(zoom(cx, "zoom-label"), "100%");
+
+    let inspection = cx.update(|cx| host.read(cx).inspection.clone());
+    inspection.update(cx, |state, cx| state.set_image(image(2000, 1500), None, cx));
+    let readout = zoom(cx, "image-zoom-readout");
+    assert_ne!(readout, "100%", "the image does not fit");
+    assert_eq!(zoom(cx, "zoom-label"), readout);
+}
+
+#[gpui_kit::test]
+fn a_photo_turned_by_its_exif_orientation_fills_its_frame(cx: &mut TestAppContext) {
+    let viewer = Viewer::tab(cx, "photo.jpg", &turned_jpeg(200, 100));
+    assert_size(viewer.image(cx).size, 150., 300., "turned photo");
 }
