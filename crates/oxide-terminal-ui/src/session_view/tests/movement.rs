@@ -394,6 +394,20 @@ async fn a_cursor_that_stays_hidden_is_not_shown(cx: &mut gpui_kit::TestAppConte
 }
 
 #[gpui_kit::test]
+async fn a_resting_cursor_the_program_hides_on_its_own_is_gone_at_once(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for place in PLACES {
+        let (view, window) = program(cx, place, "abcdefghij");
+
+        answer(&view, window, "\x1b[?25l");
+
+        assert_eq!(painted_cursor(window), [], "{place:?}");
+        assert_eq!(next_frame(window, 16), 0, "{place:?}");
+    }
+}
+
+#[gpui_kit::test]
 async fn a_moving_block_draws_the_letters_it_covers_in_the_inverse_colour(
     cx: &mut gpui_kit::TestAppContext,
 ) {

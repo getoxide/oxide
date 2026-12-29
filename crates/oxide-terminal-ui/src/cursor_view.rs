@@ -22,8 +22,10 @@ use crate::box_drawing::custom_cell_quads;
 use crate::cursor_motion::{CursorMotion, CursorTarget, INPUT_WINDOW, Quad, Rect};
 use crate::grid_element::TerminalGridElement;
 
-/// How long a cursor the program hides stays on screen while it moves: programs hide it around
-/// every update, and one update can arrive in two reads.
+/// How long a cursor the program hides stays on screen while it moves or right after the user's
+/// input: programs hide it around every update, and one update can arrive in two reads, which
+/// must not cancel the slide the user started. A cursor at rest that nobody is using goes at
+/// once.
 const HIDE_GRACE: Duration = Duration::from_millis(50);
 
 /// What the Terminal, its grid and its cursor view tell each other.
@@ -102,8 +104,8 @@ impl CursorTrack {
     }
 
     /// Takes what the grid sees and says what to draw: the cell and style of the cursor, and
-    /// until when if the program has just hidden it. `seen` is `None` when its row is not on
-    /// screen.
+    /// until when if the program has just hidden it while it is in use. `seen` is `None` when
+    /// its row is not on screen.
     pub(crate) fn follow(
         &mut self,
         context: GridContext,
@@ -121,7 +123,8 @@ impl CursorTrack {
         }
         if hidden {
             let deadline = *self.hidden_since.get_or_insert(now) + HIDE_GRACE;
-            if let Some((_, bounds, style)) = self.last.filter(|_| now < deadline) {
+            let in_use = self.motion.is_moving(now) || link.recent_input(now);
+            if let Some((_, bounds, style)) = self.last.filter(|_| in_use && now < deadline) {
                 return Some((bounds, style, Some(deadline)));
             }
             self.forget();
