@@ -178,7 +178,7 @@ impl CodeWorkbenchView {
         };
         const LINE_SCROLL_STEP: f32 = 48.0;
         let base_y = if on_list {
-            f32::from(list_state.scroll_px_offset_for_scrollbar().y)
+            crate::preview_state::smooth_scroll_anchor_list_y(&animator, &list_state)
         } else {
             smooth_scroll_anchor_y(&animator, &scroll_handle)
         };
@@ -198,11 +198,17 @@ impl CodeWorkbenchView {
             _ => return false,
         };
         if on_list {
-            cancel_smooth_scroll(&tab.preview_state.markdown_smooth_scroll);
             if let Some(tab) = self.active_tab_mut() {
                 tab.preview_state.markdown_middle_scroll = None;
             }
-            list_state.set_offset_from_scrollbar(point(px(0.0), px(target_y)));
+            crate::preview_state::start_smooth_list_scroll(
+                &animator,
+                &list_state,
+                target_y,
+                duration_secs,
+                window,
+                cx,
+            );
             window.refresh();
             cx.notify();
             return true;
