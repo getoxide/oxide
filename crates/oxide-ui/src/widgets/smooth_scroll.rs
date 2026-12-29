@@ -16,7 +16,7 @@ use gpui_kit::{
     point, px,
 };
 
-const SMOOTH_TAU_SECS: f32 = 0.045;
+const SMOOTH_TAU_SECS: f32 = 0.070;
 const MIN_DT_SECS: f32 = 1.0 / 240.0;
 const MAX_DT_SECS: f32 = 0.050;
 const SNAP_EPSILON_LINES: f32 = 0.015;
@@ -594,7 +594,7 @@ impl Element for SmoothWheelElement {
     }
 }
 
-fn schedule_tick(state: Rc<RefCell<SmoothWheelState>>, window: &Window) {
+fn schedule_tick(state: Rc<RefCell<SmoothWheelState>>, window: &mut Window) {
     window.on_next_frame(move |window, cx| {
         let now = cx.background_executor().now();
         let next_event = {
@@ -659,6 +659,11 @@ fn schedule_tick(state: Rc<RefCell<SmoothWheelState>>, window: &Window) {
             schedule_tick(state, window);
         }
     });
+    // Dirty the window alongside the frame registration so discrete wheel
+    // easing redraws on every display-vsync frame at the monitor's refresh
+    // rate instead of stalling between unrelated repaints. Once settled, no
+    // further ticks are scheduled, so idle windows stay retained.
+    window.refresh();
 }
 
 #[cfg(test)]
