@@ -2714,6 +2714,26 @@ fn assert_frameless(window: &mut Window, id: &gpui_kit::SharedString, cx: &mut g
     }
 }
 
+/// Whether a border is painted just outside an element.
+fn has_focus_ring(window: &Window, id: &gpui_kit::SharedString) -> bool {
+    let bounds = window
+        .find(id.clone())
+        .bounds()
+        .scale(window.scale_factor());
+    let reach = 4.0 * window.scale_factor();
+    window.painted_quads().into_iter().any(|quad| {
+        let outside = [
+            bounds.origin.x.0 - quad.bounds.origin.x.0,
+            bounds.origin.y.0 - quad.bounds.origin.y.0,
+            quad.bounds.right().0 - bounds.right().0,
+            quad.bounds.bottom().0 - bounds.bottom().0,
+        ];
+        quad.border_widths.top.0 > 0.0
+            && quad.border_color.a > 0.0
+            && outside.iter().all(|gap| *gap > 0.0 && *gap <= reach)
+    })
+}
+
 #[gpui_kit::test]
 fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2755,7 +2775,15 @@ fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut 
 
     cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
     let mut wide_aspects = Vec::new();
-    for pane_width in [1100.0, 540.0] {
+    for (pane_width, theme_name, label) in [
+        (1100.0, THEME_OXIDE_DARK, "Mermaid diagram · Dark theme"),
+        (540.0, THEME_OXIDE_LIGHT, "Mermaid diagram · Light theme"),
+    ] {
+        let appearance = oxide_ui::theme::Appearance {
+            theme_name: theme_name.to_string(),
+            ..Default::default()
+        };
+        cx.update(|cx| oxide_ui::theme::apply_theme(appearance, cx));
         let (project_id, project_path) = (project.id, project.path.clone());
         let (handle, wb) = open_test_window(cx, pane_width, 420., move |_, cx| {
             cx.new(|cx| CodeWorkbenchView::new(project_id, project_path, Rc::new(|_, _| {}), cx))
@@ -2771,7 +2799,7 @@ fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let column = window.find("markdown-reading-column").bounds();
-            let diagrams = window.find_all_by_label("Mermaid diagram · Dark theme");
+            let diagrams = window.find_all_by_label(label);
             assert_eq!(diagrams.len(), 3);
             let [wide, tall, small] = [0, 1, 2].map(|ix| diagrams[ix].bounds());
 
@@ -2797,6 +2825,7 @@ fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut 
                 diagrams[0].path().last().expect("diagram ID").to_string(),
             );
             assert_frameless(window, &id, cx);
+            assert!(!has_focus_ring(window, &id));
 
             for _ in 0..16 {
                 if window.find(id.clone()).focused() == Some(true) {
@@ -2804,7 +2833,9 @@ fn markdown_mermaid_diagrams_are_frameless_and_follow_the_column_width(cx: &mut 
                 }
                 window.press("tab", cx);
             }
-            assert_eq!(window.find(id).focused(), Some(true));
+            window.render_frame(cx);
+            assert_eq!(window.find(id.clone()).focused(), Some(true));
+            assert!(has_focus_ring(window, &id));
             window.press("enter", cx);
             assert!(window.try_find("github-image-lightbox").is_some());
         })

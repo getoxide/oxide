@@ -230,9 +230,10 @@ impl Area {
     }
 }
 
-/// The boxes of a layout, which arrow labels must not cover.
-fn box_areas(layout: &Layout) -> Vec<Area> {
-    layout
+/// What arrow labels must not cover: the boxes, the titles of groups and the labels at the ends
+/// of arrows.
+fn obstacles(layout: &Layout) -> Vec<Area> {
+    let boxes = layout
         .nodes
         .values()
         .filter(|node| !node.hidden && node.anchor_subgraph.is_none())
@@ -241,8 +242,31 @@ fn box_areas(layout: &Layout) -> Vec<Area> {
             y: node.y,
             width: node.width,
             height: node.height,
+        });
+    // The renderer centres the title of a flowchart group and puts that of a state on the left,
+    // so the whole line of the title is kept free.
+    let titles = layout
+        .subgraphs
+        .iter()
+        .filter(|group| !group.label.trim().is_empty())
+        .map(|group| Area {
+            x: group.x,
+            y: group.y,
+            width: group.width,
+            height: group.label_block.height + 12.0,
+        });
+    let ends = layout.edges.iter().flat_map(|edge| {
+        [
+            (&edge.start_label, edge.start_label_anchor),
+            (&edge.end_label, edge.end_label_anchor),
+        ]
+        .into_iter()
+        .filter_map(|(label, anchor)| {
+            let label = label.as_ref()?;
+            Some(Area::centred(anchor?, label.width, label.height))
         })
-        .collect()
+    });
+    boxes.chain(titles).chain(ends).collect()
 }
 
 /// Moves the arrow labels that cover a box or another label along their own arrow, or beside it.
@@ -255,7 +279,7 @@ fn separate_arrow_labels(layout: &mut Layout) {
     const ASIDE: [f32; 9] = [0.0, -0.5, 0.5, -0.75, 0.75, -1.0, 1.0, -1.5, 1.5];
     const ABOVE_OR_BELOW: [f32; 7] = [0.0, -0.5, 0.5, -1.0, 1.0, -1.5, 1.5];
 
-    let boxes = box_areas(layout);
+    let obstacles = obstacles(layout);
     let mut labels: Vec<Option<Area>> = layout.edges.iter().map(Area::of_label).collect();
     let original = labels.clone();
     for _ in 0..PASSES {
@@ -272,7 +296,7 @@ fn separate_arrow_labels(layout: &mut Layout) {
                 );
                 let others = labels.iter().enumerate().filter(|(other, _)| *other != ix);
                 let others = others.filter_map(|(_, label)| *label);
-                boxes
+                obstacles
                     .iter()
                     .copied()
                     .chain(others)
@@ -284,7 +308,7 @@ fn separate_arrow_labels(layout: &mut Layout) {
                 continue;
             }
             let mut best = (covered_now, current);
-            for ends in layout.edges[ix].points.windows(2) {
+            'arrow: for ends in layout.edges[ix].points.windows(2) {
                 let (from, to) = (ends[0], ends[1]);
                 let steps = ((to.0 - from.0).hypot(to.1 - from.1) / STEP)
                     .ceil()
@@ -303,9 +327,16 @@ fn separate_arrow_labels(layout: &mut Layout) {
                                 continue;
                             }
                             // Of two free places, the one closer to the arrow is clearer.
-                            let cost = covered(area) + (dx.abs() + dy.abs()) * 0.01;
+                            let distance = (dx.abs() + dy.abs()) * 0.01;
+                            if distance >= best.0 {
+                                continue;
+                            }
+                            let cost = covered(area) + distance;
                             if cost < best.0 {
                                 best = (cost, area);
+                            }
+                            if best.0 == 0.0 {
+                                break 'arrow;
                             }
                         }
                     }
@@ -449,12 +480,13 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::{SvgRenderer, SvgTextFont};
+    use mermaid_rs_renderer::ir::NodeShape;
     use mermaid_rs_renderer::{compute_layout, parse_mermaid_strict};
     use oxide_ui::assets::OxideAssets;
 
     use super::{
-        Area, LABEL_FONT_SIZE, MermaidCache, MermaidSvg, MermaidThemeVariant, box_areas, cache_key,
-        lay_out, layout_config, render_cached, renderer_theme,
+        Area, LABEL_FONT_SIZE, MermaidCache, MermaidSvg, MermaidThemeVariant, cache_key, lay_out,
+        layout_config, obstacles, render_cached, renderer_theme,
     };
     use crate::preview::MARKDOWN_BODY_FONT_SIZE as BODY_FONT_SIZE;
     use oxide_ui::theme::OxidePalette;
@@ -604,7 +636,7 @@ mod tests {
     /// The layout uses fixed character widths, and the page draws the labels in Inter.
     #[test]
     fn labels_fit_their_boxes_in_the_font_the_page_draws() {
-        let source = "flowchart LR\n  A[WWW MMM WWW] --> B[Break down tickets] --> C[MAXIMUM WIDTH]\n  C --> D([Stadium one]) --> E[(Database)] --> F[[Subroutine]]\n  F --> G[Überprüfung läuft] --> H[Привет мир] --> I[0123456789]\n";
+        let source = "flowchart LR\n  A[WWW MMM WWW] --> B[Break down tickets] --> C[MAXIMUM WIDTH]\n  C --> D([Stadium one]) --> E[(Database)] --> F[[Subroutine]]\n  F --> G[Überprüfung läuft] --> H[Привет мир] --> I[0123456789]\n  I --> J{Is the input valid?} --> K((Everything is done)) --> L{{Prepare the release}}\n";
         let graph = parse_mermaid_strict(source)
             .unwrap_or_else(|error| panic!("parse: {error}"))
             .graph;
@@ -617,16 +649,24 @@ mod tests {
             style: "normal",
             size: LABEL_FONT_SIZE,
         };
-        assert_eq!(layout.nodes.len(), 9);
+        assert_eq!(layout.nodes.len(), 12);
         for node in layout.nodes.values() {
             for line in &node.label.lines {
                 let width = renderer
                     .measure_text_width(line, &font)
                     .unwrap_or_else(|error| panic!("measure {line}: {error}"));
+                // How wide the shape is at the top and bottom of a line of capitals.
+                let half_line = LABEL_FONT_SIZE * 0.36;
+                let room = match node.shape {
+                    NodeShape::Diamond => node.width * (1.0 - 2.0 * half_line / node.height),
+                    NodeShape::Circle => (node.width.powi(2) - (2.0 * half_line).powi(2)).sqrt(),
+                    NodeShape::Hexagon => node.width - node.height / 4.0,
+                    _ => node.width - 8.0,
+                };
                 assert!(
-                    width + 8.0 <= node.width,
-                    "{line} is {width} wide in a box of {}",
-                    node.width
+                    width <= room,
+                    "{line} is {width} wide in a {:?} with room for {room}",
+                    node.shape
                 );
             }
         }
@@ -669,13 +709,16 @@ mod tests {
             include_str!("../../../docs/terminal-lifecycle.md"),
         ];
         let sources = documents.into_iter().flat_map(mermaid_fences);
-        for source in sources.chain([small_state]) {
+        let groups = "flowchart LR\n  subgraph App[Oxide app]\n    A[Shell] -->|asks for a file| B[Core]\n    B -->|answers| A\n  end\n  B -->|spawns| C[(Store)]\n  C -->|retries later| C\n";
+        let class = "classDiagram\n  Animal <|-- Duck : is a\n  Animal \"1\" --> \"many\" Leg : has\n  Duck --> Pond : swims in\n";
+        let relations = "erDiagram\n  USER ||--o{ ORDER : places\n  ORDER ||--|{ LINE : contains\n  USER ||--o{ ADDRESS : uses\n";
+        for source in sources.chain([small_state, groups, class, relations]) {
             let graph = parse_mermaid_strict(source)
                 .unwrap_or_else(|error| panic!("parse: {error}"))
                 .graph;
             let theme = renderer_theme(OxidePalette::dark());
             let layout = lay_out(&graph, &theme, &layout_config(&graph));
-            let boxes = box_areas(&layout);
+            let obstacles = obstacles(&layout);
             let labels: Vec<Area> = layout.edges.iter().filter_map(Area::of_label).collect();
             for (ix, label) in labels.iter().enumerate() {
                 assert!(
@@ -685,7 +728,7 @@ mod tests {
                         && label.y + label.height <= layout.height,
                     "a label is cut off in:\n{source}"
                 );
-                for other in boxes.iter().chain(&labels[ix + 1..]) {
+                for other in obstacles.iter().chain(&labels[ix + 1..]) {
                     assert!(
                         label.overlap(*other) == 0.0,
                         "{label:?} covers {other:?} in:\n{source}"

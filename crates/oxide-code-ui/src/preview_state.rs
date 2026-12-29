@@ -384,6 +384,17 @@ impl LocalMermaidDiagram {
             Self::Loading { key, .. } | Self::Loaded { key, .. } | Self::Failed { key, .. } => *key,
         }
     }
+
+    /// Frees the textures of a diagram that is no longer shown. GPUI keeps the texture of every
+    /// image it drew until it is told to drop it.
+    pub(crate) fn release_textures(&self, cx: &mut App) {
+        if let Self::Loaded { image, inline, .. } = self {
+            cx.drop_image(Arc::clone(image), None);
+            if let Some(image) = &inline.image {
+                cx.drop_image(Arc::clone(image), None);
+            }
+        }
+    }
 }
 
 /// Preview-owned state. Editor tabs keep navigation and text-buffer state separately.

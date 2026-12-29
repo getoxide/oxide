@@ -307,6 +307,21 @@ mod tests {
     fn svg_text_is_drawn_with_the_bundled_inter() {
         let font = OxideAssets.load("fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
         assert!(font.is_ok_and(|bytes| bytes.as_deref() == Some(FONT_INTER_REGULAR)));
+
+        // Fails if GPUI stops asking for that path on a machine without Inter.
+        let width = gpui_kit::SvgRenderer::new(std::sync::Arc::new(OxideAssets))
+            .measure_text_width(
+                "Break down tickets",
+                &gpui_kit::SvgTextFont {
+                    family: "Inter",
+                    weight: "400",
+                    style: "normal",
+                    size: 16.0,
+                },
+            )
+            .unwrap_or_else(|error| panic!("measure: {error}"));
+        // The advances in Inter.ttf add up to 144.56 before kerning; in Arial, to 134.28.
+        assert!((width - 144.56).abs() < 2.0, "{width}");
     }
 
     /// The bundled fonts are variable: a text system that loads only their default instance draws

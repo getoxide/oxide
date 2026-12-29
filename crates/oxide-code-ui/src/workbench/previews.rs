@@ -298,7 +298,9 @@ impl CodeWorkbenchView {
                 return;
             };
             if !tab.preview_capability.is_markdown() {
-                tab.preview_state.mermaid_diagrams.clear();
+                for (_, diagram) in tab.preview_state.mermaid_diagrams.drain() {
+                    diagram.release_textures(cx);
+                }
                 return;
             }
             let document = extract_frontmatter(&tab.preview_state.content);
@@ -318,9 +320,13 @@ impl CodeWorkbenchView {
             tab.preview_state
                 .mermaid_diagrams
                 .retain(|segment_id, diagram| {
-                    requested
+                    let kept = requested
                         .get(segment_id)
-                        .is_some_and(|(_, key)| *key == diagram.key())
+                        .is_some_and(|(_, key)| *key == diagram.key());
+                    if !kept {
+                        diagram.release_textures(cx);
+                    }
+                    kept
                 });
             for (segment_id, (source, key)) in requested {
                 if tab.preview_state.mermaid_diagrams.contains_key(&segment_id) {
@@ -452,7 +458,6 @@ impl CodeWorkbenchView {
                 if let Ok(image) = result {
                     let replaced = inline.image.replace(image);
                     let replaced = replaced.unwrap_or_else(|| std::sync::Arc::clone(first_drawn));
-                    // GPUI keeps the texture of every image it drew until it is told to drop it.
                     cx.drop_image(replaced, None);
                 }
                 cx.notify();

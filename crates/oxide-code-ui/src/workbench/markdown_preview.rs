@@ -1080,6 +1080,7 @@ mod tests {
                 view.open_file("README.md".to_string(), true, window, cx);
             });
         });
+        let mut aspects = Vec::new();
         for pane_width in [500.0, 380.0] {
             cx.simulate_resize(size(px(pane_width), px(600.0)));
             cx.run_until_parked();
@@ -1098,7 +1099,9 @@ mod tests {
             });
             // The reading column has 24 pixels of padding on each side.
             assert_eq!(raster.width.0 as f32, (pane_width - 48.0) * scale);
+            aspects.push(raster.width.0 as f32 / raster.height.0 as f32);
         }
+        assert!((aspects[0] / aspects[1] - 1.0).abs() < 0.02, "{aspects:?}");
     }
 
     #[test]
