@@ -1,6 +1,8 @@
 //! The font control: a button that shows family and size and opens a panel with every family, the
 //! size and the weight. The panel stays open while the text changes behind it.
 
+use std::collections::HashSet;
+
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::popover::Popover;
@@ -17,7 +19,7 @@ use oxide_ui::bridge::run_core;
 use oxide_ui::theme::{Appearance, FontRole, OxideTheme};
 
 use super::{Menu, MenuEvent, SettingsView, menu_choices, new_menu};
-use crate::catalogue::{OptionSpec, Query};
+use crate::catalogue::{OptionId, OptionSpec, Query};
 use crate::components::{error_text, highlighted, note_text};
 
 const WEIGHTS: [(u16, &str); 4] = [
@@ -140,14 +142,15 @@ fn families(role: FontRole, current: &str, installed: &[String], query: &Query) 
         .iter()
         .any(|family| family.eq_ignore_ascii_case(current));
     let in_use = missing.then_some(current);
+    let mut seen: HashSet<String> = list
+        .iter()
+        .map(|listed| listed.family.to_ascii_lowercase())
+        .collect();
     for family in in_use
         .into_iter()
         .chain(installed.iter().map(String::as_str))
     {
-        if !list
-            .iter()
-            .any(|listed| listed.family.eq_ignore_ascii_case(family))
-        {
+        if seen.insert(family.to_ascii_lowercase()) {
             list.push(Family {
                 label: family.to_string(),
                 family: family.to_string(),
@@ -303,10 +306,16 @@ impl FontPanel {
     }
 
     fn change(&self, change: impl FnOnce(&mut Appearance), cx: &mut Context<Self>) {
+        let option = match self.role {
+            FontRole::Ui => OptionId::InterfaceFont,
+            FontRole::Surfaces => OptionId::ReadingFont,
+            FontRole::Terminal => OptionId::TerminalFont,
+            FontRole::Code => OptionId::EditorFont,
+        };
         // The view may be gone, and the panel then goes with it.
-        let _updated = self
-            .settings
-            .update(cx, |settings, cx| settings.update_appearance(change, cx));
+        let _updated = self.settings.update(cx, |settings, cx| {
+            settings.update_appearance(option, change, cx)
+        });
     }
 
     fn pick(&mut self, index: usize, cx: &mut Context<Self>) {

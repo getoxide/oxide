@@ -810,6 +810,8 @@ mod tests {
         let ids: HashSet<_> = OPTIONS.iter().map(|option| option.id).collect();
         assert_eq!(labels.len(), OPTIONS.len());
         assert_eq!(ids.len(), OPTIONS.len());
+        // With none twice, as many entries as ids means that every id has one.
+        assert_eq!(OPTIONS.len(), OptionId::CommandLineTools as usize + 1);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::SearchableVec;
-use gpui_kit::{App, Context, Entity, Window};
+use gpui_kit::{AnyWindowHandle, App, Context, Entity, Window};
 use oxide_core::{
     AvailableShell, MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, ShellKind, TerminalSettings,
 };
@@ -14,20 +14,74 @@ use crate::catalogue::OptionId;
 
 pub(super) struct TerminalPage {
     shells: Vec<AvailableShell>,
-    pub(super) settings: TerminalSettings,
-    pub(super) error: Option<String>,
+    pub(super) values: Values,
+    /// What is wrong with the limit as typed.
     pub(super) upload_error: Option<String>,
     upload_limit: Entity<InputState>,
+    window: AnyWindowHandle,
+}
+
+/// The settings on screen, which change at once, and the ones Core holds, which they go back to
+/// when Core refuses a change.
+#[derive(Default)]
+pub(super) struct Values {
+    pub(super) shown: TerminalSettings,
+    stored: TerminalSettings,
+    /// How many changes Core has not answered yet.
+    saving: usize,
+    /// The option that could not be read or saved, and why.
+    pub(super) error: Option<(OptionId, String)>,
+}
+
+impl Values {
+    fn loaded(&mut self, read: Result<TerminalSettings, String>) {
+        match read {
+            Ok(settings) => {
+                self.shown = settings;
+                self.stored = settings;
+                self.error = None;
+            }
+            Err(error) => self.error = Some((OptionId::Shell, error)),
+        }
+    }
+
+    /// Shows `next` and returns the first option it changes.
+    fn change(&mut self, next: TerminalSettings) -> OptionId {
+        let before = std::mem::replace(&mut self.shown, next);
+        self.saving += 1;
+        self.error = None;
+        if before.load_user_config != next.load_user_config && before.shell == next.shell {
+            OptionId::ShellConfig
+        } else if before.ssh_upload_max_mb != next.ssh_upload_max_mb && before.shell == next.shell {
+            OptionId::SshUpload
+        } else {
+            OptionId::Shell
+        }
+    }
+
+    /// Takes Core's answer to a change of `option`. True when what is on screen went back.
+    fn saved(&mut self, option: OptionId, answer: Result<TerminalSettings, String>) -> bool {
+        self.saving = self.saving.saturating_sub(1);
+        match answer {
+            Ok(settings) => self.stored = settings,
+            Err(error) => self.error = Some((option, error)),
+        }
+        let back = self.saving == 0 && self.shown != self.stored;
+        if back {
+            self.shown = self.stored;
+        }
+        back
+    }
 }
 
 impl TerminalPage {
-    pub(super) fn new(upload_limit: Entity<InputState>) -> Self {
+    pub(super) fn new(upload_limit: Entity<InputState>, window: AnyWindowHandle) -> Self {
         Self {
             shells: Vec::new(),
-            settings: TerminalSettings::default(),
-            error: None,
+            values: Values::default(),
             upload_error: None,
             upload_limit,
+            window,
         }
     }
 
@@ -61,13 +115,9 @@ impl SettingsView {
             |core| (core.available_shells(), core.terminal_settings()),
             move |this, (shells, settings), cx| {
                 this.terminal.shells = shells;
-                match settings {
-                    Ok(settings) => {
-                        this.terminal.settings = settings;
-                        this.terminal.error = None;
-                    }
-                    Err(error) => this.terminal.error = Some(error.to_string()),
-                }
+                this.terminal
+                    .values
+                    .loaded(settings.map_err(|error| error.to_string()));
                 // The window may be closing.
                 let _updated = window_handle.update(cx, |_, window, cx| {
                     let choices =
@@ -85,7 +135,7 @@ impl SettingsView {
     }
 
     fn show_upload_limit(&mut self, window: &mut Window, cx: &mut App) {
-        let limit = self.terminal.settings.ssh_upload_max_mb.to_string();
+        let limit = self.terminal.values.shown.ssh_upload_max_mb.to_string();
         self.terminal.upload_error = None;
         self.terminal
             .upload_limit
@@ -96,8 +146,8 @@ impl SettingsView {
         match parse_upload_limit(typed) {
             Ok(limit) => {
                 self.terminal.upload_error = None;
-                if limit != self.terminal.settings.ssh_upload_max_mb {
-                    let mut next = self.terminal.settings;
+                if limit != self.terminal.values.shown.ssh_upload_max_mb {
+                    let mut next = self.terminal.values.shown;
                     next.ssh_upload_max_mb = limit;
                     self.save_terminal_settings(next, cx);
                 }
@@ -113,7 +163,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut next = self.terminal.settings;
+        let mut next = self.terminal.values.shown;
         next.ssh_upload_max_mb = limit;
         self.save_terminal_settings(next, cx);
         self.show_upload_limit(window, cx);
@@ -121,7 +171,7 @@ impl SettingsView {
 
     pub(super) fn set_shell(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(shell) = self.terminal.shells.get(index) {
-            let mut next = self.terminal.settings;
+            let mut next = self.terminal.values.shown;
             next.shell = shell.kind;
             self.save_terminal_settings(next, cx);
         }
@@ -133,22 +183,27 @@ impl SettingsView {
         self.sync_menus(window, cx);
     }
 
-    /// Shows `next` at once and stores it; what Core refuses is said under the shell.
+    /// Shows `next` at once and stores it. When Core refuses it, the row says why and shows what
+    /// is stored again.
     pub(super) fn save_terminal_settings(
         &mut self,
         next: TerminalSettings,
         cx: &mut Context<Self>,
     ) {
-        self.terminal.settings = next;
-        self.terminal.error = None;
+        let option = self.terminal.values.change(next);
         run_core(
             cx,
             move |core| core.set_terminal_settings(next),
-            |this, saved, cx| {
-                if let Err(error) = saved {
-                    this.terminal.error = Some(error.to_string());
-                    cx.notify();
+            move |this, saved, cx| {
+                let saved = saved.map_err(|error| error.to_string());
+                if this.terminal.values.saved(option, saved) {
+                    // The window may be closing.
+                    let _updated = this.terminal.window.update(cx, |_, window, cx| {
+                        this.sync_menus(window, cx);
+                        this.show_upload_limit(window, cx);
+                    });
                 }
+                cx.notify();
             },
         )
         .detach();
@@ -157,7 +212,7 @@ impl SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_upload_limit;
+    use super::*;
 
     #[test]
     fn the_upload_limit_is_a_whole_number_in_range() {
@@ -166,5 +221,49 @@ mod tests {
         for refused in ["", "0", "513", "2.5", "many", "-3"] {
             assert!(parse_upload_limit(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_refused_change_goes_back_to_what_is_stored() {
+        let mut values = Values::default();
+        let stored = TerminalSettings {
+            ssh_upload_max_mb: 40,
+            ..TerminalSettings::default()
+        };
+        values.loaded(Ok(stored));
+
+        let mut next = values.shown;
+        next.load_user_config = !next.load_user_config;
+        let option = values.change(next);
+        assert_eq!(option, OptionId::ShellConfig);
+        assert_eq!(values.shown, next);
+        assert!(values.saved(option, Err("disk full".into())));
+        assert_eq!(values.shown, stored);
+        assert_eq!(
+            values.error,
+            Some((OptionId::ShellConfig, "disk full".into()))
+        );
+
+        next = values.shown;
+        next.ssh_upload_max_mb = 50;
+        let option = values.change(next);
+        assert_eq!(option, OptionId::SshUpload);
+        assert_eq!(values.error, None);
+        assert!(!values.saved(option, Ok(next)));
+        assert_eq!(values.shown, next);
+    }
+
+    #[test]
+    fn an_answer_does_not_undo_a_later_change() {
+        let mut values = Values::default();
+        let (mut first, mut second) = (values.shown, values.shown);
+        first.ssh_upload_max_mb = 1;
+        second.ssh_upload_max_mb = 12;
+        let one = values.change(first);
+        let two = values.change(second);
+        assert!(!values.saved(one, Ok(first)));
+        assert_eq!(values.shown, second);
+        assert!(!values.saved(two, Ok(second)));
+        assert_eq!(values.shown, second);
     }
 }

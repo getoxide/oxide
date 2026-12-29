@@ -17,7 +17,7 @@ use oxide_ui::theme::{OxidePalette, OxideTheme};
 
 use super::SettingsView;
 use super::values::options_of;
-use crate::catalogue::{Control, OptionId, OptionSpec, Query, SettingsPage, search};
+use crate::catalogue::{OptionId, OptionSpec, Query, SettingsPage, search};
 use crate::components::{
     ButtonKind, Place, button, card_row, controls, error_text, highlighted, label, note_text, row,
 };
@@ -84,20 +84,10 @@ impl SettingsView {
     }
 
     /// Which line of `page` names `group`, for pages whose lines before it are single rows.
-    pub(super) fn group_line(&self, page: SettingsPage, group: &str) -> Option<usize> {
-        let mut index = 1;
-        let mut current = None;
-        for option in options_of(page).filter(|option| self.is_shown(option.id)) {
-            if current != Some(option.group) {
-                current = Some(option.group);
-                if option.group == group {
-                    return Some(index);
-                }
-                index += 1;
-            }
-            index += 1;
-        }
-        None
+    pub(super) fn group_line(&self, page: SettingsPage, group: &str, cx: &App) -> Option<usize> {
+        self.page_lines(page, cx)
+            .iter()
+            .position(|line| matches!(line, Line::Group(name) if name.as_ref() == group))
     }
 
     fn result_lines(&self, query: &Query, cx: &App) -> Vec<Line> {
@@ -433,16 +423,15 @@ impl SettingsView {
     }
 
     fn option_error(&self, id: OptionId) -> Option<String> {
-        match id.spec().control {
-            // On Appearance the theme, the first row, says it once.
-            Control::Font(_) if id.spec().page != SettingsPage::Appearance => {
-                self.appearance_error.clone()
-            }
-            Control::Shell => self.terminal.error.clone(),
-            Control::Number => self.terminal.upload_error.clone(),
-            _ if id == OptionId::Theme => self.appearance_error.clone(),
-            _ => None,
-        }
+        let refused = [&self.terminal.values.error, &self.appearance_error]
+            .into_iter()
+            .flatten()
+            .find(|(option, _)| *option == id)
+            .map(|(_, error)| error.clone());
+        let typed = (id == OptionId::SshUpload)
+            .then(|| self.terminal.upload_error.clone())
+            .flatten();
+        typed.or(refused)
     }
 
     fn draw_option(

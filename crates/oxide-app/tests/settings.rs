@@ -18,7 +18,7 @@ use oxide_app_lib::init_app;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_core::{Core, SleepAssertion};
 use oxide_ui::preferences::{self, OxygenMode};
-use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
+use oxide_ui::shortcuts::{CloseTerminal, ShortcutActionId, ShortcutsGlobal};
 use oxide_ui::storage::UiStorage;
 use oxide_ui::theme::{Appearance, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, apply_theme};
 
@@ -301,6 +301,118 @@ fn closing_settings_gives_the_focus_back_to_what_had_it(cx: &mut TestAppContext)
     harness.press(cx, "escape");
     assert!(!harness.open(cx));
     assert!(files_focused(cx), "closed after the palette");
+}
+
+#[gpui_kit::test]
+fn escape_closes_settings_also_when_the_focus_is_outside_them(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.press(cx, OPEN_SETTINGS);
+    harness.click(cx, "settings-tab-code");
+    harness.search(cx, "tab");
+    // An empty part of the title bar takes the focus out of Settings.
+    let position = gpui_kit::point(px(640.0), px(20.0));
+    harness.update(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    });
+    harness.update(cx, |window, cx| {
+        let root = harness.shell.read(cx).focus_handle();
+        assert!(root.is_focused(window), "the click should leave Settings");
+    });
+    harness.press(cx, "escape");
+    harness.assert_page(cx, "Code");
+    harness.press(cx, "escape");
+    harness.press(cx, "escape");
+    assert!(!harness.open(cx));
+}
+
+/// Opens Settings over a focused Terminal, does `meanwhile` and expects the visible Terminal to
+/// have the keyboard once Esc has closed them.
+fn the_terminal_gets_the_keyboard(
+    cx: &mut TestAppContext,
+    before: impl FnOnce(&Harness, &mut TestAppContext),
+    meanwhile: impl FnOnce(&Harness, &mut TestAppContext),
+) {
+    let harness = harness(cx);
+    harness.update(cx, |_, cx| {
+        let model = harness.shell.read(cx).model().clone();
+        model.update(cx, |model, cx| {
+            model.open_terminal(None, cx);
+            model.open_terminal(None, cx);
+        });
+    });
+    let typing = |cx: &mut TestAppContext| {
+        harness.update(cx, |window, cx| {
+            let terminal = harness.shell.read(cx).active_terminal_view(cx);
+            terminal.is_some_and(|terminal| terminal.read(cx).has_input_focus(window, cx))
+        })
+    };
+    assert!(typing(cx), "a new Terminal has the keyboard");
+    before(&harness, cx);
+    harness.press(cx, OPEN_SETTINGS);
+    assert!(harness.open(cx));
+    meanwhile(&harness, cx);
+    for _ in 0..2 {
+        if harness.open(cx) {
+            harness.press(cx, "escape");
+        }
+    }
+    assert!(!harness.open(cx));
+    assert!(typing(cx), "the visible Terminal should have the keyboard");
+}
+
+#[gpui_kit::test]
+fn a_terminal_closed_behind_settings_leaves_the_keyboard_to_the_next(cx: &mut TestAppContext) {
+    the_terminal_gets_the_keyboard(
+        cx,
+        |_, _| {},
+        |harness, cx| {
+            harness.update(cx, |window, cx| {
+                window.dispatch_action(Box::new(CloseTerminal), cx);
+            });
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn settings_opened_from_the_oxygen_choices_give_the_terminal_the_keyboard(cx: &mut TestAppContext) {
+    the_terminal_gets_the_keyboard(
+        cx,
+        |harness, cx| harness.click(cx, "footer-oxygen"),
+        |_, _| {},
+    );
+}
+
+#[gpui_kit::test]
+fn settings_opened_while_renaming_give_the_terminal_the_keyboard(cx: &mut TestAppContext) {
+    the_terminal_gets_the_keyboard(
+        cx,
+        |harness, cx| {
+            harness.update(cx, |window, cx| {
+                harness.shell.update(cx, |shell, cx| {
+                    let id = shell.model().read(cx).selected_tab_id.expect("Terminal");
+                    shell.start_rename_tab(id, window, cx);
+                });
+            });
+        },
+        |_, _| {},
+    );
 }
 
 #[gpui_kit::test]

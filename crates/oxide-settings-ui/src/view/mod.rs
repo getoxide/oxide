@@ -114,7 +114,8 @@ pub struct SettingsView {
     loaded: HashSet<SettingsPage>,
 
     code_settings: CodeEditorSettings,
-    appearance_error: Option<String>,
+    /// The font or theme that could not be saved, and why.
+    appearance_error: Option<(OptionId, String)>,
     /// The options with more choices than fit side by side.
     menus: HashMap<OptionId, Menu>,
     font_panel: Option<(FontRole, Entity<FontPanel>)>,
@@ -237,7 +238,7 @@ impl SettingsView {
             menus,
             font_panel: None,
             fonts: font_panel::InstalledFonts::default(),
-            terminal: terminal::TerminalPage::new(upload_limit),
+            terminal: terminal::TerminalPage::new(upload_limit, window.window_handle()),
             projects: projects::ProjectsPage::default(),
             languages: languages::LanguagesPage::new(window, cx),
             github: github::GithubPage::default(),
@@ -276,6 +277,8 @@ impl SettingsView {
     /// Prepares Settings each time they open: the last page, up to date and without a search.
     pub fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_search(window, cx);
+        // Tools may have been installed and accounts signed in since.
+        self.loaded.clear();
         self.load(self.page, window, cx);
     }
 
@@ -313,14 +316,22 @@ impl SettingsView {
     /// Opens General with the Updates group in view.
     pub fn show_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_page(SettingsPage::General, window, cx);
-        if let Some(line) = self.group_line(SettingsPage::General, OptionId::Updates.spec().group) {
+        if let Some(line) =
+            self.group_line(SettingsPage::General, OptionId::Updates.spec().group, cx)
+        {
             self.scroll.scroll_to_top_of_item(line);
         }
     }
 
-    /// What Esc does: it ends the recording of a shortcut, else closes the open font panel, else
-    /// clears the search, else closes Settings.
-    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.step_back(window, cx) {
+            (self.on_close)(window, cx);
+        }
+    }
+
+    /// What Esc ends before Settings themselves: the recording of a shortcut, else the open font
+    /// panel, else the search. False when none is left and Settings should close.
+    pub fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.recording.is_some() {
             self.finish_recording(window, cx);
         } else if self.font_panel.is_some() {
@@ -332,8 +343,9 @@ impl SettingsView {
                 self.focus(window, cx);
             }
         } else {
-            (self.on_close)(window, cx);
+            return false;
         }
+        true
     }
 
     fn query(&self, cx: &App) -> Query {

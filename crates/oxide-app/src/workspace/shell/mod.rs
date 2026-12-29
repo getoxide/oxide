@@ -183,6 +183,8 @@ pub struct WorkspaceShell {
     settings_view: Option<Entity<SettingsView>>,
     /// What held the focus before Settings opened, to give it back when they close.
     focus_before_settings: Option<WeakFocusHandle>,
+    /// What the closing of Settings focused, until the next frame tells whether it is still there.
+    returned_focus: Option<WeakFocusHandle>,
     /// What held the focus before the command palette opened.
     focus_before_palette: Option<WeakFocusHandle>,
     menu_bar: Entity<AppMenuBar>,
@@ -460,6 +462,7 @@ impl WorkspaceShell {
             prs_view,
             settings_view,
             focus_before_settings: None,
+            returned_focus: None,
             focus_before_palette: None,
             menu_bar,
             footer,
@@ -1469,7 +1472,9 @@ impl WorkspaceShell {
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.model.read(cx).show_settings {
             let settings = self.ensure_settings_view(window, cx);
-            settings.update(cx, |settings, cx| settings.escape(window, cx));
+            if !settings.update(cx, |settings, cx| settings.step_back(window, cx)) {
+                self.close_settings(window, cx);
+            }
             return true;
         }
         let terminal_focused = self
@@ -1578,9 +1583,29 @@ impl WorkspaceShell {
             .take()
             .and_then(|focus| focus.upgrade());
         match before {
-            Some(focus) => focus.focus(window, cx),
+            Some(focus) => {
+                focus.focus(window, cx);
+                self.returned_focus = Some(focus.downgrade());
+            }
             None => self.restore_workspace_focus(window, cx),
         }
+    }
+
+    /// What held the focus before Settings may be gone by the time they close: a closed Terminal, a
+    /// name being edited, a menu. The focus then goes where typing works.
+    fn check_returned_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(returned) = self.returned_focus.take() else {
+            return;
+        };
+        // Runs once this frame is drawn, which is when the focus can be found missing.
+        cx.defer_in(window, move |this, window, cx| {
+            let drawn = returned
+                .upgrade()
+                .is_some_and(|focus| focus.is_rendered(window));
+            if !drawn && !this.model.read(cx).show_settings {
+                this.restore_workspace_focus(window, cx);
+            }
+        });
     }
 
     fn on_search_settings(
@@ -2515,6 +2540,8 @@ impl Render for WorkspaceShell {
             self.footer
                 .update(cx, |footer, cx| footer.set_width(width, cx));
         }
+
+        self.check_returned_focus(window, cx);
 
         let mut key_context = KeyContext::default();
         key_context.add(WORKSPACE_CONTEXT);

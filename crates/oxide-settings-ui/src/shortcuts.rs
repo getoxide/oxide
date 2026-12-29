@@ -114,14 +114,15 @@ pub fn shortcut_groups(
 ) -> Vec<(ShortcutCategory, Vec<ShortcutItem>)> {
     let words = Query::new(query);
     let everything = query.trim().is_empty();
-    let finds = |label: &str, binding: &str| {
-        everything || words.matches([label]) || keys_match(query, binding, is_mac)
-    };
     let mut groups = Vec::new();
     for category in ShortcutCategory::ALL {
         if filter.is_some_and(|only| only != category) {
             continue;
         }
+        let group = category_name(category);
+        let finds = |label: &str, binding: &str| {
+            everything || words.matches([label, group]) || keys_match(query, binding, is_mac)
+        };
         let mut items = Vec::new();
         for spec in SHORTCUT_SPECS.iter().filter(|s| s.category == category) {
             let Some(range) = ShortcutRange::of(spec.id) else {
@@ -133,7 +134,7 @@ pub fn shortcut_groups(
             if range.actions()[0] != spec.id {
                 continue;
             }
-            let whole = everything || words.matches([range.label()]);
+            let whole = everything || words.matches([range.label(), group]);
             let rows: Vec<ShortcutRow> = SHORTCUT_SPECS
                 .iter()
                 .filter(|s| ShortcutRange::of(s.id) == Some(range))
@@ -428,6 +429,15 @@ mod tests {
             labels(&defaults, "ctrl 3", false),
             ["Select terminal 3", "Switch to file tab 3"]
         );
+        for (category, name) in [
+            (ShortcutCategory::Navigation, "navigation"),
+            (ShortcutCategory::SurfacesAndPanels, "panels"),
+        ] {
+            let all = SHORTCUT_SPECS.iter().filter(|s| s.category == category);
+            let found = shortcut_groups(&defaults, None, name, true);
+            let (_, items) = found.iter().find(|(group, _)| *group == category).unwrap();
+            assert_eq!(items.len(), all.count(), "{name}");
+        }
         let keys = format_shortcut("Mod+Shift+P", true);
         assert_eq!(labels(&defaults, &keys, true), ["Open Command Palette"]);
     }

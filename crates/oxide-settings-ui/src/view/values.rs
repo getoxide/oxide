@@ -72,7 +72,7 @@ impl SettingsView {
             OptionId::RestoreSession => preferences::restore_session(storage),
             OptionId::ShowFooter => preferences::footer_shown(cx),
             OptionId::ServersOutside => preferences::servers_outside(cx),
-            OptionId::ShellConfig => self.terminal.settings.load_user_config,
+            OptionId::ShellConfig => self.terminal.values.shown.load_user_config,
             OptionId::AutoOpenPullRequests => preferences::auto_open_pull_requests(storage),
             _ => code_switch(&self.code_settings, id).unwrap_or(false),
         }
@@ -102,7 +102,7 @@ impl SettingsView {
             OptionId::ShowFooter => preferences::set_footer_shown(on, cx),
             OptionId::ServersOutside => preferences::set_servers_outside(on, cx),
             OptionId::ShellConfig => {
-                let mut next = self.terminal.settings;
+                let mut next = self.terminal.values.shown;
                 next.load_user_config = on;
                 self.save_terminal_settings(next, cx);
             }
@@ -129,7 +129,7 @@ impl SettingsView {
                 let secs = preferences::merged_pr_linger_secs(&CoreGlobal::read(cx).storage);
                 MERGED_PR_LINGER_OPTIONS.iter().position(|s| *s == secs)
             }
-            OptionId::Shell => self.terminal.shell_index(self.terminal.settings.shell),
+            OptionId::Shell => self.terminal.shell_index(self.terminal.values.shown.shell),
             _ => code_choice(&self.code_settings, id),
         }
     }
@@ -163,7 +163,7 @@ impl SettingsView {
         match id {
             OptionId::Theme => {
                 if let Some(name) = THEMES.get(index) {
-                    self.update_appearance(|a| a.theme_name = (*name).to_string(), cx);
+                    self.update_appearance(id, |a| a.theme_name = (*name).to_string(), cx);
                 }
             }
             OptionId::Oxygen => {
@@ -191,10 +191,10 @@ impl SettingsView {
             Control::Choice(_) => self.choice_value(id, cx) != self.default_choice(id),
             Control::Font(role) => font_changed(&OxideTheme::read(cx).appearance, role),
             Control::Shell => {
-                self.terminal.settings.shell != oxide_core::TerminalSettings::default().shell
+                self.terminal.values.shown.shell != oxide_core::TerminalSettings::default().shell
             }
             Control::Number => {
-                self.terminal.settings.ssh_upload_max_mb != DEFAULT_SSH_UPLOAD_MAX_MB
+                self.terminal.values.shown.ssh_upload_max_mb != DEFAULT_SSH_UPLOAD_MAX_MB
             }
             Control::Block => false,
         }
@@ -233,9 +233,9 @@ impl SettingsView {
                     self.set_choice(id, index, window, cx);
                 }
             }
-            Control::Font(role) => self.update_appearance(|a| reset_font(a, role), cx),
+            Control::Font(role) => self.update_appearance(id, |a| reset_font(a, role), cx),
             Control::Shell => {
-                let mut next = self.terminal.settings;
+                let mut next = self.terminal.values.shown;
                 next.shell = oxide_core::TerminalSettings::default().shell;
                 self.save_terminal_settings(next, cx);
                 self.sync_menus(window, cx);
@@ -264,7 +264,11 @@ impl SettingsView {
             SettingsPage::Shortcuts => self.reset_shortcuts(cx),
             // Written once: each write of Terminal settings goes through Core on its own.
             SettingsPage::Terminal => {
-                self.update_appearance(|a| reset_font(a, FontRole::Terminal), cx);
+                self.update_appearance(
+                    OptionId::TerminalFont,
+                    |a| reset_font(a, FontRole::Terminal),
+                    cx,
+                );
                 self.reset_terminal_settings(window, cx);
             }
             _ => {
@@ -297,6 +301,7 @@ impl SettingsView {
 
     pub(super) fn update_appearance(
         &mut self,
+        id: OptionId,
         change: impl FnOnce(&mut Appearance),
         cx: &mut Context<Self>,
     ) {
@@ -308,7 +313,7 @@ impl SettingsView {
                 self.appearance_error = None;
                 apply_theme(next, cx);
             }
-            Err(error) => self.appearance_error = Some(error.to_string()),
+            Err(error) => self.appearance_error = Some((id, error.to_string())),
         }
         cx.notify();
     }
