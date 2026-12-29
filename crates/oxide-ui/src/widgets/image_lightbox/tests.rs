@@ -356,12 +356,13 @@ fn the_image_grows_from_its_place_and_returns_to_it(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_image_grows_from_where_scrolling_left_it(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
-    // Enough frames for the page to be composited instead of laid out.
-    for _ in 0..6 {
+    // Enough frames for the page to be composited instead of laid out, and slow enough that it
+    // does not coast on afterwards, as it does on Linux.
+    for _ in 0..10 {
         fixture.update(cx, |window, cx| {
-            window.scroll("page", ScrollDelta::Pixels(point(px(0.0), px(-20.0))), cx);
+            window.scroll("page", ScrollDelta::Pixels(point(px(0.0), px(-8.0))), cx);
         });
-        fixture.frame(cx, 16);
+        fixture.frame(cx, 100);
     }
     fixture.settle(cx);
     let offset = fixture.page.read_with(cx, |page, _| page.scroll.offset().y);
