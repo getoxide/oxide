@@ -993,6 +993,7 @@ fn glyph_under_cursor(
     row: u16,
     col: u16,
     cursor: Bounds<Pixels>,
+    origin_x: Pixels,
     selected: bool,
     colors: &GridColors,
     layout: &GridLayoutState,
@@ -1009,7 +1010,7 @@ fn glyph_under_cursor(
     let (color, x) = if second_half {
         (
             colors.of_cell(cell, selected).0,
-            cursor.origin.x - layout.cell_width,
+            col_x(origin_x, layout.cell_width, col - 1),
         )
     } else {
         (colors.bg_default, cursor.origin.x)
@@ -1077,6 +1078,21 @@ fn glyph_under_cursor(
         strikethrough: None,
     };
     let force_width = (!wide && text.is_ascii()).then_some(layout.cell_width);
+    // A row draws its ASCII characters as runs, a cell width apart from where the run starts,
+    // which is not always the pixel the cell starts on. The character stays where it was.
+    let x = if force_width.is_some() {
+        let start = (0..col)
+            .rev()
+            .find_map(|before| {
+                let cell = screen.cell(row, before)?;
+                (cell.is_wide() || !cell.contents().is_ascii())
+                    .then(|| before + if cell.is_wide() { 2 } else { 1 })
+            })
+            .unwrap_or(0);
+        col_x(origin_x, layout.cell_width, start) + layout.cell_width * f32::from(col - start)
+    } else {
+        x
+    };
     let line = window.text_system().shape_line(
         text.to_string().into(),
         layout.font_size,
@@ -1743,7 +1759,14 @@ impl Element for TerminalGridElement {
                             let under = is_block_cursor(style).then(|| {
                                 let selected = cell_in_selection(row, col, self.selection);
                                 glyph_under_cursor(
-                                    screen, cursor_row, col, cell, selected, &colors, layout,
+                                    screen,
+                                    cursor_row,
+                                    col,
+                                    cell,
+                                    bounds.origin.x,
+                                    selected,
+                                    &colors,
+                                    layout,
                                     window,
                                 )
                             });
@@ -4264,6 +4287,31 @@ mod tests {
         let (_, window) = cx.add_window_view(|_, cx| CursorGrid::new(&[b'a'; 20], cx));
         window.run_until_parked();
         assert_eq!(painted_cursor(window), []);
+    }
+
+    #[gpui_kit::test]
+    async fn the_character_under_the_cursor_stays_where_its_row_drew_it(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+        // The fourth letter of a run, and a letter of the run that follows a wide character.
+        for (bytes, run_start, along) in [("abcd\x1b[4G", 0, 3.), ("中abc\x1b[5G", 2, 2.)] {
+            let (grid, window) = cx.add_window_view(|_, cx| CursorGrid::new(bytes.as_bytes(), cx));
+            window.run_until_parked();
+            let cell_width = window.update(|window, cx| terminal_cell_width(window, cx));
+            let frame = grid
+                .read_with(window, |grid, _| grid.cursor.frame())
+                .expect("a cursor");
+            let (_, origin) = frame.under.and_then(|under| under.text).expect("a letter");
+            assert_eq!(
+                origin.x,
+                col_x(px(0.), cell_width, run_start) + cell_width * along,
+                "{bytes:?}"
+            );
+        }
     }
 
     fn first_shaped_span(cache: &LineShapeCache) -> Rc<ShapedLine> {
