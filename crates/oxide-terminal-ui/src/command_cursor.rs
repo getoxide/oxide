@@ -14,8 +14,8 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{
     AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Focusable as _, Font,
-    Hsla, IntoElement, ParentElement as _, Pixels, Point, Render, StyleRefinement, Styled as _,
-    Window, canvas, div, point, px, size,
+    Hsla, IntoElement, ParentElement as _, Pixels, Point, Render, SharedString, StyleRefinement,
+    Styled as _, Window, canvas, div, point, px, size,
 };
 use oxide_ui::preferences::{CursorMovement, cursor_movement};
 
@@ -41,6 +41,8 @@ struct CommandCursorState {
     link: Rc<CursorLink>,
     motion: RefCell<CursorMotion>,
     context: RefCell<Option<FieldContext>>,
+    /// The field's text and the cursor's byte in it, when last followed.
+    text: RefCell<(SharedString, usize)>,
     /// Whether the field's caret is hidden and the cursor is drawn here.
     hiding: Cell<bool>,
 }
@@ -62,6 +64,7 @@ impl CommandCursor {
             link,
             motion: RefCell::default(),
             context: RefCell::default(),
+            text: RefCell::default(),
             hiding: Cell::new(false),
         });
         let shared = Rc::clone(&state);
@@ -173,10 +176,19 @@ impl CommandCursorState {
             .text_system()
             .ch_advance(font_id, font_size)
             .map_or(f32::from(font_size) * 0.6, f32::from);
+        let text = (field.value(), field.cursor());
+        let shape_x = snap(caret.origin.x) - f32::from(input.origin.x);
+        let (old, from) = self.text.replace(text.clone());
+        // What *Snappy* counts as one column is one character, however wide it is drawn.
+        let one_character = moved_one_character((&old, from), (&text.0, text.1));
+        let column_width = match motion.path() {
+            Some((_, at)) if one_character => column_width.max((shape_x - at.bounds().x).abs()),
+            _ => column_width,
+        };
         let target = CursorTarget {
             // Counted from the field, which grows upwards as the command wraps.
             shape: Rect {
-                x: snap(caret.origin.x) - f32::from(input.origin.x),
+                x: shape_x,
                 y: f32::from(caret.origin.y - input.origin.y),
                 width: (f32::from(caret.size.width) * scale).round().max(1.) / scale,
                 height: f32::from(caret.size.height),
@@ -259,5 +271,33 @@ fn editor_style(caret: Hsla, cx: &App) -> InputEditorStyle {
         editor_active_line: highlight.style.editor_active_line,
         editor_gutter_background: highlight.style.editor_gutter_background,
         fold_icon_renderer: None,
+    }
+}
+
+/// Whether the cursor got from `before` to `after`, each a text and the cursor's byte in it, by one
+/// character: over it, having typed it or having deleted it.
+fn moved_one_character((old, from): (&str, usize), (new, to): (&str, usize)) -> bool {
+    // A character that is gone is read in the text that had it.
+    let text = if new.len() < old.len() { old } else { new };
+    text.get(from.min(to)..from.max(to))
+        .is_some_and(|passed| passed.chars().count() == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_character_typed_deleted_or_passed_is_one_character() {
+        // Over it, either way.
+        assert!(moved_one_character(("a\u{65e5}", 4), ("a\u{65e5}", 1)));
+        assert!(moved_one_character(("a\u{65e5}", 1), ("a\u{65e5}", 4)));
+        // Typed and deleted.
+        assert!(moved_one_character(("a", 1), ("a\u{65e5}", 4)));
+        assert!(moved_one_character(("a\u{65e5}", 4), ("a", 1)));
+        // A word, a line and a change elsewhere are not.
+        assert!(!moved_one_character(("echo abc", 8), ("echo abc", 5)));
+        assert!(!moved_one_character(("echo abc", 8), ("echo ", 5)));
+        assert!(!moved_one_character(("ab", 2), ("ab", 2)));
     }
 }

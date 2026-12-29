@@ -53,6 +53,29 @@ fn carets(window: &mut Window) -> Vec<Painted> {
     })
 }
 
+/// Every quad of the last frame in the field's caret colour.
+fn painted_in_caret_colour(window: &mut Window) -> Vec<Painted> {
+    window.update(|window, cx| {
+        let color = gpui_kit::Background::from(cx.theme().caret);
+        let scale = window.scale_factor();
+        let logical = |value: gpui_kit::ScaledPixels| px(value.as_f32() / scale);
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| quad.background == color)
+            .map(|quad| {
+                gpui_kit::Bounds::new(
+                    point(logical(quad.bounds.origin.x), logical(quad.bounds.origin.y)),
+                    gpui_kit::size(
+                        logical(quad.bounds.size.width),
+                        logical(quad.bounds.size.height),
+                    ),
+                )
+            })
+            .collect()
+    })
+}
+
 #[track_caller]
 fn caret(window: &mut Window) -> Painted {
     let carets = carets(window);
@@ -523,4 +546,69 @@ async fn typing_and_moving_by_a_word_slide(cx: &mut gpui_kit::TestAppContext) {
     assert_eq!(caret(window), typed, "starts where it was");
     let word = *frames(window, 96).last().unwrap();
     assert!(word.origin.x < typed.origin.x);
+}
+
+fn choose(window: &mut Window, movement: oxide_ui::preferences::CursorMovement) {
+    window.update(|_, cx| oxide_ui::preferences::set_cursor_movement(movement, cx));
+    window.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn snappy_takes_one_character_at_once_and_slides_on_longer_moves(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    // The second character is two columns wide.
+    let (_view, window) = command_line(cx, "echo 日");
+    choose(window, oxide_ui::preferences::CursorMovement::Snappy);
+    let end = caret(window);
+
+    for keys in ["left", "right", "backspace"] {
+        window.simulate_keystrokes(keys);
+        window.run_until_parked();
+        let at = caret(window);
+        assert!(frames(window, 96).iter().all(|seen| *seen == at), "{keys}");
+    }
+    window.simulate_input("日");
+    window.run_until_parked();
+    assert!(frames(window, 96).iter().all(|seen| *seen == end), "typing");
+
+    window.simulate_keystrokes("home");
+    window.run_until_parked();
+    assert_eq!(caret(window), end, "a longer move slides");
+    assert!(frames(window, 160).last().unwrap().origin.x < end.origin.x);
+}
+
+/// *Elastic* stretches the bar, and slants it between rows, so what is painted is counted by its
+/// colour rather than by its shape.
+#[gpui_kit::test]
+async fn elastic_stretches_in_place_of_the_fields_caret_and_comes_to_rest_as_it(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_view, window) = command_line(cx, &"word ".repeat(80));
+    choose(window, oxide_ui::preferences::CursorMovement::Elastic);
+    let end = caret(window);
+    for keys in ["home", "end", "up"] {
+        let from = caret(window);
+        window.simulate_keystrokes(keys);
+        window.run_until_parked();
+        next_frame(window, 40);
+        let cursor = painted_in_caret_colour(window);
+        assert!(!cursor.is_empty(), "{keys}: stretched cursor on screen");
+        let (left, right) = cursor
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(left, right), part| {
+                (
+                    left.min(f32::from(part.left())),
+                    right.max(f32::from(part.right())),
+                )
+            });
+        assert!(right - left > 1.5 || keys == "up", "{keys}: {cursor:?}");
+        // Within *Elastic*'s 240 ms, and before the field's blink hides its caret.
+        next_frame(window, 200);
+        next_frame(window, 16);
+        let rest = caret(window);
+        assert_ne!(rest, from, "{keys}");
+        assert_eq!(painted_in_caret_colour(window), [rest], "{keys}: at rest");
+    }
+    assert!(caret(window).origin.y < end.origin.y);
 }
