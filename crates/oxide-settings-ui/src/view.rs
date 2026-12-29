@@ -6,6 +6,7 @@ use std::rc::Rc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
@@ -36,9 +37,10 @@ use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{
     self, AUTO_SAVE_DELAY_OPTIONS, AutoIndentOption, AutoSaveOption,
-    CURSOR_SURROUNDING_LINES_OPTIONS, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
-    MERGED_PR_LINGER_OPTIONS, MarkdownTablesOption, RenderWhitespaceOption, TAB_SIZE_OPTIONS,
-    WordWrapOption, footer_shown, set_footer_shown,
+    CURSOR_SURROUNDING_LINES_OPTIONS, CodeEditorSettings, CursorMovement, CursorMovementSetting,
+    LINE_HEIGHT_OPTIONS, LineNumbersOption, MERGED_PR_LINGER_OPTIONS, MarkdownTablesOption,
+    RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption, cursor_movement, footer_shown,
+    set_cursor_movement, set_footer_shown,
 };
 use oxide_ui::shortcuts::{
     ParsedShortcut, SETTINGS_CONTEXT, SHORTCUT_RECORDER_CONTEXT, SHORTCUT_SPECS, SettingsTab,
@@ -195,9 +197,9 @@ impl SettingsSectionId {
             Self::Projects => Some(
                 "Folders Oxide scans for Git repositories. By default, your home folder is scanned while skipping system and cache directories.",
             ),
-            Self::Terminal => {
-                Some("Applies to newly opened Terminals; running Terminals stay unaffected.")
-            }
+            Self::Terminal => Some(
+                "Cursor movement applies right away. The other options apply to Terminals you open from now on.",
+            ),
             Self::Code => Some("Editor options apply immediately to every open Code workspace."),
             Self::Session => None,
             Self::Shortcuts => Some(
@@ -788,6 +790,7 @@ impl SettingsView {
             cx.observe(&update_model, |_, _, cx| cx.notify()),
             cx.observe_global::<OxideTheme>(|_, cx| cx.notify()),
             cx.observe_global::<ShortcutsGlobal>(|_, cx| cx.notify()),
+            cx.observe_global::<CursorMovementSetting>(|_, cx| cx.notify()),
             cx.observe(&shortcut_search, |_, _, cx| cx.notify()),
             window.observe_window_appearance(|_, cx| {
                 let appearance = OxideTheme::read(cx).appearance.clone();
@@ -2263,11 +2266,48 @@ impl SettingsView {
                     )
                     .child(note_text(p, "MiB", 40.0)),
             ),
+            Self::cursor_movement_block(p, cx),
         ];
         if let Some(err) = self.terminal_error.clone() {
             rows.push(block(error_text(p, err)));
         }
         card(p, rows)
+    }
+
+    /// *Cursor movement*, with every choice explained under its name.
+    fn cursor_movement_block(p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+        let selected = CursorMovement::ALL
+            .iter()
+            .position(|movement| *movement == cursor_movement(cx));
+        let choices = CursorMovement::ALL.map(|movement| {
+            Radio::new(SharedString::from(format!(
+                "cursor-movement-{}",
+                enum_value(&movement)
+            )))
+            .label(movement.label())
+            .child(note_text(p, movement.description(), SECTION_NOTE_WIDTH))
+        });
+        block(
+            v_flex()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child("Cursor movement"),
+                )
+                .child(
+                    RadioGroup::vertical("cursor-movement")
+                        .selected_index(selected)
+                        .children(choices)
+                        .on_change(|index, _, cx| {
+                            if let Some(movement) = CursorMovement::ALL.get(*index) {
+                                set_cursor_movement(*movement, cx);
+                            }
+                        }),
+                ),
+        )
     }
 
     fn render_code(

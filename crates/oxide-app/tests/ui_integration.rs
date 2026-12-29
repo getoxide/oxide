@@ -10100,6 +10100,83 @@ fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn cursor_movement_is_named_checked_and_changed_from_the_keyboard(cx: &mut TestAppContext) {
+    use oxide_settings_ui::view::SettingsSectionId;
+    use oxide_ui::preferences::{CursorMovement, cursor_movement};
+    use oxide_ui::storage::keys;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+    let (handle, _) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.simulate_keystrokes(
+        handle,
+        if cfg!(target_os = "macos") {
+            "cmd-,"
+        } else {
+            "ctrl-,"
+        },
+    );
+    for _ in 0..(SettingsSectionId::Terminal as usize) {
+        cx.simulate_keystrokes(handle, "down");
+    }
+    cx.simulate_keystrokes(handle, "right");
+
+    let choices = ["cursor-movement-instant", "cursor-movement-smooth"];
+    let expect = |cx: &mut TestAppContext, checked: usize, focused: Option<usize>| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for (ix, id) in choices.into_iter().enumerate() {
+                let radio = window.find(id);
+                assert_eq!(radio.role(), Some(gpui_kit::Role::RadioButton), "{id}");
+                assert_eq!(radio.checked(), Some(ix == checked), "{id}");
+                if focused == Some(ix) {
+                    assert_eq!(radio.focused(), Some(true), "{id}");
+                }
+            }
+            assert_eq!(cursor_movement(cx), CursorMovement::ALL[checked]);
+        })
+        .expect("update window");
+    };
+    expect(cx, 1, None);
+    let top = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            choices.map(|id| window.find(id).bounds().top())
+        })
+        .expect("update window");
+    assert!(top[0] < top[1], "Instant comes first");
+
+    // Tab from the section's first control reaches the chosen radio; the arrows change it.
+    let mut reached = false;
+    for _ in 0..10 {
+        press_key(cx, handle, "tab");
+        reached = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("cursor-movement-smooth").focused() == Some(true)
+            })
+            .expect("update window");
+        if reached {
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches Cursor movement");
+    press_key(cx, handle, "up");
+    expect(cx, 0, Some(0));
+    assert_eq!(
+        storage.read_value(keys::CURSOR_MOVEMENT),
+        Some(serde_json::json!("instant"))
+    );
+    press_key(cx, handle, "down");
+    expect(cx, 1, Some(1));
+}
+
+#[gpui_kit::test]
 fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     use oxide_settings_ui::view::SettingsSectionId;
     use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
