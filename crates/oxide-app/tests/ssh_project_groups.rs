@@ -686,3 +686,78 @@ async fn reopening_oxide_does_not_auto_connect_restored_ssh_hosts(cx: &mut TestA
     core.shutdown();
     drop(server);
 }
+
+#[gpui_kit::test]
+async fn new_terminal_on_selected_ssh_terminal_opens_another_ssh_terminal_on_same_host(
+    cx: &mut TestAppContext,
+) {
+    let h = setup_with_storage(cx, &UiStorage::in_memory(), true);
+    let key = "oxide:prod-ssh";
+
+    h.handle
+        .update(cx, |_, window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                shell.open_ssh_terminal_on_host(key, window, cx);
+            });
+        })
+        .unwrap();
+    assert!(
+        wait_for(cx, Duration::from_secs(5), |cx| {
+            h.shell.read_with(cx, |s, cx| {
+                s.model()
+                    .read(cx)
+                    .selected_tab()
+                    .and_then(|t| t.ssh.as_ref())
+                    .is_some()
+            })
+        })
+        .await,
+        "expected the first SSH terminal to open and become selected"
+    );
+
+    let (tabs_before, local_before) = h.shell.read_with(cx, |s, cx| {
+        let m = s.model().read(cx);
+        (
+            m.tabs.len(),
+            m.tabs.iter().filter(|t| t.ssh.is_none()).count(),
+        )
+    });
+
+    h.handle
+        .update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(oxide_ui::shortcuts::NewTerminal), cx);
+        })
+        .unwrap();
+
+    assert!(
+        wait_for(cx, Duration::from_secs(5), |cx| {
+            h.shell.read_with(cx, |s, cx| {
+                let m = s.model().read(cx);
+                m.tabs
+                    .iter()
+                    .filter(|t| t.ssh.as_ref().is_some_and(|ssh| ssh.connection_key == key))
+                    .count()
+                    == 2
+            })
+        })
+        .await,
+        "NewTerminal on an SSH terminal must open another SSH terminal on the same host"
+    );
+
+    let (tabs_after, local_after) = h.shell.read_with(cx, |s, cx| {
+        let m = s.model().read(cx);
+        (
+            m.tabs.len(),
+            m.tabs.iter().filter(|t| t.ssh.is_none()).count(),
+        )
+    });
+    assert_eq!(
+        tabs_after,
+        tabs_before + 1,
+        "exactly one new terminal must open"
+    );
+    assert_eq!(
+        local_after, local_before,
+        "no local terminal may open while an SSH terminal is selected"
+    );
+}

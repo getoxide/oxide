@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Entity, Image, ImageFormat, IntoElement as _, ParentElement as _,
-    PathBuilder, Pixels, Point, RenderImage, ScrollHandle, Styled as _, Task, Window, canvas, div,
-    fill, point, px, size,
+    AnyElement, App, Bounds, Entity, Image, ImageFormat, IntoElement as _, ListAlignment,
+    ListState, ParentElement as _, PathBuilder, Pixels, Point, RenderImage, ScrollHandle,
+    Styled as _, Task, Window, canvas, div, fill, point, px, size,
 };
 
 use super::mermaid::MermaidCacheKey;
@@ -108,6 +108,68 @@ pub(crate) fn smooth_scroll_anchor_y(
         .map_or_else(|| f32::from(scroll_handle.offset().y), |anim| anim.target_y)
 }
 
+pub(crate) enum SmoothScrollDriver {
+    Handle(ScrollHandle),
+    List(ListState),
+}
+
+impl SmoothScrollDriver {
+    fn max_y(&self) -> f32 {
+        match self {
+            Self::Handle(handle) => f32::from(handle.max_offset().y.max(px(0.0))),
+            Self::List(list) => f32::from(list.max_offset_for_scrollbar().y.max(px(0.0))),
+        }
+    }
+
+    fn current_y(&self) -> f32 {
+        match self {
+            Self::Handle(handle) => f32::from(handle.offset().y),
+            Self::List(list) => f32::from(list.scroll_px_offset_for_scrollbar().y),
+        }
+    }
+
+    fn set_y(&self, y: f32) {
+        match self {
+            Self::Handle(handle) => {
+                let mut offset = handle.offset();
+                offset.y = px(y);
+                handle.set_offset(offset);
+            }
+            Self::List(list) => {
+                list.set_offset_from_scrollbar(point(px(0.0), px(y)));
+            }
+        }
+    }
+}
+
+pub(crate) fn smooth_scroll_anchor_list_y(
+    animator: &Rc<RefCell<SmoothScrollAnimator>>,
+    list_state: &ListState,
+) -> f32 {
+    animator.borrow().active.map_or_else(
+        || f32::from(list_state.scroll_px_offset_for_scrollbar().y),
+        |anim| anim.target_y,
+    )
+}
+
+pub(crate) fn start_smooth_list_scroll(
+    animator: &Rc<RefCell<SmoothScrollAnimator>>,
+    list_state: &ListState,
+    target_y: f32,
+    duration_secs: f32,
+    window: &mut Window,
+    cx: &App,
+) {
+    start_smooth_scroll_with_driver(
+        animator,
+        SmoothScrollDriver::List(list_state.clone()),
+        target_y,
+        duration_secs,
+        window,
+        cx,
+    );
+}
+
 pub(crate) fn start_smooth_scroll(
     animator: &Rc<RefCell<SmoothScrollAnimator>>,
     scroll_handle: &ScrollHandle,
@@ -116,14 +178,30 @@ pub(crate) fn start_smooth_scroll(
     window: &mut Window,
     cx: &App,
 ) {
-    let max_y = f32::from(scroll_handle.max_offset().y.max(px(0.0)));
+    start_smooth_scroll_with_driver(
+        animator,
+        SmoothScrollDriver::Handle(scroll_handle.clone()),
+        target_y,
+        duration_secs,
+        window,
+        cx,
+    );
+}
+
+fn start_smooth_scroll_with_driver(
+    animator: &Rc<RefCell<SmoothScrollAnimator>>,
+    driver: SmoothScrollDriver,
+    target_y: f32,
+    duration_secs: f32,
+    window: &mut Window,
+    cx: &App,
+) {
+    let max_y = driver.max_y();
     let clamped_target = target_y.clamp(-max_y, 0.0);
-    let mut offset = scroll_handle.offset();
-    let start_y = f32::from(offset.y);
+    let start_y = driver.current_y();
     if (clamped_target - start_y).abs() < 0.5 || cx.reduce_motion() {
         cancel_smooth_scroll(animator);
-        offset.y = px(clamped_target);
-        scroll_handle.set_offset(offset);
+        driver.set_y(clamped_target);
         window.refresh();
         return;
     }
@@ -144,13 +222,13 @@ pub(crate) fn start_smooth_scroll(
         }
     };
     if should_schedule {
-        schedule_smooth_scroll_tick(Rc::clone(animator), scroll_handle.clone(), window);
+        schedule_smooth_scroll_tick(Rc::clone(animator), driver, window);
     }
 }
 
 fn schedule_smooth_scroll_tick(
     animator: Rc<RefCell<SmoothScrollAnimator>>,
-    scroll_handle: ScrollHandle,
+    driver: SmoothScrollDriver,
     window: &Window,
 ) {
     window.on_next_frame(move |window, cx| {
@@ -182,12 +260,10 @@ fn schedule_smooth_scroll_tick(
         let Some((next_y, reschedule)) = next_step else {
             return;
         };
-        let mut offset = scroll_handle.offset();
-        offset.y = px(next_y);
-        scroll_handle.set_offset(offset);
+        driver.set_y(next_y);
         window.refresh();
         if reschedule {
-            schedule_smooth_scroll_tick(animator, scroll_handle, window);
+            schedule_smooth_scroll_tick(animator, driver, window);
         }
     });
 }
@@ -373,7 +449,6 @@ impl LocalMermaidDiagram {
 }
 
 /// Preview-owned state. Editor tabs keep navigation and text-buffer state separately.
-#[derive(Default)]
 pub(crate) struct PreviewState {
     pub(crate) content: String,
     pub(crate) delimited_table: Option<DelimitedTable>,
@@ -388,12 +463,40 @@ pub(crate) struct PreviewState {
     pub(crate) vector_generation: u64,
     pub(crate) vector_task: Option<Task<()>>,
     pub(crate) image_inspection: Option<Entity<ImageInspectionState>>,
+    pub(crate) markdown_list_state: ListState,
     pub(crate) markdown_scroll_handle: ScrollHandle,
     pub(crate) markdown_middle_scroll: Option<MiddleScrollState>,
     pub(crate) markdown_smooth_scroll: Rc<RefCell<SmoothScrollAnimator>>,
     pub(crate) delimited_scroll_handle: ScrollHandle,
     pub(crate) delimited_middle_scroll: Option<MiddleScrollState>,
     pub(crate) delimited_smooth_scroll: Rc<RefCell<SmoothScrollAnimator>>,
+}
+
+impl Default for PreviewState {
+    fn default() -> Self {
+        Self {
+            content: String::new(),
+            delimited_table: None,
+            markdown_images: HashMap::new(),
+            markdown_image_generation: 0,
+            mermaid_diagrams: HashMap::new(),
+            mermaid_generation: 0,
+            update_generation: 0,
+            update_task: None,
+            raster_error: None,
+            vector_error: None,
+            vector_generation: 0,
+            vector_task: None,
+            image_inspection: None,
+            markdown_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            markdown_scroll_handle: ScrollHandle::default(),
+            markdown_middle_scroll: None,
+            markdown_smooth_scroll: Rc::default(),
+            delimited_scroll_handle: ScrollHandle::default(),
+            delimited_middle_scroll: None,
+            delimited_smooth_scroll: Rc::default(),
+        }
+    }
 }
 
 impl PreviewState {

@@ -2950,6 +2950,18 @@ pub fn render_markdown_image(
         None if loadable => render_image_loading_placeholder(&alt, radius, cx),
         Some(ImageEntry::Loading) => render_image_loading_placeholder(&alt, radius, cx),
         _ => {
+            if let Some(badge) = parse_shields_badge(&url) {
+                let on_open_external_link = Rc::clone(&md.on_open_external_link);
+                let open_url = url.clone();
+                return render_shields_badge(
+                    SharedString::from(format!("{base_id}-badge-{seg_idx}")),
+                    &alt,
+                    &badge,
+                    Some(Box::new(move |_, window, cx| {
+                        on_open_external_link(open_url.clone(), window, cx);
+                    })),
+                );
+            }
             let on_open_external_link = Rc::clone(&md.on_open_external_link);
             let open_url = url.clone();
             let retry_url = url;

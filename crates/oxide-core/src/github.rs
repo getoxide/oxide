@@ -262,6 +262,10 @@ pub enum CheckState {
 pub struct PullRequestCheck {
     pub name: String,
     pub state: CheckState,
+    /// Waiting for a runner to start (e.g. `QUEUED`, `WAITING`, `REQUESTED`, `PENDING`),
+    /// as opposed to actively executing (`IN_PROGRESS`). Only meaningful when `state == Pending`.
+    #[serde(default)]
+    pub queued: bool,
     /// Where GitHub shows the run, to find out why it failed.
     pub url: Option<String>,
     /// Whether branch protection requires it to pass before merging. GitHub's merge box counts
@@ -1176,6 +1180,14 @@ fn check_from(v: &serde_json::Value) -> PullRequestCheck {
             }
         }
     };
+    // A pending check is waiting for a runner unless GitHub already reports it executing.
+    let queued = if state != CheckState::Pending {
+        false
+    } else if is_status {
+        true
+    } else {
+        v["status"].as_str() != Some("IN_PROGRESS")
+    };
     PullRequestCheck {
         // Check runs have a `name`, commit statuses a `context`.
         name: v["name"]
@@ -1184,6 +1196,7 @@ fn check_from(v: &serde_json::Value) -> PullRequestCheck {
             .unwrap_or_default()
             .to_string(),
         state,
+        queued,
         // Check runs have a `detailsUrl`, commit statuses a `targetUrl`.
         url: v["detailsUrl"]
             .as_str()
@@ -3467,6 +3480,52 @@ mod auth_status_tests {
             "conclusion": null,
         });
         assert_eq!(check_from(&actually_running).state, CheckState::Pending);
+    }
+
+    #[test]
+    fn check_from_marks_checks_waiting_for_a_runner_as_queued() {
+        let queued = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "rust (ubuntu)",
+            "status": "QUEUED",
+            "conclusion": null,
+        });
+        let parsed = check_from(&queued);
+        assert_eq!(parsed.state, CheckState::Pending);
+        assert!(parsed.queued);
+
+        let waiting = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "rust (windows)",
+            "status": "WAITING",
+            "conclusion": null,
+        });
+        let parsed = check_from(&waiting);
+        assert_eq!(parsed.state, CheckState::Pending);
+        assert!(parsed.queued);
+    }
+
+    #[test]
+    fn check_from_does_not_mark_running_or_finished_checks_as_queued() {
+        let running = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "rust (macos)",
+            "status": "IN_PROGRESS",
+            "conclusion": null,
+        });
+        let parsed = check_from(&running);
+        assert_eq!(parsed.state, CheckState::Pending);
+        assert!(!parsed.queued);
+
+        let finished = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "changes",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        });
+        let parsed = check_from(&finished);
+        assert_eq!(parsed.state, CheckState::Success);
+        assert!(!parsed.queued);
     }
 
     #[test]

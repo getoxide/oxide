@@ -519,6 +519,7 @@ mod tests {
             url: None,
             required,
             timed_out: false,
+            queued: false,
             run_id: None,
         }
     }

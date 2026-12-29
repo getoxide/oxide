@@ -38,7 +38,7 @@ use gpui_kit::{
 
 use local_servers::LocalServersItem;
 use memory::MemoryItem;
-use oxide_ui::preferences::{OxygenMode, footer_shown};
+use oxide_ui::preferences::footer_shown;
 use oxide_ui::theme::OxideTheme;
 use oxygen::OxygenItem;
 use reading::MachineReading;
@@ -128,8 +128,6 @@ pub struct FooterView {
     /// From left to right.
     items: Vec<FooterItem>,
     terminals: Terminals,
-    /// Also in `items`; the command palette sets its mode.
-    oxygen: Entity<OxygenItem>,
     /// Also in `items`; the command palette opens their lists.
     local_servers: Entity<LocalServersItem>,
     ssh_hosts: Entity<SshHostsItem>,
@@ -172,13 +170,12 @@ impl FooterView {
             focus_handle: cx.focus_handle(),
             density,
             items: vec![
-                FooterItem::new(oxygen.clone(), cx),
+                FooterItem::new(oxygen, cx),
                 FooterItem::new(memory, cx),
                 FooterItem::new(local_servers.clone(), cx),
                 FooterItem::new(ssh_hosts.clone(), cx),
             ],
             terminals,
-            oxygen,
             local_servers,
             ssh_hosts,
         }
@@ -209,11 +206,6 @@ impl FooterView {
                 cx.notify();
             }
         });
-    }
-
-    /// Sets the Oxygen mode, the Footer shown or not.
-    pub fn set_oxygen(&self, mode: OxygenMode, cx: &mut App) {
-        self.oxygen.update(cx, |item, cx| item.set_mode(mode, cx));
     }
 
     /// Opens the Local servers list, the Footer shown or not.

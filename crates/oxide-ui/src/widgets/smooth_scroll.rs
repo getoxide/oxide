@@ -16,7 +16,7 @@ use gpui_kit::{
     point, px,
 };
 
-const SMOOTH_TAU_SECS: f32 = 0.045;
+const SMOOTH_TAU_SECS: f32 = 0.070;
 const MIN_DT_SECS: f32 = 1.0 / 240.0;
 const MAX_DT_SECS: f32 = 0.050;
 const SNAP_EPSILON_LINES: f32 = 0.015;
@@ -236,6 +236,10 @@ impl SmoothWheelCore {
         }
 
         let dt = elapsed_dt(self.last_step_at, now);
+        if dt == 0.0 {
+            self.last_step_at = Some(now);
+            return None;
+        }
         let alpha = ease_alpha(dt);
 
         let step_x = step_axis(&mut self.remaining_x, alpha, SNAP_EPSILON_LINES);
@@ -304,6 +308,10 @@ impl SmoothPixelEase {
             return None;
         }
         let dt = elapsed_dt(self.last_step_at, now);
+        if dt == 0.0 {
+            self.last_step_at = Some(now);
+            return None;
+        }
         let alpha = ease_alpha(dt);
         let step = step_axis(&mut self.remaining, alpha, SNAP_EPSILON_PX);
         self.last_step_at = (!self.is_idle()).then_some(now);
@@ -313,10 +321,10 @@ impl SmoothPixelEase {
 
 fn elapsed_dt(last_step_at: Option<Instant>, now: Instant) -> f32 {
     last_step_at
-        .map_or(MIN_DT_SECS, |prev| {
+        .map_or(0.0, |prev| {
             now.saturating_duration_since(prev).as_secs_f32()
         })
-        .clamp(MIN_DT_SECS, MAX_DT_SECS)
+        .clamp(0.0, MAX_DT_SECS)
 }
 
 fn ease_alpha(dt: f32) -> f32 {
@@ -758,8 +766,8 @@ mod tests {
     }
 
     #[test]
-    fn conserves_total_distance_at_60hz_and_120hz() {
-        for frame_ms in [16u64, 8u64] {
+    fn conserves_total_distance_at_60hz_120hz_and_144hz() {
+        for frame_us in [16_667u64, 8_333u64, 6_944u64] {
             let mut core = SmoothWheelCore::default();
             let t0 = Instant::now();
             assert!(core.push_lines(0.0, -3.0, t0));
@@ -768,7 +776,7 @@ mod tests {
             let mut frames = 0_u32;
             let mut t = t0;
             while let Some((dx, dy)) = core.advance({
-                t += Duration::from_millis(frame_ms);
+                t += Duration::from_micros(frame_us);
                 t
             }) {
                 assert_eq!(dx, 0.0);
@@ -777,13 +785,27 @@ mod tests {
                 assert!(frames < 120, "failed to settle within 120 frames");
             }
 
-            assert!(frames > 2, "expected multi-frame smoothing at {frame_ms}ms");
+            assert!(frames > 2, "expected multi-frame smoothing at {frame_us}us");
             assert!(
                 (total_y - (-3.0)).abs() < 1e-4,
                 "expected exact distance -3.0, got {total_y}"
             );
             assert!(core.is_idle());
         }
+    }
+
+    #[test]
+    fn partial_first_frame_does_not_inflate_dt() {
+        let mut core = SmoothWheelCore::default();
+        let t0 = Instant::now();
+        assert!(core.push_lines(0.0, -3.0, t0));
+        let (_, partial_dy) = core.advance(t0 + Duration::from_micros(500)).unwrap();
+        let expected_partial = -3.0 * (1.0 - (-0.0005_f32 / SMOOTH_TAU_SECS).exp());
+        assert!(
+            (partial_dy - expected_partial).abs() < 1e-4,
+            "partial first frame inflated: got {partial_dy}, expected {expected_partial}"
+        );
+        assert_eq!(core.advance(t0 + Duration::from_micros(500)), None);
     }
 
     #[test]

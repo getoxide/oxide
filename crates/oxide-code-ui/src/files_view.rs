@@ -451,8 +451,8 @@ impl FilesView {
         cx.notify();
     }
 
-    /// Returns the effective Git status of a row (bubbling descendant changes up to folders
-    /// and propagating `Ignored` from ancestor directories).
+    /// Returns the effective Git status of a row (bubbling descendant changes up to folders;
+    /// `Ignored` applies only to entries directly marked `Ignored`).
     pub fn git_status_for(&self, path: &str, is_dir: bool) -> Option<oxide_core::GitFileStatus> {
         entry_git_status(&self.git_statuses, path, is_dir)
     }
@@ -1882,6 +1882,19 @@ impl Render for FilesView {
                                                     is_dir: drag.is_dir,
                                                 })
                                             })
+                                            // Leaving the window with a local row hands the file to the
+                                            // OS as a native external drag; an SSH path has nowhere to go.
+                                            .external_drag_payload(|drag: &DraggedFilePath, _, _| {
+                                                if drag.ssh_connection_key.is_some() {
+                                                    return None;
+                                                }
+                                                Some(gpui_kit::ExternalDragPayload::Files(
+                                                    gpui_kit::FileDragPaths::new([(
+                                                        drag.full_path.clone(),
+                                                        drag.is_dir,
+                                                    )]),
+                                                ))
+                                            })
                                             .on_click(cx.listener(
                                                 move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                                                     this.focus_handle.focus(window, cx);
@@ -2569,7 +2582,7 @@ mod tests {
     }
 
     #[test]
-    fn entry_git_status_bubbles_changes_and_inherits_ignored() {
+    fn entry_git_status_bubbles_changes_but_not_ignored_ancestors() {
         let mut map = HashMap::new();
         map.insert("src/a.rs".to_string(), oxide_core::GitFileStatus::Untracked);
         map.insert(
@@ -2590,10 +2603,7 @@ mod tests {
             entry_git_status(&map, "target", true),
             Some(oxide_core::GitFileStatus::Ignored)
         );
-        assert_eq!(
-            entry_git_status(&map, "target/debug/app", false),
-            Some(oxide_core::GitFileStatus::Ignored)
-        );
+        assert_eq!(entry_git_status(&map, "target/debug/oxide", false), None);
         assert_eq!(entry_git_status(&map, "README.md", false), None);
     }
 }
@@ -2602,7 +2612,8 @@ mod tests {
 ///
 /// - Direct matches win.
 /// - Folders bubble up the highest-priority non-`Ignored` status among descendants.
-/// - Entries under an `Ignored` ancestor directory inherit `Ignored`.
+/// - `Ignored` applies only to entries directly marked `Ignored`; children of an ignored
+///   ancestor directory do not inherit it and are not dimmed.
 #[allow(
     clippy::items_after_test_module,
     reason = "public helper kept beside the git status tests at the end of the file"
@@ -2626,17 +2637,7 @@ pub fn entry_git_status(
                 best = Some(status);
             }
         }
-        if best.is_some() {
-            return best;
-        }
-    }
-    // Check whether any ancestor directory is marked `Ignored`.
-    let mut cursor = path;
-    while let Some((parent, _)) = cursor.rsplit_once('/') {
-        if statuses.get(parent) == Some(&oxide_core::GitFileStatus::Ignored) {
-            return Some(oxide_core::GitFileStatus::Ignored);
-        }
-        cursor = parent;
+        return best;
     }
     None
 }

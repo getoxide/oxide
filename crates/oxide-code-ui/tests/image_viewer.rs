@@ -286,7 +286,8 @@ impl Viewer {
             ScrollDelta::Lines(point(0., lines)),
             Modifiers::default(),
         );
-        for _ in 0..8 {
+        for _ in 0..30 {
+            cx.executor().advance_clock(Duration::from_millis(16));
             self.act(cx, |window, cx| {
                 window.simulate_next_frame(cx);
                 window.render_frame(cx);

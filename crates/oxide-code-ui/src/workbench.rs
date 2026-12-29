@@ -98,7 +98,6 @@ use super::preview_state::{
     LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState, RasterLoad,
     RasterPreviewError, cancel_smooth_scroll, middle_scroll_velocity,
     render_middle_scroll_indicator, smooth_scroll_anchor_y, start_smooth_scroll,
-    step_middle_scroll,
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::visuals::bracket_pair_colors;
@@ -898,8 +897,14 @@ impl CodeWorkbenchView {
     }
 
     pub fn active_markdown_scroll_y(&self) -> Option<f32> {
-        self.active_tab()
-            .map(|t| f32::from(t.preview_state.markdown_scroll_handle.offset().y))
+        self.active_tab().map(|t| {
+            let list_state = &t.preview_state.markdown_list_state;
+            if list_state.item_count() > 0 {
+                f32::from(list_state.scroll_px_offset_for_scrollbar().y)
+            } else {
+                f32::from(t.preview_state.markdown_scroll_handle.offset().y)
+            }
+        })
     }
 
     pub fn active_delimited_scroll_y(&self) -> Option<f32> {
