@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Entity, Image, ImageFormat, IntoElement as _, ParentElement as _,
-    PathBuilder, Pixels, Point, RenderImage, ScrollHandle, Styled as _, Task, Window, canvas, div,
-    fill, point, px, size,
+    AnyElement, App, Bounds, Entity, Image, ImageFormat, IntoElement as _, ListAlignment,
+    ListState, ParentElement as _, PathBuilder, Pixels, Point, RenderImage, ScrollHandle,
+    Styled as _, Task, Window, canvas, div, fill, point, px, size,
 };
 
 use super::mermaid::MermaidCacheKey;
@@ -373,7 +373,6 @@ impl LocalMermaidDiagram {
 }
 
 /// Preview-owned state. Editor tabs keep navigation and text-buffer state separately.
-#[derive(Default)]
 pub(crate) struct PreviewState {
     pub(crate) content: String,
     pub(crate) delimited_table: Option<DelimitedTable>,
@@ -388,12 +387,40 @@ pub(crate) struct PreviewState {
     pub(crate) vector_generation: u64,
     pub(crate) vector_task: Option<Task<()>>,
     pub(crate) image_inspection: Option<Entity<ImageInspectionState>>,
+    pub(crate) markdown_list_state: ListState,
     pub(crate) markdown_scroll_handle: ScrollHandle,
     pub(crate) markdown_middle_scroll: Option<MiddleScrollState>,
     pub(crate) markdown_smooth_scroll: Rc<RefCell<SmoothScrollAnimator>>,
     pub(crate) delimited_scroll_handle: ScrollHandle,
     pub(crate) delimited_middle_scroll: Option<MiddleScrollState>,
     pub(crate) delimited_smooth_scroll: Rc<RefCell<SmoothScrollAnimator>>,
+}
+
+impl Default for PreviewState {
+    fn default() -> Self {
+        Self {
+            content: String::new(),
+            delimited_table: None,
+            markdown_images: HashMap::new(),
+            markdown_image_generation: 0,
+            mermaid_diagrams: HashMap::new(),
+            mermaid_generation: 0,
+            update_generation: 0,
+            update_task: None,
+            raster_error: None,
+            vector_error: None,
+            vector_generation: 0,
+            vector_task: None,
+            image_inspection: None,
+            markdown_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            markdown_scroll_handle: ScrollHandle::default(),
+            markdown_middle_scroll: None,
+            markdown_smooth_scroll: Rc::default(),
+            delimited_scroll_handle: ScrollHandle::default(),
+            delimited_middle_scroll: None,
+            delimited_smooth_scroll: Rc::default(),
+        }
+    }
 }
 
 impl PreviewState {

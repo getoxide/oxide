@@ -4,6 +4,7 @@ use super::*;
 use crate::preview_state::SmoothScrollAnimator;
 use gpui_kit::base::text::TextViewState;
 use gpui_kit::component::scroll::ScrollbarMode;
+use gpui_kit::{ListState, list};
 
 /// Pre-parsed Markdown preview state cached per tab so 144 Hz scroll repaints
 /// do not re-run frontmatter extraction, segment splitting, ID hashing, or
@@ -189,6 +190,133 @@ fn local_image_frame(
     })
 }
 
+/// Whether a remote image renders as a badge chip inline with surrounding prose
+/// instead of a full-width block.
+fn is_inline_remote_item(url: &str, project_id: Option<u32>) -> bool {
+    parse_shields_badge(url).is_some()
+        || parse_release_badge(url).is_some()
+        || (url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+            && !(project_id.is_some() && is_github_image_url(url)))
+}
+
+/// One virtualized Markdown preview block: the frontmatter properties card, or a
+/// single renderable unit of the document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownListEntry {
+    Metadata,
+    CenteredLinks {
+        idx: usize,
+    },
+    Text {
+        idx: usize,
+    },
+    TablePart {
+        idx: usize,
+        part_ix: usize,
+    },
+    /// Consecutive inline badge images drawn as one wrapping row; `end` is exclusive.
+    InlineRemoteRow {
+        start: usize,
+        end: usize,
+    },
+    Image {
+        idx: usize,
+    },
+    Mermaid {
+        idx: usize,
+    },
+}
+
+/// Flattens the prepared preview into the index the virtualized renderer draws.
+/// Pure structure — no text views are created — so it is cheap enough to recompute
+/// per frame and compare against the previous index before resetting the list.
+fn markdown_list_entries(
+    prepared: &CachedMarkdownPreview,
+    project_id: Option<u32>,
+) -> Vec<MarkdownListEntry> {
+    let mut entries: Vec<MarkdownListEntry> = Vec::new();
+    if !prepared.metadata.is_empty() {
+        entries.push(MarkdownListEntry::Metadata);
+    }
+    let mut idx = 0usize;
+    while idx < prepared.items.len() {
+        if prepared.items[idx].centered_links.is_some() {
+            entries.push(MarkdownListEntry::CenteredLinks { idx });
+            idx += 1;
+            continue;
+        }
+        match &prepared.segments[idx] {
+            MarkdownSegment::Text(_) => {
+                let parts = &prepared.table_parts[idx];
+                if parts.is_empty() {
+                    entries.push(MarkdownListEntry::Text { idx });
+                } else {
+                    for part_ix in 0..parts.len() {
+                        entries.push(MarkdownListEntry::TablePart { idx, part_ix });
+                    }
+                }
+                idx += 1;
+            }
+            MarkdownSegment::Image { url, .. } if is_inline_remote_item(url, project_id) => {
+                let start = idx;
+                while idx < prepared.items.len()
+                    && let MarkdownSegment::Image { url, .. } = &prepared.segments[idx]
+                    && is_inline_remote_item(url, project_id)
+                {
+                    idx += 1;
+                }
+                entries.push(MarkdownListEntry::InlineRemoteRow { start, end: idx });
+            }
+            MarkdownSegment::Image { .. } => {
+                entries.push(MarkdownListEntry::Image { idx });
+                idx += 1;
+            }
+            MarkdownSegment::Mermaid { .. } => {
+                entries.push(MarkdownListEntry::Mermaid { idx });
+                idx += 1;
+            }
+        }
+    }
+    entries
+}
+
+/// Renders one preview image, reading the active tab's image cache through the workbench
+/// because `render_local_markdown_image` owns that lookup.
+fn render_preview_image(
+    workbench: &WeakEntity<CodeWorkbenchView>,
+    cx: &mut App,
+    segment_id: MarkdownSegmentId,
+    (alt, url): (&str, &str),
+    hints: &MarkdownImageHints,
+) -> AnyElement {
+    let view = workbench.clone();
+    workbench
+        .update(cx, |this, cx| {
+            let Some(tab) = this.active_tab() else {
+                return div().into_any_element();
+            };
+            this.render_local_markdown_image(tab, segment_id, (alt, url), hints, &view, cx)
+        })
+        .unwrap_or_else(|_| div().into_any_element())
+}
+
+/// Renders one Mermaid diagram, reading the active tab's diagram cache through the workbench.
+fn render_preview_mermaid(
+    workbench: &WeakEntity<CodeWorkbenchView>,
+    cx: &mut App,
+    segment_id: MarkdownSegmentId,
+    source: &str,
+) -> AnyElement {
+    workbench
+        .update(cx, |this, cx| {
+            let Some(tab) = this.active_tab() else {
+                return div().into_any_element();
+            };
+            CodeWorkbenchView::render_local_mermaid_diagram(tab, segment_id, source, cx)
+        })
+        .unwrap_or_else(|_| div().into_any_element())
+}
+
 /// The Markdown preview's scroll surface, isolated into its own `Render` entity so a scroll
 /// wheel `notify` repaints only the preview instead of rebuilding the whole `CodeWorkbenchView`
 /// (tab bar, file tree, toolbar, split pane).
@@ -204,126 +332,225 @@ struct MarkdownPreviewSurface {
     markdown_tables: preferences::MarkdownTablesOption,
     project_id: Option<u32>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
-}
-
-impl MarkdownPreviewSurface {
-    /// Renders one preview image, reading the active tab's image cache through the workbench
-    /// because `render_local_markdown_image` owns that lookup.
-    fn render_preview_image(
-        &self,
-        cx: &mut Context<Self>,
-        segment_id: MarkdownSegmentId,
-        (alt, url): (&str, &str),
-        hints: &MarkdownImageHints,
-    ) -> AnyElement {
-        self.workbench
-            .update(cx, |this, cx| {
-                let Some(tab) = this.active_tab() else {
-                    return div().into_any_element();
-                };
-                this.render_local_markdown_image(
-                    tab,
-                    segment_id,
-                    (alt, url),
-                    hints,
-                    &cx.entity().downgrade(),
-                    cx,
-                )
-            })
-            .unwrap_or_else(|_| div().into_any_element())
-    }
-
-    /// Renders one Mermaid diagram, reading the active tab's diagram cache through the workbench.
-    fn render_preview_mermaid(
-        &self,
-        cx: &mut Context<Self>,
-        segment_id: MarkdownSegmentId,
-        source: &str,
-    ) -> AnyElement {
-        self.workbench
-            .update(cx, |this, cx| {
-                let Some(tab) = this.active_tab() else {
-                    return div().into_any_element();
-                };
-                CodeWorkbenchView::render_local_mermaid_diagram(tab, segment_id, source, cx)
-            })
-            .unwrap_or_else(|_| div().into_any_element())
-    }
+    list_state: ListState,
+    entries: Vec<MarkdownListEntry>,
 }
 
 impl Render for MarkdownPreviewSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(ms) = self.middle_scroll
-            && step_middle_scroll(ms, &self.scroll_handle, false, true)
-        {
-            window.request_animation_frame();
+        // Middle-click autoscroll steps the virtualized list directly; the
+        // scroll handle no longer drives the preview surface.
+        if let Some(ms) = self.middle_scroll {
+            let (_, vy) = middle_scroll_velocity(ms, false, true);
+            if vy != 0.0 {
+                self.list_state.scroll_by(px(vy));
+                window.request_animation_frame();
+            }
         }
-        let palette = OxideTheme::read(cx).palette;
         let view = self.workbench.clone();
         let scroll_handle = self.scroll_handle.clone();
-        let prepared = &self.prepared;
-        let items = &prepared.items;
-        let segments = &prepared.segments;
-        let segment_ids = &prepared.segment_ids;
-        let project_id = self.project_id;
-        let copied_code_block = self.copied_code_block;
+        let prepared = Rc::clone(&self.prepared);
 
-        let is_inline_remote_item = |url: &str| {
-            parse_shields_badge(url).is_some()
-                || parse_release_badge(url).is_some()
-                || (url::Url::parse(url)
-                    .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
-                    && !(project_id.is_some() && is_github_image_url(url)))
-        };
+        // The flat block index drives `ListState`; measured item heights and the
+        // scroll offset are only cleared when the index itself changes, so scroll
+        // frames never reset the list.
+        let entries = markdown_list_entries(&prepared, self.project_id);
+        if entries != self.entries {
+            self.entries = entries.clone();
+            self.list_state.reset(entries.len());
+        }
+        let total_entries = entries.len();
 
         let md_style = obsidian_markdown_text_view_style(self.markdown_tables, cx);
         let inline_code_style = obsidian_inline_code_style(cx);
         let blockquote_style = obsidian_blockquote_style(cx);
         let list_style = obsidian_list_style(cx);
         let extensions = obsidian_markdown_extensions();
+        let markdown_views = Rc::clone(&self.markdown_views);
+        let tab_path = self.tab_path.clone();
+        let copied_code_block = self.copied_code_block;
+        let reveal_scroll = scroll_handle.clone();
 
-        let mut rendered_blocks: Vec<AnyElement> = Vec::with_capacity(items.len());
-        let mut idx = 0usize;
-        while idx < items.len() {
-            let item = &items[idx];
-            let segment_id = segment_ids[idx];
-            if let Some((links, separator)) = &item.centered_links {
-                let mut row_children: Vec<AnyElement> = Vec::with_capacity(links.len() * 2);
-                for (link_ix, link) in links.iter().enumerate() {
-                    if link_ix > 0 {
+        let list_view = view.clone();
+        let markdown_list = list(self.list_state.clone(), move |ix, window, cx| {
+            let palette = OxideTheme::read(cx).palette;
+            let Some(entry) = entries.get(ix).copied() else {
+                return div().into_any_element();
+            };
+            let make_text_view = |state: &Entity<TextViewState>| {
+                let view_for_copy = list_view.clone();
+                let view_for_link = list_view.clone();
+                let reveal_scroll = reveal_scroll.clone();
+                TextView::new(state)
+                    .style(md_style.clone())
+                    .inline_code_style(inline_code_style.clone())
+                    .blockquote_style(blockquote_style.clone())
+                    .list_style(list_style.clone())
+                    .markdown_extensions(extensions.clone())
+                    .code_block_actions(move |block, _, cx| {
+                        use std::hash::{Hash as _, Hasher as _};
+                        let palette = OxideTheme::read(cx).palette;
+                        let code = block.code();
+                        let lang = block.lang();
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        code.hash(&mut hasher);
+                        let code_hash = hasher.finish();
+                        let is_copied = copied_code_block == Some(code_hash);
+                        let view_for_copy = view_for_copy.clone();
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when_some(lang, |row, lang| {
+                                row.child(
+                                    div().text_xs().text_color(palette.text_muted).child(lang),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "md-copy-code-{code_hash:016x}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_copied {
+                                    Icon::new(IconName::Check).text_color(palette.success)
+                                } else {
+                                    Icon::new(IconName::Copy)
+                                })
+                                .tooltip(if is_copied { "Copied" } else { "Copy code" })
+                                .on_click(move |_, _, cx| {
+                                    let _updated = view_for_copy.update(cx, |this, cx| {
+                                        this.copy_markdown_code_block(
+                                            code_hash,
+                                            code.to_string(),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                    })
+                    .selectable(true)
+                    .w_full()
+                    .on_reveal(move |line, window, _| {
+                        scroll_line_to_top(&reveal_scroll, line, window);
+                    })
+                    .on_link_click(move |url, _, window, cx| {
+                        let _updated = view_for_link.update(cx, |this, cx| {
+                            this.open_markdown_link(url.as_ref(), window, cx);
+                        });
+                    })
+            };
+            let content: AnyElement = match entry {
+                MarkdownListEntry::Metadata => {
+                    let theme = cx.theme();
+                    let label = prepared
+                        .metadata
+                        .iter()
+                        .map(|(key, value)| format!("{key}: {value}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let entry_count = prepared.metadata.len();
+                    v_flex()
+                        .id("markdown-frontmatter")
+                        .test_support()
+                        .aria_label(label)
+                        .w_full()
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_1p5()
+                                .gap_1p5()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette.text_muted)
+                                .child(
+                                    Icon::new(LucideIcon::Tag)
+                                        .xsmall()
+                                        .text_color(palette.text_muted),
+                                )
+                                .child("Properties"),
+                        )
+                        .children(prepared.metadata.iter().enumerate().map(
+                            |(row_ix, (key, value))| {
+                                h_flex()
+                                    .w_full()
+                                    .px_3()
+                                    .py_1p5()
+                                    .gap_3()
+                                    .items_start()
+                                    .text_xs()
+                                    .when(row_ix + 1 < entry_count, |row| {
+                                        row.border_b_1()
+                                            .border_color(palette.tint(palette.border, 0.55))
+                                    })
+                                    .child(
+                                        div()
+                                            .w(rems(9.5))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .font_medium()
+                                            .text_color(palette.text_muted)
+                                            .child(key.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(palette.text)
+                                            .child(value.clone()),
+                                    )
+                            },
+                        ))
+                        .into_any_element()
+                }
+                MarkdownListEntry::CenteredLinks { idx } => {
+                    let Some((links, separator)) = &prepared.items[idx].centered_links else {
+                        return div().into_any_element();
+                    };
+                    let segment_id = prepared.segment_ids[idx];
+                    let mut row_children: Vec<AnyElement> = Vec::with_capacity(links.len() * 2);
+                    for (link_ix, link) in links.iter().enumerate() {
+                        if link_ix > 0 {
+                            row_children.push(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(palette.text_muted)
+                                    .child(separator.clone())
+                                    .into_any_element(),
+                            );
+                        }
+                        let view = list_view.clone();
+                        let href = link.href.clone();
                         row_children.push(
                             div()
+                                .id(SharedString::from(format!(
+                                    "markdown-nav-link:{}:{link_ix}",
+                                    segment_id.key()
+                                )))
+                                .test_support()
+                                .aria_label(link.label.clone())
+                                .cursor_pointer()
                                 .text_size(px(14.0))
-                                .text_color(palette.text_muted)
-                                .child(separator.clone())
+                                .text_color(palette.text_accent)
+                                .underline()
+                                .hover(|s| s.text_color(palette.accent_hover))
+                                .on_click(move |_, window, cx| {
+                                    let _updated = view.update(cx, |this, cx| {
+                                        this.open_markdown_link(&href, window, cx);
+                                    });
+                                })
+                                .child(link.label.clone())
                                 .into_any_element(),
                         );
                     }
-                    let view = view.clone();
-                    let href = link.href.clone();
-                    row_children.push(
-                        div()
-                            .id(SharedString::from(format!(
-                                "markdown-nav-link:{}:{link_ix}",
-                                segment_id.key()
-                            )))
-                            .test_support()
-                            .aria_label(link.label.clone())
-                            .cursor_pointer()
-                            .text_size(px(14.0))
-                            .text_color(palette.text_accent)
-                            .underline()
-                            .hover(|s| s.text_color(palette.accent_hover))
-                            .on_click(move |_, window, cx| {
-                                let _updated = view.update(cx, |this, cx| {
-                                    this.open_markdown_link(&href, window, cx);
-                                });
-                            })
-                            .child(link.label.clone())
-                            .into_any_element(),
-                    );
-                }
-                rendered_blocks.push(
                     h_flex()
                         .w_full()
                         .flex_wrap()
@@ -332,395 +559,245 @@ impl Render for MarkdownPreviewSurface {
                         .gap_1p5()
                         .py_1()
                         .children(row_children)
-                        .into_any_element(),
-                );
-                idx += 1;
-                continue;
-            }
-            match &segments[idx] {
-                MarkdownSegment::Text(markdown) => {
+                        .into_any_element()
+                }
+                MarkdownListEntry::Text { idx } => {
+                    let MarkdownSegment::Text(markdown) = &prepared.segments[idx] else {
+                        return div().into_any_element();
+                    };
                     let key = SharedString::from(format!(
                         "code-markdown-preview:{}:{}",
-                        self.tab_path,
-                        segment_id.key()
+                        tab_path,
+                        prepared.segment_ids[idx].key()
                     ));
-                    let make_text_view = |state: &Entity<TextViewState>| {
-                        let view_for_copy = view.clone();
-                        let view_for_link = view.clone();
-                        let reveal_scroll = scroll_handle.clone();
-                        TextView::new(state)
-                            .style(md_style.clone())
-                            .inline_code_style(inline_code_style.clone())
-                            .blockquote_style(blockquote_style.clone())
-                            .list_style(list_style.clone())
-                            .markdown_extensions(extensions.clone())
-                            .code_block_actions(move |block, _, cx| {
-                                use std::hash::{Hash as _, Hasher as _};
-                                let palette = OxideTheme::read(cx).palette;
-                                let code = block.code();
-                                let lang = block.lang();
-                                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                                code.hash(&mut hasher);
-                                let code_hash = hasher.finish();
-                                let is_copied = copied_code_block == Some(code_hash);
-                                let view_for_copy = view_for_copy.clone();
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .when_some(lang, |row, lang| {
-                                        row.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child(lang),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "md-copy-code-{code_hash:016x}"
-                                        )))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(if is_copied {
-                                            Icon::new(IconName::Check).text_color(palette.success)
-                                        } else {
-                                            Icon::new(IconName::Copy)
-                                        })
-                                        .tooltip(if is_copied { "Copied" } else { "Copy code" })
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _updated =
-                                                    view_for_copy.update(cx, |this, cx| {
-                                                        this.copy_markdown_code_block(
-                                                            code_hash,
-                                                            code.to_string(),
-                                                            cx,
-                                                        );
-                                                    });
-                                            },
-                                        ),
-                                    )
-                            })
-                            .selectable(true)
-                            .w_full()
-                            .on_reveal(move |line, window, _| {
-                                scroll_line_to_top(&reveal_scroll, line, window);
-                            })
-                            .on_link_click(move |url, _, window, cx| {
-                                let _updated = view_for_link.update(cx, |this, cx| {
-                                    this.open_markdown_link(url.as_ref(), window, cx);
-                                });
-                            })
-                    };
-                    // `Scroll` mode gives every table block its own horizontal
-                    // scroll container; `Wrap` mode, and documents without a
-                    // table, keep the whole segment as one plain block.
-                    let table_parts = &prepared.table_parts[idx];
-                    if table_parts.is_empty() {
-                        let state = self
-                            .markdown_views
-                            .borrow_mut()
-                            .get_or_create(key, markdown, cx);
-                        // An anchor link asks where its heading was painted.
-                        state.update(cx, |state, cx| state.set_hit_testable(true, cx));
-                        let tv = make_text_view(&state);
-                        rendered_blocks.push(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(15.0))
-                                .line_height(relative(1.65))
-                                .text_color(palette.text)
-                                .child(tv)
-                                .into_any_element(),
-                        );
-                    } else {
-                        for (part_ix, (is_table, part_markdown)) in table_parts.iter().enumerate() {
-                            let part_key = SharedString::from(format!("{key}:{part_ix}"));
-                            let state = self.markdown_views.borrow_mut().get_or_create(
-                                part_key.clone(),
-                                part_markdown,
-                                cx,
-                            );
-                            // An anchor link asks where its heading was painted.
-                            state.update(cx, |state, cx| state.set_hit_testable(true, cx));
-                            let tv = make_text_view(&state);
-                            if *is_table {
-                                let scroll_state = window.use_keyed_state(
-                                    SharedString::from(format!("md-table-scroll:{part_key}")),
-                                    cx,
-                                    |_, _| {
-                                        (
-                                            gpui_kit::ScrollHandle::new(),
-                                            Rc::new(Cell::new(None::<(Pixels, Pixels)>)),
-                                        )
-                                    },
-                                );
-                                let (table_scroll, drag_state) = scroll_state.read(cx).clone();
-                                let drag_down = drag_state.clone();
-                                let scroll_down = table_scroll.clone();
-                                let drag_move = drag_state.clone();
-                                let scroll_move = table_scroll.clone();
-                                let drag_up = drag_state.clone();
-                                let drag_up_out = drag_state;
-                                let wrap_id =
-                                    SharedString::from(format!("md-table-scroll-wrap:{part_key}"));
-                                // An explicit horizontal scroll area instead of
-                                // `overflow_x_scrollbar`: that wrapper keys its
-                                // scroll handle off its call site, so every
-                                // table in a document shares one scroll
-                                // position, and its overlay scrollbar follows
-                                // the platform scrollbar mode — a hidden
-                                // scrollbar registers no drag handler at all,
-                                // which is the "the bar shows but will not
-                                // drag" bug. Here the handle is per-table and
-                                // the scrollbar stays visible whenever the
-                                // table overflows, so its thumb can always be
-                                // grabbed. The layout mirrors `Scrollable`'s
-                                // horizontal axis: a clipping root, a scroll
-                                // area sized to it, and content sized by its
-                                // own table.
-                                rendered_blocks.push(
-                                    div()
-                                        .id(wrap_id)
-                                        .test_support()
-                                        .size_full()
-                                        .min_w_0()
-                                        // The root declares the scrolled axis
-                                        // clipped, so as a flex item of the
-                                        // reading column it shrinks to the
-                                        // column instead of pushing siblings
-                                        // out.
-                                        .overflow_x_hidden()
-                                        .relative()
-                                        .flex()
-                                        .flex_row()
-                                        // Capture phase, so a middle press over a
-                                        // table cell reaches this wrapper before the
-                                        // selectable text view beneath it takes the
-                                        // press, and the page-level pan never sees it.
-                                        .capture_any_mouse_down(
-                                            move |ev: &MouseDownEvent, _, cx| {
-                                                if ev.button != MouseButton::Middle {
-                                                    return;
-                                                }
-                                                drag_down.set(Some((
-                                                    ev.position.x,
-                                                    scroll_down.offset().x,
-                                                )));
-                                                cx.stop_propagation();
-                                            },
-                                        )
-                                        .on_mouse_move(move |ev: &MouseMoveEvent, window, _| {
-                                            let Some((start_x, start_offset_x)) = drag_move.get()
-                                            else {
-                                                return;
-                                            };
-                                            if ev.pressed_button != Some(MouseButton::Middle) {
-                                                drag_move.set(None);
-                                                return;
-                                            }
-                                            let max_x = scroll_move.max_offset().x;
-                                            let next_x = (start_offset_x
-                                                + (ev.position.x - start_x))
-                                                .clamp(-max_x, px(0.0));
-                                            scroll_move
-                                                .set_offset(point(next_x, scroll_move.offset().y));
-                                            window.refresh();
-                                        })
-                                        .on_mouse_up(MouseButton::Middle, move |_, _, _| {
-                                            drag_up.set(None);
-                                        })
-                                        .on_mouse_up_out(MouseButton::Middle, move |_, _, _| {
-                                            drag_up_out.set(None);
-                                        })
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "md-table-scroll-area:{part_key}"
-                                                )))
-                                                .size_full()
-                                                .flex()
-                                                .flex_row()
-                                                .overflow_x_scroll()
-                                                .track_scroll(&table_scroll)
-                                                // On a single-axis area gpui
-                                                // remaps the other axis' gesture
-                                                // deltas onto it, which would
-                                                // scroll this area vertically.
-                                                .lock_scroll_axis()
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "md-table-scroll-content:{part_key}"
-                                                        )))
-                                                        .flex_none()
-                                                        .w_auto()
-                                                        .min_w_full()
-                                                        .text_size(px(15.0))
-                                                        .line_height(relative(1.65))
-                                                        .text_color(palette.text)
-                                                        .child(tv),
-                                                ),
-                                        )
-                                        .child(
-                                            div().absolute().inset_0().child(
-                                                Scrollbar::horizontal(&table_scroll)
-                                                    .mode(ScrollbarMode::Always)
-                                                    .viewport_from_layout(),
-                                            ),
-                                        )
-                                        .into_any_element(),
-                                );
-                            } else {
-                                rendered_blocks.push(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(px(15.0))
-                                        .line_height(relative(1.65))
-                                        .text_color(palette.text)
-                                        .child(tv)
-                                        .into_any_element(),
-                                );
-                            }
-                        }
-                    }
-                    idx += 1;
+                    let state = markdown_views.borrow_mut().get_or_create(key, markdown, cx);
+                    // An anchor link asks where its heading was painted.
+                    state.update(cx, |state, cx| state.set_hit_testable(true, cx));
+                    let tv = make_text_view(&state);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(15.0))
+                        .line_height(relative(1.65))
+                        .text_color(palette.text)
+                        .child(tv)
+                        .into_any_element()
                 }
-                MarkdownSegment::Image { url, .. } if is_inline_remote_item(url) => {
+                MarkdownListEntry::TablePart { idx, part_ix } => {
+                    let Some((is_table, part_markdown)) = prepared.table_parts[idx].get(part_ix)
+                    else {
+                        return div().into_any_element();
+                    };
+                    let key = SharedString::from(format!(
+                        "code-markdown-preview:{}:{}",
+                        tab_path,
+                        prepared.segment_ids[idx].key()
+                    ));
+                    let part_key = SharedString::from(format!("{key}:{part_ix}"));
+                    let state = markdown_views.borrow_mut().get_or_create(
+                        part_key.clone(),
+                        part_markdown,
+                        cx,
+                    );
+                    // An anchor link asks where its heading was painted.
+                    state.update(cx, |state, cx| state.set_hit_testable(true, cx));
+                    let tv = make_text_view(&state);
+                    if *is_table {
+                        let scroll_state = window.use_keyed_state(
+                            SharedString::from(format!("md-table-scroll:{part_key}")),
+                            cx,
+                            |_, _| {
+                                (
+                                    gpui_kit::ScrollHandle::new(),
+                                    Rc::new(Cell::new(None::<(Pixels, Pixels)>)),
+                                )
+                            },
+                        );
+                        let (table_scroll, drag_state) = scroll_state.read(cx).clone();
+                        let drag_down = drag_state.clone();
+                        let scroll_down = table_scroll.clone();
+                        let drag_move = drag_state.clone();
+                        let scroll_move = table_scroll.clone();
+                        let drag_up = drag_state.clone();
+                        let drag_up_out = drag_state;
+                        let wrap_id =
+                            SharedString::from(format!("md-table-scroll-wrap:{part_key}"));
+                        // An explicit horizontal scroll area instead of
+                        // `overflow_x_scrollbar`: that wrapper keys its
+                        // scroll handle off its call site, so every
+                        // table in a document shares one scroll
+                        // position, and its overlay scrollbar follows
+                        // the platform scrollbar mode — a hidden
+                        // scrollbar registers no drag handler at all,
+                        // which is the "the bar shows but will not
+                        // drag" bug. Here the handle is per-table and
+                        // the scrollbar stays visible whenever the
+                        // table overflows, so its thumb can always be
+                        // grabbed. The layout mirrors `Scrollable`'s
+                        // horizontal axis: a clipping root, a scroll
+                        // area sized to it, and content sized by its
+                        // own table.
+                        div()
+                            .id(wrap_id)
+                            .test_support()
+                            .size_full()
+                            .min_w_0()
+                            // The root declares the scrolled axis
+                            // clipped, so as a flex item of the
+                            // reading column it shrinks to the
+                            // column instead of pushing siblings
+                            // out.
+                            .overflow_x_hidden()
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            // Capture phase, so a middle press over a
+                            // table cell reaches this wrapper before the
+                            // selectable text view beneath it takes the
+                            // press, and the page-level pan never sees it.
+                            .capture_any_mouse_down(move |ev: &MouseDownEvent, _, cx| {
+                                if ev.button != MouseButton::Middle {
+                                    return;
+                                }
+                                drag_down.set(Some((ev.position.x, scroll_down.offset().x)));
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_move(move |ev: &MouseMoveEvent, window, _| {
+                                let Some((start_x, start_offset_x)) = drag_move.get() else {
+                                    return;
+                                };
+                                if ev.pressed_button != Some(MouseButton::Middle) {
+                                    drag_move.set(None);
+                                    return;
+                                }
+                                let max_x = scroll_move.max_offset().x;
+                                let next_x = (start_offset_x + (ev.position.x - start_x))
+                                    .clamp(-max_x, px(0.0));
+                                scroll_move.set_offset(point(next_x, scroll_move.offset().y));
+                                window.refresh();
+                            })
+                            .on_mouse_up(MouseButton::Middle, move |_, _, _| {
+                                drag_up.set(None);
+                            })
+                            .on_mouse_up_out(MouseButton::Middle, move |_, _, _| {
+                                drag_up_out.set(None);
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "md-table-scroll-area:{part_key}"
+                                    )))
+                                    .size_full()
+                                    .flex()
+                                    .flex_row()
+                                    .overflow_x_scroll()
+                                    .track_scroll(&table_scroll)
+                                    // On a single-axis area gpui
+                                    // remaps the other axis' gesture
+                                    // deltas onto it, which would
+                                    // scroll this area vertically.
+                                    .lock_scroll_axis()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "md-table-scroll-content:{part_key}"
+                                            )))
+                                            .flex_none()
+                                            .w_auto()
+                                            .min_w_full()
+                                            .text_size(px(15.0))
+                                            .line_height(relative(1.65))
+                                            .text_color(palette.text)
+                                            .child(tv),
+                                    ),
+                            )
+                            .child(
+                                div().absolute().inset_0().child(
+                                    Scrollbar::horizontal(&table_scroll)
+                                        .mode(ScrollbarMode::Always)
+                                        .viewport_from_layout(),
+                                ),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(15.0))
+                            .line_height(relative(1.65))
+                            .text_color(palette.text)
+                            .child(tv)
+                            .into_any_element()
+                    }
+                }
+                MarkdownListEntry::InlineRemoteRow { start, end } => {
                     let mut chips = Vec::new();
                     let mut any_centered = false;
-                    while idx < items.len() {
-                        if let MarkdownSegment::Image { alt, url } = &segments[idx]
-                            && is_inline_remote_item(url)
-                        {
-                            any_centered |= items[idx].image_hints.centered;
-                            chips.push(self.render_preview_image(
+                    for row_ix in start..end {
+                        if let MarkdownSegment::Image { alt, url } = &prepared.segments[row_ix] {
+                            any_centered |= prepared.items[row_ix].image_hints.centered;
+                            chips.push(render_preview_image(
+                                &list_view,
                                 cx,
-                                segment_ids[idx],
+                                prepared.segment_ids[row_ix],
                                 (alt, url),
-                                &items[idx].image_hints,
+                                &prepared.items[row_ix].image_hints,
                             ));
-                            idx += 1;
-                        } else {
-                            break;
                         }
                     }
-                    rendered_blocks.push(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
-                            .when(any_centered, |row| row.justify_center())
-                            .children(chips)
-                            .into_any_element(),
-                    );
-                }
-                MarkdownSegment::Image { alt, url } => {
-                    rendered_blocks.push(self.render_preview_image(
-                        cx,
-                        segment_id,
-                        (alt, url),
-                        &item.image_hints,
-                    ));
-                    idx += 1;
-                }
-                MarkdownSegment::Mermaid { source } => {
-                    rendered_blocks.push(self.render_preview_mermaid(cx, segment_id, source));
-                    idx += 1;
-                }
-            }
-        }
-
-        let theme = cx.theme();
-        let metadata = (!prepared.metadata.is_empty()).then(|| {
-            let label = prepared
-                .metadata
-                .iter()
-                .map(|(key, value)| format!("{key}: {value}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let entry_count = prepared.metadata.len();
-            v_flex()
-                .id("markdown-frontmatter")
-                .test_support()
-                .aria_label(label)
-                .w_full()
-                .rounded(theme.radius_lg)
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.surface)
-                .overflow_hidden()
-                .child(
                     h_flex()
                         .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .gap_1p5()
+                        .flex_wrap()
                         .items_center()
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .text_xs()
-                        .font_medium()
-                        .text_color(palette.text_muted)
-                        .child(
-                            Icon::new(LucideIcon::Tag)
-                                .xsmall()
-                                .text_color(palette.text_muted),
-                        )
-                        .child("Properties"),
-                )
-                .children(
-                    prepared
-                        .metadata
-                        .iter()
-                        .enumerate()
-                        .map(|(row_ix, (key, value))| {
-                            h_flex()
-                                .w_full()
-                                .px_3()
-                                .py_1p5()
-                                .gap_3()
-                                .items_start()
-                                .text_xs()
-                                .when(row_ix + 1 < entry_count, |row| {
-                                    row.border_b_1()
-                                        .border_color(palette.tint(palette.border, 0.55))
-                                })
-                                .child(
-                                    div()
-                                        .w(rems(9.5))
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .font_medium()
-                                        .text_color(palette.text_muted)
-                                        .child(key.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(palette.text)
-                                        .child(value.clone()),
-                                )
-                        }),
-                )
-                .into_any_element()
-        });
+                        .gap_1()
+                        .when(any_centered, |row| row.justify_center())
+                        .children(chips)
+                        .into_any_element()
+                }
+                MarkdownListEntry::Image { idx } => {
+                    let MarkdownSegment::Image { alt, url } = &prepared.segments[idx] else {
+                        return div().into_any_element();
+                    };
+                    render_preview_image(
+                        &list_view,
+                        cx,
+                        prepared.segment_ids[idx],
+                        (alt, url),
+                        &prepared.items[idx].image_hints,
+                    )
+                }
+                MarkdownListEntry::Mermaid { idx } => {
+                    let MarkdownSegment::Mermaid { source } = &prepared.segments[idx] else {
+                        return div().into_any_element();
+                    };
+                    render_preview_mermaid(&list_view, cx, prepared.segment_ids[idx], source)
+                }
+            };
 
-        let reading_column = v_flex().w_full().items_center().px_6().py_7().child(
-            v_flex()
-                .id("markdown-reading-column")
-                .test_support()
+            let column = div()
                 .w_full()
                 .max_w(rems(48.0))
                 .min_w_0()
-                .gap_3()
-                .when_some(metadata, |col, card| col.child(card))
-                .children(rendered_blocks),
-        );
+                .px_6()
+                .when(ix == 0, |el| el.pt_7())
+                .when(ix + 1 < total_entries, |el| el.pb_3())
+                .when(ix + 1 == total_entries, |el| el.pb_7());
+            let column_el: AnyElement = if ix == 0 {
+                column
+                    .id("markdown-reading-column")
+                    .test_support()
+                    .child(content)
+                    .into_any_element()
+            } else {
+                column.child(content).into_any_element()
+            };
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(column_el)
+                .into_any_element()
+        });
 
         let view_down = view.clone();
         let view_left = view.clone();
@@ -740,7 +817,7 @@ impl Render for MarkdownPreviewSurface {
                 div()
                     .id("markdown-scroll-area")
                     .size_full()
-                    .overflow_y_scroll()
+                    .overflow_hidden()
                     .track_scroll(&scroll_handle)
                     .on_scroll(move |_, _, _| {
                         cancel_smooth_scroll(&scroll_anim);
@@ -817,9 +894,9 @@ impl Render for MarkdownPreviewSurface {
                             }
                         });
                     })
-                    .child(reading_column),
+                    .child(markdown_list.size_full()),
             )
-            .child(Scrollbar::vertical(&scroll_handle))
+            .child(Scrollbar::vertical(&self.list_state))
             .when_some(
                 self.middle_scroll
                     .filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
@@ -1106,6 +1183,8 @@ impl CodeWorkbenchView {
                 markdown_tables: tables_mode,
                 project_id: self.project_id,
                 markdown_views: Rc::clone(&self.markdown_views),
+                list_state: tab.preview_state.markdown_list_state.clone(),
+                entries: Vec::new(),
             },
         );
         let changed = {
