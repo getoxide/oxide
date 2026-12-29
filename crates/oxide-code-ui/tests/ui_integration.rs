@@ -3910,6 +3910,127 @@ fn markdown_table_middle_click_pan(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// A vertical mouse wheel over a `Scroll`-mode Markdown table must leave the
+/// table's horizontal scroll where it is. The wheel belongs to the document's
+/// vertical scroller; only horizontal trackpad scrolling and dragging the bar
+/// move the table sideways.
+#[gpui_kit::test]
+fn markdown_table_vertical_wheel_does_not_scroll_horizontally(cx: &mut TestAppContext) {
+    use gpui_kit::{PlatformInput, ScrollEvent, ScrollSource, TouchPhase};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-table-vertical-wheel");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let row = |text: &str| format!("|{}\n", format!(" {text} |").repeat(18));
+    let many_columns = format!("{}{}{}", row("cell"), row("---"), row("cell value"));
+    std::fs::write(repo_dir.join("columns.md"), many_columns).expect("write columns");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("columns.md".to_string(), true, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let cell_left = |window: &mut Window| -> f32 {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .filter(|text| text.text().starts_with("cell"))
+            .map(|text| f32::from(text.bounds().left()))
+            .fold(f32::MAX, f32::min)
+    };
+
+    let wheel_center = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let wrapper = window
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element
+                        .path()
+                        .last()
+                        .is_some_and(|id| format!("{id}").starts_with("md-table-scroll-wrap"))
+                })
+                .expect("markdown table scroll wrapper");
+            let wrapper_bounds = wrapper.bounds();
+            assert!(
+                wrapper.visible(),
+                "table scroll wrapper must be painted: {wrapper_bounds:?}"
+            );
+            // The wide table must overflow the reading column, so a wheel that
+            // leaked onto the horizontal axis would be visible.
+            let (column_right, reach, shown) = markdown_table_reach(window, cx);
+            assert!(
+                shown < 36 || reach > column_right,
+                "wide table should overflow the reading column: {shown} cells, reach {reach} of {column_right}"
+            );
+            wrapper_bounds.center()
+        })
+        .unwrap();
+    let before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            cell_left(window)
+        })
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: wheel_center,
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+                modifiers: window.modifiers(),
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+
+    // Let any smooth wheel easing run to completion before measuring.
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let ran = cx
+            .update_window(handle, |_, window, cx| {
+                let count = window.simulate_next_frame(cx);
+                if count > 0 {
+                    window.render_frame(cx);
+                }
+                count
+            })
+            .unwrap();
+        if ran == 0 {
+            break;
+        }
+    }
+    cx.run_until_parked();
+
+    let after = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            cell_left(window)
+        })
+        .unwrap();
+    assert!(
+        (after - before).abs() < 0.5,
+        "vertical wheel over a table must not scroll it sideways: before={before}, after={after}"
+    );
+}
+
 #[gpui_kit::test]
 fn code_workbench_folder_markdown_relative_link_opens_inside_folder(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");

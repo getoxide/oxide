@@ -2,7 +2,7 @@
 
 use super::*;
 use gpui_kit::base::text::TextViewState;
-use gpui_kit::component::scroll::{ScrollableMask, ScrollbarMode};
+use gpui_kit::component::scroll::ScrollbarMode;
 
 /// Splits `markdown` into ordered `(is_table, chunk)` pieces: each GFM table
 /// (a header row followed by a `|---|` rule, extended over the pipe rows below
@@ -624,12 +624,6 @@ impl CodeWorkbenchView {
                                                         .child(tv),
                                                 ),
                                         )
-                                        // A plain mouse wheel is vertical-only;
-                                        // map it onto the table's horizontal
-                                        // scroll while it has room in that
-                                        // direction, else the event falls
-                                        // through to the page scroller.
-                                        .child(ScrollableMask::vertical_wheel(&table_scroll))
                                         .child(
                                             div().absolute().inset_0().child(
                                                 Scrollbar::horizontal(&table_scroll)
