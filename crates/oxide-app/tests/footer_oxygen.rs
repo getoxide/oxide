@@ -272,9 +272,7 @@ fn oxygen_keeps_following_the_terminals_while_the_footer_is_hidden(cx: &mut Test
     let harness = harness(cx);
     harness.pick(cx, 2);
     harness.update(cx, |window, cx| window.click("titlebar-open-settings", cx));
-    harness.update(cx, |window, cx| {
-        window.click("settings-show-footer-switch", cx)
-    });
+    harness.update(cx, |window, cx| window.click("settings-ShowFooter", cx));
     harness.update(cx, |window, _| {
         assert!(window.try_find("workspace-footer").is_none());
     });

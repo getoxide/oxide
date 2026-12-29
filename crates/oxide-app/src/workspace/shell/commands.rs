@@ -10,9 +10,9 @@ use gpui_kit::{App, AppContext as _, Context, ParentElement as _, Window, px};
 use super::{FocusCallback, WorkspaceShell};
 use crate::workspace::command_palette::{CommandEntry, CommandPalette};
 use crate::workspace::model::RightTool;
-use oxide_settings_ui::view::SettingsSectionId;
+use oxide_settings_ui::view::{SettingsPage, SettingsView};
 use oxide_terminal_ui::sidebar_entries::{sidebar_entries, sidebar_order};
-use oxide_ui::preferences::OxygenMode;
+use oxide_ui::preferences::{OxygenMode, set_oxygen};
 use oxide_ui::shortcuts::{
     AddCursorAbove, AddCursorBelow, CheckForUpdates, CloseFileTab, CloseTerminal,
     CommandPalette as CommandPaletteAction, DeleteLine, DetachTerminal, DuplicateLineDown,
@@ -47,6 +47,7 @@ impl WorkspaceShell {
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prior_focus = window.focused(cx).filter(|fh| fh != &self.focus_handle);
+        self.focus_before_palette = prior_focus.as_ref().map(|focus| focus.downgrade());
         let executed = Rc::new(AtomicBool::new(false));
         let dialog_slot: Rc<Cell<Option<gpui_kit::component::dialog::DialogId>>> =
             Rc::new(Cell::new(None));
@@ -905,7 +906,7 @@ impl WorkspaceShell {
             }),
         ));
 
-        // 6. Settings sections & Titlebar actions
+        // 6. Settings pages & Titlebar actions
         entries.push(shell_cmd(
             "open-settings",
             "Settings",
@@ -913,23 +914,16 @@ impl WorkspaceShell {
             hint(ShortcutActionId::OpenSettings),
             Rc::new(|s, w, cx| s.on_open_settings(&OpenSettings, w, cx)),
         ));
-        for section in SettingsSectionId::ALL {
-            let label = format!("Settings: {}", section.label());
-            let id = format!("settings-section-{}", section.label().to_lowercase());
+        for page in SettingsPage::ALL {
+            let label = format!("Settings: {}", page.label());
+            let id = format!("settings-page-{}", page.label().to_lowercase());
             entries.push(shell_cmd(
                 &id,
                 "Settings",
                 &label,
                 None,
                 Rc::new(move |s, w, cx| {
-                    let sv = s.ensure_settings_view(w, cx);
-                    sv.update(cx, |sv, cx| sv.select_section(section, w, cx));
-                    s.model.update(cx, |m, cx| {
-                        if !m.show_settings {
-                            m.toggle_settings(cx);
-                        }
-                    });
-                    sv.update(cx, |sv, cx| sv.focus(w, cx));
+                    s.open_settings(|settings, w, cx| settings.show_page(page, w, cx), w, cx);
                 }),
             ));
         }
@@ -1000,8 +994,7 @@ impl WorkspaceShell {
                 None,
                 Rc::new(move |s, w, cx| {
                     s.restore_workspace_focus(w, cx);
-                    s.footer
-                        .update(cx, |footer, cx| footer.set_oxygen(mode, cx));
+                    set_oxygen(mode, cx);
                 }),
             ));
         }
@@ -1046,16 +1039,7 @@ impl WorkspaceShell {
         } else if update_in_app_allowed {
             updates::install_now(cx);
         } else {
-            let sv = self.ensure_settings_view(window, cx);
-            sv.update(cx, |settings, cx| {
-                settings.select_section(SettingsSectionId::Updates, window, cx);
-            });
-            self.model.update(cx, |model, cx| {
-                if !model.show_settings {
-                    model.toggle_settings(cx);
-                }
-            });
-            sv.update(cx, |settings, cx| settings.focus(window, cx));
+            self.open_settings(SettingsView::show_updates, window, cx);
         }
     }
 }

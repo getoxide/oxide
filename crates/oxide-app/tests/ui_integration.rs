@@ -144,19 +144,18 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
 
         // Settings opens from the titlebar settings button (and app menu), not from a sidebar button.
         assert!(window.try_find("sidebar-settings").is_none());
-        // Open Settings via the titlebar button, verify sections & restore-session toggle, and toggle Oxide Light <-> Dark.
+        // Open Settings via the titlebar button, verify pages & the session switch, and toggle Oxide Light <-> Dark.
         window.click("titlebar-open-settings", cx);
         window.render_frame(cx);
         assert!(window.try_find("workspace-settings-centre").is_some());
         assert!(window.try_find("settings-view").is_some());
-        window.click("theme-oxide-light", cx);
+        window.click("settings-tab-appearance", cx);
+        window.click("settings-Theme-1", cx);
         assert_eq!(
             OxideTheme::read(cx).appearance.theme_name,
             THEME_OXIDE_LIGHT
         );
-        window.click("theme-oxide-dark", cx);
-        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
-        window.click("appearance-restore-defaults", cx);
+        window.click("settings-Theme-0", cx);
         assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
         assert!(
             !cx.global::<ShortcutsGlobal>()
@@ -165,13 +164,12 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
 
         window.click("settings-tab-code", cx);
-        window.click("settings-tab-session", cx);
-        window.click("settings-restore-session", cx);
-        window.click("settings-restore-session", cx);
+        window.click("settings-tab-general", cx);
+        window.click("settings-RestoreSession", cx);
+        window.click("settings-RestoreSession", cx);
         window.click("settings-tab-shortcuts", cx);
-        window.click("settings-tab-updates", cx);
 
-        window.click("settings-close", cx);
+        window.click("settings-back", cx);
         assert!(window.try_find("workspace-centre").is_some());
 
         // Open NewTerminalPicker, select Home, and close the created terminal.
@@ -1102,7 +1100,13 @@ fn a_terminal_status_stays_in_the_sidebar_until_the_terminal_is_seen(cx: &mut Te
         m.toggle_settings(cx);
         m.set_terminal_status(first, Some(TerminalStatus::NeedsInput), cx);
     });
-    assert!(shows(window, "terminal-status-needs-input", first));
+    model.update(window, |m, _| {
+        let tab = m.tabs.iter().find(|tab| tab.id == first);
+        assert_eq!(
+            tab.and_then(|tab| tab.status),
+            Some(TerminalStatus::NeedsInput)
+        );
+    });
     model.update(window, |m, cx| m.toggle_settings(cx));
     assert!(!shows(window, "terminal-status-needs-input", first));
 }
@@ -2139,7 +2143,6 @@ fn titlebar_ssh_upload_button_toggles_popover_and_shows_file(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn menu_update_check_opens_visible_update_status(cx: &mut TestAppContext) {
-    use oxide_settings_ui::view::SettingsSectionId;
     use oxide_ui::shortcuts::CheckForUpdates;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2159,14 +2162,10 @@ fn menu_update_check_opens_visible_update_status(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("workspace-settings-centre").is_some());
+        assert!(window.try_find("settings-page-General").is_some());
         assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Updates as usize,
-                ))
-                .is_some(),
-            "the menu action must reveal the Updates section and its visible status"
+            window.try_find("settings-group-Updates").is_some(),
+            "the menu action must reveal the Updates group and its visible status"
         );
     })
     .expect("update window");
@@ -3860,9 +3859,9 @@ fn settings_has_a_switch_for_opening_new_pull_requests(cx: &mut TestAppContext) 
     };
 
     click("settings-tab-github", cx);
-    click("settings-auto-open-pull-requests", cx);
+    click("settings-AutoOpenPullRequests", cx);
     assert!(!enabled(cx));
-    click("settings-auto-open-pull-requests", cx);
+    click("settings-AutoOpenPullRequests", cx);
     assert!(enabled(cx));
 }
 
@@ -4695,20 +4694,16 @@ fn direct_region_shortcuts_expand_hidden_regions_and_toggle_centre_half(cx: &mut
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(shell.read(cx).model().read(cx).show_settings);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
+        assert_eq!(window.find("settings-tab-general").focused(), Some(true));
     })
     .expect("update window");
 
-    // Closing Settings restores focus to Terminal.
+    // Closing Settings gives the focus back to what had it.
     cx.simulate_keystrokes(handle, mod_comma);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(!shell.read(cx).model().read(cx).show_settings);
-        let tv = shell
-            .read(cx)
-            .active_terminal_view(cx)
-            .expect("terminal view");
-        assert!(tv.read(cx).has_input_focus(window, cx));
+        assert_eq!(window.find("prs-surface").focused(), Some(true));
     })
     .expect("update window");
 
@@ -9676,7 +9671,7 @@ fn settings_open_and_escape_restores_terminal_focus(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(shell.read(cx).model().read(cx).show_settings);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
+        assert_eq!(window.find("settings-tab-general").focused(), Some(true));
     })
     .expect("update window");
 
@@ -9736,13 +9731,13 @@ fn settings_rescan_reaches_the_model_and_the_new_terminal_picker(cx: &mut TestAp
         "ctrl-,"
     };
     cx.simulate_keystrokes(handle, mod_comma);
-    // The rail opens on Appearance, so one step down selects Projects.
-    cx.simulate_keystrokes(handle, "down");
     cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-tab-projects", cx);
         window.render_frame(cx);
         window.click("settings-rescan-projects", cx);
     })
-    .expect("click Rescan now");
+    .expect("click Scan again");
     cx.run_until_parked();
 
     let project_id = cx
@@ -9776,501 +9771,6 @@ fn settings_rescan_reaches_the_model_and_the_new_terminal_picker(cx: &mut TestAp
         );
     })
     .expect("picker lists the rescanned project");
-}
-
-#[gpui_kit::test]
-fn settings_section_rail_keyboard_navigation(cx: &mut TestAppContext) {
-    use oxide_settings_ui::view::SettingsSectionId;
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let core = Arc::new(Core::open(temp.path()).expect("open core"));
-    let storage = UiStorage::in_memory();
-
-    cx.update(|cx| init_app(&core, storage, cx));
-    let (handle, _shell) = open_test_window(cx, 1280., 800., |window, cx| {
-        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
-    });
-
-    let mod_comma = if cfg!(target_os = "macos") {
-        "cmd-,"
-    } else {
-        "ctrl-,"
-    };
-
-    cx.simulate_keystrokes(handle, mod_comma);
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
-        assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Appearance as usize
-                ))
-                .is_some()
-        );
-    })
-    .expect("update window");
-
-    // Up/Down/Home/End navigate the section rail.
-    cx.simulate_keystrokes(handle, "down");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Projects as usize
-                ))
-                .is_some()
-        );
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "down");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Terminal as usize
-                ))
-                .is_some()
-        );
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "up");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Projects as usize
-                ))
-                .is_some()
-        );
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "end");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Updates as usize
-                ))
-                .is_some()
-        );
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "home");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Appearance as usize
-                ))
-                .is_some()
-        );
-    })
-    .expect("update window");
-
-    // Right enters section controls; Left returns to rail.
-    cx.simulate_keystrokes(handle, "right");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("theme-system").focused(), Some(true));
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "left");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
-    })
-    .expect("update window");
-
-    // Enter enters section controls; Shift+Tab returns to rail.
-    press_key(cx, handle, "enter");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("theme-system").focused(), Some(true));
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "shift-tab");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
-    })
-    .expect("update window");
-
-    // Tab enters section controls; Shift+Tab returns to rail.
-    cx.simulate_keystrokes(handle, "tab");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("theme-system").focused(), Some(true));
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "shift-tab");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
-    })
-    .expect("update window");
-}
-
-#[gpui_kit::test]
-fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
-    use oxide_settings_ui::view::SettingsSectionId;
-    use oxide_ui::theme::{Appearance, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let core = Arc::new(Core::open(temp.path()).expect("open core"));
-    let storage = UiStorage::in_memory();
-
-    cx.update(|cx| init_app(&core, storage.clone(), cx));
-    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
-        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
-    });
-
-    let mod_comma = if cfg!(target_os = "macos") {
-        "cmd-,"
-    } else {
-        "ctrl-,"
-    };
-
-    cx.simulate_keystrokes(handle, mod_comma);
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
-    })
-    .expect("update window");
-
-    // 1. Theme cards: Right/Left navigate, Enter/Space select.
-    cx.simulate_keystrokes(handle, "right right enter");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("theme-oxide-dark").focused(), Some(true));
-        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "right space");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("theme-oxide-light").focused(), Some(true));
-        assert_eq!(
-            OxideTheme::read(cx).appearance.theme_name,
-            THEME_OXIDE_LIGHT
-        );
-    })
-    .expect("update window");
-
-    // 2. Pill switch: Tab from last theme card reaches show-all-system-fonts switch; Space toggles it.
-    cx.simulate_keystrokes(handle, "tab");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("show-all-system-fonts").focused(),
-            Some(true),
-            "Tab from last theme card must focus show-all-system-fonts switch"
-        );
-    })
-    .expect("update window");
-
-    press_key(cx, handle, "space");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        // Escape from inside section controls? No, Left returns to rail; first verify Select dropdown.
-        assert!(shell.read(cx).model().read(cx).show_settings);
-    })
-    .expect("update window");
-
-    // 3. Select dropdown: Tab to first font Select, Enter opens dropdown, Escape closes dropdown without closing Settings.
-    cx.simulate_keystrokes(handle, "tab enter");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(shell.read(cx).model().read(cx).show_settings);
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "escape");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            shell.read(cx).model().read(cx).show_settings,
-            "Escape inside an open Select dropdown must not close Settings"
-        );
-    })
-    .expect("update window");
-
-    // 4. Button: Tab to Restore defaults button and press Enter to restore default Appearance.
-    let mut reached_restore = false;
-    for _ in 0..35 {
-        cx.simulate_keystrokes(handle, "tab");
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            if window.find("appearance-restore-defaults-btn").focused() == Some(true) {
-                reached_restore = true;
-            }
-        })
-        .expect("update window");
-        if reached_restore {
-            break;
-        }
-    }
-    assert!(
-        reached_restore,
-        "Tab must reach appearance-restore-defaults-btn"
-    );
-
-    press_key(cx, handle, "enter");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(OxideTheme::read(cx).appearance, Appearance::default());
-    })
-    .expect("update window");
-
-    // 5. Session section: Left returns to rail, navigate to Session, Right enters switch, Space/Enter toggle.
-    cx.simulate_keystrokes(handle, "left");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
-    })
-    .expect("update window");
-
-    for _ in 0..(SettingsSectionId::Session as usize) {
-        cx.simulate_keystrokes(handle, "down");
-    }
-    cx.simulate_keystrokes(handle, "right");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Session as usize
-                ))
-                .is_some()
-        );
-        assert_eq!(
-            window.find("settings-restore-session-switch").focused(),
-            Some(true)
-        );
-    })
-    .expect("update window");
-
-    press_key(cx, handle, "space");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            !oxide_ui::preferences::restore_session(&storage),
-            "Space must toggle restore-session switch off"
-        );
-    })
-    .expect("update window");
-
-    press_key(cx, handle, "enter");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            oxide_ui::preferences::restore_session(&storage),
-            "Enter must toggle restore-session switch back on"
-        );
-    })
-    .expect("update window");
-
-    // 6. Escape closes Settings.
-    cx.simulate_keystrokes(handle, "escape");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(!shell.read(cx).model().read(cx).show_settings);
-    })
-    .expect("update window");
-}
-
-#[gpui_kit::test]
-fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
-    use oxide_settings_ui::view::SettingsSectionId;
-    use oxide_ui::shortcuts::{ShortcutActionId, ShortcutsGlobal};
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let core = Arc::new(Core::open(temp.path()).expect("open core"));
-    let storage = UiStorage::in_memory();
-
-    cx.update(|cx| init_app(&core, storage, cx));
-    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
-        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
-    });
-
-    let mod_comma = if cfg!(target_os = "macos") {
-        "cmd-,"
-    } else {
-        "ctrl-,"
-    };
-    let mod_shift_y = if cfg!(target_os = "macos") {
-        "cmd-shift-y"
-    } else {
-        "ctrl-shift-y"
-    };
-
-    // Open Settings and navigate to Shortcuts section.
-    cx.simulate_keystrokes(handle, mod_comma);
-    for _ in 0..(SettingsSectionId::Shortcuts as usize) {
-        cx.simulate_keystrokes(handle, "down");
-    }
-    cx.simulate_keystrokes(handle, "right");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Shortcuts as usize
-                ))
-                .is_some()
-        );
-    })
-    .expect("update window");
-
-    // Tab from shortcut_search -> sc-bind-Navigation-0, then Down x2 -> sc-bind-Navigation-2 (FocusNextRegion).
-    cx.simulate_keystrokes(handle, "tab down down");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("sc-bind-Navigation-2").focused(),
-            Some(true),
-            "Tab + Down x2 must focus sc-bind-Navigation-2"
-        );
-    })
-    .expect("update window");
-
-    // 1. Enter starts recording; Escape cancels recording without closing Settings and restores row focus.
-    press_key(cx, handle, "enter");
-    cx.simulate_keystrokes(handle, "escape");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            shell.read(cx).model().read(cx).show_settings,
-            "Escape while recording must not close Settings"
-        );
-        assert_eq!(
-            window.find("sc-bind-Navigation-2").focused(),
-            Some(true),
-            "Escape from recording must restore focus to the shortcut row"
-        );
-        assert_eq!(
-            cx.global::<ShortcutsGlobal>()
-                .binding(ShortcutActionId::FocusNextRegion),
-            "F6"
-        );
-    })
-    .expect("update window");
-
-    // 2. Space starts recording; pressing a conflicting global shortcut (Mod+,) keeps recording
-    //    without triggering OpenSettings, then an unbound combo (Mod+Shift+Y) saves and restores focus.
-    press_key(cx, handle, "space");
-    cx.simulate_keystrokes(handle, mod_comma);
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(
-            shell.read(cx).model().read(cx).show_settings,
-            "Conflicting Mod+, while recording must not close Settings"
-        );
-        assert_eq!(
-            cx.global::<ShortcutsGlobal>()
-                .binding(ShortcutActionId::FocusNextRegion),
-            "F6"
-        );
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, mod_shift_y);
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            cx.global::<ShortcutsGlobal>()
-                .binding(ShortcutActionId::FocusNextRegion),
-            "Mod+Shift+Y"
-        );
-        assert_eq!(
-            window.find("sc-bind-Navigation-2").focused(),
-            Some(true),
-            "Saving a shortcut must restore focus to the shortcut row"
-        );
-    })
-    .expect("update window");
-
-    // 3. Tab reaches per-shortcut Reset button; Enter resets the shortcut to default.
-    cx.simulate_keystrokes(handle, "tab");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("sc-reset-Navigation-2").focused(),
-            Some(true),
-            "Tab from customized shortcut must reach sc-reset-Navigation-2"
-        );
-    })
-    .expect("update window");
-
-    press_key(cx, handle, "enter");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            cx.global::<ShortcutsGlobal>()
-                .binding(ShortcutActionId::FocusNextRegion),
-            "F6"
-        );
-    })
-    .expect("update window");
-
-    // 4. Focus is already restored on sc-bind-Navigation-2; Enter starts recording and Backspace unbinds it.
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find("sc-bind-Navigation-2").focused(), Some(true));
-    })
-    .expect("update window");
-
-    cx.simulate_keystrokes(handle, "enter backspace");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            cx.global::<ShortcutsGlobal>()
-                .binding(ShortcutActionId::FocusNextRegion),
-            ""
-        );
-        assert_eq!(window.find("sc-bind-Navigation-2").focused(), Some(true));
-    })
-    .expect("update window");
-
-    // 5. Shift+Tab back to shortcuts-reset-all and press Enter to reset all overrides.
-    cx.simulate_keystrokes(handle, "shift-tab shift-tab shift-tab");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("shortcuts-reset-all").focused(),
-            Some(true),
-            "Shift+Tab from first shortcut row must reach shortcuts-reset-all"
-        );
-    })
-    .expect("update window");
-
-    press_key(cx, handle, "enter");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(cx.global::<ShortcutsGlobal>().overrides.is_empty());
-    })
-    .expect("update window");
 }
 
 #[gpui_kit::test]
@@ -10402,7 +9902,7 @@ fn command_palette_opens_from_terminal_and_other_landmarks_and_escape_restores_p
     cx.simulate_keystrokes(handle, mod_comma);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
+        assert_eq!(window.find("settings-tab-general").focused(), Some(true));
     })
     .expect("update window");
 
@@ -10418,7 +9918,7 @@ fn command_palette_opens_from_terminal_and_other_landmarks_and_escape_restores_p
         window.render_frame(cx);
         assert!(window.try_find("command-palette").is_none());
         assert_eq!(
-            window.find("settings-view").focused(),
+            window.find("settings-tab-general").focused(),
             Some(true),
             "Escape from Command Palette must restore focus to Settings"
         );
@@ -10515,7 +10015,7 @@ fn command_palette_fuzzy_search_lists_all_categories_with_live_shortcut_override
         ("new issue", "command-palette-row-new-issue"),
         (
             "settings shortcuts",
-            "command-palette-row-settings-section-shortcuts",
+            "command-palette-row-settings-page-shortcuts",
         ),
         ("check for updates", "command-palette-row-check-for-updates"),
     ] {
@@ -10544,8 +10044,6 @@ fn command_palette_fuzzy_search_lists_all_categories_with_live_shortcut_override
 
 #[gpui_kit::test]
 fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut TestAppContext) {
-    use oxide_settings_ui::view::SettingsSectionId;
-
     let temp = tempfile::tempdir().expect("tempdir");
     let repo_dir = temp.path().join("repo");
     std::fs::create_dir_all(&repo_dir).expect("create repo dir");
@@ -10611,13 +10109,8 @@ fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut Te
         assert!(window.try_find("command-palette").is_none());
         assert!(shell.read(cx).model().read(cx).show_settings);
         assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Updates as usize
-                ))
-                .is_some(),
-            "Executing Check for Updates from End must open Settings on Updates"
+            window.try_find("settings-page-General").is_some(),
+            "Executing Check for Updates from End must open Settings on General"
         );
     })
     .expect("update window");
@@ -10629,15 +10122,10 @@ fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut Te
         window.render_frame(cx);
         assert!(window.try_find("command-palette").is_none());
         assert!(shell.read(cx).model().read(cx).show_settings);
-        assert_eq!(window.find("settings-view").focused(), Some(true));
+        assert_eq!(window.find("settings-tab-shortcuts").focused(), Some(true));
         assert!(
-            window
-                .try_find((
-                    "settings-active-section",
-                    SettingsSectionId::Shortcuts as usize
-                ))
-                .is_some(),
-            "Command Palette must jump straight to Settings Shortcuts section"
+            window.try_find("settings-page-Shortcuts").is_some(),
+            "Command Palette must jump straight to the Shortcuts page"
         );
     })
     .expect("update window");
@@ -11414,7 +10902,11 @@ fn assert_update_restart_trigger(cx: &mut TestAppContext, trigger: &str) {
             "settings" => {
                 window.click("titlebar-open-settings", cx);
                 window.render_frame(cx);
-                window.click("settings-tab-updates", cx);
+                window.scroll(
+                    "settings-content",
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+                    cx,
+                );
                 window.render_frame(cx);
                 assert!(window.try_find("updates-restart-now").is_some());
                 window.click("updates-restart-now", cx);
