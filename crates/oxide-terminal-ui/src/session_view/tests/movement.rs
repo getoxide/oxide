@@ -1,0 +1,478 @@
+//! The cursor's slide in a program: when it moves, when it jumps and what it draws on its way.
+
+use gpui_kit::prelude::FluentBuilder as _;
+use oxide_ui::preferences::{CursorMovement, set_cursor_movement};
+
+use super::*;
+use crate::cursor_view::PAINTED_GLYPHS;
+
+const PLACES: [CursorPlace; 2] = [CursorPlace::FullScreen, CursorPlace::RunningBlock];
+
+type Window = gpui_kit::VisualTestContext;
+type View = Entity<TerminalSessionView>;
+type Painted = gpui_kit::Bounds<gpui_kit::Pixels>;
+
+/// A Terminal showing `output` from a program, with the keyboard in it.
+fn program<'a>(
+    cx: &'a mut gpui_kit::TestAppContext,
+    place: CursorPlace,
+    output: &str,
+) -> (View, &'a mut Window) {
+    let (view, window) = hosted_view(cx);
+    show_program(place, &view, window, output);
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| view.focus_handle.focus(window, cx));
+    });
+    window.run_until_parked();
+    measure_cell(&view, window);
+    (view, window)
+}
+
+/// Keeps the exact width of a cell, which rows drawn from whole pixels do not show, and leaves
+/// the cursor where it was.
+fn measure_cell(view: &View, window: &mut Window) {
+    let shown = cursor(window);
+    answer(view, window, "\x1b[41G");
+    let far = cursor(window);
+    answer(view, window, "\x1b[1G");
+    let near = cursor(window);
+    CELL_WIDTH.set(f32::from(far.origin.x - near.origin.x) / 40.);
+    let col = (f32::from(shown.origin.x - near.origin.x) / CELL_WIDTH.get()).round() as u16;
+    answer(view, window, &format!("\x1b[{}G", col + 1));
+}
+
+thread_local! {
+    static CELL_WIDTH: Cell<f32> = const { Cell::new(0.) };
+}
+
+/// Feeds output and draws it at once, without letting any time pass.
+fn answer(view: &View, window: &mut Window, bytes: &str) {
+    view.update(window, |view, cx| {
+        view.process_pty_bytes(bytes.as_bytes(), cx);
+        // Not held back to the next frame.
+        view._notify_coalesce_task = None;
+        cx.notify();
+    });
+    window.run_until_parked();
+}
+
+/// The cursor's painted left edge, in cells right of `start`.
+fn columns_from(window: &mut Window, start: Painted) -> f32 {
+    f32::from(cursor(window).origin.x - start.origin.x) / CELL_WIDTH.get()
+}
+
+fn cursor(window: &mut Window) -> Painted {
+    let cursor = painted_cursor(window);
+    assert_eq!(cursor.len(), 1, "one cursor: {cursor:?}");
+    cursor[0]
+}
+
+/// Whether the cursor is drawn `columns` right of `start` and asks for no more frames.
+#[track_caller]
+fn assert_in_place(window: &mut Window, start: Painted, columns: f32) {
+    let at = columns_from(window, start);
+    assert!((at - columns).abs() < 0.2, "at {at}, not {columns}");
+    assert_eq!(next_frame(window, 16), 0, "no frame at rest");
+}
+
+#[gpui_kit::test]
+async fn a_move_that_follows_a_key_slides_for_80_ms(cx: &mut gpui_kit::TestAppContext) {
+    for place in PLACES {
+        let (view, window) = program(cx, place, "abcdefghij");
+        let start = cursor(window);
+
+        window.simulate_keystrokes("home");
+        answer(&view, window, "\r");
+        assert_eq!(
+            columns_from(window, start),
+            0.,
+            "{place:?} starts where it was"
+        );
+        let (layouts, paints, _) = frames_drawn();
+
+        assert_eq!(next_frame(window, 40), 1, "{place:?}");
+        let halfway = columns_from(window, start);
+        // 0.8 of the way after half the time.
+        assert!((halfway + 8.).abs() < 0.3, "{place:?}: {halfway}");
+
+        next_frame(window, 40);
+        assert_in_place(window, start, -10.);
+        let (layouts_after, paints_after, _) = frames_drawn();
+        assert_eq!(
+            (layouts_after, paints_after),
+            (layouts, paints),
+            "{place:?}: the slide does not paint the text"
+        );
+    }
+}
+
+#[gpui_kit::test]
+async fn a_second_move_goes_on_from_where_the_cursor_is(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = program(cx, CursorPlace::FullScreen, "abcdefghij");
+    let start = cursor(window);
+    window.simulate_keystrokes("home");
+    answer(&view, window, "\r");
+    next_frame(window, 40);
+    let shown = cursor(window);
+
+    window.simulate_keystrokes("end");
+    answer(&view, window, "\x1b[11G");
+    assert_eq!(cursor(window), shown);
+    next_frame(window, 80);
+    assert_in_place(window, start, 0.);
+}
+
+#[gpui_kit::test]
+async fn output_that_arrives_on_its_own_moves_the_cursor_at_once(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for place in PLACES {
+        let (view, window) = program(cx, place, "abcdefghij");
+        let start = cursor(window);
+
+        answer(&view, window, "\x1b[4D");
+        assert_in_place(window, start, -4.);
+
+        // A key long ago does not count.
+        window.simulate_keystrokes("left");
+        window.executor().advance_clock(Duration::from_millis(151));
+        answer(&view, window, "\x1b[4D");
+        assert_in_place(window, start, -8.);
+
+        // Nor does the pointer passing over.
+        window.simulate_mouse_move(start.origin, None, gpui_kit::Modifiers::none());
+        answer(&view, window, "\x1b[C");
+        assert_in_place(window, start, -7.);
+    }
+}
+
+#[gpui_kit::test]
+async fn a_paste_a_click_a_drop_and_tab_let_the_next_move_slide(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = program(cx, CursorPlace::FullScreen, "abcdefghij");
+    let start = cursor(window);
+    let inputs: [(&str, fn(&View, &mut Window)); 5] = [
+        ("paste", |view, window| {
+            window.update(|window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("x".into()));
+                view.update(cx, |view, cx| view.paste_from_clipboard(window, cx, false));
+            });
+        }),
+        ("left click", |_, window| {
+            window.simulate_click(point(px(300.), px(300.)), gpui_kit::Modifiers::none());
+        }),
+        ("middle click", |_, window| {
+            window.simulate_mouse_down(
+                point(px(300.), px(300.)),
+                MouseButton::Middle,
+                gpui_kit::Modifiers::none(),
+            );
+        }),
+        ("drop", |view, window| {
+            window.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.insert_dropped_paths(&[PathBuf::from("/tmp/x")], window, cx);
+                });
+            });
+        }),
+        ("tab", |_, window| window.simulate_keystrokes("tab")),
+    ];
+    for (name, input) in inputs {
+        answer(&view, window, "\x1b[11G");
+        window.executor().advance_clock(Duration::from_millis(200));
+        next_frame(window, 100);
+        input(&view, window);
+        window.run_until_parked();
+        answer(&view, window, "\x1b[1G");
+        assert_eq!(columns_from(window, start), 0., "{name} slides");
+        next_frame(window, 100);
+        assert_in_place(window, start, -10.);
+    }
+}
+
+#[gpui_kit::test]
+async fn reduced_motion_and_instant_move_at_once(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = program(cx, CursorPlace::FullScreen, "abcdefghij");
+    let start = cursor(window);
+
+    window.update(|_, cx| cx.set_reduce_motion(true));
+    window.simulate_keystrokes("left");
+    answer(&view, window, "\x1b[4D");
+    assert_in_place(window, start, -4.);
+    window.update(|_, cx| cx.set_reduce_motion(false));
+
+    // The setting is followed by a Terminal that is already open.
+    window.update(|_, cx| set_cursor_movement(CursorMovement::Instant, cx));
+    window.simulate_keystrokes("left");
+    answer(&view, window, "\x1b[4D");
+    assert_in_place(window, start, -8.);
+
+    window.update(|_, cx| set_cursor_movement(CursorMovement::Smooth, cx));
+    window.simulate_keystrokes("right");
+    answer(&view, window, "\x1b[8C");
+    // The first frame after Instant has nowhere to slide from.
+    next_frame(window, 100);
+    window.simulate_keystrokes("left");
+    answer(&view, window, "\x1b[4D");
+    assert!(next_frame(window, 40) > 0, "slides again");
+}
+
+/// Makes a move that would slide, after `change`, and expects the cursor in place.
+fn moves_at_once(
+    cx: &mut gpui_kit::TestAppContext,
+    name: &str,
+    place: CursorPlace,
+    change: impl FnOnce(&View, &mut Window),
+) {
+    let (view, window) = program(cx, place, "abcdefghij");
+    window.simulate_keystrokes("left");
+    change(&view, window);
+    let drawn = cursor(window);
+    assert_eq!(
+        next_frame(window, 16),
+        0,
+        "{name}: still moving at {drawn:?}"
+    );
+    assert_eq!(cursor(window), drawn, "{name}");
+}
+
+#[gpui_kit::test]
+async fn anything_but_the_cell_changing_puts_the_cursor_in_place(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for (name, bytes) in [
+        ("erase display", "\x1b[H\x1b[2Jabc"),
+        ("erase display, private", "\x1b[?2J\x1b[Habc"),
+        ("full reset", "\x1bc\x1b[?1049habc"),
+        ("alternate screen", "\x1b[?1049l\x1b[?1049h\x1b[1;4H"),
+        ("shape alone", "\x1b[6 q"),
+    ] {
+        moves_at_once(cx, name, CursorPlace::FullScreen, |view, window| {
+            if name == "alternate screen" {
+                answer(view, window, "\x1b[?1049l");
+                answer(view, window, "\x1b[?1049h\x1b[1;4H");
+            } else {
+                answer(view, window, bytes);
+            }
+        });
+    }
+    moves_at_once(
+        cx,
+        "erase split over two reads",
+        CursorPlace::FullScreen,
+        |view, window| {
+            feed(view, window, "\x1b[2");
+            answer(view, window, "J\x1b[1;4H");
+        },
+    );
+    moves_at_once(cx, "resize", CursorPlace::FullScreen, |view, window| {
+        window.simulate_resize(gpui_kit::size(px(700.), px(500.)));
+        window.run_until_parked();
+        answer(view, window, "\x1b[1;4H");
+    });
+    moves_at_once(cx, "font size", CursorPlace::FullScreen, |view, window| {
+        window.update(|_, cx| {
+            let mut appearance = OxideTheme::read(cx).appearance.clone();
+            appearance.typography.terminal.size += 2;
+            oxide_ui::theme::apply_theme(appearance, cx);
+        });
+        window.run_until_parked();
+        answer(view, window, "\x1b[1;4H");
+    });
+    moves_at_once(
+        cx,
+        "scrolling",
+        CursorPlace::RunningBlock,
+        |view, window| {
+            answer(view, window, "\r\n\r\nabc");
+        },
+    );
+}
+
+#[gpui_kit::test]
+async fn a_terminal_shown_again_has_its_cursor_in_place(cx: &mut gpui_kit::TestAppContext) {
+    struct Host {
+        view: View,
+        shown: bool,
+    }
+    impl Render for Host {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .when(self.shown, |host| host.child(self.view.clone()))
+        }
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+    let (host, window) = cx.add_window_view(|window, cx| Host {
+        view: cx.new(|cx| {
+            TerminalSessionView::new(
+                104,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        }),
+        shown: true,
+    });
+    let view = host.read_with(window, |host, _| host.view.clone());
+    draw(&view, window, "\x1b[?1049habcdefghij");
+    measure_cell(&view, window);
+    let start = cursor(window);
+    let show = |window: &mut Window, shown| {
+        host.update(window, |host, cx| {
+            host.shown = shown;
+            cx.notify();
+        });
+        window.run_until_parked();
+    };
+
+    show(window, false);
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| view.note_user_input(cx));
+        window.refresh();
+    });
+    feed(&view, window, "\r");
+    show(window, true);
+    assert_in_place(window, start, -10.);
+}
+
+#[gpui_kit::test]
+async fn a_cursor_hidden_around_a_move_keeps_sliding_without_a_flash(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for place in PLACES {
+        let (view, window) = program(cx, place, "abcdefghij");
+        let start = cursor(window);
+        window.simulate_keystrokes("home");
+
+        // The program paints elsewhere with the cursor hidden, in one read, and shows it at its
+        // place in the next.
+        answer(&view, window, "\x1b[?25l\x1b[1;5Hz");
+        assert_eq!(columns_from(window, start), 0., "{place:?}: no flash");
+        answer(&view, window, "\x1b[1G\x1b[?25h");
+        assert_eq!(columns_from(window, start), 0., "{place:?}");
+        next_frame(window, 30);
+        let halfway = columns_from(window, start);
+        assert!(halfway < -1. && halfway > -9., "{place:?}: {halfway}");
+
+        // Hidden and shown again in the middle of the slide, it goes on.
+        answer(&view, window, "\x1b[?25l");
+        assert!(columns_from(window, start) <= halfway, "{place:?}");
+        answer(&view, window, "\x1b[?25h");
+        next_frame(window, 60);
+        assert_in_place(window, start, -10.);
+    }
+}
+
+#[gpui_kit::test]
+async fn a_cursor_that_stays_hidden_is_not_shown(cx: &mut gpui_kit::TestAppContext) {
+    for place in PLACES {
+        let (view, window) = program(cx, place, "abcdefghij");
+        window.simulate_keystrokes("home");
+        answer(&view, window, "\x1b[?25l\r");
+
+        next_frame(window, 60);
+
+        assert_eq!(painted_cursor(window), [], "{place:?}");
+        assert_eq!(next_frame(window, 16), 0, "{place:?}");
+    }
+}
+
+#[gpui_kit::test]
+async fn a_moving_block_draws_the_letters_it_covers_in_the_inverse_colour(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for theme in ["Oxide Dark", "Oxide Light"] {
+        let (view, window) = program(cx, CursorPlace::FullScreen, "abcdefghij");
+        window.update(|_, cx| {
+            let mut appearance = OxideTheme::read(cx).appearance.clone();
+            appearance.theme_name = theme.into();
+            oxide_ui::theme::apply_theme(appearance, cx);
+        });
+        answer(&view, window, "\x1b[1;10H");
+        let start = cursor(window);
+        window.simulate_keystrokes("home");
+        answer(&view, window, "\r");
+        let (_, paints, _) = frames_drawn();
+
+        next_frame(window, 20);
+
+        let moving = cursor(window);
+        let inverse = window.update(|_, cx| OxideTheme::read(cx).palette.terminal_bg);
+        let glyphs = PAINTED_GLYPHS.with(|glyphs| glyphs.borrow().clone());
+        let covered: gpui_kit::Pixels = glyphs
+            .iter()
+            .map(|(clip, _)| clip.size.width)
+            .fold(px(0.), |sum, width| sum + width);
+        assert!(
+            (f32::from(covered) - f32::from(moving.size.width)).abs() < 0.5,
+            "{theme}: {glyphs:?} cover {moving:?}"
+        );
+        for (clip, color) in &glyphs {
+            assert_eq!(*color, inverse, "{theme}");
+            assert!(
+                clip.left() >= moving.left() - px(0.5) && clip.right() <= moving.right() + px(0.5),
+                "{theme}: only the covered part, {clip:?} of {moving:?}"
+            );
+        }
+        assert!(moving.origin.x < start.origin.x, "{theme}");
+        assert_eq!(frames_drawn().1, paints, "{theme}: the text is not painted");
+    }
+}
+
+#[gpui_kit::test]
+async fn bar_and_underline_cursors_slide_too(cx: &mut gpui_kit::TestAppContext) {
+    for style in ["\x1b[6 q", "\x1b[4 q"] {
+        let (view, window) = program(cx, CursorPlace::FullScreen, "abcdefghij");
+        answer(&view, window, style);
+        let start = cursor(window);
+        window.simulate_keystrokes("home");
+        answer(&view, window, "\r");
+
+        next_frame(window, 40);
+        let moving = cursor(window);
+        assert_eq!(moving.size, start.size, "{style:?}");
+        assert!(moving.origin.x < start.origin.x, "{style:?}");
+        next_frame(window, 40);
+        assert_eq!(cursor(window).size, start.size, "{style:?}");
+    }
+}
+
+#[gpui_kit::test]
+async fn newer_text_is_never_under_an_older_cursor(cx: &mut gpui_kit::TestAppContext) {
+    for place in PLACES {
+        let (view, window) = program(cx, place, "abcdef");
+        let start = cursor(window);
+        // Its redraw is held back to the next frame.
+        view.update(window, |view, cx| {
+            view.last_output_notify = Some(Instant::now());
+            view.process_pty_bytes(b"\x1b[4D", cx);
+        });
+        assert_eq!(cursor(window), start, "{place:?}: the redraw is pending");
+
+        // Something else rebuilds the Terminal's view first, and with it the text: the view
+        // reads the command line, whose value changes here.
+        let paints = frames_drawn().1;
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer
+                    .update(cx, |input, cx| input.set_value("zz", window, cx));
+            });
+        });
+        window.run_until_parked();
+
+        assert!(
+            frames_drawn().1 > paints,
+            "{place:?}: the text is painted again"
+        );
+        let at = columns_from(window, start);
+        assert!((at + 4.).abs() < 0.2, "{place:?}: the cursor is at {at}");
+    }
+}

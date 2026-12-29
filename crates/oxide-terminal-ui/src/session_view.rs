@@ -209,7 +209,6 @@ impl TerminalSessionView {
         let cursor = TerminalCursor::new(cx);
 
         let _subscriptions = vec![
-            cursor.follow(cx),
             cx.on_focus(&focus_handle, window, |this, window, cx| {
                 if window.is_window_active() {
                     this.send_focus_report(true, cx);

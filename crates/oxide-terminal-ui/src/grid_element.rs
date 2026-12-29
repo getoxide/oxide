@@ -4459,7 +4459,6 @@ mod tests {
         line_cache: LineShapeCache,
         cursor: TerminalCursor,
         selection: Option<((u32, u16), (u32, u16))>,
-        _follow: gpui_kit::Subscription,
     }
 
     impl CursorGrid {
@@ -4472,7 +4471,6 @@ mod tests {
                 parser,
                 line_cache: Rc::default(),
                 selection: None,
-                _follow: cursor.follow(cx),
                 cursor,
             }
         }

@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{
     AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, FontWeight, Hsla,
     IntoElement, ParentElement as _, PathBuilder, Pixels, Point, Render, ShapedLine, SharedString,
-    StyleRefinement, Styled as _, Subscription, TextAlign, Window, canvas, div, fill, point, px,
-    size,
+    StyleRefinement, Styled as _, TextAlign, Window, canvas, div, fill, point, px, size,
 };
 use oxide_core::diag;
 use oxide_ui::preferences::CursorMovement;
@@ -279,6 +278,8 @@ fn paint_glyph(glyph: &CursorGlyph, clip: Bounds<Pixels>, window: &mut Window, c
 pub(crate) struct TerminalCursor {
     view: Entity<TerminalCursorView>,
     link: Rc<CursorLink>,
+    /// How many times the layer was built.
+    builds: Cell<u16>,
 }
 
 impl TerminalCursor {
@@ -288,6 +289,7 @@ impl TerminalCursor {
         Self {
             view: cx.new(|_| TerminalCursorView { link: shared }),
             link,
+            builds: Cell::new(0),
         }
     }
 
@@ -296,25 +298,30 @@ impl TerminalCursor {
         self.link.last_input.set(Some(now));
     }
 
-    /// Redraws the cursor whenever `cx`'s view redraws, so it is painted in the same frame as
-    /// the text under it.
-    pub(crate) fn follow<V: 'static>(&self, cx: &mut Context<V>) -> Subscription {
-        let view = self.view.clone();
-        cx.observe_self(move |_, cx| view.update(cx, |_, cx| cx.notify()))
-    }
-
     /// `grid` with the cursor above it, over the same bounds.
     pub(crate) fn layer(&self, grid: TerminalGridElement) -> Div {
         let grid = grid.cursor_link(Rc::clone(&self.link));
         let fills = grid.fills_height();
+        // A cached view is replayed from its last frame unless it was notified or what it
+        // inherits changed, so one rebuild of the Terminal by something else than itself would
+        // leave an old cursor over newer text. Every time this layer is built the view inherits
+        // another line height, which it draws nothing with, and is painted again.
+        self.builds.set(self.builds.get().wrapping_add(1));
+        let cursor = AnyView::from(self.view.clone()).cached(
+            StyleRefinement::default()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        );
         let layer = div().relative().w_full().child(grid).child(
-            AnyView::from(self.view.clone()).cached(
-                StyleRefinement::default()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-            ),
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .line_height(px(f32::from(self.builds.get())))
+                .child(cursor),
         );
         if fills { layer.h_full() } else { layer }
     }
