@@ -25,7 +25,6 @@ use crate::bridge::CoreGlobal;
 use crate::links::open_external_link;
 use crate::theme::OxideTheme;
 use crate::widgets::image_inspection::ImageInspectionState;
-pub use crate::widgets::image_inspection::zoom_around_cursor;
 
 /// Maximum concurrent `fetch_github_image` calls (each holds a blocking thread & HTTP request).
 pub const MAX_IMAGE_FETCHES: usize = 4;
@@ -562,8 +561,59 @@ fn parse_tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (dimensions.0 > 0 && dimensions.1 > 0).then_some(dimensions)
 }
 
-/// Parses natural pixel dimensions `(width, height)` from every GPUI-supported raster format.
+/// Parses natural pixel dimensions `(width, height)` from every GPUI-supported raster format, as the
+/// image is shown: GPUI turns a still image by its EXIF orientation, which can swap the two.
 pub fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
+    let (width, height) = parse_stored_dimensions(format, bytes)?;
+    if is_shown_sideways(format, bytes) {
+        Some((height, width))
+    } else {
+        Some((width, height))
+    }
+}
+
+/// Whether GPUI swaps the sides of the image when it decodes it.
+fn is_shown_sideways(format: ImageFormat, bytes: &[u8]) -> bool {
+    use ::image::ImageDecoder as _;
+    use ::image::metadata::Orientation;
+
+    // GPUI ignores the orientation of an animation. Bit 1 of the VP8X flags marks one.
+    let is_animated_webp = format == ImageFormat::Webp
+        && bytes.get(12..16) == Some(b"VP8X")
+        && bytes.get(20).is_some_and(|flags| flags & 0b10 != 0);
+    if format == ImageFormat::Gif || is_animated_webp {
+        return false;
+    }
+    let Some(codec_format) = codec_format(format) else {
+        return false;
+    };
+    let orientation = ::image::ImageReader::with_format(std::io::Cursor::new(bytes), codec_format)
+        .into_decoder()
+        .and_then(|mut decoder| decoder.orientation());
+    matches!(
+        orientation,
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    )
+}
+
+fn codec_format(format: ImageFormat) -> Option<::image::ImageFormat> {
+    match format {
+        ImageFormat::Png => Some(::image::ImageFormat::Png),
+        ImageFormat::Jpeg => Some(::image::ImageFormat::Jpeg),
+        ImageFormat::Gif => Some(::image::ImageFormat::Gif),
+        ImageFormat::Webp => Some(::image::ImageFormat::WebP),
+        ImageFormat::Bmp => Some(::image::ImageFormat::Bmp),
+        ImageFormat::Ico => Some(::image::ImageFormat::Ico),
+        ImageFormat::Tiff => Some(::image::ImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+/// The dimensions in the file's header, before any orientation.
+fn parse_stored_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
     match format {
         ImageFormat::Png => {
             if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR"
@@ -674,16 +724,8 @@ pub fn decode_raster_image(
     format: ImageFormat,
     bytes: Vec<u8>,
 ) -> Result<DecodedRasterImage, String> {
-    let codec_format = match format {
-        ImageFormat::Png => ::image::ImageFormat::Png,
-        ImageFormat::Jpeg => ::image::ImageFormat::Jpeg,
-        ImageFormat::Gif => ::image::ImageFormat::Gif,
-        ImageFormat::Webp => ::image::ImageFormat::WebP,
-        ImageFormat::Bmp => ::image::ImageFormat::Bmp,
-        ImageFormat::Ico => ::image::ImageFormat::Ico,
-        ImageFormat::Tiff => ::image::ImageFormat::Tiff,
-        _ => return Err("This image format is not a supported raster preview.".to_string()),
-    };
+    let codec_format = codec_format(format)
+        .ok_or_else(|| "This image format is not a supported raster preview.".to_string())?;
     ::image::ImageReader::with_format(std::io::Cursor::new(&bytes), codec_format)
         .decode()
         .map_err(|error| error.to_string())?;

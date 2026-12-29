@@ -533,9 +533,9 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
                 .to_string(),
             ""
         );
-        let actual_size = window.find("image-inspection-content").bounds().size;
-        assert_eq!(actual_size.width, px(1.));
-        assert_eq!(actual_size.height, px(1.));
+        let standard_size = window.find("image-inspection-content").bounds().size;
+        assert_eq!(standard_size.width, px(1.5));
+        assert_eq!(standard_size.height, px(1.5));
         let expected_size = png.len();
         assert_eq!(
             window.find("raster-image-status").label(),
@@ -562,8 +562,7 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
             cx,
         );
         let after = window.find("image-inspection-content").bounds().center();
-        assert!((f32::from(after.x - before.x) - 30.).abs() < 1.);
-        assert!((f32::from(after.y - before.y) - 20.).abs() < 1.);
+        assert_eq!(after, before, "a fully visible image does not move");
 
         window.click("image-fit", cx);
         assert_eq!(
@@ -617,8 +616,7 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
             cx,
         );
         let after_scroll_pan = window.find("image-inspection-content").bounds().center();
-        assert!((f32::from(after_scroll_pan.x - before_scroll_pan.x) - 20.).abs() < 1.);
-        assert!((f32::from(after_scroll_pan.y - before_scroll_pan.y) - 40.).abs() < 1.);
+        assert_eq!(after_scroll_pan, before_scroll_pan);
         assert_eq!(
             window.find("raster-image-status").label(),
             Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
@@ -768,7 +766,7 @@ fn code_workbench_svg_defaults_to_native_preview(cx: &mut TestAppContext) {
         );
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(120.), px(80.))
+            size(px(180.), px(120.))
         );
     })
     .unwrap();
@@ -823,8 +821,7 @@ fn code_workbench_svg_supports_modes_and_native_inspection_controls(cx: &mut Tes
             cx,
         );
         let after = window.find("image-inspection-content").bounds().center();
-        assert!((f32::from(after.x - before.x) - 30.).abs() < 1.);
-        assert!((f32::from(after.y - before.y) - 20.).abs() < 1.);
+        assert_eq!(after, before, "a fully visible image does not move");
         window.click("image-fit", cx);
         assert_eq!(
             window.find("svg-image-status").label(),
@@ -849,8 +846,7 @@ fn code_workbench_svg_supports_modes_and_native_inspection_controls(cx: &mut Tes
             cx,
         );
         let after_scroll_pan = window.find("image-inspection-content").bounds().center();
-        assert!((f32::from(after_scroll_pan.x - before_scroll_pan.x) - 20.).abs() < 1.);
-        assert!((f32::from(after_scroll_pan.y - before_scroll_pan.y) - 40.).abs() < 1.);
+        assert_eq!(after_scroll_pan, before_scroll_pan);
         assert_eq!(
             window.find("svg-image-status").label(),
             Some(status(100).as_str())
@@ -940,7 +936,8 @@ fn code_workbench_narrow_split_zoom_matches_the_rendered_image(cx: &mut TestAppC
                 .and_then(|value| value.parse::<u32>().ok())
                 .expect("status includes zoom percentage");
             let rendered_width = window.find("image-inspection-content").bounds().size.width;
-            let rendered_percentage = (f32::from(rendered_width) * 100.0 / 400.0).round() as u32;
+            // 100% is 1.5 logical pixels per image pixel: 600 for a width of 400.
+            let rendered_percentage = (f32::from(rendered_width) * 100.0 / 600.0).round() as u32;
             assert_eq!(percentage, rendered_percentage, "{action}: {status}");
         }
     })
@@ -1000,7 +997,7 @@ fn code_workbench_svg_live_edits_refresh_dirty_state_and_save(cx: &mut TestAppCo
         assert_eq!(wb.read(cx).active_preview_source(), Some(source.as_str()));
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(120.), px(80.))
+            size(px(180.), px(120.))
         );
     })
     .unwrap();
@@ -1013,7 +1010,7 @@ fn code_workbench_svg_live_edits_refresh_dirty_state_and_save(cx: &mut TestAppCo
         assert_eq!(wb.read(cx).active_preview_source(), Some(updated.as_str()));
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(200.), px(100.))
+            size(px(300.), px(150.))
         );
         assert_eq!(
             window.find("svg-image-status").label(),
@@ -1052,7 +1049,7 @@ fn code_workbench_svg_live_edits_refresh_dirty_state_and_save(cx: &mut TestAppCo
         window.render_frame(cx);
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(160.), px(90.))
+            size(px(240.), px(135.))
         );
     })
     .unwrap();
@@ -1138,7 +1135,7 @@ fn code_workbench_svg_malformed_xml_shows_nonblocking_error_and_recovers(cx: &mu
         assert!(window.try_find("svg-image-preview").is_some());
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(180.), px(90.))
+            size(px(270.), px(135.))
         );
     })
     .unwrap();
@@ -1213,8 +1210,7 @@ fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) 
             cx,
         );
         let after_pan = window.find("lightbox-inspection-content").bounds().center();
-        assert!((f32::from(after_pan.x - before_pan.x) - 18.).abs() < 1.);
-        assert!((f32::from(after_pan.y - before_pan.y) - (-24.)).abs() < 1.);
+        assert_eq!(after_pan, before_pan, "a fully visible image does not move");
 
         window.click("lightbox-close", cx);
         assert!(window.try_find("github-image-lightbox").is_none());
@@ -9059,11 +9055,10 @@ fn raster_preview_and_lightbox_keyboard_zoom_pan_and_escape_restore(cx: &mut Tes
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let repo_dir = temp.path().join("raster-kb-repo");
     std::fs::create_dir_all(&repo_dir).expect("create repo dir");
-    std::fs::write(
-        repo_dir.join("sample.png"),
-        synthetic_raster_bytes(image::ImageFormat::Png),
-    )
-    .expect("write sample.png");
+    // Larger than the view once zoomed in, so that it can be panned.
+    image::RgbImage::new(1200, 900)
+        .save(repo_dir.join("sample.png"))
+        .expect("write sample.png");
     let project = core
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
