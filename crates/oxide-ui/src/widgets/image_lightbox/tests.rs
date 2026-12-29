@@ -267,6 +267,24 @@ fn keeps_everything_below_the_titlebar_and_apart(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn hovering_a_long_caption_shows_all_of_it(cx: &mut TestAppContext) {
+    let long = "A very long caption ".repeat(20);
+    let fixture = Fixture::with_page(cx, &long, None);
+    fixture.open(cx);
+    fixture.update(cx, |window, cx| window.hover("lightbox-caption-text", cx));
+    fixture.settle(cx);
+    fixture.settle(cx);
+
+    let full = fixture.bounds(cx, "lightbox-caption-full");
+    let line = fixture.bounds(cx, "lightbox-caption-text").size.height;
+    assert!(full.size.height > line * 2.0, "wrapped: {full:?}");
+    fixture.update(cx, |window, _| {
+        let window = Bounds::new(Point::default(), window.viewport_size());
+        assert_eq!(full.intersect(&window), full, "inside the window");
+    });
+}
+
+#[gpui_kit::test]
 fn the_image_grows_from_its_place_and_returns_to_it(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
     let in_page = fixture.bounds(cx, "page-image");

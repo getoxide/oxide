@@ -18,7 +18,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, FocusHandle, ImageSource,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
-    WindowControlArea, canvas, deferred, div, point, px, size, transparent_black,
+    WindowControlArea, canvas, deferred, div, point, px, rems, size, transparent_black,
 };
 
 use crate::links::open_external_link;
@@ -232,7 +232,22 @@ impl ImageLightboxView {
                             .text_sm()
                             .tooltip({
                                 let caption = caption.clone();
-                                move |window, cx| Tooltip::new(caption.clone()).build(window, cx)
+                                move |window, cx| {
+                                    let caption = caption.clone();
+                                    Tooltip::element(move |window, _| {
+                                        div()
+                                            .id("lightbox-caption-full")
+                                            .test_support()
+                                            // A tooltip is one line unless something limits it.
+                                            .max_w(
+                                                rems(30.0)
+                                                    .to_pixels(window.rem_size())
+                                                    .min(window.viewport_size().width - px(48.0)),
+                                            )
+                                            .child(caption.clone())
+                                    })
+                                    .build(window, cx)
+                                }
                             })
                             .child(caption),
                     )
