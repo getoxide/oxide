@@ -131,6 +131,16 @@ impl CommandCursorState {
     /// Follows the field's caret and, while it is on its way, hides the field's own. Gives what
     /// to draw instead of it, and the area to draw it in.
     fn follow(&self, window: &mut Window, cx: &mut App) -> Option<(Quad, Bounds<Pixels>)> {
+        let movement = if cx.reduce_motion() {
+            CursorMovement::Instant
+        } else {
+            cursor_movement(cx)
+        };
+        // *Instant* never touches the field.
+        if movement == CursorMovement::Instant && !self.hiding.get() {
+            self.motion.borrow_mut().reset();
+            return None;
+        }
         let field = self.composer.read(cx);
         let focused = field.focus_handle(cx).is_focused(window) && window.is_window_active();
         let Some(geometry) = field.prepaint_caret_geometry().filter(|_| focused) else {
@@ -174,11 +184,6 @@ impl CommandCursorState {
             column_width,
         };
         let now = cx.background_executor().now();
-        let movement = if cx.reduce_motion() {
-            CursorMovement::Instant
-        } else {
-            cursor_movement(cx)
-        };
         motion.move_to(target, movement, self.link.recent_input(now), now);
         let shape = motion.shape(now)?;
         if motion.is_moving(now) {

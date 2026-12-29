@@ -26,16 +26,17 @@ fn command_line<'a>(cx: &'a mut gpui_kit::TestAppContext, text: &str) -> (View, 
     (view, window)
 }
 
-/// The cursors painted in the last frame: the thin upright quads in the field's caret colour.
+/// The cursors painted in the last frame: every thin upright quad, of whatever colour, but the
+/// field's all but transparent caret.
 fn carets(window: &mut Window) -> Vec<Painted> {
     window.update(|window, cx| {
-        let color = gpui_kit::Background::from(cx.theme().caret);
+        let hidden = gpui_kit::Background::from(cx.theme().caret.opacity(0.001));
         let scale = window.scale_factor();
         let logical = |value: gpui_kit::ScaledPixels| px(value.as_f32() / scale);
         window
             .painted_quads()
             .into_iter()
-            .filter(|quad| quad.background == color)
+            .filter(|quad| quad.background != hidden)
             .map(|quad| {
                 gpui_kit::Bounds::new(
                     point(logical(quad.bounds.origin.x), logical(quad.bounds.origin.y)),
@@ -45,7 +46,9 @@ fn carets(window: &mut Window) -> Vec<Painted> {
                     ),
                 )
             })
-            .filter(|quad| quad.size.width < px(4.) && quad.size.height > px(8.))
+            .filter(|quad| {
+                quad.size.width < px(4.) && quad.size.height > px(8.) && quad.size.height < px(24.)
+            })
             .collect()
     })
 }
@@ -55,6 +58,281 @@ fn caret(window: &mut Window) -> Painted {
     let carets = carets(window);
     assert_eq!(carets.len(), 1, "one cursor: {carets:?}");
     carets[0]
+}
+
+/// Where the cursor is after each frame of `millis`, checking there is one in every one.
+fn frames(window: &mut Window, millis: u64) -> Vec<Painted> {
+    (0..millis.div_ceil(8))
+        .map(|_| {
+            next_frame(window, 8);
+            caret(window)
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+async fn a_move_that_interrupts_another_goes_on_and_there_is_always_one(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    window.simulate_keystrokes("home");
+    next_frame(window, 40);
+    let shown = caret(window);
+
+    window.simulate_keystrokes("end");
+    window.run_until_parked();
+    assert_eq!(caret(window), shown, "no jump back");
+    let seen = frames(window, 160);
+    assert_eq!(seen.last(), Some(&end));
+    assert_eq!(next_frame(window, 16), 0, "no frame at rest");
+}
+
+#[gpui_kit::test]
+async fn a_slide_survives_the_view_and_the_field_being_redrawn(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    window.simulate_keystrokes("home");
+    next_frame(window, 24);
+    let shown = caret(window);
+    assert!(shown.origin.x < end.origin.x);
+
+    // As output does, and as the field's own blink does.
+    view.update(window, |_, cx| cx.notify());
+    window.run_until_parked();
+    assert_eq!(caret(window), shown);
+    view.update(window, |view, cx| {
+        view.composer.update(cx, |_, cx| cx.notify())
+    });
+    window.run_until_parked();
+    assert_eq!(caret(window), shown);
+    frames(window, 120);
+}
+
+#[gpui_kit::test]
+async fn a_slide_redraws_the_cursor_alone(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = command_line(cx, "echo hello world");
+    view.update(window, |view, cx| {
+        view.run_command_for_test("ls", "a b c\r\n", cx)
+    });
+    view.update(window, |view, cx| {
+        view.set_running(false, String::new(), cx)
+    });
+    window.run_until_parked();
+    window.update(|window, cx| view.update(cx, |view, cx| view.focus_composer(window, cx)));
+    window.run_until_parked();
+    next_frame(window, 16);
+    window.simulate_keystrokes("home");
+    window.run_until_parked();
+    // The field asks for one frame of its own after its caret moved, at any setting.
+    next_frame(window, 8);
+    let (_, paints, _) = frames_drawn();
+    assert!(paints > 0, "a block with text is on screen");
+    let mut x = caret(window).origin.x;
+
+    for _ in 0..8 {
+        next_frame(window, 8);
+        let next = caret(window).origin.x;
+        assert!(next < x, "still moving: {next} after {x}");
+        x = next;
+    }
+    assert_eq!(
+        frames_drawn().1,
+        paints,
+        "the text is not painted again while the cursor moves"
+    );
+}
+
+#[gpui_kit::test]
+async fn losing_the_keyboard_mid_slide_leaves_no_cursor_and_it_comes_back_in_place(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    window.simulate_keystrokes("home");
+    next_frame(window, 24);
+
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| view.focus_handle.focus(window, cx));
+    });
+    window.run_until_parked();
+    assert_eq!(
+        carets(window),
+        [],
+        "the field draws none without the keyboard"
+    );
+
+    window.update(|window, cx| view.update(cx, |view, cx| view.focus_composer(window, cx)));
+    window.run_until_parked();
+    // The field starts its blink, and shows its caret, once it has been told of the focus.
+    next_frame(window, 1);
+    let back = caret(window);
+    assert!(back.origin.x < end.origin.x, "at the start of the line");
+    assert!(frames(window, 40).iter().all(|at| *at == back));
+}
+
+#[gpui_kit::test]
+async fn running_a_command_mid_slide_brings_the_cursor_back_in_place(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "echo hello world");
+    window.simulate_keystrokes("home");
+    next_frame(window, 24);
+    // As `submit_command` does, which needs a shell.
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.begin_block("true".into(), cx);
+            view.set_running(true, "true".into(), cx);
+            view.focus_handle.focus(window, cx);
+        });
+    });
+    window.run_until_parked();
+    window.executor().advance_clock(RUNNING_INDICATOR_DELAY);
+    window.run_until_parked();
+    assert_eq!(carets(window), [], "the command line is gone");
+
+    // Back at once, well within the time a key counts for.
+    window.simulate_keystrokes("a");
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_running(false, String::new(), cx);
+            view.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            view.focus_composer(window, cx);
+        });
+    });
+    window.run_until_parked();
+    let back = caret(window);
+    assert!(frames(window, 80).iter().all(|at| *at == back), "no slide");
+}
+
+#[gpui_kit::test]
+async fn instant_and_reduced_motion_leave_the_field_its_cursor(cx: &mut gpui_kit::TestAppContext) {
+    let (_view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    for reduced in [true, false] {
+        window.update(|_, cx| {
+            cx.set_reduce_motion(reduced);
+            if !reduced {
+                oxide_ui::preferences::set_cursor_movement(
+                    oxide_ui::preferences::CursorMovement::Instant,
+                    cx,
+                );
+            }
+        });
+        window.simulate_keystrokes("home");
+        window.run_until_parked();
+        let at_start = caret(window);
+        assert!(at_start.origin.x < end.origin.x);
+        assert!(frames(window, 40).iter().all(|at| *at == at_start));
+        window.simulate_keystrokes("end");
+        window.run_until_parked();
+        assert_eq!(caret(window), end);
+    }
+}
+
+#[gpui_kit::test]
+async fn a_move_the_user_did_not_make_is_taken_at_once(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = command_line(cx, "echo hello world");
+    window.executor().advance_clock(Duration::from_millis(200));
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.composer
+                .update(cx, |input, cx| set_command_line(input, "ls", window, cx));
+        });
+    });
+    window.run_until_parked();
+    let at = caret(window);
+    assert!(frames(window, 80).iter().all(|seen| *seen == at));
+}
+
+#[gpui_kit::test]
+async fn a_command_that_wraps_slides_between_its_rows(cx: &mut gpui_kit::TestAppContext) {
+    let (_view, window) = command_line(cx, &"word ".repeat(80));
+    let end = caret(window);
+    window.simulate_keystrokes("up");
+    window.run_until_parked();
+    assert_eq!(caret(window), end);
+    let seen = frames(window, 96);
+    let up = *seen.last().unwrap();
+    assert!(up.origin.y < end.origin.y, "{up:?} above {end:?}");
+    assert!(
+        seen.iter()
+            .any(|at| at.origin.y > up.origin.y && at.origin.y < end.origin.y),
+        "passes between the rows: {seen:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_click_in_the_command_line_slides_there(cx: &mut gpui_kit::TestAppContext) {
+    let (_view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    window.simulate_click(
+        point(end.origin.x - px(60.), end.center().y),
+        gpui_kit::Modifiers::none(),
+    );
+    window.run_until_parked();
+    assert_eq!(caret(window), end);
+    let seen = frames(window, 96);
+    assert!(seen.last().unwrap().origin.x < end.origin.x - px(40.));
+    assert!(seen.first().unwrap().origin.x > seen.last().unwrap().origin.x);
+}
+
+#[gpui_kit::test]
+async fn selecting_and_accepting_a_suggestion_keep_one_cursor(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = command_line(cx, "echo hello");
+    view.update(window, |view, _| {
+        view.model.history = vec![CommandHistory {
+            command: "echo hello world".into(),
+            at: 100,
+            exit_code: Some(0),
+        }];
+    });
+    let end = caret(window);
+    window.simulate_keystrokes("right");
+    window.run_until_parked();
+    assert_eq!(
+        view.read_with(window, |view, cx| view.composer.read(cx).value()),
+        "echo hello world"
+    );
+    assert_eq!(caret(window), end);
+    let accepted = *frames(window, 96).last().unwrap();
+    assert!(accepted.origin.x > end.origin.x);
+
+    window.simulate_keystrokes("shift-left");
+    window.run_until_parked();
+    assert_eq!(caret(window), accepted);
+    frames(window, 96);
+    assert_eq!(
+        view.read_with(window, |view, cx| view.composer.read(cx).selected_range()),
+        15..16
+    );
+}
+
+/// Text an input method is still composing.
+#[gpui_kit::test]
+async fn an_input_method_composes_on_the_command_line_as_before(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let (view, window) = command_line(cx, "echo ");
+    let start = caret(window);
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.composer.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "nihon", Some(5..5), window, cx);
+            });
+        });
+    });
+    window.run_until_parked();
+    frames(window, 96);
+    let marked = window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.composer
+                .update(cx, |input, cx| input.marked_text_range(window, cx))
+        })
+    });
+    assert_eq!(marked, Some(5..10));
+    assert!(caret(window).origin.x > start.origin.x);
 }
 
 #[gpui_kit::test]
@@ -80,4 +358,126 @@ async fn home_slides_the_command_lines_cursor_and_there_is_always_one(
         assert_eq!(caret(window), arrived, "at rest");
     }
     assert_eq!(next_frame(window, 16), 0, "no frame at rest");
+}
+
+#[gpui_kit::test]
+async fn leaving_the_window_mid_slide_leaves_no_cursor(cx: &mut gpui_kit::TestAppContext) {
+    let (_view, window) = command_line(cx, "echo hello world");
+    window.simulate_keystrokes("home");
+    next_frame(window, 24);
+    window.deactivate_window();
+    window.run_until_parked();
+    assert_eq!(carets(window), []);
+    for _ in 0..8 {
+        next_frame(window, 16);
+        assert_eq!(carets(window), []);
+    }
+}
+
+#[gpui_kit::test]
+async fn choosing_instant_mid_slide_keeps_one_cursor(cx: &mut gpui_kit::TestAppContext) {
+    let (_view, window) = command_line(cx, "echo hello world");
+    window.simulate_keystrokes("home");
+    next_frame(window, 24);
+    window.update(|_, cx| {
+        oxide_ui::preferences::set_cursor_movement(
+            oxide_ui::preferences::CursorMovement::Instant,
+            cx,
+        );
+    });
+    window.run_until_parked();
+    frames(window, 96);
+    assert_eq!(next_frame(window, 16), 0, "no frame at rest");
+}
+
+/// The history search takes the keyboard, and its pick gives it back.
+#[gpui_kit::test]
+async fn the_history_search_and_the_completion_menu_keep_one_cursor(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "ec");
+    view.update(window, |view, _| {
+        view.model.history = vec![CommandHistory {
+            command: "echo from history".into(),
+            at: 100,
+            exit_code: Some(0),
+        }];
+    });
+    let typed = caret(window);
+    window.update(|window, cx| view.update(cx, |view, cx| view.open_history_modal(window, cx)));
+    window.run_until_parked();
+    next_frame(window, 1);
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    next_frame(window, 1);
+    assert_eq!(
+        view.read_with(window, |view, cx| view.composer.read(cx).value()),
+        "echo from history"
+    );
+    let picked = *frames(window, 96).last().unwrap();
+    assert!(picked.origin.x > typed.origin.x);
+
+    // The menu puts the candidate under its selection on the command line.
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.completion =
+                CompletionMenu::new("cd ", 3, 0, vec!["alpha/".into(), "beta/".into()]);
+            view.show_completion(window, cx);
+        });
+    });
+    window.run_until_parked();
+    frames(window, 96);
+    window.simulate_keystrokes("down");
+    window.run_until_parked();
+    frames(window, 96);
+    assert_eq!(next_frame(window, 16), 0, "no frame at rest");
+}
+
+/// The override is of the command line's field alone: a field beside the Terminal keeps its own
+/// cursor, which does not slide, also while the command line's one does.
+#[gpui_kit::test]
+async fn another_field_keeps_its_own_cursor(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::component::input::Input;
+
+    struct Beside {
+        terminal: View,
+        other: Entity<InputState>,
+    }
+    impl Render for Beside {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(Input::new(&self.other))
+                .child(gpui_kit::AnyView::from(self.terminal.clone()))
+        }
+    }
+
+    let (view, window) = command_line(cx, "echo hello world");
+    let (beside, window) = window.cx.add_window_view(|window, cx| Beside {
+        terminal: view.clone(),
+        other: cx.new(|cx| InputState::new(window, cx)),
+    });
+    let other = beside.read_with(window, |beside, _| beside.other.clone());
+    window.update(|window, cx| {
+        window.activate_window();
+        other.update(cx, |input, cx| {
+            input.set_value("other field", window, cx);
+            input.focus(window, cx);
+        });
+    });
+    window.run_until_parked();
+    next_frame(window, 1);
+    window.simulate_keystrokes("end");
+    window.run_until_parked();
+    next_frame(window, 100);
+    let end = caret(window);
+    window.simulate_keystrokes("home");
+    window.run_until_parked();
+    next_frame(window, 1);
+    let home = caret(window);
+    assert!(home.origin.x < end.origin.x, "{home:?} {end:?}");
+    for _ in 0..4 {
+        next_frame(window, 16);
+        assert_eq!(caret(window), home, "it does not slide");
+    }
 }
