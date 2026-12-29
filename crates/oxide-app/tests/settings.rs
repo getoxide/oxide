@@ -902,13 +902,22 @@ fn numbered_shortcuts_open_into_nine_rows(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn opening_a_surface_or_a_terminal_closes_settings(cx: &mut TestAppContext) {
     let harness = harness(cx);
-    let issues = if cfg!(target_os = "macos") {
-        "cmd-shift-i"
+    let pull_requests = if cfg!(target_os = "macos") {
+        "cmd-shift-g"
     } else {
-        "ctrl-shift-i"
+        "ctrl-shift-g"
     };
     harness.press(cx, OPEN_SETTINGS);
-    harness.press(cx, issues);
+    harness.press(cx, pull_requests);
+    assert!(!harness.open(cx));
+    assert!(harness.shown(cx, "prs-surface"));
+
+    // Not by its keys: on Linux and Windows, debug builds of `gpui-component` take `ctrl-shift-i`
+    // for their inspector.
+    harness.press(cx, OPEN_SETTINGS);
+    harness.update(cx, |window, cx| {
+        window.dispatch_action(Box::new(oxide_ui::shortcuts::OpenIssues), cx);
+    });
     assert!(!harness.open(cx));
     assert!(harness.shown(cx, "issues-surface"));
 
