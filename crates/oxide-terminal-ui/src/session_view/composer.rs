@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 
 use super::TerminalSessionView;
+use crate::command_cursor::DrawnSuggestion;
 use gpui_kit::SharedString;
 use oxide_ui::theme::{OxidePalette, OxideTheme};
 
@@ -85,6 +86,7 @@ impl TerminalSessionView {
         // typed part unseen under the editor's own, that wraps at the editor's width and gives
         // the command line its height. A word that wraps only once it is complete is therefore
         // typed on one row and completed on the next.
+        let mut suggestion_drawn = None;
         let ghost = suggestion
             .and_then(|s| {
                 s.strip_prefix(current.as_str())
@@ -95,6 +97,15 @@ impl TerminalSessionView {
                 // Only the lines that can show are laid out: a history entry may be a long script.
                 let rest: String = rest.split_inclusive('\n').take(COMPOSER_MAX_ROWS).collect();
                 let suggested = current.len()..current.len() + rest.len();
+                let text = SharedString::from(format!("{current}{rest}"));
+                let styled = StyledText::new(text.clone())
+                    .with_highlights([(suggested, HighlightStyle::from(palette.text_disabled))]);
+                // The moving cursor draws again the letters it covers.
+                suggestion_drawn = Some(DrawnSuggestion {
+                    text,
+                    typed: current.len(),
+                    layout: styled.layout().clone(),
+                });
                 div()
                     .debug_selector(|| "command-suggestion".into())
                     .py(px(EDITOR_PADDING_Y))
@@ -106,12 +117,7 @@ impl TerminalSessionView {
                             // A transparent highlight leaves the colour under it, so the text is
                             // transparent and the suggested part is the highlight.
                             .text_color(cx.theme().transparent)
-                            .child(
-                                StyledText::new(format!("{current}{rest}")).with_highlights([(
-                                    suggested,
-                                    HighlightStyle::from(palette.text_disabled),
-                                )]),
-                            ),
+                            .child(styled),
                     )
             });
         let has_ghost = ghost.is_some();
@@ -207,7 +213,7 @@ impl TerminalSessionView {
                                     ),
                             )
                             // After the editor: it reads where the editor has put its caret.
-                            .child(self.command_cursor.layer()),
+                            .child(self.command_cursor.layer(suggestion_drawn)),
                     ),
             )
             .when(!menu_rows.is_empty(), |composer| {

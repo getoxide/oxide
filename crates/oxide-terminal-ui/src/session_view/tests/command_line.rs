@@ -4,6 +4,7 @@
 use gpui_kit::component::ActiveTheme as _;
 
 use super::*;
+use crate::cursor_view::PAINTED_GLYPHS;
 
 type Window = gpui_kit::VisualTestContext;
 type View = Entity<TerminalSessionView>;
@@ -611,4 +612,80 @@ async fn elastic_stretches_in_place_of_the_fields_caret_and_comes_to_rest_as_it(
         assert_eq!(painted_in_caret_colour(window), [rest], "{keys}: at rest");
     }
     assert!(caret(window).origin.y < end.origin.y);
+}
+
+/// Checks the frame a move is in: every letter the cursor covers is drawn again over it, in the
+/// Terminal's background colour, and nothing is drawn outside the cursor. Gives how many letters
+/// it covers.
+#[track_caller]
+fn readable_letters(view: &View, window: &mut Window, millis: u64) -> usize {
+    PAINTED_GLYPHS.with(|glyphs| glyphs.borrow_mut().clear());
+    next_frame(window, millis);
+    let glyphs = PAINTED_GLYPHS.with(|glyphs| glyphs.borrow().clone());
+    let cursor = painted_in_caret_colour(window);
+    let (letters, background) = view.read_with(window, |view, cx| {
+        let field = view.composer.read(cx);
+        let value = field.value();
+        let column = field.range_to_bounds(&(0..1)).expect("laid out").size;
+        let letters: Vec<(char, Painted)> = value
+            .char_indices()
+            .filter(|(_, letter)| !letter.is_whitespace())
+            .filter_map(|(at, letter)| {
+                let place = field.range_to_bounds(&(at..at))?;
+                let area = gpui_kit::Bounds::new(place.origin, column);
+                Some((letter, area.intersect(&field.input_bounds())))
+            })
+            .collect();
+        (letters, OxideTheme::read(cx).palette.terminal_bg)
+    });
+    // A slanted cursor is painted as rows of one device pixel.
+    let overlaps = |area: &Painted| area.size.width > px(0.5) && area.size.height > px(0.25);
+    let holds = |outer: &Painted, inner: &Painted| {
+        // Quads are painted on whole device pixels, clips are not.
+        let slack = px(0.6);
+        outer.left() <= inner.left() + slack
+            && outer.top() <= inner.top() + slack
+            && outer.right() >= inner.right() - slack
+            && outer.bottom() >= inner.bottom() - slack
+    };
+    let mut covered = 0;
+    for (letter, area) in &letters {
+        let mut under = false;
+        for part in &cursor {
+            let shared = part.intersect(area);
+            if !overlaps(&shared) {
+                continue;
+            }
+            under = true;
+            assert!(
+                glyphs.iter().any(|(clip, _)| holds(clip, &shared)),
+                "{letter:?} is hidden at {shared:?}"
+            );
+        }
+        covered += usize::from(under);
+    }
+    for (clip, color) in glyphs.iter().filter(|(clip, _)| overlaps(clip)) {
+        assert_eq!(*color, background);
+        assert!(
+            cursor.iter().any(|part| holds(part, clip)),
+            "{clip:?} is outside the cursor"
+        );
+    }
+    covered
+}
+
+#[gpui_kit::test]
+async fn letters_stay_readable_under_the_cursor_on_a_wrapped_command(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, &"word ".repeat(80));
+    choose(window, oxide_ui::preferences::CursorMovement::Elastic);
+    for keys in ["home", "end", "up", "down"] {
+        window.simulate_keystrokes(keys);
+        window.run_until_parked();
+        let covered: usize = (0..4).map(|_| readable_letters(&view, window, 24)).sum();
+        assert!(covered > 0, "{keys}");
+        next_frame(window, 250);
+        next_frame(window, 16);
+    }
 }

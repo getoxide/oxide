@@ -5,6 +5,10 @@
 //! The field has no switch for that: its caret colour is part of the style its `Input` sets on
 //! every render. So this overrides the style of this one field after the field was laid out and
 //! before it is painted, and hands it back in the frame after the slide ends.
+//!
+//! The cursor covers the text the field and the suggestion drew, so the letters under it are drawn
+//! again over it, as in programs. They are shaped a word at a time from what was laid out, and kept
+//! until it changes.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -15,12 +19,13 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::{
     AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Focusable as _, Font,
     Hsla, IntoElement, ParentElement as _, Pixels, Point, Render, SharedString, StyleRefinement,
-    Styled as _, Window, canvas, div, point, px, size,
+    Styled as _, TextLayout, TextRun, Window, canvas, div, point, px, size,
 };
 use oxide_ui::preferences::{CursorMovement, cursor_movement};
+use oxide_ui::theme::OxideTheme;
 
 use crate::cursor_motion::{CursorMotion, CursorTarget, Quad, Rect};
-use crate::cursor_view::{CursorLink, paint_moving_cursor};
+use crate::cursor_view::{CursorGlyph, CursorLink, paint_moving_cursor};
 
 /// The caret colour's alpha while the field's caret is not to be seen. Not zero: the field takes
 /// a transparent colour as unset and paints the caret in the text colour.
@@ -36,6 +41,24 @@ struct FieldContext {
     scroll: Point<Pixels>,
 }
 
+/// The suggested command as the command line draws it under the field.
+pub(crate) struct DrawnSuggestion {
+    pub text: SharedString,
+    /// The bytes of `text` that are the typed command, which the field draws itself.
+    pub typed: usize,
+    pub layout: TextLayout,
+}
+
+/// Everything that decides which letters are on the command line and where.
+#[derive(PartialEq)]
+struct LettersKey {
+    value: SharedString,
+    suggestion: Option<(SharedString, Bounds<Pixels>)>,
+    input: Bounds<Pixels>,
+    field: FieldContext,
+    color: Hsla,
+}
+
 struct CommandCursorState {
     composer: Entity<TextareaState>,
     link: Rc<CursorLink>,
@@ -45,6 +68,16 @@ struct CommandCursorState {
     text: RefCell<(SharedString, usize)>,
     /// Whether the field's caret is hidden and the cursor is drawn here.
     hiding: Cell<bool>,
+    suggestion: RefCell<Option<DrawnSuggestion>>,
+    /// The letters to draw over the cursor, kept while what they were made from does not change.
+    letters: RefCell<Option<(LettersKey, Rc<[CursorGlyph]>)>>,
+}
+
+/// What the cursor's view paints while the cursor moves.
+struct Moving {
+    outline: Quad,
+    clip: Bounds<Pixels>,
+    letters: Rc<[CursorGlyph]>,
 }
 
 /// The moving cursor of the command line. Its drawing is a view of its own, so a slide redraws
@@ -66,6 +99,8 @@ impl CommandCursor {
             context: RefCell::default(),
             text: RefCell::default(),
             hiding: Cell::new(false),
+            suggestion: RefCell::default(),
+            letters: RefCell::default(),
         });
         let shared = Rc::clone(&state);
         Self {
@@ -76,7 +111,8 @@ impl CommandCursor {
     }
 
     /// The layer to put over the field, after it: it reads where the field has just put its caret.
-    pub(crate) fn layer(&self) -> Div {
+    pub(crate) fn layer(&self, suggestion: Option<DrawnSuggestion>) -> Div {
+        self.state.suggestion.replace(suggestion);
         // Painted again whenever the field's surroundings are built again, as the Terminal
         // cursor's view is.
         self.builds.set(self.builds.get().wrapping_add(1));
@@ -100,6 +136,7 @@ impl CommandCursor {
     pub(crate) fn reset(&self) {
         self.state.motion.borrow_mut().reset();
         self.state.hiding.set(false);
+        self.state.letters.take();
     }
 }
 
@@ -114,12 +151,17 @@ impl Render for CommandCursorView {
         canvas(
             move |_, window, cx| follow.follow(window, cx),
             move |_, drawn, window, cx| {
-                let Some((outline, clip)) = drawn else {
+                let Some(Moving {
+                    outline,
+                    clip,
+                    letters,
+                }) = drawn
+                else {
                     return;
                 };
                 let color = cx.theme().caret;
                 window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                    paint_moving_cursor(&outline, &[], color, window, cx);
+                    paint_moving_cursor(&outline, &letters, color, window, cx);
                 });
                 window.request_animation_frame();
                 let after = Rc::clone(&after);
@@ -132,8 +174,8 @@ impl Render for CommandCursorView {
 
 impl CommandCursorState {
     /// Follows the field's caret and, while it is on its way, hides the field's own. Gives what
-    /// to draw instead of it, and the area to draw it in.
-    fn follow(&self, window: &mut Window, cx: &mut App) -> Option<(Quad, Bounds<Pixels>)> {
+    /// to draw instead of it.
+    fn follow(&self, window: &mut Window, cx: &mut App) -> Option<Moving> {
         let movement = if cx.reduce_motion() {
             CursorMovement::Instant
         } else {
@@ -165,7 +207,7 @@ impl CommandCursorState {
         let mut motion = self.motion.borrow_mut();
         if self.context.borrow().as_ref() != Some(&context) {
             motion.reset();
-            self.context.replace(Some(context));
+            self.context.replace(Some(context.clone()));
         }
         // Where the field paints its caret: on whole device pixels across.
         let caret = geometry.cursor_bounds();
@@ -219,7 +261,69 @@ impl CommandCursorState {
             point(input.origin.x - px(1.), input.origin.y),
             size(input.size.width + px(12.), input.size.height),
         );
-        Some((outline, clip))
+        Some(Moving {
+            outline,
+            clip,
+            letters: self.letters(input, context, window, cx),
+        })
+    }
+
+    /// The letters on the command line, ready to draw over the cursor.
+    fn letters(
+        &self,
+        input: Bounds<Pixels>,
+        context: FieldContext,
+        window: &mut Window,
+        cx: &App,
+    ) -> Rc<[CursorGlyph]> {
+        let field = self.composer.read(cx);
+        let suggestion = self.suggestion.borrow();
+        let key = LettersKey {
+            value: field.value(),
+            suggestion: suggestion
+                .as_ref()
+                .map(|drawn| (drawn.text.clone(), drawn.layout.bounds())),
+            input,
+            field: context,
+            // What a program's block cursor draws the letter under it in.
+            color: OxideTheme::read(cx).palette.terminal_bg,
+        };
+        if let Some((_, letters)) = self.letters.borrow().as_ref().filter(|(of, _)| *of == key) {
+            return Rc::clone(letters);
+        }
+        let mut words = field_words(field, input);
+        if let Some(drawn) = suggestion.as_ref() {
+            words.extend(suggestion_words(drawn));
+        }
+        let (font, font_size) = &key.field.font;
+        let line_height = key.field.line_height;
+        let letters: Rc<[CursorGlyph]> = words
+            .into_iter()
+            .map(|(word, origin)| {
+                let run = TextRun {
+                    len: word.len(),
+                    font: font.clone(),
+                    color: key.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window
+                    .text_system()
+                    .shape_line(word, *font_size, &[run], None);
+                let area = Bounds::new(origin, size(line.width, line_height));
+                CursorGlyph {
+                    cell: area,
+                    extent: area,
+                    beside: None,
+                    text: Some((Rc::new(line), origin)),
+                    custom: None,
+                    color: key.color,
+                }
+            })
+            .collect();
+        self.letters.replace(Some((key, Rc::clone(&letters))));
+        letters
     }
 
     /// Runs before a frame is drawn, so the field and this view change over in the same one.
@@ -231,6 +335,7 @@ impl CommandCursorState {
     }
 
     fn hand_back(&self, cx: &mut App) {
+        self.letters.take();
         if self.hiding.replace(false) {
             self.set_caret(cx.theme().caret, cx);
             self.composer.update(cx, |_, cx| cx.notify());
@@ -242,6 +347,76 @@ impl CommandCursorState {
         self.composer
             .update(cx, |field, _| field.set_editor_style(style));
     }
+}
+
+/// Each word the field shows, row by row, and where the field paints it.
+fn field_words(field: &TextareaState, input: Bounds<Pixels>) -> Vec<(SharedString, Point<Pixels>)> {
+    let value = field.value();
+    let map = field.display_map();
+    let mut words = Vec::new();
+    for row in 0..map.display_row_count() {
+        let start = map.display_row_column_to_offset(row, 0);
+        let end = map.display_row_column_to_offset(row, value.len());
+        let Some(text) = value.get(start..end) else {
+            continue;
+        };
+        let mut at = start;
+        for piece in text.split_inclusive(char::is_whitespace) {
+            let word = piece.trim_end();
+            // A row scrolled out of view has nothing to draw again.
+            if !word.is_empty()
+                && let Some(place) = field.range_to_bounds(&(at..at))
+                && place.bottom() > input.top()
+                && place.top() < input.bottom()
+            {
+                words.push((SharedString::from(word.to_owned()), place.origin));
+            }
+            at += piece.len();
+        }
+    }
+    words
+}
+
+/// Each word of the suggested part of the command, and where it is drawn.
+fn suggestion_words(drawn: &DrawnSuggestion) -> Vec<(SharedString, Point<Pixels>)> {
+    let left = drawn.layout.bounds().left();
+    let mut words: Vec<(String, Point<Pixels>)> = Vec::new();
+    let mut open = false;
+    let Some(rest) = drawn.text.get(drawn.typed..) else {
+        return Vec::new();
+    };
+    for (at, letter) in rest.char_indices() {
+        let at = drawn.typed + at;
+        if letter.is_whitespace() {
+            open = false;
+            continue;
+        }
+        // Where the letter ends is on its own row; where it starts is, after a soft wrap, still
+        // the end of the row above.
+        let (Some(before), Some(after)) = (
+            drawn.layout.position_for_index(at),
+            drawn.layout.position_for_index(at + letter.len_utf8()),
+        ) else {
+            continue;
+        };
+        let start = if before.y == after.y {
+            before
+        } else {
+            point(left, after.y)
+        };
+        match words
+            .last_mut()
+            .filter(|(_, from)| open && from.y == start.y)
+        {
+            Some((word, _)) => word.push(letter),
+            None => words.push((letter.to_string(), start)),
+        }
+        open = true;
+    }
+    words
+        .into_iter()
+        .map(|(word, origin)| (word.into(), origin))
+        .collect()
 }
 
 /// The style `Input` gives its field (`input/input.rs` in gpui-component), with `caret` for its
