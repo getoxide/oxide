@@ -36,7 +36,8 @@ use oxide_code_ui::workbench::CodeWorkbenchView;
 use oxide_core::{Core, MAX_MEDIA_BYTES};
 use oxide_ui::storage::UiStorage;
 use oxide_ui::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
-use oxide_ui::widgets::images::{GithubImageCache, open_image_lightbox};
+use oxide_ui::widgets::image_lightbox::ImageLightbox;
+use oxide_ui::widgets::images::GithubImageCache;
 use oxide_ui::widgets::release_tags::{ReleaseTag, ReleaseTags};
 
 fn synthetic_raster_bytes(format: image::ImageFormat) -> Vec<u8> {
@@ -271,6 +272,26 @@ fn press_key(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, key: &'
     })
     .expect("press key");
     cx.run_until_parked();
+}
+
+/// The image that a click just opened must start over the one in the page, at `page_image`.
+fn assert_lightbox_starts_over(
+    page_image: Bounds<gpui_kit::Pixels>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    // The first frame asks for the image's place in the page and the next one uses it.
+    window.render_frame(cx);
+    window.render_frame(cx);
+    let image = window.find("lightbox-inspection-content").bounds();
+    let tolerance = px(1.0);
+    assert!(
+        image.left() >= page_image.left() - tolerance
+            && image.top() >= page_image.top() - tolerance
+            && image.right() <= page_image.right() + tolerance
+            && image.bottom() <= page_image.bottom() + tolerance,
+        "the image starts at {image:?}, not over the page's {page_image:?}"
+    );
 }
 
 fn dispatch_middle_mouse(
@@ -533,9 +554,9 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
                 .to_string(),
             ""
         );
-        let actual_size = window.find("image-inspection-content").bounds().size;
-        assert_eq!(actual_size.width, px(1.));
-        assert_eq!(actual_size.height, px(1.));
+        let standard_size = window.find("image-inspection-content").bounds().size;
+        assert_eq!(standard_size.width, px(1.5));
+        assert_eq!(standard_size.height, px(1.5));
         let expected_size = png.len();
         assert_eq!(
             window.find("raster-image-status").label(),
@@ -562,8 +583,7 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
             cx,
         );
         let after = window.find("image-inspection-content").bounds().center();
-        assert!((f32::from(after.x - before.x) - 30.).abs() < 1.);
-        assert!((f32::from(after.y - before.y) - 20.).abs() < 1.);
+        assert_eq!(after, before, "a fully visible image does not move");
 
         window.click("image-fit", cx);
         assert_eq!(
@@ -617,8 +637,7 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
             cx,
         );
         let after_scroll_pan = window.find("image-inspection-content").bounds().center();
-        assert!((f32::from(after_scroll_pan.x - before_scroll_pan.x) - 20.).abs() < 1.);
-        assert!((f32::from(after_scroll_pan.y - before_scroll_pan.y) - 40.).abs() < 1.);
+        assert_eq!(after_scroll_pan, before_scroll_pan);
         assert_eq!(
             window.find("raster-image-status").label(),
             Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
@@ -768,7 +787,7 @@ fn code_workbench_svg_defaults_to_native_preview(cx: &mut TestAppContext) {
         );
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(120.), px(80.))
+            size(px(180.), px(120.))
         );
     })
     .unwrap();
@@ -823,8 +842,7 @@ fn code_workbench_svg_supports_modes_and_native_inspection_controls(cx: &mut Tes
             cx,
         );
         let after = window.find("image-inspection-content").bounds().center();
-        assert!((f32::from(after.x - before.x) - 30.).abs() < 1.);
-        assert!((f32::from(after.y - before.y) - 20.).abs() < 1.);
+        assert_eq!(after, before, "a fully visible image does not move");
         window.click("image-fit", cx);
         assert_eq!(
             window.find("svg-image-status").label(),
@@ -849,8 +867,7 @@ fn code_workbench_svg_supports_modes_and_native_inspection_controls(cx: &mut Tes
             cx,
         );
         let after_scroll_pan = window.find("image-inspection-content").bounds().center();
-        assert!((f32::from(after_scroll_pan.x - before_scroll_pan.x) - 20.).abs() < 1.);
-        assert!((f32::from(after_scroll_pan.y - before_scroll_pan.y) - 40.).abs() < 1.);
+        assert_eq!(after_scroll_pan, before_scroll_pan);
         assert_eq!(
             window.find("svg-image-status").label(),
             Some(status(100).as_str())
@@ -940,7 +957,8 @@ fn code_workbench_narrow_split_zoom_matches_the_rendered_image(cx: &mut TestAppC
                 .and_then(|value| value.parse::<u32>().ok())
                 .expect("status includes zoom percentage");
             let rendered_width = window.find("image-inspection-content").bounds().size.width;
-            let rendered_percentage = (f32::from(rendered_width) * 100.0 / 400.0).round() as u32;
+            // 100% is 1.5 logical pixels per image pixel: 600 for a width of 400.
+            let rendered_percentage = (f32::from(rendered_width) * 100.0 / 600.0).round() as u32;
             assert_eq!(percentage, rendered_percentage, "{action}: {status}");
         }
     })
@@ -1000,7 +1018,7 @@ fn code_workbench_svg_live_edits_refresh_dirty_state_and_save(cx: &mut TestAppCo
         assert_eq!(wb.read(cx).active_preview_source(), Some(source.as_str()));
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(120.), px(80.))
+            size(px(180.), px(120.))
         );
     })
     .unwrap();
@@ -1013,7 +1031,7 @@ fn code_workbench_svg_live_edits_refresh_dirty_state_and_save(cx: &mut TestAppCo
         assert_eq!(wb.read(cx).active_preview_source(), Some(updated.as_str()));
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(200.), px(100.))
+            size(px(300.), px(150.))
         );
         assert_eq!(
             window.find("svg-image-status").label(),
@@ -1052,7 +1070,7 @@ fn code_workbench_svg_live_edits_refresh_dirty_state_and_save(cx: &mut TestAppCo
         window.render_frame(cx);
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(160.), px(90.))
+            size(px(240.), px(135.))
         );
     })
     .unwrap();
@@ -1138,7 +1156,7 @@ fn code_workbench_svg_malformed_xml_shows_nonblocking_error_and_recovers(cx: &mu
         assert!(window.try_find("svg-image-preview").is_some());
         assert_eq!(
             window.find("image-inspection-content").bounds().size,
-            size(px(180.), px(90.))
+            size(px(270.), px(135.))
         );
     })
     .unwrap();
@@ -1159,19 +1177,24 @@ fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) 
     let bytes = synthetic_raster_bytes(image::ImageFormat::Png);
     let (handle, _) = open_test_window(cx, 1000., 700., |_, cx| cx.new(|_| LightboxHost));
     cx.update_window(handle, |_, window, cx| {
-        open_image_lightbox(
+        ImageLightbox::new(
             Arc::new(GpuiImage::from_bytes(GpuiImageFormat::Png, bytes)),
             Some((2, 3)),
-            "Pixel".to_string(),
-            "https://example.com/pixel.png".to_string(),
-            window,
-            cx,
-        );
+        )
+        .caption("Pixel")
+        .browser_url("https://example.com/pixel.png")
+        .open(window, cx);
     })
     .unwrap();
     cx.run_until_parked();
+    // Let the opening animation finish.
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
 
     cx.update_window(handle, |_, window, cx| {
+        window.simulate_next_frame(cx);
         window.render_frame(cx);
         assert!(window.try_find("github-image-lightbox").is_some());
         window.click("lightbox-zoom-in", cx);
@@ -1213,10 +1236,23 @@ fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) 
             cx,
         );
         let after_pan = window.find("lightbox-inspection-content").bounds().center();
-        assert!((f32::from(after_pan.x - before_pan.x) - 18.).abs() < 1.);
-        assert!((f32::from(after_pan.y - before_pan.y) - (-24.)).abs() < 1.);
+        assert_eq!(after_pan, before_pan, "a fully visible image does not move");
 
         window.click("lightbox-close", cx);
+    })
+    .unwrap();
+    // The image returns to the page before the lightbox goes away.
+    for _ in 0..3 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(handle, |_, window, _| {
         assert!(window.try_find("github-image-lightbox").is_none());
     })
     .unwrap();
@@ -2114,6 +2150,7 @@ fn code_workbench_markdown_mermaid_renders_inline_opens_lightbox_and_recovers_er
         let first_diagram = diagrams[0].path().last().expect("diagram ID").clone();
         window.click(first_diagram, cx);
         assert!(window.try_find("github-image-lightbox").is_some());
+        assert_lightbox_starts_over(diagrams[0].bounds(), window, cx);
         window.click("lightbox-zoom-in", cx);
         assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
         window.click("lightbox-close", cx);
@@ -2227,13 +2264,17 @@ fn code_workbench_markdown_loads_local_raster_and_svg_and_opens_lightbox(cx: &mu
         assert!(window.find(vector).visible());
         assert_eq!(window.find(raster).role(), Some(gpui_kit::Role::Button));
         assert_eq!(window.find(vector).role(), Some(gpui_kit::Role::Button));
+        let page_image = window.find(raster).bounds();
         window.click(raster, cx);
+        assert_lightbox_starts_over(page_image, window, cx);
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("github-image-lightbox").is_some());
+        // Only an image in an issue or a pull request has a page to open.
+        assert!(window.try_find("lightbox-open-browser").is_none());
         assert_eq!(window.find("lightbox-zoom-readout").label(), Some("100%"));
         window.click("lightbox-close", cx);
         assert!(window.try_find("github-image-lightbox").is_none());
@@ -2585,8 +2626,9 @@ fn code_workbench_markdown_uses_github_cache_and_chips_other_remote_images(
             window.find(cached_id.clone()).role(),
             Some(gpui_kit::Role::Button)
         );
+        let page_image = window.find(cached_id.clone()).bounds();
         window.click(cached_id.clone(), cx);
-        assert!(window.try_find("github-image-lightbox").is_some());
+        assert_lightbox_starts_over(page_image, window, cx);
         window.click("lightbox-close", cx);
 
         for _ in 0..16 {
@@ -9231,11 +9273,10 @@ fn raster_preview_and_lightbox_keyboard_zoom_pan_and_escape_restore(cx: &mut Tes
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let repo_dir = temp.path().join("raster-kb-repo");
     std::fs::create_dir_all(&repo_dir).expect("create repo dir");
-    std::fs::write(
-        repo_dir.join("sample.png"),
-        synthetic_raster_bytes(image::ImageFormat::Png),
-    )
-    .expect("write sample.png");
+    // Larger than the view once zoomed in, so that it can be panned.
+    image::RgbImage::new(1200, 900)
+        .save(repo_dir.join("sample.png"))
+        .expect("write sample.png");
     let project = core
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
@@ -9305,14 +9346,9 @@ fn raster_preview_and_lightbox_keyboard_zoom_pan_and_escape_restore(cx: &mut Tes
                     .label("Inspect")
                     .track_focus(&self.trigger_focus)
                     .on_click(move |_, window, cx| {
-                        oxide_ui::widgets::images::open_local_image_lightbox(
-                            img.clone(),
-                            Some((4, 4)),
-                            "Sample".to_string(),
-                            "sample.png".to_string(),
-                            window,
-                            cx,
-                        );
+                        ImageLightbox::new(img.clone(), Some((4, 4)))
+                            .caption("Sample")
+                            .open(window, cx);
                     }),
             )
         }

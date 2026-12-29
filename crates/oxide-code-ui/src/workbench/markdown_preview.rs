@@ -710,7 +710,8 @@ impl CodeWorkbenchView {
             }) => {
                 let image_for_click = std::sync::Arc::clone(image);
                 let natural_size = rendered.natural_size;
-                let lightbox_path = format!("{} · diagram {segment_key}", tab.path);
+                let origin = ImageOrigin::default();
+                let probe = origin.probe(format!("markdown-mermaid-origin:{segment_key}"));
                 let drawn = inline.image.as_ref().unwrap_or(image);
                 let content = img(ImageSource::Render(std::sync::Arc::clone(drawn)));
                 let content = match natural_size {
@@ -754,16 +755,13 @@ impl CodeWorkbenchView {
                     button.max_w(px(width))
                 })
                 .on_click(move |_, window, cx| {
-                    open_local_rendered_image_lightbox(
-                        std::sync::Arc::clone(&image_for_click),
-                        natural_size,
-                        "Mermaid diagram".to_string(),
-                        lightbox_path.clone(),
-                        window,
-                        cx,
-                    );
+                    ImageLightbox::new(std::sync::Arc::clone(&image_for_click), natural_size)
+                        .caption("Mermaid diagram")
+                        .origin(origin.clone())
+                        .open(window, cx);
                 })
-                .child(content);
+                .child(content)
+                .child(probe);
                 h_flex()
                     .w_full()
                     .justify_center()
@@ -945,7 +943,8 @@ impl CodeWorkbenchView {
                 let natural_size = *natural_size;
                 let image_for_click = std::sync::Arc::clone(&image);
                 let title = label.clone();
-                let source = path.clone().unwrap_or_else(|| url.to_string());
+                let origin = ImageOrigin::default();
+                let probe = origin.probe(format!("markdown-local-image-origin:{url}:{occurrence}"));
                 let max_height = f32::from(cx.theme().font_size) * 28.0;
                 let hint_width = hints.width.filter(|width| *width > 0);
                 let hint_height = hints.height.filter(|height| *height > 0);
@@ -979,16 +978,13 @@ impl CodeWorkbenchView {
                     None => btn.max_w_full(),
                 })
                 .on_click(move |_, window, cx| {
-                    open_local_image_lightbox(
-                        std::sync::Arc::clone(&image_for_click),
-                        natural_size,
-                        title.clone(),
-                        source.clone(),
-                        window,
-                        cx,
-                    );
+                    ImageLightbox::new(std::sync::Arc::clone(&image_for_click), natural_size)
+                        .caption(title.clone())
+                        .origin(origin.clone())
+                        .open(window, cx);
                 })
-                .child(image_content);
+                .child(image_content)
+                .child(probe);
 
                 h_flex()
                     .w_full()

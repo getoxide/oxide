@@ -1,6 +1,7 @@
 //! Generic widgets and the small interaction helpers they share.
 
 pub mod image_inspection;
+pub mod image_lightbox;
 pub mod images;
 pub mod loading;
 pub mod markdown;
