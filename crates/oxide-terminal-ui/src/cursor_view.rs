@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, FontWeight, Hsla,
-    IntoElement, ParentElement as _, PathBuilder, Pixels, Point, Render, ShapedLine, SharedString,
+    IntoElement, ParentElement as _, Pixels, Point, Render, ShapedLine, SharedString,
     StyleRefinement, Styled as _, TextAlign, Window, canvas, div, fill, point, px, size,
 };
 use oxide_core::diag;
@@ -246,24 +246,26 @@ pub(crate) fn paint_moving_cursor(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let bounds = pixels(outline.bounds());
-    if outline.as_rect().is_some() {
-        window.paint_quad(fill(bounds, color));
-    } else {
-        let corners = outline
-            .corners
-            .map(|corner| point(px(corner.x), px(corner.y)));
-        let mut path = PathBuilder::fill();
-        path.add_polygon(&corners, true);
-        match path.build() {
-            Ok(path) => window.paint_path(path, color),
-            Err(err) => diag::best_effort("outline the terminal cursor", Err::<(), _>(err)),
-        }
+    // A slanted outline is drawn as rows of one device pixel, the fill and the letters alike:
+    // content masks are rectangles.
+    let parts = match outline.as_rect() {
+        Some(rect) => vec![rect],
+        None => outline.bands(1. / window.scale_factor()),
+    };
+    for part in &parts {
+        window.paint_quad(fill(pixels(*part), color));
     }
     for glyph in glyphs {
-        let covered = glyph.extent.intersect(&bounds);
-        if covered.size.width > px(0.) && covered.size.height > px(0.) {
-            paint_glyph(glyph, covered, window, cx);
+        let top = f32::from(glyph.extent.top());
+        let bottom = f32::from(glyph.extent.bottom());
+        // The parts go from the top down.
+        let first = parts.partition_point(|part| part.y + part.height <= top);
+        let beside = parts.iter().skip(first).take_while(|part| part.y < bottom);
+        for part in beside {
+            let covered = glyph.extent.intersect(&pixels(*part));
+            if covered.size.width > px(0.) && covered.size.height > px(0.) {
+                paint_glyph(glyph, covered, window, cx);
+            }
         }
     }
 }

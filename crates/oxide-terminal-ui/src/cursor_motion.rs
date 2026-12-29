@@ -88,6 +88,39 @@ impl Quad {
         (Self::from(bounds) == *self).then_some(bounds)
     }
 
+    /// The outline cut into rows `height` tall, whose edges fall on multiples of it: the
+    /// rectangles to draw, and to clip to, for a slanted shape. Each row spans what the outline
+    /// covers at its middle. They go from the top down.
+    pub(crate) fn bands(&self, height: f32) -> Vec<Rect> {
+        let bounds = self.bounds();
+        let first = (bounds.y / height).floor() as i32;
+        let last = ((bounds.y + bounds.height) / height).ceil() as i32;
+        let mut bands = Vec::new();
+        let mut crossings = Vec::with_capacity(self.corners.len());
+        for row in first..last {
+            let top = row as f32 * height;
+            let middle = top + height / 2.;
+            crossings.clear();
+            let edges = self.corners.iter().zip(self.corners.iter().cycle().skip(1));
+            crossings.extend(
+                edges
+                    .filter(|(a, b)| (a.y <= middle) != (b.y <= middle))
+                    .map(|(a, b)| a.x + (b.x - a.x) * (middle - a.y) / (b.y - a.y)),
+            );
+            crossings.sort_by(f32::total_cmp);
+            bands.extend(crossings.chunks_exact(2).filter_map(|pair| match *pair {
+                [left, right] if right > left => Some(Rect {
+                    x: left,
+                    y: top,
+                    width: right - left,
+                    height,
+                }),
+                _ => None,
+            }));
+        }
+        bands
+    }
+
     fn center(&self) -> Corner {
         let [a, b, c, d] = self.corners;
         Corner {
@@ -592,6 +625,34 @@ mod tests {
         }
         let released = ms(start, 60 * 33);
         assert_eq!(at(&mut motion, ms(released, 240)), block(0., 60.).shape);
+    }
+
+    #[test]
+    fn bands_follow_the_slanted_edges_of_an_outline() {
+        let corner = |x, y| Corner { x, y };
+        // A parallelogram going down and right.
+        let quad = Quad {
+            corners: [
+                corner(0., 0.),
+                corner(10., 0.),
+                corner(14., 4.),
+                corner(4., 4.),
+            ],
+        };
+        let spans: Vec<_> = quad
+            .bands(1.)
+            .iter()
+            .map(|band| (band.x, band.y, band.width, band.height))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0.5, 0., 10., 1.),
+                (1.5, 1., 10., 1.),
+                (2.5, 2., 10., 1.),
+                (3.5, 3., 10., 1.),
+            ]
+        );
     }
 
     fn swept(from: (f32, f32), to: (f32, f32)) -> Vec<(u32, u16)> {

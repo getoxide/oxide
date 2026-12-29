@@ -518,3 +518,53 @@ async fn snappy_crosses_a_wide_character_at_once_and_slides_further(
         }
     }
 }
+
+#[gpui_kit::test]
+async fn a_slanted_cursor_and_its_letters_have_the_same_outline(cx: &mut gpui_kit::TestAppContext) {
+    for theme in ["Oxide Dark", "Oxide Light"] {
+        // Letters wherever the cursor can pass.
+        let rows = vec!["m".repeat(60); 12].join("\r\n");
+        let (view, window) = program(cx, CursorPlace::FullScreen, &rows);
+        window.update(|_, cx| {
+            let mut appearance = OxideTheme::read(cx).appearance.clone();
+            appearance.theme_name = theme.into();
+            oxide_ui::theme::apply_theme(appearance, cx);
+            set_cursor_movement(CursorMovement::Elastic, cx);
+        });
+        answer(&view, window, "\x1b[1;1H");
+        let (_, paints, _) = frames_drawn();
+        window.simulate_keystrokes("end");
+        answer(&view, window, "\x1b[10;40H");
+        let paints = paints.max(frames_drawn().1);
+
+        next_frame(window, 40);
+
+        let outline = painted_cursor(window);
+        let lefts: Vec<_> = outline.iter().map(|band| band.left()).collect();
+        assert!(
+            lefts.first() < lefts.last(),
+            "{theme}: the outline slants: {lefts:?}"
+        );
+        let glyphs = PAINTED_GLYPHS.with(|glyphs| glyphs.borrow().clone());
+        let inverse = window.update(|_, cx| OxideTheme::read(cx).palette.terminal_bg);
+        let area = |bounds: &Painted| {
+            f32::from(bounds.size.width).max(0.) * f32::from(bounds.size.height).max(0.)
+        };
+        let mut lettered = 0.;
+        for (clip, color) in &glyphs {
+            assert_eq!(*color, inverse, "{theme}");
+            lettered += area(clip);
+            let inside: f32 = outline.iter().map(|band| area(&band.intersect(clip))).sum();
+            assert!(
+                (inside - area(clip)).abs() < 0.5,
+                "{theme}: {clip:?} leaves the outline"
+            );
+        }
+        let filled: f32 = outline.iter().map(area).sum();
+        assert!(
+            (lettered - filled).abs() < 0.02 * filled,
+            "{theme}: letters cover {lettered} of {filled}"
+        );
+        assert_eq!(frames_drawn().1, paints, "{theme}: the text is not painted");
+    }
+}
