@@ -619,14 +619,41 @@ async fn elastic_stretches_in_place_of_the_fields_caret_and_comes_to_rest_as_it(
 /// it covers.
 #[track_caller]
 fn readable_letters(view: &View, window: &mut Window, millis: u64) -> usize {
+    readable(view, window, millis, &[])
+}
+
+/// As [`readable_letters`], with the `suggested` letters drawn after the typed ones.
+#[track_caller]
+fn readable(view: &View, window: &mut Window, millis: u64, suggested: &[(char, Painted)]) -> usize {
     PAINTED_GLYPHS.with(|glyphs| glyphs.borrow_mut().clear());
     next_frame(window, millis);
     let glyphs = PAINTED_GLYPHS.with(|glyphs| glyphs.borrow().clone());
+    // At rest the cursor is the field's own, which covers letters as it always has.
+    let moving = window.update(|window, cx| {
+        let hidden = gpui_kit::Background::from(cx.theme().caret.opacity(0.001));
+        window
+            .painted_quads()
+            .iter()
+            .any(|quad| quad.background == hidden)
+    });
+    if !moving {
+        assert_eq!(glyphs, []);
+        return 0;
+    }
     let cursor = painted_in_caret_colour(window);
     let (letters, background) = view.read_with(window, |view, cx| {
         let field = view.composer.read(cx);
         let value = field.value();
-        let column = field.range_to_bounds(&(0..1)).expect("laid out").size;
+        // The width of a narrow letter, read from any one on screen.
+        let column = value
+            .match_indices(|letter: char| letter.is_ascii_alphanumeric())
+            .find_map(|(at, _)| {
+                field
+                    .range_to_bounds(&(at..at + 1))
+                    .filter(|area| area.size.width > px(0.) && area.size.width < px(20.))
+            })
+            .expect("a letter on screen")
+            .size;
         let letters: Vec<(char, Painted)> = value
             .char_indices()
             .filter(|(_, letter)| !letter.is_whitespace())
@@ -649,7 +676,7 @@ fn readable_letters(view: &View, window: &mut Window, millis: u64) -> usize {
             && outer.bottom() >= inner.bottom() - slack
     };
     let mut covered = 0;
-    for (letter, area) in &letters {
+    for (letter, area) in letters.iter().chain(suggested) {
         let mut under = false;
         for part in &cursor {
             let shared = part.intersect(area);
@@ -688,4 +715,125 @@ async fn letters_stay_readable_under_the_cursor_on_a_wrapped_command(
         next_frame(window, 250);
         next_frame(window, 16);
     }
+}
+
+#[gpui_kit::test]
+async fn letters_stay_readable_on_several_lines_with_wide_characters(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "echo 日本語 和 abc\ncat 漢字漢字 one two\nls 日本");
+    for movement in [
+        oxide_ui::preferences::CursorMovement::Elastic,
+        oxide_ui::preferences::CursorMovement::Smooth,
+        oxide_ui::preferences::CursorMovement::Snappy,
+    ] {
+        choose(window, movement);
+        let mut covered = 0;
+        for keys in ["up", "home", "down", "end", "up", "down"] {
+            window.simulate_keystrokes(keys);
+            window.run_until_parked();
+            for _ in 0..4 {
+                covered += readable_letters(&view, window, 24);
+            }
+            next_frame(window, 250);
+            next_frame(window, 16);
+        }
+        assert!(covered > 0, "{movement:?}");
+    }
+}
+
+#[gpui_kit::test]
+async fn letters_stay_readable_when_the_command_line_is_scrolled(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let lines: Vec<String> = (0..14).map(|line| format!("echo line {line}")).collect();
+    let (view, window) = command_line(cx, &lines.join("\n"));
+    // The field scrolls to its cursor once the cursor moves.
+    window.simulate_keystrokes("left right");
+    window.run_until_parked();
+    next_frame(window, 100);
+    let scrolled = view.read_with(window, |view, cx| view.composer.read(cx).scroll_offset().y);
+    assert!(scrolled < px(0.), "{scrolled:?}");
+    choose(window, oxide_ui::preferences::CursorMovement::Elastic);
+    let mut covered = 0;
+    // The last moves scroll the field, which puts the cursor in place at once.
+    for keys in [
+        "home", "end", "up", "up", "up", "up", "up", "up", "up", "up", "up",
+    ] {
+        window.simulate_keystrokes(keys);
+        window.run_until_parked();
+        for _ in 0..3 {
+            covered += readable_letters(&view, window, 24);
+        }
+        next_frame(window, 250);
+        next_frame(window, 16);
+    }
+    assert!(covered > 0);
+}
+
+#[gpui_kit::test]
+async fn an_edit_during_a_move_leaves_no_old_letters(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = command_line(cx, "echo hello world");
+    choose(window, oxide_ui::preferences::CursorMovement::Elastic);
+    window.simulate_keystrokes("home");
+    window.run_until_parked();
+    assert!(readable_letters(&view, window, 24) > 0);
+    // Every letter after the new one is a column further on.
+    window.simulate_input("x");
+    window.run_until_parked();
+    assert!(readable_letters(&view, window, 8) > 0);
+    window.simulate_keystrokes("delete delete delete");
+    window.run_until_parked();
+    readable_letters(&view, window, 8);
+}
+
+#[gpui_kit::test]
+async fn the_suggestions_letters_stay_readable_under_the_cursor(cx: &mut gpui_kit::TestAppContext) {
+    let typed = "word ".repeat(60);
+    let (view, window) = command_line(cx, &format!("{typed}hello"));
+    view.update(window, |view, _| {
+        view.model.history = vec![CommandHistory {
+            command: format!("{typed}hello world"),
+            at: 100,
+            exit_code: Some(0),
+        }];
+    });
+    choose(window, oxide_ui::preferences::CursorMovement::Elastic);
+    window.simulate_keystrokes(if TerminalOs::current() == TerminalOs::MacOs {
+        "alt-backspace"
+    } else {
+        "ctrl-backspace"
+    });
+    window.run_until_parked();
+    assert_eq!(
+        view.read_with(window, |view, cx| view.composer.read(cx).value()),
+        typed
+    );
+    // The deleted word is back, as the suggestion, where the cursor is passing.
+    let suggested = view.read_with(window, |view, cx| {
+        let field = view.composer.read(cx);
+        let column = field.range_to_bounds(&(0..1)).expect("laid out").size;
+        let start = field
+            .range_to_bounds(&(typed.len()..typed.len()))
+            .expect("laid out")
+            .origin;
+        "hello world"
+            .chars()
+            .enumerate()
+            .filter(|(_, letter)| !letter.is_whitespace())
+            .map(|(at, letter)| {
+                let place = point(start.x + column.width * at as f32, start.y);
+                (letter, gpui_kit::Bounds::new(place, column))
+            })
+            .collect::<Vec<_>>()
+    });
+    let typed_only = typed
+        .chars()
+        .filter(|letter| !letter.is_whitespace())
+        .count();
+    assert!(typed_only > 0);
+    let covered: usize = (0..4)
+        .map(|_| readable(&view, window, 16, &suggested))
+        .sum();
+    assert!(covered > 0);
 }
