@@ -2,6 +2,7 @@
 
 use super::*;
 use gpui_kit::base::text::TextViewState;
+use gpui_kit::component::scroll::{ScrollableMask, ScrollbarMode};
 
 /// Splits `markdown` into ordered `(is_table, chunk)` pieces: each GFM table
 /// (a header row followed by a `|---|` rule, extended over the pipe rows below
@@ -523,17 +524,38 @@ impl CodeWorkbenchView {
                                 let scroll_move = table_scroll.clone();
                                 let drag_up = drag_state.clone();
                                 let drag_up_out = drag_state;
+                                let wrap_id =
+                                    SharedString::from(format!("md-table-scroll-wrap:{part_key}"));
+                                // An explicit horizontal scroll area instead of
+                                // `overflow_x_scrollbar`: that wrapper keys its
+                                // scroll handle off its call site, so every
+                                // table in a document shares one scroll
+                                // position, and its overlay scrollbar follows
+                                // the platform scrollbar mode — a hidden
+                                // scrollbar registers no drag handler at all,
+                                // which is the "the bar shows but will not
+                                // drag" bug. Here the handle is per-table and
+                                // the scrollbar stays visible whenever the
+                                // table overflows, so its thumb can always be
+                                // grabbed. The layout mirrors `Scrollable`'s
+                                // horizontal axis: a clipping root, a scroll
+                                // area sized to it, and content sized by its
+                                // own table.
                                 rendered_blocks.push(
                                     div()
-                                        .id(SharedString::from(format!(
-                                            "md-table-scroll-wrap:{part_key}"
-                                        )))
-                                        .w_full()
+                                        .id(wrap_id)
+                                        .test_support()
+                                        .size_full()
                                         .min_w_0()
-                                        .track_scroll(&table_scroll)
-                                        .text_size(px(15.0))
-                                        .line_height(relative(1.65))
-                                        .text_color(palette.text)
+                                        // The root declares the scrolled axis
+                                        // clipped, so as a flex item of the
+                                        // reading column it shrinks to the
+                                        // column instead of pushing siblings
+                                        // out.
+                                        .overflow_x_hidden()
+                                        .relative()
+                                        .flex()
+                                        .flex_row()
                                         // Capture phase, so a middle press over a
                                         // table cell reaches this wrapper before the
                                         // selectable text view beneath it takes the
@@ -573,8 +595,48 @@ impl CodeWorkbenchView {
                                         .on_mouse_up_out(MouseButton::Middle, move |_, _, _| {
                                             drag_up_out.set(None);
                                         })
-                                        .child(tv)
-                                        .overflow_x_scrollbar()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "md-table-scroll-area:{part_key}"
+                                                )))
+                                                .size_full()
+                                                .flex()
+                                                .flex_row()
+                                                .overflow_x_scroll()
+                                                .track_scroll(&table_scroll)
+                                                // On a single-axis area gpui
+                                                // remaps the other axis' gesture
+                                                // deltas onto it, which would
+                                                // scroll this area vertically.
+                                                .lock_scroll_axis()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "md-table-scroll-content:{part_key}"
+                                                        )))
+                                                        .flex_none()
+                                                        .w_auto()
+                                                        .min_w_full()
+                                                        .text_size(px(15.0))
+                                                        .line_height(relative(1.65))
+                                                        .text_color(palette.text)
+                                                        .child(tv),
+                                                ),
+                                        )
+                                        // A plain mouse wheel is vertical-only;
+                                        // map it onto the table's horizontal
+                                        // scroll while it has room in that
+                                        // direction, else the event falls
+                                        // through to the page scroller.
+                                        .child(ScrollableMask::vertical_wheel(&table_scroll))
+                                        .child(
+                                            div().absolute().inset_0().child(
+                                                Scrollbar::horizontal(&table_scroll)
+                                                    .mode(ScrollbarMode::Always)
+                                                    .viewport_from_layout(),
+                                            ),
+                                        )
                                         .into_any_element(),
                                 );
                             } else {
