@@ -6,6 +6,10 @@
 //! every render. So this overrides the style of this one field after the field was laid out and
 //! before it is painted, and hands it back in the frame after the slide ends.
 //!
+//! A scroll of the field puts the cursor in place at once. The field only says how far down it
+//! scrolled once it has been painted, after the slide was started and its own caret hidden: the
+//! canvas's paint, which comes after, then draws the cursor at rest where it arrives.
+//!
 //! The cursor covers the text the field and the suggestion drew, so the letters under it are drawn
 //! again over it, as in programs. They are shaped a word at a time from what was laid out, and kept
 //! until it changes.
@@ -31,14 +35,13 @@ use crate::cursor_view::{CursorGlyph, CursorLink, paint_moving_cursor};
 /// a transparent colour as unset and paints the caret in the text colour.
 const HIDDEN_ALPHA: f32 = 0.001;
 
-/// Everything about the field but the cursor's place in it that decides where the cursor is
-/// drawn: a change to any of it puts the cursor in place at once.
+/// Everything about the field but the cursor's place in it and its scroll that decides where the
+/// cursor is drawn: a change to any of it puts the cursor in place at once.
 #[derive(Clone, PartialEq)]
 struct FieldContext {
     width: Pixels,
     line_height: Pixels,
     font: (Font, Pixels),
-    scroll: Point<Pixels>,
 }
 
 /// The suggested command as the command line draws it under the field.
@@ -56,6 +59,7 @@ struct LettersKey {
     suggestion: Option<(SharedString, Bounds<Pixels>)>,
     input: Bounds<Pixels>,
     field: FieldContext,
+    scroll: Point<Pixels>,
     color: Hsla,
 }
 
@@ -64,6 +68,8 @@ struct CommandCursorState {
     link: Rc<CursorLink>,
     motion: RefCell<CursorMotion>,
     context: RefCell<Option<FieldContext>>,
+    /// How far the field was scrolled when last painted.
+    scroll: Cell<Option<Point<Pixels>>>,
     /// The field's text and the cursor's byte in it, when last followed.
     text: RefCell<(SharedString, usize)>,
     /// Whether the field's caret is hidden and the cursor is drawn here.
@@ -76,8 +82,11 @@ struct CommandCursorState {
 /// What the cursor's view paints while the cursor moves.
 struct Moving {
     outline: Quad,
-    clip: Bounds<Pixels>,
-    letters: Rc<[CursorGlyph]>,
+    /// Where the cursor is headed.
+    target: CursorTarget,
+    /// The field's bounds, which the cursor is counted from.
+    input: Bounds<Pixels>,
+    context: FieldContext,
 }
 
 /// The moving cursor of the command line. Its drawing is a view of its own, so a slide redraws
@@ -97,6 +106,7 @@ impl CommandCursor {
             link,
             motion: RefCell::default(),
             context: RefCell::default(),
+            scroll: Cell::new(None),
             text: RefCell::default(),
             hiding: Cell::new(false),
             suggestion: RefCell::default(),
@@ -147,24 +157,25 @@ struct CommandCursorView {
 impl Render for CommandCursorView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let follow = Rc::clone(&self.state);
-        let after = Rc::clone(&self.state);
+        let paint = Rc::clone(&self.state);
         canvas(
             move |_, window, cx| follow.follow(window, cx),
             move |_, drawn, window, cx| {
-                let Some(Moving {
-                    outline,
-                    clip,
-                    letters,
-                }) = drawn
-                else {
+                // The field is painted by now, so this is where it has just drawn its text.
+                let scroll = paint.composer.read(cx).scroll_offset();
+                let scrolled = paint
+                    .scroll
+                    .replace(Some(scroll))
+                    .is_some_and(|before| before != scroll);
+                let Some(mut moving) = drawn else {
                     return;
                 };
-                let color = cx.theme().caret;
-                window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                    paint_moving_cursor(&outline, &letters, color, window, cx);
-                });
+                if scrolled {
+                    paint.put_in_place(&mut moving, cx);
+                }
+                paint.paint(&moving, scroll, window, cx);
                 window.request_animation_frame();
-                let after = Rc::clone(&after);
+                let after = Rc::clone(&paint);
                 window.on_next_frame(move |_, cx| after.hand_back_when_at_rest(cx));
             },
         )
@@ -202,7 +213,6 @@ impl CommandCursorState {
             width: input.size.width,
             line_height: geometry.line_height(),
             font: (font.clone(), font_size),
-            scroll: geometry.scroll_offset(),
         };
         let mut motion = self.motion.borrow_mut();
         if self.context.borrow().as_ref() != Some(&context) {
@@ -249,23 +259,38 @@ impl CommandCursorState {
         drop(motion);
         // Again at every frame: the `Input` puts the caret back whenever it is rendered.
         self.set_caret(cx.theme().caret.opacity(HIDDEN_ALPHA), cx);
-        let outline = Quad {
-            corners: shape.corners.map(|mut corner| {
-                corner.x += f32::from(input.origin.x);
-                corner.y += f32::from(input.origin.y);
-                corner
-            }),
-        };
+        Some(Moving {
+            outline: from_field(shape, input),
+            target,
+            input,
+            context,
+        })
+    }
+
+    /// Ends the slide where it was headed.
+    fn put_in_place(&self, moving: &mut Moving, cx: &App) {
+        let now = cx.background_executor().now();
+        let mut motion = self.motion.borrow_mut();
+        motion.reset();
+        motion.move_to(moving.target, CursorMovement::Instant, false, now);
+        if let Some(shape) = motion.shape(now) {
+            moving.outline = from_field(shape, moving.input);
+        }
+    }
+
+    /// Draws the cursor, and over it the letters of the field, scrolled by `scroll`.
+    fn paint(&self, moving: &Moving, scroll: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        let input = moving.input;
+        let letters = self.letters(input, moving.context.clone(), scroll, window, cx);
         // The field keeps room for the caret right of its text.
         let clip = Bounds::new(
             point(input.origin.x - px(1.), input.origin.y),
             size(input.size.width + px(12.), input.size.height),
         );
-        Some(Moving {
-            outline,
-            clip,
-            letters: self.letters(input, context, window, cx),
-        })
+        let color = cx.theme().caret;
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            paint_moving_cursor(&moving.outline, &letters, color, window, cx);
+        });
     }
 
     /// The letters on the command line, ready to draw over the cursor.
@@ -273,6 +298,7 @@ impl CommandCursorState {
         &self,
         input: Bounds<Pixels>,
         context: FieldContext,
+        scroll: Point<Pixels>,
         window: &mut Window,
         cx: &App,
     ) -> Rc<[CursorGlyph]> {
@@ -285,6 +311,7 @@ impl CommandCursorState {
                 .map(|drawn| (drawn.text.clone(), drawn.layout.bounds())),
             input,
             field: context,
+            scroll,
             // What a program's block cursor draws the letter under it in.
             color: OxideTheme::read(cx).palette.terminal_bg,
         };
@@ -346,6 +373,17 @@ impl CommandCursorState {
         let style = editor_style(caret, cx);
         self.composer
             .update(cx, |field, _| field.set_editor_style(style));
+    }
+}
+
+/// A shape counted from the field, in the window.
+fn from_field(shape: Quad, input: Bounds<Pixels>) -> Quad {
+    Quad {
+        corners: shape.corners.map(|mut corner| {
+            corner.x += f32::from(input.origin.x);
+            corner.y += f32::from(input.origin.y);
+            corner
+        }),
     }
 }
 

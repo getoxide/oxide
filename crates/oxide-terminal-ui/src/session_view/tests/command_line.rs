@@ -756,7 +756,7 @@ async fn letters_stay_readable_when_the_command_line_is_scrolled(
     assert!(scrolled < px(0.), "{scrolled:?}");
     choose(window, oxide_ui::preferences::CursorMovement::Elastic);
     let mut covered = 0;
-    // The last moves scroll the field, which puts the cursor in place at once.
+    // `a_move_that_scrolls_the_field_puts_the_cursor_in_place_at_once` covers where it goes.
     for keys in [
         "home", "end", "up", "up", "up", "up", "up", "up", "up", "up", "up",
     ] {
@@ -769,6 +769,120 @@ async fn letters_stay_readable_when_the_command_line_is_scrolled(
         next_frame(window, 16);
     }
     assert!(covered > 0);
+}
+
+/// How far down its text the command line's field is scrolled.
+fn scrolled(view: &View, window: &mut Window) -> gpui_kit::Pixels {
+    view.read_with(window, |view, cx| view.composer.read(cx).scroll_offset().y)
+}
+
+/// A command line of more rows than its field shows, scrolled to its end, where the cursor is.
+fn scrolled_command_line(cx: &mut gpui_kit::TestAppContext) -> (View, &mut Window) {
+    let lines: Vec<String> = (0..14).map(|line| format!("echo line {line}")).collect();
+    let (view, window) = command_line(cx, &lines.join("\n"));
+    // The field scrolls to its cursor once the cursor moves.
+    window.simulate_keystrokes("left right");
+    window.run_until_parked();
+    next_frame(window, 100);
+    assert!(scrolled(&view, window) < px(0.), "the field is scrolled");
+    (view, window)
+}
+
+/// Presses `keys`. A move that scrolls the field leaves the cursor where it arrives in every
+/// frame; one that does not starts from where the cursor was. Returns whether it scrolled.
+#[track_caller]
+fn press(view: &View, window: &mut Window, keys: &str) -> bool {
+    let from = caret(window);
+    let offset = scrolled(view, window);
+    window.simulate_keystrokes(keys);
+    window.run_until_parked();
+    let shown = caret(window);
+    let did_scroll = scrolled(view, window) != offset;
+    if did_scroll {
+        let seen = frames(window, 256);
+        assert_eq!(seen, vec![shown; seen.len()], "{keys} scrolled: no slide");
+    } else {
+        assert_eq!(shown, from, "{keys} did not scroll: starts where it was");
+        // *Elastic* stretches and slants the cursor, so it is found by its colour.
+        for _ in 0..32 {
+            next_frame(window, 8);
+            assert_ne!(painted_in_caret_colour(window), [], "{keys}");
+        }
+    }
+    did_scroll
+}
+
+#[gpui_kit::test]
+async fn a_move_that_scrolls_the_field_puts_the_cursor_in_place_at_once(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = scrolled_command_line(cx);
+    let (first, last) = if TerminalOs::current() == TerminalOs::MacOs {
+        ("cmd-up", "cmd-down")
+    } else {
+        ("ctrl-home", "ctrl-end")
+    };
+    for movement in [
+        oxide_ui::preferences::CursorMovement::Smooth,
+        oxide_ui::preferences::CursorMovement::Elastic,
+        oxide_ui::preferences::CursorMovement::Snappy,
+    ] {
+        choose(window, movement);
+        assert!(press(&view, window, first), "{movement:?}: up to the top");
+        assert!(press(&view, window, last), "{movement:?}: down to the end");
+        // By one row at a time, past either edge.
+        let up = (0..13).filter(|_| press(&view, window, "up")).count();
+        assert!(up > 0, "{movement:?}");
+        let down = (0..13).filter(|_| press(&view, window, "down")).count();
+        assert!(down > 0, "{movement:?}");
+        press(&view, window, "end");
+    }
+}
+
+#[gpui_kit::test]
+async fn a_row_added_past_the_last_one_shown_puts_the_cursor_in_place(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = scrolled_command_line(cx);
+    assert!(press(&view, window, "shift-enter"));
+}
+
+#[gpui_kit::test]
+async fn a_move_in_a_scrolled_field_that_does_not_scroll_slides(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = scrolled_command_line(cx);
+    let end = caret(window);
+    assert!(!press(&view, window, "home"));
+    assert!(caret(window).origin.x < end.origin.x);
+    window.simulate_keystrokes("end");
+    window.run_until_parked();
+    let seen = frames(window, 96);
+    assert_ne!(seen.first(), seen.last(), "it slides");
+}
+
+#[gpui_kit::test]
+async fn the_wheel_during_a_move_puts_the_cursor_in_place(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = scrolled_command_line(cx);
+    // A row that stays on screen when the wheel scrolls.
+    for _ in 0..3 {
+        assert!(!press(&view, window, "up"));
+    }
+    let at_end = caret(window);
+    window.simulate_keystrokes("home");
+    next_frame(window, 24);
+    assert!(caret(window).origin.x < at_end.origin.x);
+    let offset = scrolled(&view, window);
+    window.simulate_event(ScrollEvent {
+        position: at_end.origin,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(20.))),
+        ..Default::default()
+    });
+    window.run_until_parked();
+    let shown = caret(window);
+    assert_ne!(scrolled(&view, window), offset, "the wheel scrolled the field");
+    let seen = frames(window, 96);
+    assert_eq!(seen, vec![shown; seen.len()], "no slide");
 }
 
 #[gpui_kit::test]
