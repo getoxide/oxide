@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, FocusHandle, Image, ImageFormat, Point, ScrollDelta, ScrollHandle,
@@ -252,7 +253,7 @@ fn keeps_everything_below_the_titlebar_and_apart(cx: &mut TestAppContext) {
     let browser = fixture.bounds(cx, "lightbox-open-browser");
     let controls = fixture.bounds(cx, "lightbox-zoom-controls");
     let image = fixture.bounds(cx, IMAGE);
-    let titlebar = px(TITLEBAR_HEIGHT);
+    let titlebar = TITLEBAR_HEIGHT;
     for bounds in [caption, browser, image] {
         assert!(bounds.top() >= titlebar, "{bounds:?}");
     }
@@ -521,6 +522,48 @@ fn the_question_before_opening_a_browser_is_above_the_lightbox(cx: &mut TestAppC
         );
     });
     fixture.update(cx, |window, cx| window.press("escape", cx));
+    fixture.settle(cx);
+    assert!(!fixture.is_open(cx));
+}
+
+#[gpui_kit::test]
+fn a_notification_above_the_lightbox_takes_its_own_clicks(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.open(cx);
+    let clicks = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&clicks);
+    fixture.update(cx, |window, cx| {
+        let notification = Notification::new()
+            .autohide(false)
+            .content(|_, _, _| {
+                div()
+                    .id("notification-body")
+                    .test_support()
+                    .h(px(60.0))
+                    .into_any_element()
+            })
+            .on_click(move |_, _, _| counted.set(counted.get() + 1));
+        window.push_notification(notification, cx);
+    });
+    fixture.settle(cx);
+    fixture.settle(cx);
+
+    let body = fixture.bounds(cx, "notification-body").center();
+    fixture.drag(cx, body, body);
+    fixture.settle(cx);
+    assert_eq!(clicks.get(), 1, "the notification gets the click");
+    assert!(fixture.is_open(cx), "the lightbox below it does not");
+}
+
+#[gpui_kit::test]
+fn the_first_click_counts_after_the_page_took_the_focus(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx);
+    fixture.open(cx);
+    let trigger = fixture.page.read_with(cx, |page, _| page.trigger.clone());
+    fixture.update(cx, |window, cx| trigger.focus(window, cx));
+    fixture.settle(cx);
+
+    fixture.click(cx, "lightbox-close");
     fixture.settle(cx);
     assert!(!fixture.is_open(cx));
 }

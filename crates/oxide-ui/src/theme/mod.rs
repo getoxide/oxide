@@ -1,7 +1,7 @@
 //! Oxide Titanium theme system, typography preferences, and `gpui-kit` Theme synchronization.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Hsla, Rgba, WindowAppearance, px, rgb};
+use gpui_kit::{App, Global, Hsla, Pixels, Rgba, WindowAppearance, px, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::preferences;
@@ -11,10 +11,10 @@ use crate::preferences;
 pub const BOTTOM_BAR_HEIGHT: f32 = 41.0;
 
 /// Height of the window's titlebar, which holds the window buttons.
-pub const TITLEBAR_HEIGHT: f32 = if cfg!(target_os = "macos") {
-    40.0
+pub const TITLEBAR_HEIGHT: Pixels = if cfg!(target_os = "macos") {
+    px(40.0)
 } else {
-    34.0
+    gpui_kit::component::TITLE_BAR_HEIGHT
 };
 
 pub const DEFAULT_UI_FONT: &str = "Inter";
@@ -36,7 +36,7 @@ const SELECTION_OPACITY: f32 = 0.60;
 const BASE_REM_SIZE: f32 = 16.0;
 const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
 
-pub fn ui_rem_size(ui_font_size: u16) -> gpui_kit::Pixels {
+pub fn ui_rem_size(ui_font_size: u16) -> Pixels {
     px(BASE_REM_SIZE * (f32::from(ui_font_size) / DEFAULT_UI_FONT_SIZE))
 }
 

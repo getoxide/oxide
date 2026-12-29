@@ -73,7 +73,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
     let ssh_upload_popover_open = props.ssh_upload_popover_open;
 
     let mut bar = TitleBar::new()
-        .h(px(TITLEBAR_HEIGHT))
+        .h(TITLEBAR_HEIGHT)
         .bg(cx.theme().title_bar)
         .border_b_1()
         .border_color(cx.theme().title_bar_border);

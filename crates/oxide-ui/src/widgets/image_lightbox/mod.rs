@@ -5,7 +5,7 @@
 //! the focus. A dialog's own surface always keeps a margin to the window's edges, so that surface
 //! stays empty and the lightbox draws on a layer above it that fills the window.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::base::motion::{Presence, Transition};
@@ -15,7 +15,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, IconName, WindowExt as _, h_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, FocusHandle, ImageSource,
+    App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, ImageSource,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     WindowControlArea, canvas, deferred, div, point, px, rems, size, transparent_black,
@@ -100,7 +100,8 @@ impl ImageLightbox {
                 .on_close(move |_, window, cx| {
                     closing.update(cx, |view, cx| view.leave(window, cx));
                 })
-                .content(move |slot, _, _| slot.child(content.clone()))
+                // The footer is the one part that the surface does not clip.
+                .footer(content)
         });
         dialog_id.set(Some(opened));
     }
@@ -204,7 +205,7 @@ impl ImageLightboxView {
         let browser_url = self.browser_url.clone();
         h_flex()
             .absolute()
-            .top(px(TITLEBAR_HEIGHT))
+            .top(TITLEBAR_HEIGHT)
             .left_0()
             .right_0()
             .px_3()
@@ -309,20 +310,13 @@ fn lightbox_frame(window: &Window) -> Bounds<Pixels> {
     )
 }
 
-/// Whether another dialog has taken the focus from the lightbox that `focus` belongs to.
-fn is_covered(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
-    window.focused(cx).is_some_and(|focused| {
-        !focus.contains(&focused, window) && !focused.contains(focus, window)
-    })
-}
-
 impl Render for ImageLightboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = OxidePalette::dark();
         let frame = lightbox_frame(window);
         // The image stays below the titlebar: the window buttons are there, and on Linux and
         // Windows Oxide draws them itself.
-        let titlebar = px(TITLEBAR_HEIGHT);
+        let titlebar = TITLEBAR_HEIGHT;
         let stage = Bounds::new(
             point(frame.origin.x, frame.origin.y + titlebar),
             size(frame.size.width, frame.size.height - titlebar),
@@ -370,9 +364,8 @@ impl Render for ImageLightboxView {
         if self.inspection.read(cx).take_focus_request() {
             focus.focus(window, cx);
         }
-        // While it leaves, the page underneath is already usable again. And a dialog opened from
-        // here is drawn above the lightbox but would get the pointer after it.
-        let takes_pointer = !self.closing && !is_covered(&focus, window, cx);
+        // While it leaves, the page underneath is already usable again.
+        let takes_pointer = !self.closing;
 
         let lightbox = div()
             .id("github-image-lightbox")
@@ -421,9 +414,13 @@ impl Render for ImageLightboxView {
             .child(self.render_header(&palette, cx).opacity(progress))
             .child(floating_controls(controls).opacity(progress))
             .into_any_element();
-        // Placed by hand: `anchored` rounds how far it moves its content, and the dialog can start
-        // on half a point, which would leave a line of the page uncovered.
-        deferred(canvas(
+        // The lightbox is laid out here and painted on a layer above the dialog. The pointer goes
+        // to what was laid out last, and a deferred element is laid out after every dialog and
+        // notification: on that layer alone the lightbox would take the clicks meant for those
+        // drawn above it. Painted here, it would fade together with the dialog's empty surface.
+        let laid_out = Rc::new(RefCell::new(None));
+        let to_paint = Rc::clone(&laid_out);
+        let layout = canvas(
             move |_, window, cx| {
                 let mut lightbox = lightbox;
                 // Outside an empty mask nothing can be hovered, clicked or scrolled.
@@ -431,10 +428,19 @@ impl Render for ImageLightboxView {
                 window.with_content_mask(mask, |window| {
                     lightbox.prepaint_as_root(frame.origin, frame.size.into(), window, cx);
                 });
-                lightbox
+                laid_out.replace(Some(lightbox));
             },
-            |_, mut lightbox, window, cx| lightbox.paint(window, cx),
+            |_, (), _, _| {},
+        );
+        let paint = deferred(canvas(
+            |_, _, _| {},
+            move |_, (), window, cx| {
+                if let Some(mut lightbox) = to_paint.take() {
+                    lightbox.paint(window, cx);
+                }
+            },
         ))
-        .with_priority(layer_priority(POPUP_PRIORITY))
+        .with_priority(layer_priority(POPUP_PRIORITY));
+        div().child(layout).child(paint)
     }
 }

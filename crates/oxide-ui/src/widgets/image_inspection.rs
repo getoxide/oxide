@@ -325,6 +325,10 @@ impl ImageInspectionState {
         }
     }
 
+    fn is_zoomed_beyond_fit(&self, canvas_w: f32, canvas_h: f32) -> bool {
+        self.effective_scale(canvas_w, canvas_h) > self.compute_fit_scale(canvas_w, canvas_h) + 0.01
+    }
+
     fn reset_to_fit(&mut self, cx: &mut Context<Self>) {
         self.zoom_mode = ImageZoomMode::Fit;
         self.pan = point(px(0.0), px(0.0));
@@ -396,9 +400,7 @@ impl ImageInspectionState {
             }
             key @ ("left" | "right" | "up" | "down") => {
                 let (canvas_w, canvas_h) = self.measured_canvas_size();
-                let is_zoomed = self.effective_scale(canvas_w, canvas_h)
-                    > self.compute_fit_scale(canvas_w, canvas_h) + 0.01;
-                if is_zoomed {
+                if self.is_zoomed_beyond_fit(canvas_w, canvas_h) {
                     match key {
                         "left" => self.pan.x += px(PAN_STEP_PX),
                         "right" => self.pan.x -= px(PAN_STEP_PX),
@@ -452,8 +454,7 @@ impl ImageInspectionState {
             clip: canvas_bounds,
         });
         let (canvas_w, canvas_h) = self.measured_canvas_size();
-        let is_zoomed_beyond_fit = self.effective_scale(canvas_w, canvas_h)
-            > self.compute_fit_scale(canvas_w, canvas_h) + 0.01;
+        let is_zoomed_beyond_fit = self.is_zoomed_beyond_fit(canvas_w, canvas_h);
         let is_lightbox = self.surface == InspectionSurface::Lightbox;
         let page_background = OxideTheme::read(cx).palette.background;
         let is_dark = self.palette(cx).is_dark;
@@ -599,8 +600,7 @@ impl ImageInspectionState {
                         cx.stop_propagation();
                         return;
                     }
-                    let fit = this.compute_fit_scale(canvas_w, canvas_h);
-                    if this.effective_scale(canvas_w, canvas_h) > fit + 0.01 {
+                    if this.is_zoomed_beyond_fit(canvas_w, canvas_h) {
                         this.panning = Some(PanDrag {
                             button: MouseButton::Left,
                             start_pos: event.position,
