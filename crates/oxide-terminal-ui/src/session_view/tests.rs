@@ -1909,6 +1909,32 @@ async fn ssh_bar_displays_sanitized_target_and_title_and_toggles_inline_blocks(
 }
 
 #[gpui_kit::test]
+async fn ctrl_c_cancels_only_the_idle_command_line(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+    view.update(window, |v, cx| start_block(v, "echo hi", cx));
+    end_block(&view, window, "echo hi", 0);
+    view.update_in(window, |v, window, cx| {
+        v.composer.update(cx, |input, cx| {
+            set_command_line(input, "echo one\necho two", window, cx);
+        });
+        v.focus_composer(window, cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value().as_str(), "echo one\necho two");
+    });
+    window.simulate_keystrokes("ctrl-c");
+    window.run_until_parked();
+
+    view.read_with(window, |v, cx| {
+        assert!(v.composer.read(cx).value().is_empty());
+        assert_eq!(v.model.blocks.len(), 1);
+    });
+    assert!(writes.lock_recover().is_empty());
+}
+
+#[gpui_kit::test]
 async fn ctrl_l_sends_0x0c_to_pty_when_running_or_ssh_and_clears_blocks_when_idle(
     cx: &mut gpui_kit::TestAppContext,
 ) {
@@ -5054,6 +5080,9 @@ async fn copy_keystroke_copies_selected_block_output_with_composer_focused(
     let (view, window, _) = view_reporting_running(cx);
 
     view.update_in(window, |v, window, cx| {
+        v.composer.update(cx, |input, cx| {
+            set_command_line(input, "draft", window, cx);
+        });
         v.focus_composer(window, cx);
         start_block(v, "echo hi", cx);
         oxide_core::LockExt::lock_recover(&*v.model.blocks[0].parser).process(b"BLOCK_COPY_ME\r\n");
@@ -5074,7 +5103,8 @@ async fn copy_keystroke_copies_selected_block_output_with_composer_focused(
         .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
         .unwrap_or_default();
     assert_eq!(copied, "BLOCK_COPY_ME");
-    view.read_with(window, |v, _| {
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value().as_str(), "draft");
         assert_eq!(
             v.model.blocks[0].selection.is_none(),
             !cfg!(target_os = "macos"),

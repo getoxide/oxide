@@ -15,6 +15,8 @@ Commands entered in the bottom composer run in one persistent PowerShell session
 on Windows and a POSIX shell on macOS/Linux. Each block keeps command output and
 exit status together. `cd` and shell variables carry over between commands.
 
+- Ctrl+C clears the unsubmitted command without removing previous output. On
+  Windows and Linux, copying selected text takes priority.
 - Enter runs a command; Shift+Enter adds another line.
 - Right accepts the inline suggestion from your latest matching command.
 - Tab requests shell completion, independently of history. Windows uses
