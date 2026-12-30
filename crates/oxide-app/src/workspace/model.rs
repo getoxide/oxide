@@ -1672,7 +1672,7 @@ fn open_confirm_modal(
     let on_cancel = Rc::new(on_cancel);
     let cancel_focus = cx.focus_handle();
     let ok_focus = cx.focus_handle();
-    let cancel_focus_btn = cancel_focus.clone();
+    let cancel_focus_btn = cancel_focus;
     let ok_focus_btn = ok_focus.clone();
     window.open_alert_dialog(cx, move |alert, _, _| {
         let confirmed_ok = Rc::clone(&confirmed_ok);
