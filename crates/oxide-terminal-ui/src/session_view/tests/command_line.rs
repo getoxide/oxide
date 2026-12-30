@@ -4,6 +4,7 @@
 use gpui_kit::component::ActiveTheme as _;
 
 use super::*;
+use crate::command_cursor::ROWS_READ;
 use crate::cursor_view::PAINTED_GLYPHS;
 
 type Window = gpui_kit::VisualTestContext;
@@ -1055,4 +1056,33 @@ async fn the_suggestions_letters_stay_readable_under_the_cursor(cx: &mut gpui_ki
         .map(|_| readable(&view, window, 16, &suggested))
         .sum();
     assert!(covered > 0);
+}
+
+#[gpui_kit::test]
+async fn a_slide_on_a_long_command_reads_only_the_rows_on_screen(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    // Many lines, and one line that wraps into many rows.
+    for text in ["echo one two\n".repeat(400), "word ".repeat(2000)] {
+        let (view, window) = command_line(cx, &text);
+        // The field scrolls to its cursor once the cursor moves.
+        window.simulate_keystrokes("left right");
+        window.run_until_parked();
+        next_frame(window, 100);
+        let on_screen = view.read_with(window, |view, cx| {
+            let field = view.composer.read(cx);
+            let line = field.line_height().expect("laid out");
+            (field.input_bounds().size.height / line).ceil() as usize
+        });
+        ROWS_READ.set(0);
+
+        window.simulate_keystrokes("left");
+        window.run_until_parked();
+
+        let read = ROWS_READ.get();
+        assert!(
+            (1..=on_screen + 1).contains(&read),
+            "{read} rows read for {on_screen} on screen"
+        );
+    }
 }

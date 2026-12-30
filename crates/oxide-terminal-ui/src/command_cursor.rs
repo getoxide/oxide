@@ -15,9 +15,10 @@
 //! until it changes.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle};
+use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, Rope, RopeExt as _};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{
@@ -55,7 +56,8 @@ pub(crate) struct DrawnSuggestion {
 /// Everything that decides which letters are on the command line and where.
 #[derive(PartialEq)]
 struct LettersKey {
-    value: SharedString,
+    /// Changes with every edit of the field's text, so that comparing keys copies none of it.
+    text_version: usize,
     suggestion: Option<(SharedString, Bounds<Pixels>)>,
     input: Bounds<Pixels>,
     field: FieldContext,
@@ -73,7 +75,7 @@ struct CommandCursorState {
     /// How far the field was scrolled when last painted.
     scroll: Cell<Option<Point<Pixels>>>,
     /// The field's text and the cursor's byte in it, when last followed.
-    text: RefCell<(SharedString, usize)>,
+    text: RefCell<(Rope, usize)>,
     /// Whether the field's caret is hidden and the cursor is drawn here.
     hiding: Cell<bool>,
     suggestion: RefCell<Option<DrawnSuggestion>>,
@@ -235,7 +237,8 @@ impl CommandCursorState {
             .text_system()
             .ch_advance(font_id, font_size)
             .map_or(f32::from(font_size) * 0.6, f32::from);
-        let text = (field.value(), field.cursor());
+        // A rope clone shares its text: nothing is copied at any length of command.
+        let text = (field.text().clone(), field.cursor());
         let shape_x = snap(caret.origin.x) - f32::from(input.origin.x);
         let (old, from) = self.text.replace(text.clone());
         // What *Snappy* counts as one column is one character, however wide it is drawn.
@@ -312,7 +315,7 @@ impl CommandCursorState {
         let field = self.composer.read(cx);
         let suggestion = self.suggestion.borrow();
         let key = LettersKey {
-            value: field.value(),
+            text_version: field.display_map().version(),
             suggestion: suggestion
                 .as_ref()
                 .map(|drawn| (drawn.text.clone(), drawn.layout.bounds())),
@@ -402,21 +405,30 @@ fn from_field(shape: Quad, input: Bounds<Pixels>) -> Quad {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many of the field's display rows were read for their letters.
+    pub(crate) static ROWS_READ: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Each word the field shows, row by row, and where the field paints it.
 fn field_words(field: &TextareaState, input: Bounds<Pixels>) -> Vec<(SharedString, Point<Pixels>)> {
-    let value = field.value();
+    let value = field.text();
     let map = field.display_map();
     let mut words = Vec::new();
-    for row in 0..map.display_row_count() {
+    for row in rows_on_screen(field, input) {
         let start = map.display_row_column_to_offset(row, 0);
         let end = map.display_row_column_to_offset(row, value.len());
-        let Some(text) = value.get(start..end) else {
+        let Ok(text) = value.try_slice(start..end) else {
             continue;
         };
+        let text = text.to_string();
         let mut at = start;
+        #[cfg(test)]
+        ROWS_READ.with(|rows| rows.set(rows.get() + 1));
         for piece in text.split_inclusive(char::is_whitespace) {
             let word = piece.trim_end();
-            // A row scrolled out of view has nothing to draw again.
+            // A row half scrolled out of view may have nothing to draw again.
             if !word.is_empty()
                 && let Some(place) = field.range_to_bounds(&(at..at))
                 && place.bottom() > input.top()
@@ -428,6 +440,25 @@ fn field_words(field: &TextareaState, input: Bounds<Pixels>) -> Vec<(SharedStrin
         }
     }
     words
+}
+
+/// The field's display rows that can be seen in `input`, so that the work of a slide does not
+/// grow with the command.
+fn rows_on_screen(field: &TextareaState, input: Bounds<Pixels>) -> Range<usize> {
+    // Counted from where the field painted the first line it laid out, which may start above.
+    let (Some(lines), Some(line_height)) = (field.visible_row_range(), field.line_height()) else {
+        return 0..0;
+    };
+    let start = field.text().line_start_offset(lines.start);
+    let Some(place) = field.range_to_bounds(&(start..start)) else {
+        return 0..0;
+    };
+    let map = field.display_map();
+    let first = map.offset_to_display_row(start, false);
+    let rows_above = |y: Pixels| ((y - place.top()) / line_height).max(0.);
+    let from = first + rows_above(input.top()).floor() as usize;
+    let to = first + rows_above(input.bottom()).ceil() as usize;
+    from..to.min(map.display_row_count())
 }
 
 /// Each word of the suggested part of the command, and where it is drawn.
@@ -504,11 +535,15 @@ fn editor_style(caret: Hsla, cx: &App) -> InputEditorStyle {
 
 /// Whether the cursor got from `before` to `after`, each a text and the cursor's byte in it, by one
 /// character: over it, having typed it or having deleted it.
-fn moved_one_character((old, from): (&str, usize), (new, to): (&str, usize)) -> bool {
+fn moved_one_character((old, from): (&Rope, usize), (new, to): (&Rope, usize)) -> bool {
     // A character that is gone is read in the text that had it.
     let text = if new.len() < old.len() { old } else { new };
-    text.get(from.min(to)..from.max(to))
-        .is_some_and(|passed| passed.chars().count() == 1)
+    let passed = from.min(to)..from.max(to);
+    // No character takes more than four bytes.
+    passed.len() <= 4
+        && text
+            .try_slice(passed)
+            .is_ok_and(|passed| passed.chars().count() == 1)
 }
 
 #[cfg(test)]
@@ -517,6 +552,9 @@ mod tests {
 
     #[test]
     fn a_wide_character_typed_deleted_or_passed_is_one_character() {
+        let moved_one_character = |(old, from): (&str, usize), (new, to): (&str, usize)| {
+            moved_one_character((&Rope::from(old), from), (&Rope::from(new), to))
+        };
         // Over it, either way.
         assert!(moved_one_character(("a\u{65e5}", 4), ("a\u{65e5}", 1)));
         assert!(moved_one_character(("a\u{65e5}", 1), ("a\u{65e5}", 4)));
