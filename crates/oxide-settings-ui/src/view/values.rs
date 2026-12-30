@@ -72,6 +72,7 @@ impl SettingsView {
         match id {
             OptionId::RestoreSession => preferences::restore_session(storage),
             OptionId::ShowFooter => preferences::footer_shown(cx),
+            OptionId::ShowCondaEnv => preferences::conda_env_shown(cx),
             OptionId::ServersOutside => preferences::servers_outside(cx),
             OptionId::ShellConfig => self.terminal.values.shown.load_user_config,
             OptionId::AutoOpenPullRequests => preferences::auto_open_pull_requests(storage),
@@ -85,7 +86,7 @@ impl SettingsView {
             | OptionId::ShowFooter
             | OptionId::ShellConfig
             | OptionId::AutoOpenPullRequests => true,
-            OptionId::ServersOutside => false,
+            OptionId::ServersOutside | OptionId::ShowCondaEnv => false,
             _ => code_switch(&CodeEditorSettings::default(), id).unwrap_or(false),
         }
     }
@@ -101,6 +102,7 @@ impl SettingsView {
         match id {
             OptionId::RestoreSession => preferences::set_restore_session(&storage, on),
             OptionId::ShowFooter => preferences::set_footer_shown(on, cx),
+            OptionId::ShowCondaEnv => preferences::set_conda_env_shown(on, cx),
             OptionId::ServersOutside => preferences::set_servers_outside(on, cx),
             OptionId::ShellConfig => {
                 let mut next = self.terminal.values.shown;

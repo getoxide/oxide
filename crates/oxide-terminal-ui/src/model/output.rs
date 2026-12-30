@@ -549,6 +549,12 @@ impl TerminalModel {
                     self.apply_reports();
                     self.apply_clipboard_writes();
                 }
+                BlockEvent::CondaEnv(env) => {
+                    if self.conda_env != env {
+                        self.conda_env = env;
+                        force_notify = true;
+                    }
+                }
                 BlockEvent::Start { token } => {
                     self.alt_screen_filter.reset();
                     self.reset_fullscreen_parser();

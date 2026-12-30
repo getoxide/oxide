@@ -31,6 +31,14 @@ macro_rules! prompt_marker {
     };
 }
 
+/// The `printf` format of the marker reporting the active conda environment (`$CONDA_DEFAULT_ENV`,
+/// empty when deactivated).
+macro_rules! conda_marker {
+    () => {
+        r"'\033]633;Oxide;conda;%s\007'"
+    };
+}
+
 const BLOCK_PROMPT: &str = concat!(
     r#"$(_oxide_prompt_status=$?; if [ -n "${_oxide_token-}" ]; then builtin printf "#,
     end_marker!(),
@@ -64,6 +72,9 @@ _oxide_precmd() {
             prompt_marker!(),
             r#" "$PWD"
   fi
+  builtin printf "#,
+            conda_marker!(),
+            r#" "${CONDA_DEFAULT_ENV-}"
 }
 _oxide_quiet_prompt() {
   PROMPT= RPROMPT= PS2=
@@ -167,6 +178,9 @@ _oxide_prompt_command() {
     prompt_marker!(),
     r#" "$PWD"
   fi
+  builtin printf "#,
+    conda_marker!(),
+    r#" "${CONDA_DEFAULT_ENV-}"
 }
 _oxide_quiet_prompt() {
   PS1= PS2=

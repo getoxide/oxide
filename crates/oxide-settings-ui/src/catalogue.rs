@@ -132,6 +132,7 @@ pub enum OptionId {
     CursorMovement,
     Shell,
     ShellConfig,
+    ShowCondaEnv,
     SshUpload,
     EditorFont,
     LineHeight,
@@ -357,6 +358,15 @@ pub static OPTIONS: &[OptionSpec] = &[
         ),
         Control::Switch,
         "user zshrc bashrc dotfiles startup",
+    ),
+    option(
+        OptionId::ShowCondaEnv,
+        SettingsPage::Terminal,
+        "Shell",
+        "Show conda environment",
+        Some("Displays the active conda environment next to the Git branch indicator."),
+        Control::Switch,
+        "conda python virtualenv environment badge chip prompt",
     ),
     option(
         OptionId::SshUpload,

@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use gpui_kit::component::button::ButtonVariant;
-use gpui_kit::component::{Icon, IconName, WindowExt as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, IconName, WindowExt as _, h_flex};
 use gpui_kit::{
     App, AsyncWindowContext, Context, EventEmitter, InteractiveElement as _, ParentElement as _,
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
@@ -1664,17 +1664,24 @@ fn open_confirm_modal(
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
 ) {
-    let warning_color = OxideTheme::read(cx).palette.warning;
+    let palette = OxideTheme::read(cx).palette;
+    let warning_color = palette.warning;
+    let focus_ring = palette.focus_ring;
     let confirmed = Rc::new(Cell::new(false));
     let confirmed_ok = Rc::clone(&confirmed);
     let confirmed_close = Rc::clone(&confirmed);
     let on_confirm = Rc::new(on_confirm);
     let on_cancel = Rc::new(on_cancel);
+    let ok_focus = cx.focus_handle();
+    let ok_focus_button = ok_focus.clone();
     window.open_alert_dialog(cx, move |alert, _, _| {
         let confirmed_ok = Rc::clone(&confirmed_ok);
         let confirmed_close = Rc::clone(&confirmed_close);
         let on_confirm_cb = Rc::clone(&on_confirm);
+        let on_confirm_btn = Rc::clone(&on_confirm);
+        let confirmed_btn = Rc::clone(&confirmed_ok);
         let on_cancel_cb = Rc::clone(&on_cancel);
+        let ok_focus_button = ok_focus_button.clone();
         alert
             .confirm()
             .icon(
@@ -1692,9 +1699,33 @@ fn open_confirm_modal(
                     .aria_label(SharedString::from(detail.clone()))
                     .child(detail.clone()),
             )
-            .ok_text(ok_label)
-            .ok_variant(ButtonVariant::Danger)
-            .cancel_text("Cancel")
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("confirm-modal-cancel")
+                            .outline()
+                            .label("Cancel")
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("confirm-modal-ok")
+                            .danger()
+                            .label(ok_label)
+                            .track_focus(&ok_focus_button)
+                            .border_2()
+                            .border_color(focus_ring)
+                            .on_click(move |_, window, cx| {
+                                confirmed_btn.set(true);
+                                on_confirm_btn(window, cx);
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
             .on_ok(move |_, window, cx| {
                 confirmed_ok.set(true);
                 on_confirm_cb(window, cx);
@@ -1706,6 +1737,7 @@ fn open_confirm_modal(
                 }
             })
     });
+    ok_focus.focus(window, cx);
 }
 
 /// `programs` as a dialog names them: the first few, then how many more.

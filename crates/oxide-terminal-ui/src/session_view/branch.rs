@@ -193,6 +193,9 @@ impl TerminalSessionView {
 
     pub(super) fn render_prompt_context(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chip = branch_chip_view(self.model.branch.as_ref());
+        let conda_env = oxide_ui::preferences::conda_env_shown(cx)
+            .then(|| self.model.conda_env.clone())
+            .flatten();
         let palette = OxideTheme::read(cx).palette;
         let mono = cx.theme().mono_font_family.clone();
         let view_entity = cx.entity();
@@ -600,6 +603,32 @@ impl TerminalSessionView {
                                     )
                                 })
                         }),
+                )
+            })
+            .when_some(conda_env, |row, env| {
+                row.child(
+                    h_flex()
+                        .id(("terminal-conda-chip", self.model.tab_id))
+                        .test_support()
+                        .flex_none()
+                        .h(px(20.))
+                        .px(px(7.))
+                        .gap(px(5.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(140.))
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child(env),
+                        ),
                 )
             })
     }
