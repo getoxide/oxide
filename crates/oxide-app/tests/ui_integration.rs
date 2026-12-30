@@ -10647,7 +10647,8 @@ fn close_and_quit_confirmation_modals_support_keyboard_focus_and_guard_reentranc
         .expect("tab trapped");
     }
 
-    // Default focus is Cancel: pressing Enter immediately cancels and keeps terminal open.
+    // Default focus is Close: pressing Left moves focus to Cancel, then Enter keeps terminal open.
+    press_key(cx, handle, "left");
     press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(300));
@@ -10669,12 +10670,12 @@ fn close_and_quit_confirmation_modals_support_keyboard_focus_and_guard_reentranc
                 .tabs
                 .iter()
                 .any(|t| t.id == tab_single),
-            "default Enter on Cancel must keep terminal open"
+            "Enter on Cancel after Tab must keep terminal open"
         );
     })
-    .expect("cancel via default enter");
+    .expect("cancel via tab and enter");
 
-    // Re-open, Tab to destructive "Close" button, and Enter to confirm.
+    // Re-open and press Enter immediately to confirm default-focused destructive "Close" button.
     cx.update_window(handle, |_, window, cx| {
         let model = shell.read(cx).model().clone();
         model.update(cx, |m, cx| {
@@ -10690,7 +10691,6 @@ fn close_and_quit_confirmation_modals_support_keyboard_focus_and_guard_reentranc
     })
     .expect("reopened");
 
-    press_key(cx, handle, "tab");
     press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(300));
@@ -10738,7 +10738,7 @@ fn close_and_quit_confirmation_modals_support_keyboard_focus_and_guard_reentranc
     })
     .expect("multi close modal visible");
 
-    press_key(cx, handle, "tab");
+    // Default focus is Close: pressing Enter immediately confirms multi-close.
     press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(300));

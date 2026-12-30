@@ -1665,9 +1665,9 @@ fn open_confirm_modal(
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let warning_color = OxideTheme::read(cx).palette.warning;
-    let confirmed = Rc::new(Cell::new(false));
-    let confirmed_ok = Rc::clone(&confirmed);
-    let confirmed_close = Rc::clone(&confirmed);
+    let settled = Rc::new(Cell::new(false));
+    let settled_ok = Rc::clone(&settled);
+    let settled_close = Rc::clone(&settled);
     let on_confirm = Rc::new(on_confirm);
     let on_cancel = Rc::new(on_cancel);
     let cancel_focus = cx.focus_handle();
@@ -1675,12 +1675,14 @@ fn open_confirm_modal(
     let cancel_focus_btn = cancel_focus;
     let ok_focus_btn = ok_focus.clone();
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let confirmed_ok = Rc::clone(&confirmed_ok);
-        let confirmed_close = Rc::clone(&confirmed_close);
+        let settled_ok = Rc::clone(&settled_ok);
+        let settled_close = Rc::clone(&settled_close);
+        let settled_cancel_btn = Rc::clone(&settled_close);
         let on_confirm_cb = Rc::clone(&on_confirm);
         let on_confirm_btn = Rc::clone(&on_confirm);
-        let confirmed_btn = Rc::clone(&confirmed_ok);
+        let settled_btn = Rc::clone(&settled_ok);
         let on_cancel_cb = Rc::clone(&on_cancel);
+        let on_cancel_btn = Rc::clone(&on_cancel);
         let cancel_focus_btn = cancel_focus_btn.clone();
         let ok_focus_btn = ok_focus_btn.clone();
         let cancel_focus_key = cancel_focus_btn.clone();
@@ -1723,7 +1725,11 @@ fn open_confirm_modal(
                             .outline()
                             .label("Cancel")
                             .track_focus(&cancel_focus_btn)
-                            .on_click(|_, window, cx| {
+                            .on_click(move |_, window, cx| {
+                                if !settled_cancel_btn.get() {
+                                    settled_cancel_btn.set(true);
+                                    on_cancel_btn(window, cx);
+                                }
                                 window.close_dialog(cx);
                             }),
                     )
@@ -1733,19 +1739,20 @@ fn open_confirm_modal(
                             .label(ok_label)
                             .track_focus(&ok_focus_btn)
                             .on_click(move |_, window, cx| {
-                                confirmed_btn.set(true);
+                                settled_btn.set(true);
                                 on_confirm_btn(window, cx);
                                 window.close_dialog(cx);
                             }),
                     ),
             )
             .on_ok(move |_, window, cx| {
-                confirmed_ok.set(true);
+                settled_ok.set(true);
                 on_confirm_cb(window, cx);
                 true
             })
             .on_close(move |_, window, cx| {
-                if !confirmed_close.get() {
+                if !settled_close.get() {
+                    settled_close.set(true);
                     on_cancel_cb(window, cx);
                 }
             })
