@@ -1664,16 +1664,16 @@ fn open_confirm_modal(
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
 ) {
-    let palette = OxideTheme::read(cx).palette;
-    let warning_color = palette.warning;
-    let focus_ring = palette.focus_ring;
+    let warning_color = OxideTheme::read(cx).palette.warning;
     let confirmed = Rc::new(Cell::new(false));
     let confirmed_ok = Rc::clone(&confirmed);
     let confirmed_close = Rc::clone(&confirmed);
     let on_confirm = Rc::new(on_confirm);
     let on_cancel = Rc::new(on_cancel);
+    let cancel_focus = cx.focus_handle();
     let ok_focus = cx.focus_handle();
-    let ok_focus_button = ok_focus.clone();
+    let cancel_focus_btn = cancel_focus.clone();
+    let ok_focus_btn = ok_focus.clone();
     window.open_alert_dialog(cx, move |alert, _, _| {
         let confirmed_ok = Rc::clone(&confirmed_ok);
         let confirmed_close = Rc::clone(&confirmed_close);
@@ -1681,7 +1681,10 @@ fn open_confirm_modal(
         let on_confirm_btn = Rc::clone(&on_confirm);
         let confirmed_btn = Rc::clone(&confirmed_ok);
         let on_cancel_cb = Rc::clone(&on_cancel);
-        let ok_focus_button = ok_focus_button.clone();
+        let cancel_focus_btn = cancel_focus_btn.clone();
+        let ok_focus_btn = ok_focus_btn.clone();
+        let cancel_focus_key = cancel_focus_btn.clone();
+        let ok_focus_key = ok_focus_btn.clone();
         alert
             .confirm()
             .icon(
@@ -1704,10 +1707,22 @@ fn open_confirm_modal(
                     .w_full()
                     .justify_end()
                     .gap(px(8.0))
+                    .on_key_down(move |ev, window, cx| match ev.keystroke.key.as_str() {
+                        "left" => {
+                            cancel_focus_key.focus(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "right" => {
+                            ok_focus_key.focus(window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    })
                     .child(
                         Button::new("confirm-modal-cancel")
                             .outline()
                             .label("Cancel")
+                            .track_focus(&cancel_focus_btn)
                             .on_click(|_, window, cx| {
                                 window.close_dialog(cx);
                             }),
@@ -1716,9 +1731,7 @@ fn open_confirm_modal(
                         Button::new("confirm-modal-ok")
                             .danger()
                             .label(ok_label)
-                            .track_focus(&ok_focus_button)
-                            .border_2()
-                            .border_color(focus_ring)
+                            .track_focus(&ok_focus_btn)
                             .on_click(move |_, window, cx| {
                                 confirmed_btn.set(true);
                                 on_confirm_btn(window, cx);
