@@ -511,7 +511,7 @@ async fn another_field_keeps_its_own_cursor(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn clearing_the_output_puts_the_emptied_command_lines_cursor_in_place(
+async fn clearing_the_output_slides_the_cursor_to_the_start_of_the_line(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let (view, window) = command_line(cx, "clear");
@@ -522,9 +522,175 @@ async fn clearing_the_output_puts_the_emptied_command_lines_cursor_in_place(
         view.read_with(window, |view, cx| view.composer.read(cx).value()),
         ""
     );
-    let start = caret(window);
-    assert!(start.origin.x < end.origin.x);
-    assert!(frames(window, 96).iter().all(|at| *at == start), "no slide");
+    assert_eq!(caret(window), end, "starts where it was");
+    slid_to_start(end, &frames(window, 160));
+    assert_eq!(next_frame(window, 16), 0, "no frame at rest");
+}
+
+/// Presses Enter and runs what is on the command line, as `submit_command` does once it has a
+/// shell: the command stays running until the test ends it.
+fn run_typed_command(view: &View, window: &mut Window) {
+    window.simulate_keystrokes("enter");
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let command = view.composer.read(cx).value().to_string();
+            view.enter_command(command.clone(), window, cx);
+            view.set_running(true, command, cx);
+        });
+    });
+    window.run_until_parked();
+}
+
+fn end_command(view: &View, window: &mut Window) {
+    view.update(window, |view, cx| {
+        view.set_running(false, String::new(), cx);
+        cx.notify();
+    });
+    window.run_until_parked();
+}
+
+/// Checks the cursor went from `from` straight along its row to the start of the line.
+#[track_caller]
+fn slid_to_start(from: Painted, seen: &[Painted]) {
+    let last = seen.last().unwrap();
+    assert!(last.origin.x < from.origin.x, "{last:?} left of {from:?}");
+    assert!(
+        seen.iter()
+            .any(|at| at.origin.x > last.origin.x && at.origin.x < from.origin.x),
+        "passes between the two: {seen:?}"
+    );
+    let mut x = from.origin.x;
+    for at in seen {
+        assert_eq!(at.origin.y, from.origin.y, "on its row: {seen:?}");
+        assert!(at.origin.x <= x, "never back: {seen:?}");
+        x = at.origin.x;
+    }
+}
+
+#[gpui_kit::test]
+async fn enter_slides_the_cursor_to_the_start_of_the_line(cx: &mut gpui_kit::TestAppContext) {
+    for command in ["echo hello world", &"word ".repeat(80)] {
+        let (view, window) = command_line(cx, command);
+        // There is no such shell, so the command ends as soon as Core is asked to run it.
+        view.update(window, |view, _| view.model.shell_id = Some(901));
+        let end = caret(window);
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        assert_eq!(
+            view.read_with(window, |view, cx| view.composer.read(cx).value()),
+            ""
+        );
+        assert!(!view.read_with(window, |view, _| view.model.running));
+        assert_eq!(caret(window).origin.x, end.origin.x, "starts where it was");
+        let seen = frames(window, 160);
+        assert!(seen.last().unwrap().origin.x < end.origin.x);
+        assert!(
+            seen.iter().any(|at| at.origin.x < end.origin.x
+                && at.origin.x > seen.last().unwrap().origin.x),
+            "it slides: {seen:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+async fn a_command_that_ends_during_or_after_the_slide_keeps_one_cursor(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "echo hello world");
+    for ends_after in [24, 160] {
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |input, cx| {
+                    set_command_line(input, "echo hello world", window, cx)
+                });
+            });
+        });
+        next_frame(window, 250);
+        next_frame(window, 16);
+        let end = caret(window);
+        run_typed_command(&view, window);
+        let mut seen = vec![caret(window)];
+        seen.extend(frames(window, ends_after));
+        end_command(&view, window);
+        seen.push(caret(window));
+        seen.extend(frames(window, 160));
+        slid_to_start(end, &seen);
+        assert_eq!(next_frame(window, 16), 0, "no frame at rest");
+    }
+}
+
+#[gpui_kit::test]
+async fn output_during_the_slide_does_not_bring_a_second_cursor(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = command_line(cx, "echo hello world");
+    let end = caret(window);
+    run_typed_command(&view, window);
+    next_frame(window, 24);
+    view.update(window, |view, cx| {
+        if let Some(block) = view.model.blocks.last_mut() {
+            block.started = true;
+        }
+        view.process_pty_bytes(b"a b c\r\n", cx);
+        cx.notify();
+    });
+    window.run_until_parked();
+    let seen = frames(window, 120);
+    slid_to_start(end, &seen);
+    assert_eq!(painted_cursor(window), [], "none in the output");
+
+    // Once the command line leaves, the cursor is the running command's.
+    window.executor().advance_clock(RUNNING_INDICATOR_DELAY);
+    window.run_until_parked();
+    assert_eq!(carets(window), [], "the command line is gone");
+    assert_eq!(painted_cursor(window).len(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_wrapped_command_slides_from_the_row_its_cursor_was_on(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, &"word ".repeat(80));
+    let end = caret(window);
+    run_typed_command(&view, window);
+    assert_eq!(caret(window), end, "starts where it was");
+    slid_to_start(end, &frames(window, 160));
+}
+
+#[gpui_kit::test]
+async fn a_command_entered_from_an_upper_row_slides_down_from_there(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, &"word ".repeat(80));
+    let end = caret(window);
+    window.simulate_keystrokes("up");
+    next_frame(window, 250);
+    next_frame(window, 16);
+    let from = caret(window);
+    assert!(from.origin.y < end.origin.y);
+    run_typed_command(&view, window);
+    assert_eq!(caret(window), from, "starts where it was");
+    let start = *frames(window, 160).last().unwrap();
+    assert!(start.origin.x < from.origin.x);
+    assert_eq!(start.origin.y, end.origin.y, "on the row left");
+}
+
+#[gpui_kit::test]
+async fn instant_does_not_keep_the_cursor_after_enter(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = command_line(cx, "echo hello world");
+    choose(window, oxide_ui::preferences::CursorMovement::Instant);
+    run_typed_command(&view, window);
+    assert_eq!(carets(window), [], "the command has the keyboard");
+}
+
+#[gpui_kit::test]
+async fn giving_the_keyboard_elsewhere_after_enter_leaves_no_cursor(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = command_line(cx, "echo hello world");
+    run_typed_command(&view, window);
+    next_frame(window, 24);
+    window.update(|window, cx| window.blur(cx));
+    window.run_until_parked();
+    assert_eq!(carets(window), []);
 }
 
 #[gpui_kit::test]

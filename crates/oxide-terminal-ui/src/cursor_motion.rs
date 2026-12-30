@@ -247,6 +247,19 @@ impl CursorMotion {
         Some((self.slide.map_or(to, |slide| slide.from), to))
     }
 
+    /// Moves the cursor and where it is headed down by `by`, for a caller that now counts them
+    /// from another place.
+    pub(crate) fn shift_down(&mut self, by: f32) {
+        if let Some(target) = &mut self.target {
+            target.shape.y += by;
+        }
+        if let Some(slide) = &mut self.slide {
+            for corner in &mut slide.from.corners {
+                corner.y += by;
+            }
+        }
+    }
+
     /// Forgets where the cursor was, so its next target is taken at once.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();

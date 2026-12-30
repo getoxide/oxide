@@ -36,9 +36,16 @@ pub(crate) struct CursorLink {
     frame: RefCell<Option<CursorFrame>>,
     /// When the user last pressed a key, pasted, dropped or clicked in the Terminal.
     last_input: Cell<Option<Instant>>,
+    /// Whether the command line still draws the cursor for a command just entered: the running
+    /// command shows none until then, so there is always one.
+    command_line_has_cursor: Cell<bool>,
 }
 
 impl CursorLink {
+    pub(crate) fn keep_on_command_line(&self, keep: bool) {
+        self.command_line_has_cursor.set(keep);
+    }
+
     pub(crate) fn publish(&self, frame: Option<CursorFrame>) {
         self.frame.replace(frame);
     }
@@ -406,6 +413,10 @@ impl Render for TerminalCursorView {
         canvas(
             |_, _, _| {},
             move |_, (), window, cx| {
+                // Known by now: the command line is laid out before anything is painted.
+                if link.command_line_has_cursor.get() {
+                    return;
+                }
                 let Some(frame) = link.frame.borrow().clone() else {
                     return;
                 };
