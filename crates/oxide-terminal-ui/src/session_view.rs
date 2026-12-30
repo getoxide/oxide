@@ -861,8 +861,6 @@ impl TerminalSessionView {
         }
         if trimmed == "clear" {
             self.model.clear_blocks();
-            // An emptied command line has its cursor in place at once.
-            self.command_cursor.reset();
             self.composer.update(cx, |input, cx| {
                 input.set_value("", window, cx);
             });
@@ -873,12 +871,26 @@ impl TerminalSessionView {
             return;
         };
         let command = raw_command.trim_end_matches('\n').to_string();
-        let token = self.begin_block(command.clone(), cx);
+        let token = self.enter_command(command.clone(), window, cx);
+        self.send_block(shell_id, command, token, cx);
+    }
+
+    /// Takes `command` off the command line into a new block, and gives the keyboard to it.
+    /// Returns the block's token.
+    fn enter_command(
+        &mut self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let token = self.begin_block(command, cx);
         self.composer.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
         self.focus_handle.focus(window, cx);
-        self.send_block(shell_id, command, token, cx);
+        self.command_cursor
+            .command_entered(self.focus_handle.clone());
+        token
     }
 
     /// Enters `command` as a new block, at the bottom of the output. Returns the block's token.

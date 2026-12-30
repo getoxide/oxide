@@ -10,6 +10,10 @@
 //! scrolled once it has been painted, after the slide was started and its own caret hidden: the
 //! canvas's paint, which comes after, then draws the cursor at rest where it arrives.
 //!
+//! Entering a command empties the field and gives the keyboard to the command, so the field draws
+//! no caret from then on. The cursor still slides to the start of the line, and stays there until
+//! the field has the keyboard back or the command line leaves the screen.
+//!
 //! The cursor covers the text the field and the suggestion drew, so the letters under it are drawn
 //! again over it, as in programs. They are shaped a word at a time from what was laid out, and kept
 //! until it changes.
@@ -22,9 +26,9 @@ use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, Rope, RopeExt as
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{
-    App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Focusable as _, Font, Hsla,
-    IntoElement, Pixels, Point, Render, SharedString, Styled as _, TextLayout, TextRun, Window,
-    canvas, point, px, size,
+    App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, FocusHandle, Focusable as _,
+    Font, Hsla, IntoElement, Pixels, Point, Render, SharedString, Styled as _, TextLayout, TextRun,
+    Window, canvas, point, px, size,
 };
 use oxide_ui::preferences::{CursorMovement, cursor_movement};
 use oxide_ui::theme::OxideTheme;
@@ -78,6 +82,8 @@ struct CommandCursorState {
     text: RefCell<(Rope, usize)>,
     /// Whether the field's caret is hidden and the cursor is drawn here.
     hiding: Cell<bool>,
+    /// What has the keyboard since a command was entered, until the field has it back.
+    entered: RefCell<Option<FocusHandle>>,
     suggestion: RefCell<Option<DrawnSuggestion>>,
     /// The letters to draw over the cursor, kept while what they were made from does not change.
     letters: RefCell<Option<(LettersKey, Rc<[CursorGlyph]>)>>,
@@ -113,6 +119,7 @@ impl CommandCursor {
             scroll: Cell::new(None),
             text: RefCell::default(),
             hiding: Cell::new(false),
+            entered: RefCell::default(),
             suggestion: RefCell::default(),
             letters: RefCell::default(),
         });
@@ -130,9 +137,16 @@ impl CommandCursor {
         self.layer.over(self.view.clone())
     }
 
+    /// A command was entered, and `keyboard` has the keyboard while it runs: the cursor goes to
+    /// the start of the emptied line all the same.
+    pub(crate) fn command_entered(&self, keyboard: FocusHandle) {
+        self.state.entered.replace(Some(keyboard));
+    }
+
     /// The command line is not on screen: its cursor is next shown in place.
     pub(crate) fn reset(&self) {
         self.state.motion.borrow_mut().reset();
+        self.state.leave_entered();
         self.state.hiding.set(false);
         self.state.letters.take();
     }
@@ -164,7 +178,7 @@ impl Render for CommandCursorView {
                 paint.paint(&moving, scroll, window, cx);
                 window.request_animation_frame();
                 let after = Rc::clone(&paint);
-                window.on_next_frame(move |_, cx| after.hand_back_when_at_rest(cx));
+                window.on_next_frame(move |window, cx| after.hand_back_when_at_rest(window, cx));
             },
         )
         .size_full()
@@ -183,10 +197,13 @@ impl CommandCursorState {
         // *Instant* never touches the field.
         if movement == CursorMovement::Instant && !self.hiding.get() {
             self.motion.borrow_mut().reset();
+            self.leave_entered();
             return None;
         }
         let field = self.composer.read(cx);
-        let focused = field.focus_handle(cx).is_focused(window) && window.is_window_active();
+        let focused = (field.focus_handle(cx).is_focused(window)
+            || self.command_has_keyboard(window))
+            && window.is_window_active();
         let Some(geometry) = field.prepaint_caret_geometry().filter(|_| focused) else {
             // The field draws no caret either.
             self.motion.borrow_mut().reset();
@@ -203,10 +220,14 @@ impl CommandCursorState {
             font: (font.clone(), font_size),
         };
         let mut motion = self.motion.borrow_mut();
-        let moved = self
-            .place
-            .replace(Some(input))
-            .is_some_and(|before| field_moved(before, input));
+        let before = self.place.replace(Some(input));
+        let moved = before.is_some_and(|before| field_moved(before, input));
+        if self.entered.borrow().is_some()
+            && let Some(before) = before
+        {
+            // The emptied field loses its upper rows, and the cursor starts from where it is seen.
+            motion.shift_down(f32::from(before.top() - input.top()).min(0.));
+        }
         if moved || self.context.borrow().as_ref() != Some(&context) {
             motion.reset();
             self.context.replace(Some(context.clone()));
@@ -247,9 +268,12 @@ impl CommandCursorState {
             self.hiding.set(true);
         }
         if !self.hiding.get() {
+            self.leave_entered();
             return None;
         }
         drop(motion);
+        self.link
+            .keep_on_command_line(self.entered.borrow().is_some());
         // Again at every frame: the `Input` puts the caret back whenever it is rendered.
         self.set_caret(cx.theme().caret.opacity(HIDDEN_ALPHA), cx);
         Some(Moving {
@@ -281,7 +305,13 @@ impl CommandCursorState {
             size(input.size.width + px(12.), input.size.height),
         );
         let color = cx.theme().caret;
-        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        // The row a command was entered from may be above the emptied field.
+        let clip = self
+            .entered
+            .borrow()
+            .is_none()
+            .then_some(ContentMask { bounds: clip });
+        window.with_content_mask(clip, |window| {
             paint_moving_cursor(&moving.outline, &letters, color, window, cx);
         });
     }
@@ -347,15 +377,31 @@ impl CommandCursorState {
     }
 
     /// Runs before a frame is drawn, so the field and this view change over in the same one.
-    fn hand_back_when_at_rest(&self, cx: &mut App) {
+    fn hand_back_when_at_rest(&self, window: &Window, cx: &mut App) {
         let now = cx.background_executor().now();
-        if !self.motion.borrow().is_moving(now) {
+        // The field draws no caret while the command just entered has the keyboard.
+        if !self.command_has_keyboard(window) && !self.motion.borrow().is_moving(now) {
             self.hand_back(cx);
         }
     }
 
+    /// Whether the command just entered still has the keyboard.
+    fn command_has_keyboard(&self, window: &Window) -> bool {
+        let entered = self.entered.borrow();
+        entered
+            .as_ref()
+            .is_some_and(|keyboard| keyboard.is_focused(window))
+    }
+
+    /// The cursor is no longer kept for a command just entered.
+    fn leave_entered(&self) {
+        self.entered.take();
+        self.link.keep_on_command_line(false);
+    }
+
     fn hand_back(&self, cx: &mut App) {
         self.letters.take();
+        self.leave_entered();
         if self.hiding.replace(false) {
             self.set_caret(cx.theme().caret, cx);
             self.composer.update(cx, |_, cx| cx.notify());
