@@ -7237,15 +7237,15 @@ fn code_workbench_signature_help_trigger_parameter_highlight_and_dismissal(
     wait_until(cx, "signature help popover open on '('", |cx| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            wb.read(cx).signature_help().is_some()
+            wb.read(cx).signature_help(cx).is_some()
         })
         .unwrap()
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let sig = wb.read(cx).signature_help().expect("sig help");
-        assert_eq!(sig.help.signatures.len(), 2);
-        assert_eq!(sig.help.active_parameter, Some(0));
+        let sig = wb.read(cx).signature_help(cx).expect("sig help");
+        assert_eq!(sig.signatures.len(), 2);
+        assert_eq!(sig.active_parameter, Some(0));
     })
     .unwrap();
 
@@ -7258,8 +7258,8 @@ fn code_workbench_signature_help_trigger_parameter_highlight_and_dismissal(
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 wb.read(cx)
-                    .signature_help()
-                    .and_then(|s| s.help.active_parameter)
+                    .signature_help(cx)
+                    .and_then(|s| s.active_parameter)
                     == Some(1)
             })
             .unwrap()
@@ -7271,7 +7271,7 @@ fn code_workbench_signature_help_trigger_parameter_highlight_and_dismissal(
     wait_until(cx, "signature help dismissed on Escape", |cx| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            wb.read(cx).signature_help().is_none()
+            wb.read(cx).signature_help(cx).is_none()
         })
         .unwrap()
     });
@@ -7281,7 +7281,7 @@ fn code_workbench_signature_help_trigger_parameter_highlight_and_dismissal(
     wait_until(cx, "signature help re-opens on Mod+Shift+Space", |cx| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            wb.read(cx).signature_help().is_some()
+            wb.read(cx).signature_help(cx).is_some()
         })
         .unwrap()
     });
@@ -7291,7 +7291,7 @@ fn code_workbench_signature_help_trigger_parameter_highlight_and_dismissal(
     wait_until(cx, "signature help dismissed on ')'", |cx| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            wb.read(cx).signature_help().is_none()
+            wb.read(cx).signature_help(cx).is_none()
         })
         .unwrap()
     });
@@ -7438,7 +7438,7 @@ fn code_workbench_unsupported_lsp_capabilities_degrade_silently(cx: &mut TestApp
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(wb.read(cx).signature_help().is_none());
+        assert!(wb.read(cx).signature_help(cx).is_none());
     })
     .unwrap();
 }

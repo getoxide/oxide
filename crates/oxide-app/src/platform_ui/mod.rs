@@ -120,7 +120,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                     })
                     .when(!cfg!(target_os = "macos"), |row| {
                         row.when_some(props.menu_bar.clone(), |r, menu| {
-                            r.child(div().flex_1().min_w_0().h_full().child(menu))
+                            r.child(div().min_w_0().h_full().child(menu))
                         })
                     }),
             )

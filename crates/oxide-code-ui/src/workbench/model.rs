@@ -4,8 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use gpui_kit::component::input::Rope;
-use lsp_types::{Diagnostic, Position, SignatureHelp};
+use lsp_types::{Diagnostic, Position};
 use oxide_code::indentation::{LineEnding, detect_indentation};
 use oxide_code::languages::editor_language;
 use oxide_code::navigation::DocumentSymbolItem;
@@ -230,36 +229,6 @@ pub(super) struct NavLocation {
     pub(super) path: String,
     pub(super) line: u32,
     pub(super) col: u32,
-}
-
-/// The signature popup of the call the cursor is in.
-#[derive(Clone, Debug)]
-pub struct SignatureHelpState {
-    pub path: String,
-    pub cursor_offset: usize,
-    pub help: SignatureHelp,
-    pub active_signature: usize,
-}
-
-/// Whether `offset` sits after a parenthesis that is not closed yet, looking back a few kilobytes.
-pub(super) fn is_inside_call(text: &Rope, offset: usize) -> bool {
-    let end = offset.min(text.len());
-    let start = end.saturating_sub(4096);
-    let slice = text.slice(start..end).to_string();
-    let mut depth = 0i32;
-    for ch in slice.chars().rev() {
-        match ch {
-            ')' => depth += 1,
-            '(' => {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// A rename being typed. `I` is the view's input field.
@@ -498,9 +467,6 @@ pub(super) struct WorkbenchModel<B = (), I = ()> {
     nav_back: VecDeque<NavLocation>,
     nav_forward: Vec<NavLocation>,
     rename: Option<RenameState<I>>,
-    signature_help: Option<SignatureHelpState>,
-    /// Numbers the signature requests, so a late answer is dropped.
-    signature_help_seq: u64,
     /// Clipboard text produced by the most recent empty-selection line Copy/Cut,
     /// used to trigger VS Code-style line-wise Paste above the current line.
     last_line_copy: Option<String>,
@@ -522,8 +488,6 @@ impl<B, I> Default for WorkbenchModel<B, I> {
             nav_back: VecDeque::new(),
             nav_forward: Vec::new(),
             rename: None,
-            signature_help: None,
-            signature_help_seq: 0,
             last_line_copy: None,
         }
     }
@@ -1404,90 +1368,6 @@ impl<B, I> WorkbenchModel<B, I> {
     /// Ends the rename, to commit or to cancel it.
     pub(super) fn take_rename(&mut self) -> Option<RenameState<I>> {
         self.rename.take()
-    }
-
-    pub(super) fn signature_help(&self) -> Option<&SignatureHelpState> {
-        self.signature_help.as_ref()
-    }
-
-    /// Numbers a new signature request; only the latest one gets to answer.
-    pub(super) fn begin_signature_request(&mut self) -> u64 {
-        self.signature_help_seq = self.signature_help_seq.wrapping_add(1);
-        self.signature_help_seq
-    }
-
-    /// Shows the answer to request `seq`, asked at `cursor` of `path`, or closes the popup when
-    /// there is no signature. A superseded request, or one of a tab no longer active, is dropped.
-    /// True when the popup changed.
-    pub(super) fn receive_signature_help(
-        &mut self,
-        seq: u64,
-        path: &str,
-        cursor: usize,
-        help: Option<SignatureHelp>,
-    ) -> bool {
-        if self.signature_help_seq != seq || self.active_path() != Some(path) {
-            return false;
-        }
-        match help {
-            Some(help) if !help.signatures.is_empty() => {
-                let active_signature =
-                    help.active_signature
-                        .unwrap_or(0)
-                        .min((help.signatures.len() - 1) as u32) as usize;
-                self.signature_help = Some(SignatureHelpState {
-                    path: path.to_string(),
-                    cursor_offset: cursor,
-                    help,
-                    active_signature,
-                });
-                true
-            }
-            _ => self.dismiss_signature_help(),
-        }
-    }
-
-    /// True when there was a popup to close.
-    pub(super) fn dismiss_signature_help(&mut self) -> bool {
-        self.signature_help.take().is_some()
-    }
-
-    /// Moves `delta` overloads along, wrapping around.
-    pub(super) fn cycle_signature_overload(&mut self, delta: isize) -> bool {
-        match &mut self.signature_help {
-            Some(sig) if !sig.help.signatures.is_empty() => {
-                let len = sig.help.signatures.len() as isize;
-                sig.active_signature =
-                    ((sig.active_signature as isize + delta).rem_euclid(len)) as usize;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The cursor of `path` moved to `cursor`: closes its popup once outside every call.
-    pub(super) fn signature_cursor_moved(
-        &mut self,
-        path: &str,
-        cursor: usize,
-        text: &Rope,
-    ) -> bool {
-        let left = self.signature_help.as_ref().is_some_and(|sig| {
-            sig.path == path
-                && self.active_path() == Some(path)
-                && cursor != sig.cursor_offset
-                && !is_inside_call(text, cursor)
-        });
-        left && self.dismiss_signature_help()
-    }
-
-    /// Follows the cursor while the popup of `path` stays open through an edit.
-    pub(super) fn follow_signature_cursor(&mut self, path: &str, cursor: usize) {
-        if let Some(sig) = &mut self.signature_help
-            && sig.path == path
-        {
-            sig.cursor_offset = cursor;
-        }
     }
 
     pub(super) fn maximized_code(&self) -> bool {

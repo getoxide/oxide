@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui_kit::component::input::{
     CodeActionProvider, CompletionProvider, DefinitionProvider, DocumentColorProvider,
     DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, InlayHintProvider, Rope,
-    RopeExt as _,
+    RopeExt as _, SignatureHelpProvider,
 };
 use gpui_kit::{App, AsyncApp, BackgroundExecutor, Context, Entity, SharedString, Task, Window};
 use lsp_types::{
@@ -30,8 +30,7 @@ use oxide_ui::bridge::{CoreGlobal, bridge_channel};
 
 pub use oxide_code::lsp::{
     FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, SignatureHelpRequest,
-    active_parameter_byte_range, server_binary_display_name, server_language_display_name,
-    should_trigger_signature_help,
+    server_binary_display_name, server_language_display_name, should_trigger_signature_help,
 };
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -961,5 +960,72 @@ impl InlayHintProvider for OxideLspProvider {
             Some(reply) => provided(reply, cx),
             None => Task::ready(Ok(vec![])),
         }
+    }
+}
+
+/// Whether `offset` sits after a parenthesis that is not closed yet, looking back a few kilobytes.
+pub(crate) fn is_inside_call(text: &Rope, offset: usize) -> bool {
+    let end = offset.min(text.len());
+    let start = end.saturating_sub(4096);
+    let slice = text.slice(start..end).to_string();
+    let mut depth = 0i32;
+    for ch in slice.chars().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+impl SignatureHelpProvider for OxideLspProvider {
+    fn signature_help(
+        &self,
+        text: &Rope,
+        offset: usize,
+        context: lsp_types::SignatureHelpContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<gpui_kit::Result<Option<SignatureHelp>>> {
+        if context.trigger_kind != lsp_types::SignatureHelpTriggerKind::INVOKED
+            && !is_inside_call(text, offset)
+        {
+            return Task::ready(Ok(None));
+        }
+        let request = SignatureHelpRequest {
+            trigger_kind: context.trigger_kind,
+            trigger_character: context.trigger_character.as_deref(),
+            is_retrigger: context.is_retrigger,
+            active_signature_help: context.active_signature_help.as_ref(),
+        };
+        self.signature_help(text, offset, &request, cx)
+    }
+
+    fn is_signature_help_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        let Some(last) = new_text.chars().last() else {
+            return false;
+        };
+        let mut buf = [0u8; 4];
+        let ch = last.encode_utf8(&mut buf);
+        should_trigger_signature_help(ch, self.session.capabilities())
+    }
+}
+
+#[cfg(test)]
+mod signature_help_tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_is_inside_a_call_after_an_unclosed_parenthesis() {
+        let text = Rope::from("f(g(1), 2) + 3");
+        assert!(is_inside_call(&text, 4));
+        assert!(is_inside_call(&text, 8));
+        assert!(!is_inside_call(&text, 10));
     }
 }

@@ -16,11 +16,11 @@ use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{
     Copy as InputCopy, Cut as InputCut, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
     Editor, EditorState, Enter, Escape as InputEscape, GoToDefinition as EditorGoToDefinition,
-    GutterDecorationCollection, GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent,
-    InputState, LineDecorationCollection, MoveHome, OutdentInline,
-    OverviewRulerDecorationCollection, Paste as InputPaste, Position as EditorPosition,
-    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _,
-    SelectToStartOfLine, TabSize, TextDecoration, TextDecorationCollection, ToggleCodeActions,
+    GutterDecorationCollection, GutterStyle, IndentInline, Input, InputEvent, InputState,
+    LineDecorationCollection, MoveHome, OutdentInline, OverviewRulerDecorationCollection,
+    Paste as InputPaste, Position as EditorPosition, RangeDecoration, RangeDecorationCollection,
+    RangeDecorationStyle, RopeExt as _, SelectToStartOfLine, SignatureHelpProvider, TabSize,
+    TextDecoration, TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -39,10 +39,10 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render, RenderImage,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
-    SvgRenderer, SvgSize, Task, TestSupportExt as _, WeakEntity, Window, canvas, deferred, div,
-    img, point, px, relative, rems,
+    SvgRenderer, SvgSize, Task, TestSupportExt as _, WeakEntity, Window, canvas, div, img, point,
+    px, relative, rems,
 };
-use lsp_types::{DiagnosticSeverity as LspSeverity, Documentation, SignatureHelpTriggerKind};
+use lsp_types::DiagnosticSeverity as LspSeverity;
 use oxide_code::brackets::{
     BracketPairInfo, find_matching_bracket, find_matching_bracket_in_pairs, scan_brackets,
 };
@@ -86,8 +86,7 @@ use super::diagnostics::{
 };
 use super::lsp::{
     FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, LspManager,
-    SignatureHelpRequest, WorkspaceEditApplier, active_parameter_byte_range,
-    server_binary_display_name, server_language_display_name, should_trigger_signature_help,
+    WorkspaceEditApplier, server_binary_display_name, server_language_display_name,
 };
 use super::mermaid::{MermaidCacheKey, MermaidSvg, cache_key, render_cached};
 use super::preview::{
@@ -104,8 +103,7 @@ use super::preview_state::{
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::visuals::bracket_pair_colors;
 use context_menu::build_editor_context_menu;
-pub use model::SignatureHelpState;
-use model::{NavLocation, WorkbenchModel, is_inside_call};
+use model::{NavLocation, WorkbenchModel};
 use oxide_ui::assets::LucideIcon;
 use oxide_ui::bridge::{CoreGlobal, run_core, run_core_in};
 use oxide_ui::preferences::{
@@ -196,7 +194,6 @@ struct TabBuffer {
     git_hunks_task: Option<Task<()>>,
     _sub: Subscription,
     _observe_sub: Subscription,
-    _edits_sub: Subscription,
 }
 
 type EditorTab = model::EditorTab<TabBuffer>;
@@ -326,7 +323,6 @@ pub struct CodeWorkbenchView {
     on_reveal_in_files: RevealInFilesCallback,
     _theme_sub: Subscription,
     _release_tags_sub: Option<Subscription>,
-    _signature_help_task: Task<()>,
     active_modal_dialog: Option<(EditorModalKind, DialogId)>,
     watcher: Option<FolderWatcher>,
     watch_generation: u64,
@@ -725,7 +721,6 @@ impl CodeWorkbenchView {
             on_reveal_in_files: Rc::new(|_, _, _| {}),
             _theme_sub: theme_sub,
             _release_tags_sub: release_tags_sub,
-            _signature_help_task: Task::ready(()),
             active_modal_dialog: None,
             watcher: None,
             watch_generation: 0,
@@ -806,8 +801,8 @@ impl CodeWorkbenchView {
         self.reveal_active_file_in_files(window, cx);
     }
 
-    pub fn signature_help(&self) -> Option<&SignatureHelpState> {
-        self.model.signature_help()
+    pub fn signature_help(&self, cx: &App) -> Option<Rc<lsp_types::SignatureHelp>> {
+        self.active_editor_state()?.read(cx).signature_help()
     }
 
     pub fn active_path(&self) -> Option<&str> {
@@ -1269,7 +1264,10 @@ impl CodeWorkbenchView {
                 .scroll_beyond_last_line(scroll_beyond)
                 .cursor_surrounding_lines(surrounding_lines)
                 .gutter_decorations_width(px(3.))
-                .folding(true);
+                .folding(true)
+                // Keep Oxide's Titanium bracket matcher (string/comment/Rust-lifetime aware +
+                // `palette.text_accent` frame) instead of GPUI Kit 1.2's built-in outline.
+                .match_brackets(false);
             state.lsp_mut().completion_menu.max_width = px(480.);
             state
                 .lsp_mut()

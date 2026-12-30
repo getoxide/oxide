@@ -733,18 +733,23 @@ fn markdown_editor_write_preview_toggle_group_switches_and_exposes_a11y_label(
         window.render_frame(cx);
     });
 
-    // Switch to Preview via keyboard (Tab to Preview toggle and press Enter).
+    // Switch to Preview via keyboard (Tab to ToggleGroup single tab stop, Right to Preview, Enter).
     for _ in 0..8 {
         visual_cx.simulate_keystrokes("tab");
         let mut focused = false;
         visual_cx.update(|window, cx| {
             window.render_frame(cx);
-            focused = window.find("test-tg-tab-preview").focused() == Some(true);
+            focused = window.find("test-tg-tab-write").focused() == Some(true);
         });
         if focused {
             break;
         }
     }
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("test-tg-tab-write").focused(), Some(true));
+    });
+    visual_cx.simulate_keystrokes("right");
     visual_cx.update(|window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find("test-tg-tab-preview").focused(), Some(true));

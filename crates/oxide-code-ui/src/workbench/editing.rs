@@ -522,9 +522,9 @@ impl CodeWorkbenchView {
             AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
         );
 
-        let handled = editor_state.update(cx, |state, cx| {
+        let (handled, dismiss_signature_help) = editor_state.update(cx, |state, cx| {
             if state.marked_text_range(window, cx).is_some() {
-                return false;
+                return (false, false);
             }
             let orig_sel = state.selected_range();
 
@@ -538,22 +538,22 @@ impl CodeWorkbenchView {
                     settings.auto_closing_quotes
                 };
                 if !enabled {
-                    return false;
+                    return (false, false);
                 }
                 let text = state.value().to_string();
                 let was_reversed = state.is_selection_reversed();
                 let Some(edit) = compute_surround_edit(&text, orig_sel.clone(), open, close) else {
-                    return false;
+                    return (false, false);
                 };
                 state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
                 let utf16 = byte_range_to_utf16(&text, edit.byte_range);
                 state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
                 state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
-                return true;
+                return (true, false);
             }
 
             if !orig_sel.is_empty() {
-                return false;
+                return (false, false);
             }
 
             // 2. When one auto-closing category is disabled while the other is enabled,
@@ -566,7 +566,7 @@ impl CodeWorkbenchView {
                 state.set_auto_close(false, window, cx);
                 state.replace_text_in_range(None, key_char, window, cx);
                 state.set_auto_close(true, window, cx);
-                return true;
+                return (true, false);
             }
 
             // 3. Rust lifetime single-quote guard (`&'a`, `<'static>`, `T: 'a`, etc.).
@@ -577,7 +577,7 @@ impl CodeWorkbenchView {
                     state.set_auto_close(false, window, cx);
                     state.replace_text_in_range(None, "'", window, cx);
                     state.set_auto_close(auto_close, window, cx);
-                    return true;
+                    return (true, false);
                 }
             }
 
@@ -591,8 +591,24 @@ impl CodeWorkbenchView {
                     let utf16 = byte_range_to_utf16(&text, edit.byte_range);
                     state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
                     state.set_selected_range(edit.new_selection, cx);
-                    return true;
+                    return (true, false);
                 }
+            }
+
+            // 4b. Work around gpui-base 1.2.0 `skip_over_target` returning early
+            //     without scheduling a signature-help refresh when overtyping `)`.
+            if auto_close
+                && key_char == ")"
+                && state.signature_help().is_some()
+                && state.text().slice(state.cursor()..).chars().next() == Some(')')
+            {
+                let next = state.cursor() + 1;
+                state.set_selected_range(next..next, cx);
+                if crate::lsp::is_inside_call(state.text(), next) {
+                    state.show_signature_help(window, cx);
+                    return (true, false);
+                }
+                return (true, true);
             }
 
             // 5. Electric closing-delimiter outdent (`}`, `]`, `)`).
@@ -606,7 +622,7 @@ impl CodeWorkbenchView {
                 let text = state.value().to_string();
                 let cursor = state.cursor();
                 if text[cursor..].starts_with(closer) {
-                    return false;
+                    return (false, false);
                 }
                 if let Some(edit) =
                     compute_electric_outdent(&text, cursor, closer, usize::from(settings.tab_size))
@@ -615,12 +631,16 @@ impl CodeWorkbenchView {
                     let utf16 = byte_range_to_utf16(&text, edit.byte_range);
                     state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
                     state.set_selected_range(edit.new_selection, cx);
-                    return true;
+                    return (true, false);
                 }
             }
 
-            false
+            (false, false)
         });
+
+        if dismiss_signature_help {
+            window.dispatch_action(Box::new(InputEscape), cx);
+        }
 
         if handled {
             window.prevent_default();

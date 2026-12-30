@@ -136,10 +136,10 @@ fn remote_files_view_and_retained_ssh_code_workspace_work_end_to_end(cx: &mut Te
         window.click("footer-ssh-oxide-host-prod-ssh", cx);
     });
     h.update(cx, |_, _| {});
-    // Dialog focuses Cancel first; Tab to "Trust & Connect" then press Enter (KeyDown + KeyUp).
+    // In GPUI Kit 1.2, AlertDialog::confirm() with Primary OK focuses "Trust & Connect" first.
     let os = cx.read(|cx| cx.platform_info().os);
-    for key in ["tab", "enter"] {
-        let keystroke = gpui_kit::Keystroke::parse_with_os(key, os).expect("parse keystroke");
+    {
+        let keystroke = gpui_kit::Keystroke::parse_with_os("enter", os).expect("parse keystroke");
         cx.update_window(h.handle, |_, window, cx| {
             window.dispatch_event(
                 gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {

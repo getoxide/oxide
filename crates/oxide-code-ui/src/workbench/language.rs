@@ -859,8 +859,15 @@ impl CodeWorkbenchView {
                             .as_ref()
                             .is_some_and(|p| p.capabilities().inlay_hint_provider);
                     if had_inlay_hints && !want_inlay_hints {
-                        // Reset clears cached inlay hints immediately; active providers are re-attached below.
+                        // Reset clears cached inlay hints immediately while preserving editor
+                        // completion/navigation hooks; active providers are re-attached below.
+                        let completion_menu = lsp_cfg.completion_menu;
+                        let completion_highlighter = lsp_cfg.completion_highlighter().clone();
+                        let show_document = lsp_cfg.show_document.clone();
                         *lsp_cfg = gpui_kit::component::input::Lsp::default();
+                        lsp_cfg.completion_menu = completion_menu;
+                        lsp_cfg.set_completion_highlighter(completion_highlighter);
+                        lsp_cfg.show_document = show_document;
                         want_refresh = true;
                     }
                     lsp_cfg.completion_provider = completion_provider;
@@ -869,6 +876,7 @@ impl CodeWorkbenchView {
                         let want_semantic = caps.semantic_tokens_legend.is_some()
                             && (caps.semantic_tokens_range || caps.semantic_tokens_full);
                         let want_colors = caps.document_color_provider;
+                        let want_signature_help = caps.signature_help_provider;
                         want_refresh = want_refresh
                             || (!had_semantic && want_semantic)
                             || (!had_colors && want_colors)
@@ -876,6 +884,8 @@ impl CodeWorkbenchView {
                         lsp_cfg.hover_provider = Some(p.clone());
                         lsp_cfg.definition_provider = Some(p.clone());
                         lsp_cfg.code_action_providers = vec![p.clone()];
+                        lsp_cfg.signature_help_provider =
+                            want_signature_help.then(|| p.clone() as Rc<dyn SignatureHelpProvider>);
                         lsp_cfg.semantic_tokens_provider = want_semantic
                             .then(|| p.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
                         lsp_cfg.inlay_hint_provider = want_inlay_hints.then(|| {
@@ -887,6 +897,7 @@ impl CodeWorkbenchView {
                         lsp_cfg.hover_provider = None;
                         lsp_cfg.definition_provider = None;
                         lsp_cfg.code_action_providers.clear();
+                        lsp_cfg.signature_help_provider = None;
                         lsp_cfg.semantic_tokens_provider = None;
                         lsp_cfg.inlay_hint_provider = None;
                         lsp_cfg.document_color_provider = None;

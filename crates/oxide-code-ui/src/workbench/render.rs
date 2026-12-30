@@ -14,13 +14,6 @@ fn status_bar_bottom_padding(rem_size: Pixels, macos: bool, fullscreen: bool) ->
     rem_size * 0.25 + window_edge
 }
 
-fn documentation_text(doc: &Documentation) -> &str {
-    match doc {
-        Documentation::String(s) => s.as_str(),
-        Documentation::MarkupContent(m) => m.value.as_str(),
-    }
-}
-
 fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, String)> {
     let (status_id, label, byte_size) = match tab.preview_capability {
         PreviewCapability::PreviewOnly(format) => (
@@ -823,7 +816,7 @@ impl Render for CodeWorkbenchView {
                     return;
                 }
                 if ev.keystroke.key == "escape" {
-                    let mut handled = this.model.dismiss_signature_help();
+                    let mut handled = false;
                     if let Some(tab) = this.active_tab_mut() {
                         if tab.preview_state.markdown_middle_scroll.take().is_some() {
                             handled = true;
@@ -2998,145 +2991,6 @@ impl Render for CodeWorkbenchView {
                         })),
                     )
             })
-            .when_some(
-                self.model
-                    .signature_help()
-                    .filter(|sig| self.model.active_path() == Some(sig.path.as_str()))
-                    .and_then(|sig| {
-                        let tab = self.active_tab()?;
-                        let state = tab.buffer.editor_state.read(cx);
-                        let cursor = state.cursor();
-                        let bounds = state
-                            .range_to_bounds(&(cursor..cursor))
-                            .or_else(|| state.cursor_layout().map(|(b, _)| b))
-                            .unwrap_or_else(|| state.input_bounds());
-                        let active_sig = sig.help.signatures.get(sig.active_signature)?;
-                        Some((sig.clone(), active_sig.clone(), bounds))
-                    }),
-                |this, (sig_state, active_sig, caret_bounds)| {
-                    let total = sig_state.help.signatures.len();
-                    let active_idx = sig_state.active_signature + 1;
-                    let active_param = active_sig
-                        .active_parameter
-                        .or(sig_state.help.active_parameter);
-                    let active_range = active_parameter_byte_range(&active_sig, active_param);
-                    let doc_text = active_param
-                        .and_then(|idx| active_sig.parameters.as_ref()?.get(idx as usize))
-                        .and_then(|p| p.documentation.as_ref())
-                        .or(active_sig.documentation.as_ref())
-                        .map(|d| documentation_text(d).to_string());
-
-                    let pos_x = caret_bounds.left().max(px(8.0));
-                    let pos_y = if caret_bounds.top() > px(80.0) {
-                        caret_bounds.top() - px(44.0)
-                    } else {
-                        caret_bounds.bottom() + px(4.0)
-                    };
-
-                    this.child(
-                        deferred(
-                            v_flex()
-                                .id("signature-help-popover")
-                                .test_support()
-                                .occlude()
-                                .absolute()
-                                .left(pos_x)
-                                .top(pos_y)
-                                .max_w(px(520.0))
-                                .bg(theme.popover)
-                                .border_1()
-                                .border_color(theme.border)
-                                .rounded(theme.radius)
-                                .shadow_md()
-                                .px_2p5()
-                                .py_1p5()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .when(total > 1, |row| {
-                                            row.child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_0p5()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(
-                                                        div()
-                                                            .id("signature-help-prev")
-                                                            .cursor_pointer()
-                                                            .px_1()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.cycle_signature_overload(-1, cx);
-                                                            }))
-                                                            .child("‹"),
-                                                    )
-                                                    .child(format!("{active_idx}/{total}"))
-                                                    .child(
-                                                        div()
-                                                            .id("signature-help-next")
-                                                            .cursor_pointer()
-                                                            .px_1()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.cycle_signature_overload(1, cx);
-                                                            }))
-                                                            .child("›"),
-                                                    ),
-                                            )
-                                        })
-                                        .child({
-                                            let label = &active_sig.label;
-                                            let mono = theme.mono_font_family.clone();
-                                            if let Some(range) = active_range {
-                                                let before = label[..range.start].to_string();
-                                                let active_part = label[range.clone()].to_string();
-                                                let after = label[range.end..].to_string();
-                                                h_flex()
-                                                    .font_family(mono)
-                                                    .text_xs()
-                                                    .child(
-                                                        div()
-                                                            .text_color(theme.foreground)
-                                                            .child(before),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("signature-help-active-param")
-                                                            .test_support()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(theme.accent)
-                                                            .child(active_part),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(theme.foreground)
-                                                            .child(after),
-                                                    )
-                                                    .into_any_element()
-                                            } else {
-                                                div()
-                                                    .font_family(mono)
-                                                    .text_xs()
-                                                    .text_color(theme.foreground)
-                                                    .child(label.clone())
-                                                    .into_any_element()
-                                            }
-                                        }),
-                                )
-                                .when_some(doc_text.filter(|d| !d.is_empty()), |col, doc| {
-                                    col.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(doc),
-                                    )
-                                }),
-                        )
-                        .with_priority(2),
-                    )
-                },
-            )
     }
 }
 
