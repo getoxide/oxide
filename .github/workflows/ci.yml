@@ -132,7 +132,8 @@ jobs:
       # Pure Rust workspace: no Node frontend build required.
       - id: setup-rust
         uses: ./.github/actions/setup-rust
-        timeout-minutes: 2
+        # Also bounds the Post step where Swatinem/rust-cache compresses target/ on main.
+        timeout-minutes: 10
         with:
           cache-key: rust-${{ matrix.label }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}

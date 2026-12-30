@@ -85,7 +85,8 @@ jobs:
         run: node tools/ci/cli.mjs require-secrets --present OXIDE_UPDATE_SIGNING_KEY OXIDE_UPDATE_SIGNING_KEY_PASSWORD OXIDE_REPOSITORY_SIGNING_KEY OXIDE_REPOSITORY_SIGNING_KEY_PASSPHRASE
 
       - uses: ./.github/actions/setup-rust
-        timeout-minutes: 2
+        # Also bounds the Post step where Swatinem/rust-cache compresses target/ on main.
+        timeout-minutes: 10
         with:
           cache-key: bundle-${{ inputs.platform }}
           # Main CI pushes restore and save; PRs restore main's cache read-only; releases use no cache.

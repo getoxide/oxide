@@ -1248,7 +1248,9 @@ describe("CI network resilience", () => {
     for (const step of networkSteps) {
       const label = step.split("\n")[0].trim();
       const timeout = Number(step.match(/^\s*timeout-minutes:\s*(\d+)/m)?.[1]);
-      assert.ok(timeout > 0 && timeout <= 2, `network step "${label}" must set timeout-minutes <= 2 (got ${timeout})`);
+      // setup-rust runs Swatinem/rust-cache in Post on main, where compressing Windows target/ exceeds 2 minutes.
+      const limit = step.includes("uses: ./.github/actions/setup-rust") ? 10 : 2;
+      assert.ok(timeout > 0 && timeout <= limit, `network step "${label}" must set timeout-minutes <= ${limit} (got ${timeout})`);
     }
 
     for (const service of ["GitHub API", "Rustup", "GitHub Releases", "crates.io", "PyPI", "Dependency Review API"]) {
@@ -1271,7 +1273,9 @@ describe("CI network resilience", () => {
     for (const step of networkSteps) {
       const label = step.split("\n")[0].trim();
       const timeout = Number(step.match(/^\s*timeout-minutes:\s*(\d+)/m)?.[1]);
-      assert.ok(timeout > 0 && timeout <= 2, `build.yml network step "${label}" must set timeout-minutes <= 2 (got ${timeout})`);
+      // setup-rust runs Swatinem/rust-cache in Post on main, where compressing Windows target/ exceeds 2 minutes.
+      const limit = step.includes("uses: ./.github/actions/setup-rust") ? 10 : 2;
+      assert.ok(timeout > 0 && timeout <= limit, `build.yml network step "${label}" must set timeout-minutes <= ${limit} (got ${timeout})`);
     }
   });
 
