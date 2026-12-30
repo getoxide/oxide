@@ -171,6 +171,53 @@ fn oxygen_and_outside_servers_are_read_at_start_up_and_remembered(
 }
 
 #[test]
+fn cursor_movements_are_listed_with_their_explanations() {
+    let listed = CursorMovement::ALL.map(|movement| (movement.label(), movement.description()));
+    assert_eq!(
+        listed,
+        [
+            ("Instant", "Goes straight to the next position."),
+            ("Smooth", "Slides on every move, like VS Code's editor."),
+            ("Elastic", "Stretches towards where it is going."),
+            ("Snappy", "Instant while you type, slides on longer moves."),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn cursor_movement_is_smooth_unless_a_known_value_says_otherwise(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let core = std::sync::Arc::new(oxide_core::Core::open(home.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| {
+        cx.set_global(CoreGlobal {
+            core,
+            storage: storage.clone(),
+        });
+        for (stored, expected) in [
+            (None, CursorMovement::Smooth),
+            (Some(json!("instant")), CursorMovement::Instant),
+            (Some(json!("warp")), CursorMovement::Smooth),
+            (Some(json!(3)), CursorMovement::Smooth),
+        ] {
+            if let Some(value) = stored {
+                storage.write(keys::CURSOR_MOVEMENT, &value);
+            }
+            init_cursor_movement(&storage, cx);
+            assert_eq!(cursor_movement(cx), expected);
+        }
+        set_cursor_movement(CursorMovement::Instant, cx);
+        assert_eq!(cursor_movement(cx), CursorMovement::Instant);
+    });
+    assert_eq!(
+        storage.read_value(keys::CURSOR_MOVEMENT),
+        Some(json!("instant"))
+    );
+}
+
+#[test]
 fn an_invalid_appearance_is_not_stored_and_reads_as_the_default() {
     let storage = UiStorage::in_memory();
     let mut invalid = Appearance::default();

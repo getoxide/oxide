@@ -253,6 +253,7 @@ impl TerminalSessionView {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
+        self.note_user_input(cx);
         if self.model.ssh.is_some() || self.model.ssh_session.is_some() {
             let items = clipboard_upload_items_from_entries(item.entries());
             if !items.is_empty() {
@@ -339,6 +340,7 @@ impl TerminalSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.note_user_input(cx);
         if self.model.ssh.is_some() || self.model.ssh_session.is_some() {
             let items: Vec<SshUploadItem> = paths
                 .iter()
@@ -364,6 +366,7 @@ impl TerminalSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.note_user_input(cx);
         if self.model.running || self.model.fullscreen_parser_active() {
             self.paste_to_pty(text, cx);
             self.focus_handle.focus(window, cx);

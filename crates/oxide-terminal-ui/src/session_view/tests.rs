@@ -18,6 +18,8 @@ use super::input::set_command_line;
 use super::links::LINK_SCAN_DELAY;
 use super::scroll::REWRAP_DEBOUNCE;
 use super::*;
+use crate::cursor_view::{CURSOR_RENDERS, painted_cursor};
+use crate::grid_element::{GRID_LAYOUTS, GRID_PAINTS};
 use crate::grid_element::{TerminalGridScroll, TerminalMouseKind, selected_text};
 use crate::history::CommandHistory;
 use crate::model::{
@@ -28,6 +30,9 @@ use crate::model::{
 use gpui_kit::StatefulInteractiveElement as _;
 use oxide_ui::drag::DraggedGithubLink;
 use oxide_ui::storage::UiStorage;
+
+mod command_line;
+mod movement;
 
 /// A view whose sidebar callback records the last running program it was told about.
 fn view_reporting_running(
@@ -5483,4 +5488,216 @@ async fn a_suggestion_does_not_resize_the_shell(cx: &mut gpui_kit::TestAppContex
     window.run_until_parked();
     assert!(view.read_with(window, |v, _| v.model.pty_rows) < rows);
     assert_eq!(resizes.lock_recover().len(), 1);
+}
+
+/// Feeds output and lets the frame it asks for be drawn, past the once-a-frame coalescing.
+fn draw(view: &Entity<TerminalSessionView>, window: &mut gpui_kit::VisualTestContext, bytes: &str) {
+    feed(view, window, bytes);
+    next_frame(window, 100);
+}
+
+/// Lets `millis` pass and draws the frame the window was asked for, if any. Returns how many
+/// asked.
+fn next_frame(window: &mut gpui_kit::VisualTestContext, millis: u64) -> usize {
+    window
+        .executor()
+        .advance_clock(Duration::from_millis(millis));
+    let asked = window.update(|window, cx| window.simulate_next_frame(cx));
+    window.run_until_parked();
+    asked
+}
+
+/// A Terminal as the shell shows it: a cached view, which is what lets its cursor redraw alone.
+fn hosted_view(
+    cx: &mut gpui_kit::TestAppContext,
+) -> (
+    Entity<TerminalSessionView>,
+    &mut gpui_kit::VisualTestContext,
+) {
+    struct Host(Entity<TerminalSessionView>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                gpui_kit::AnyView::from(self.0.clone())
+                    .cached(gpui_kit::StyleRefinement::default().size_full()),
+            )
+        }
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+    let (host, window) = cx.add_window_view(move |window, cx| {
+        Host(cx.new(|cx| {
+            TerminalSessionView::new(
+                104,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        }))
+    });
+    let view = host.read_with(window, |host, _| host.0.clone());
+    (view, window)
+}
+
+/// Where a full-screen program or a running command can have a cursor.
+#[derive(Clone, Copy, Debug)]
+enum CursorPlace {
+    FullScreen,
+    RunningBlock,
+}
+
+fn show_program(
+    place: CursorPlace,
+    view: &Entity<TerminalSessionView>,
+    window: &mut gpui_kit::VisualTestContext,
+    output: &str,
+) {
+    match place {
+        CursorPlace::FullScreen => draw(view, window, &format!("\x1b[?1049h{output}")),
+        CursorPlace::RunningBlock => {
+            start_and_wait(view, window, "vim");
+            draw(view, window, output);
+        }
+    }
+}
+
+fn frames_drawn() -> (usize, usize, usize) {
+    (
+        GRID_LAYOUTS.with(|count| count.get()),
+        GRID_PAINTS.with(|count| count.get()),
+        CURSOR_RENDERS.with(|count| count.get()),
+    )
+}
+
+#[gpui_kit::test]
+async fn redrawing_only_the_cursor_does_not_lay_out_or_paint_the_text(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for place in [CursorPlace::FullScreen, CursorPlace::RunningBlock] {
+        let (view, window) = hosted_view(cx);
+        show_program(place, &view, window, "abc");
+        let (layouts, paints, renders) = frames_drawn();
+        let cursor = painted_cursor(window);
+        assert_eq!(cursor.len(), 1, "{place:?}");
+
+        for _ in 0..10 {
+            view.update(window, |view, cx| view.cursor.redraw(cx));
+            window.run_until_parked();
+        }
+
+        assert_eq!(frames_drawn(), (layouts, paints, renders + 10), "{place:?}");
+        assert_eq!(painted_cursor(window), cursor, "{place:?}");
+    }
+}
+
+#[gpui_kit::test]
+async fn the_cursor_is_redrawn_in_the_same_frame_as_the_text(cx: &mut gpui_kit::TestAppContext) {
+    for place in [CursorPlace::FullScreen, CursorPlace::RunningBlock] {
+        let (view, window) = hosted_view(cx);
+        show_program(place, &view, window, "abcdef");
+        let before = painted_cursor(window);
+        let (_, paints, renders) = frames_drawn();
+
+        draw(&view, window, "\x1b[4D");
+
+        let after = painted_cursor(window);
+        assert_eq!(after.len(), 1, "{place:?}");
+        let moved = before[0].origin.x - after[0].origin.x;
+        assert!(
+            (moved - before[0].size.width * 4.).abs() < px(2.),
+            "{place:?}: moved {moved:?}"
+        );
+        let (_, paints_after, renders_after) = frames_drawn();
+        assert!(
+            renders_after - renders >= 1 && paints_after > paints,
+            "{place:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+async fn a_cursor_at_rest_draws_no_frames(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window) = hosted_view(cx);
+    show_program(CursorPlace::FullScreen, &view, window, "abc");
+    let drawn = frames_drawn();
+
+    window.executor().advance_clock(Duration::from_secs(5));
+    window.run_until_parked();
+
+    assert_eq!(frames_drawn(), drawn);
+}
+
+#[gpui_kit::test]
+async fn a_hidden_cursor_and_a_finished_command_show_none(cx: &mut gpui_kit::TestAppContext) {
+    for place in [CursorPlace::FullScreen, CursorPlace::RunningBlock] {
+        let (view, window) = hosted_view(cx);
+        show_program(place, &view, window, "abc");
+
+        draw(&view, window, "\x1b[?25l");
+        assert_eq!(painted_cursor(window), [], "{place:?} hidden");
+
+        draw(&view, window, "\x1b[?25h");
+        assert_eq!(painted_cursor(window).len(), 1, "{place:?} shown again");
+    }
+
+    let (view, window) = hosted_view(cx);
+    show_program(CursorPlace::RunningBlock, &view, window, "abc");
+    end_block(&view, window, "vim", 0);
+    window.executor().advance_clock(Duration::from_millis(100));
+    window.run_until_parked();
+    assert_eq!(painted_cursor(window), []);
+}
+
+#[gpui_kit::test]
+async fn moving_the_cursor_alone_keeps_a_running_blocks_shaped_rows(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window) = hosted_view(cx);
+    show_program(
+        CursorPlace::RunningBlock,
+        &view,
+        window,
+        "abcdef
+second row",
+    );
+    let shaped = |window: &mut gpui_kit::VisualTestContext| {
+        view.read_with(window, |view, _| {
+            let block = view.model.blocks.last().expect("a block");
+            block
+                .line_cache
+                .borrow()
+                .first_shaped_span(0)
+                .expect("row 0")
+        })
+    };
+    let first = shaped(window);
+
+    // What a shell or an editor prints for arrows, Home, End and a row up and down.
+    for output in [
+        "\x1b[3D",
+        "\x1b[C",
+        "\x08\x08",
+        "\r",
+        "\x1b[1;4H",
+        "\x1b[B",
+        "\x1b[A",
+        "\x1b[5G",
+        "\x1b[?25l\x1b[1;2H\x1b[?25h",
+        "\x1b[6 q",
+    ] {
+        let before = painted_cursor(window);
+        draw(&view, window, output);
+        assert!(Rc::ptr_eq(&first, &shaped(window)), "{output:?}");
+        assert_ne!(painted_cursor(window), before, "{output:?}");
+    }
+
+    draw(&view, window, "\x1b[1GX");
+    assert!(!Rc::ptr_eq(&first, &shaped(window)), "new text is shaped");
 }

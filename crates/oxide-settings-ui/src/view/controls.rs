@@ -108,6 +108,25 @@ impl SettingsView {
                     )
                     .into_any_element()
             }
+            Control::DescribedChoice {
+                labels,
+                explanations,
+            } => {
+                let focus = self.choice_focus(&element_id, labels.len(), cx);
+                let selected = self.choice_value(id, cx);
+                let on_pick = Self::on_choice(id, cx);
+                draw_described(
+                    p,
+                    option,
+                    labels.iter().zip(explanations),
+                    selected,
+                    &focus,
+                    query,
+                    &on_pick,
+                    window,
+                    cx,
+                )
+            }
             Control::Font(role) => self.draw_font_control(option, role, window, cx),
             Control::Number => h_flex()
                 .gap(rems(0.5))
@@ -139,10 +158,12 @@ impl SettingsView {
             format!("Reset to {default}"),
             move |this, window, cx| {
                 this.reset(id, window, cx);
-                if let Control::Choice(choices) = option.control
-                    && choices.len() <= MAX_SIDE_BY_SIDE
-                    && let Some(index) = this.choice_value(id, cx)
-                {
+                let visible = match option.control {
+                    Control::Choice(choices) => choices.len() <= MAX_SIDE_BY_SIDE,
+                    Control::DescribedChoice { .. } => true,
+                    _ => false,
+                };
+                if visible && let Some(index) = this.choice_value(id, cx) {
                     this.control_handle(format!("settings-{id:?}-{index}"), cx)
                         .focus(window, cx);
                 }
@@ -286,6 +307,94 @@ fn draw_themes(
                             )
                         }),
                 );
+            wire_choice(
+                card,
+                index,
+                focus,
+                selected,
+                SharedString::from(*name),
+                on_pick,
+            )
+            .when(focus_shows(&focus[index], window), |card| {
+                card.focus_ring_style(window, cx)
+            })
+        }))
+        .into_any_element()
+}
+
+/// Choices one under the other, each with what it does. The picked one is marked by its border
+/// and a check.
+#[allow(clippy::too_many_arguments)]
+fn draw_described<'a>(
+    p: OxidePalette,
+    option: &OptionSpec,
+    choices: impl Iterator<Item = (&'a &'static str, &'a &'static str)>,
+    selected: Option<usize>,
+    focus: &[FocusHandle],
+    query: &Query,
+    on_pick: &OnPick,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let id = option.id;
+    let group = SharedString::from(format!("settings-{id:?}"));
+    v_flex()
+        .id(group.clone())
+        .test_support()
+        .role(Role::RadioGroup)
+        .aria_label(option.label)
+        .w_full()
+        .gap(rems(0.375))
+        .children(choices.enumerate().map(|(index, (name, explanation))| {
+            let picked = selected == Some(index);
+            let explanation_id = SharedString::from(format!("settings-explanation-{id:?}-{index}"));
+            let card = h_flex()
+                .id(SharedString::from(format!("{group}-{index}")))
+                .test_support()
+                .w_full()
+                .gap(rems(0.75))
+                .px(rems(0.625))
+                .py(rems(0.375))
+                .items_center()
+                .rounded(rems(0.5))
+                .border_2()
+                .border_color(if picked { p.text_accent } else { p.border })
+                .when(!picked, |card| {
+                    card.hover(move |style| {
+                        style.bg(p.element_hover).border_color(p.element_border)
+                    })
+                })
+                .active(move |style| style.bg(p.element_active))
+                .aria_description(*explanation)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(rems(0.75))
+                                .line_height(relative(1.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(highlighted(p, *name, query)),
+                        )
+                        .child(
+                            div()
+                                .id(explanation_id)
+                                .test_support()
+                                .role(Role::Label)
+                                .aria_label(*explanation)
+                                .child(note_text(p, highlighted(p, *explanation, query))),
+                        ),
+                )
+                // Kept in place when not picked, so no text moves.
+                .child(div().flex_none().size(rems(0.75)).when(picked, |mark| {
+                    mark.child(
+                        Icon::new(IconName::Check)
+                            .size(rems(0.75))
+                            .text_color(p.text_accent),
+                    )
+                }));
             wire_choice(
                 card,
                 index,

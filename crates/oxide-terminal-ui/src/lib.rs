@@ -1,7 +1,8 @@
 //! The Terminal capability of the native app: what a sidebar Terminal tab shows and does, and how
 //! one is opened.
 //!
-//! Owns: the Terminal session (its model and view), the grid element and Command block drawing,
+//! Owns: the Terminal session (its model and view), the grid element, its cursor view and Command
+//! block drawing,
 //! the completion and history menus, the sidebar entries and their drag and drop, status marks,
 //! agent icons, the branch chip, SSH recognition and upload status, the Terminal's saved session,
 //! and the New Terminal picker (`Mod+N`) with its Project search, creation and cloning.
@@ -19,7 +20,10 @@
 pub mod agent_icons;
 pub mod box_drawing;
 pub mod branch_chip;
+mod command_cursor;
 pub mod completion_menu;
+mod cursor_motion;
+mod cursor_view;
 pub mod grid_element;
 pub mod history;
 pub mod history_modal;

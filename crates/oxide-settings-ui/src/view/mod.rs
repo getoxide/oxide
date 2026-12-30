@@ -32,7 +32,8 @@ use gpui_kit::{
 use oxide_core::DEFAULT_SSH_UPLOAD_MAX_MB;
 use oxide_ui::bridge::CoreGlobal;
 use oxide_ui::preferences::{
-    self, CodeEditorSettings, FooterShown, Oxygen, OxygenUnavailable, ServersOutside,
+    self, CodeEditorSettings, CursorMovementSetting, FooterShown, Oxygen, OxygenUnavailable,
+    ServersOutside,
 };
 use oxide_ui::shortcuts::{
     SETTINGS_CONTEXT, SettingsTab, SettingsTabPrev, ShortcutActionId, ShortcutCategory,
@@ -196,6 +197,7 @@ impl SettingsView {
             cx.observe(&update_model, |_, _, cx| cx.notify()),
             cx.observe_global::<OxideTheme>(|_, cx| cx.notify()),
             cx.observe_global::<ShortcutsGlobal>(|_, cx| cx.notify()),
+            cx.observe_global::<CursorMovementSetting>(|_, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|_, cx| cx.notify()),
             cx.observe_global::<Oxygen>(|_, cx| cx.notify()),
             cx.observe_global::<OxygenUnavailable>(|_, cx| cx.notify()),
@@ -210,10 +212,11 @@ impl SettingsView {
 
         let mut menus = HashMap::new();
         for option in OPTIONS {
-            let choices = option.choices();
-            if choices.len() <= MAX_SIDE_BY_SIDE && option.control != Control::Shell {
-                continue;
-            }
+            let choices = match option.control {
+                Control::Choice(choices) if choices.len() > MAX_SIDE_BY_SIDE => choices,
+                Control::Shell => &[],
+                _ => continue,
+            };
             let id = option.id;
             let menu = new_menu(menu_choices(choices.iter().copied()), None, window, cx);
             subscriptions.push(cx.subscribe_in(

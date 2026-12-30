@@ -6,7 +6,8 @@ use gpui_kit::{App, Context, SharedString, Window};
 use oxide_core::DEFAULT_SSH_UPLOAD_MAX_MB;
 use oxide_ui::bridge::CoreGlobal;
 use oxide_ui::preferences::{
-    self, CodeEditorSettings, DEFAULT_MERGED_PR_LINGER_SECS, MERGED_PR_LINGER_OPTIONS, OxygenMode,
+    self, CodeEditorSettings, CursorMovement, DEFAULT_MERGED_PR_LINGER_SECS,
+    MERGED_PR_LINGER_OPTIONS, OxygenMode,
 };
 use oxide_ui::shortcuts::ShortcutsGlobal;
 use oxide_ui::theme::{
@@ -130,6 +131,10 @@ impl SettingsView {
                 MERGED_PR_LINGER_OPTIONS.iter().position(|s| *s == secs)
             }
             OptionId::Shell => self.terminal.shell_index(self.terminal.values.shown.shell),
+            OptionId::CursorMovement => {
+                let movement = preferences::cursor_movement(cx);
+                CursorMovement::ALL.iter().position(|m| *m == movement)
+            }
             _ => code_choice(&self.code_settings, id),
         }
     }
@@ -149,6 +154,9 @@ impl SettingsView {
             OptionId::Shell => self
                 .terminal
                 .shell_index(oxide_core::TerminalSettings::default().shell),
+            OptionId::CursorMovement => CursorMovement::ALL
+                .iter()
+                .position(|movement| *movement == CursorMovement::default()),
             _ => code_choice(&CodeEditorSettings::default(), id),
         }
     }
@@ -178,6 +186,11 @@ impl SettingsView {
                 }
             }
             OptionId::Shell => self.set_shell(index, cx),
+            OptionId::CursorMovement => {
+                if let Some(movement) = CursorMovement::ALL.get(index) {
+                    preferences::set_cursor_movement(*movement, cx);
+                }
+            }
             _ => self.update_code_settings(|code| set_code_choice(code, id, index), window, cx),
         }
         self.sync_menus(window, cx);
@@ -188,7 +201,9 @@ impl SettingsView {
     pub(super) fn is_changed(&self, id: OptionId, cx: &App) -> bool {
         match id.spec().control {
             Control::Switch => self.switch_value(id, cx) != Self::default_switch(id),
-            Control::Choice(_) => self.choice_value(id, cx) != self.default_choice(id),
+            Control::Choice(_) | Control::DescribedChoice { .. } => {
+                self.choice_value(id, cx) != self.default_choice(id)
+            }
             Control::Font(role) => font_changed(&OxideTheme::read(cx).appearance, role),
             Control::Shell => {
                 self.terminal.values.shown.shell != oxide_core::TerminalSettings::default().shell
@@ -210,9 +225,9 @@ impl SettingsView {
                 "Off"
             }
             .into(),
-            Control::Choice(choices) => self
+            Control::Choice(_) | Control::DescribedChoice { .. } => self
                 .default_choice(id)
-                .map_or("", |index| choices[index])
+                .map_or("", |index| spec.choices()[index])
                 .into(),
             Control::Font(FontRole::Surfaces) => "the interface font".into(),
             Control::Font(role) => {
@@ -228,7 +243,7 @@ impl SettingsView {
     pub(super) fn reset(&mut self, id: OptionId, window: &mut Window, cx: &mut Context<Self>) {
         match id.spec().control {
             Control::Switch => self.set_switch(id, Self::default_switch(id), window, cx),
-            Control::Choice(_) => {
+            Control::Choice(_) | Control::DescribedChoice { .. } => {
                 if let Some(index) = self.default_choice(id) {
                     self.set_choice(id, index, window, cx);
                 }
@@ -269,6 +284,7 @@ impl SettingsView {
                     |a| reset_font(a, FontRole::Terminal),
                     cx,
                 );
+                self.reset(OptionId::CursorMovement, window, cx);
                 self.reset_terminal_settings(window, cx);
             }
             _ => {

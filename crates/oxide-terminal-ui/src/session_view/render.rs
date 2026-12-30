@@ -59,6 +59,10 @@ impl Render for TerminalSessionView {
             }
         }
         let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let show_composer = !self.model.closed && !fullscreen && !self.model.show_running;
+        if !show_composer {
+            self.command_cursor.reset();
+        }
 
         v_flex()
             .id(("terminal-session", self.model.tab_id))
@@ -66,6 +70,7 @@ impl Render for TerminalSessionView {
             .key_context(TERMINAL_CONTEXT)
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.note_user_input(cx);
                 let m = &event.keystroke.modifiers;
                 let key = event.keystroke.key.as_str();
                 if !this.branch_popover_open
@@ -288,6 +293,8 @@ impl Render for TerminalSessionView {
                     cx.stop_propagation();
                 }
             }))
+            // Every button: the program may take the click to move its cursor.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.note_user_input(cx)))
             .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
                 // Prevent `track_focus` on this container from re-focusing `self.focus_handle`
                 // after `focus_composer` transfers focus to the command line.
@@ -393,18 +400,15 @@ impl Render for TerminalSessionView {
             })
             // The command line is the next prompt of the Terminal itself: no card or fill, and its $
             // lines up with the $ of the Command blocks above.
-            .when(
-                !self.model.closed && !fullscreen && !self.model.show_running,
-                |col| {
-                    col.child(self.render_composer(
-                        suggestion.as_deref(),
-                        composer_focused,
-                        term_font_size,
-                        &mono_font,
-                        cx,
-                    ))
-                },
-            )
+            .when(show_composer, |col| {
+                col.child(self.render_composer(
+                    suggestion.as_deref(),
+                    composer_focused,
+                    term_font_size,
+                    &mono_font,
+                    cx,
+                ))
+            })
             .when_some(self.link_hint.clone(), |col, hint| {
                 col.child(self.render_link_hint_popover(hint, window, cx))
             })

@@ -5,6 +5,7 @@
 use std::ops::Range;
 
 use oxide_ui::assets::LucideIcon;
+use oxide_ui::preferences::CursorMovement;
 use oxide_ui::theme::FontRole;
 
 /// One page of Settings, in navigation order.
@@ -63,7 +64,7 @@ impl SettingsPage {
                 "Click a shortcut, then press the new keys. Backspace removes it, Esc cancels."
             }
             Self::Terminal => {
-                "Text and shell of your Terminals. Shell changes apply to Terminals you open from now on."
+                "Text, cursor and shell of your Terminals. Shell changes apply to Terminals you open from now on."
             }
             Self::Code => {
                 "How the editor looks and types. Changes apply right away to every open file."
@@ -128,6 +129,7 @@ pub enum OptionId {
     ReadingFont,
     OtherFonts,
     TerminalFont,
+    CursorMovement,
     Shell,
     ShellConfig,
     SshUpload,
@@ -169,6 +171,11 @@ pub enum Control {
     Switch,
     /// Fixed choices, in the order they are offered.
     Choice(&'static [&'static str]),
+    /// Fixed choices that each say what they do, one under the other whatever their number.
+    DescribedChoice {
+        labels: &'static [&'static str],
+        explanations: &'static [&'static str],
+    },
     Font(FontRole),
     /// The shells found on this computer.
     Shell,
@@ -180,6 +187,19 @@ pub enum Control {
 
 /// Longest list of choices drawn side by side; longer ones use a menu.
 pub const MAX_SIDE_BY_SIDE: usize = 3;
+
+const CURSOR_MOVEMENTS: [&str; 4] = [
+    CursorMovement::ALL[0].label(),
+    CursorMovement::ALL[1].label(),
+    CursorMovement::ALL[2].label(),
+    CursorMovement::ALL[3].label(),
+];
+const CURSOR_MOVEMENT_EXPLANATIONS: [&str; 4] = [
+    CursorMovement::ALL[0].description(),
+    CursorMovement::ALL[1].description(),
+    CursorMovement::ALL[2].description(),
+    CursorMovement::ALL[3].description(),
+];
 
 pub struct OptionSpec {
     pub id: OptionId,
@@ -305,6 +325,18 @@ pub static OPTIONS: &[OptionSpec] = &[
         None,
         Control::Font(FontRole::Terminal),
         "monospace typeface family text size weight bold typography",
+    ),
+    option(
+        OptionId::CursorMovement,
+        SettingsPage::Terminal,
+        "Cursor",
+        "Cursor movement",
+        None,
+        Control::DescribedChoice {
+            labels: &CURSOR_MOVEMENTS,
+            explanations: &CURSOR_MOVEMENT_EXPLANATIONS,
+        },
+        "animation animated smooth slide caret motion",
     ),
     option(
         OptionId::Shell,
@@ -645,7 +677,15 @@ impl OptionSpec {
     /// The fixed choices, empty for the other controls.
     pub fn choices(&self) -> &'static [&'static str] {
         match self.control {
-            Control::Choice(choices) => choices,
+            Control::Choice(labels) | Control::DescribedChoice { labels, .. } => labels,
+            _ => &[],
+        }
+    }
+
+    /// What each choice does, for the options that say it.
+    pub fn explanations(&self) -> &'static [&'static str] {
+        match self.control {
+            Control::DescribedChoice { explanations, .. } => explanations,
             _ => &[],
         }
     }
@@ -742,6 +782,7 @@ pub fn search(query: &Query) -> Vec<&'static OptionSpec> {
                     .into_iter()
                     .chain(option.note)
                     .chain(option.choices().iter().copied())
+                    .chain(option.explanations().iter().copied())
                     .chain([option.keywords]),
             )
         })
@@ -830,6 +871,9 @@ mod tests {
             ("auto save", OptionId::AutoSave),
             ("zsh", OptionId::Shell),
             ("ports", OptionId::ServersOutside),
+            ("cursor", OptionId::CursorMovement),
+            ("animation", OptionId::CursorMovement),
+            ("smooth", OptionId::CursorMovement),
         ] {
             assert!(found(text).contains(&option), "{text} finds {option:?}");
         }
@@ -886,6 +930,7 @@ mod tests {
     #[test]
     fn search_reads_explanations_choices_pages_and_groups() {
         assert!(found("aliases").contains(&OptionId::ShellConfig));
+        assert!(found("stretches").contains(&OptionId::CursorMovement));
         assert!(found("relative").contains(&OptionId::LineNumbers));
         assert!(found("hints and marks").contains(&OptionId::GitMargin));
         assert!(found("GENERAL").contains(&OptionId::ShowFooter));
@@ -915,6 +960,7 @@ mod tests {
                 CURSOR_SURROUNDING_LINES_OPTIONS.len(),
             ),
             (OptionId::MergedLinger, MERGED_PR_LINGER_OPTIONS.len()),
+            (OptionId::CursorMovement, CursorMovement::ALL.len()),
         ] {
             assert_eq!(option.spec().choices().len(), values, "{option:?}");
         }

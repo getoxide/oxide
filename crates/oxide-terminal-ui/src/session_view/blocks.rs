@@ -559,9 +559,13 @@ impl TerminalSessionView {
                                                 });
                                             });
                                         }
-                                        el.child(
-                                            div().pl(px(34.)).pr(px(20.)).pb(px(8.)).child(grid),
-                                        )
+                                        let output = div().pl(px(34.)).pr(px(20.)).pb(px(8.));
+                                        // Only a running command has a cursor to draw.
+                                        el.child(if is_running {
+                                            output.child(self.cursor.layer(grid))
+                                        } else {
+                                            output.child(grid)
+                                        })
                                     }),
                             )
                             .when(show_restored_divider, |col| {

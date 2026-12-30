@@ -17,9 +17,9 @@ use gpui_kit::{
 use oxide_app_lib::init_app;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_core::{Core, SleepAssertion};
-use oxide_ui::preferences::{self, OxygenMode};
+use oxide_ui::preferences::{self, CursorMovement, OxygenMode, cursor_movement};
 use oxide_ui::shortcuts::{CloseTerminal, ShortcutActionId, ShortcutsGlobal};
-use oxide_ui::storage::UiStorage;
+use oxide_ui::storage::{UiStorage, keys};
 use oxide_ui::theme::{Appearance, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, apply_theme};
 
 const OPEN_SETTINGS: &str = if cfg!(target_os = "macos") {
@@ -951,4 +951,124 @@ fn a_new_language_server_is_confirmed_or_cancelled(cx: &mut TestAppContext) {
     harness.click(cx, "settings-lsp-cancel");
     assert!(!harness.shown(cx, "settings-lsp-save"));
     harness.assert_focused(cx, "settings-lsp-add");
+}
+
+const MOVEMENTS: [&str; 4] = [
+    "settings-CursorMovement-0",
+    "settings-CursorMovement-1",
+    "settings-CursorMovement-2",
+    "settings-CursorMovement-3",
+];
+
+impl Harness {
+    /// Checks that *Cursor movement* shows, names and stores the choice `checked`.
+    #[track_caller]
+    fn assert_cursor_movement(&self, cx: &mut TestAppContext, checked: usize) {
+        self.update(cx, |window, cx| {
+            for (index, id) in MOVEMENTS.into_iter().enumerate() {
+                let radio = window.find(id);
+                assert_eq!(radio.role(), Some(gpui_kit::Role::RadioButton), "{id}");
+                assert_eq!(radio.label(), Some(CursorMovement::ALL[index].label()));
+                assert_eq!(radio.checked(), Some(index == checked), "{id}");
+            }
+            assert_eq!(cursor_movement(cx), CursorMovement::ALL[checked]);
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn cursor_movement_lists_its_four_choices_each_with_its_explanation(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.press(cx, OPEN_SETTINGS);
+    harness.click(cx, "settings-tab-terminal");
+    harness.assert_cursor_movement(cx, 1);
+    harness.update(cx, |window, _| {
+        let explanations = [
+            "Goes straight to the next position.",
+            "Slides on every move, like VS Code's editor.",
+            "Stretches towards where it is going.",
+            "Instant while you type, slides on longer moves.",
+        ];
+        let mut above = px(0.0);
+        for (index, explanation) in explanations.into_iter().enumerate() {
+            let choice = window.find(MOVEMENTS[index]).bounds();
+            assert!(
+                choice.top() >= above,
+                "choice {index} is below the one before"
+            );
+            above = choice.bottom();
+            let id: &'static str =
+                Box::leak(format!("settings-explanation-CursorMovement-{index}").into_boxed_str());
+            let shown = window.find(id);
+            assert_eq!(shown.label(), Some(explanation));
+            assert!(
+                shown.bounds().top() >= choice.top(),
+                "inside choice {index}"
+            );
+            assert!(
+                shown.bounds().bottom() <= choice.bottom(),
+                "inside choice {index}"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn cursor_movement_is_changed_from_the_keyboard_and_reset(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.press(cx, OPEN_SETTINGS);
+    harness.press(cx, "down down down right");
+    harness.assert_page(cx, "Terminal");
+
+    // Tab reaches the chosen choice, the group's one stop; the arrows change it.
+    let mut reached = false;
+    for _ in 0..10 {
+        if harness.focused(cx, MOVEMENTS[1]) {
+            reached = true;
+            break;
+        }
+        harness.press(cx, "tab");
+    }
+    assert!(reached, "Tab reaches Cursor movement");
+    harness.press(cx, "up");
+    harness.assert_cursor_movement(cx, 0);
+    harness.assert_focused(cx, MOVEMENTS[0]);
+    for (chosen, stored) in [(1, "smooth"), (2, "elastic"), (3, "snappy")] {
+        harness.press(cx, "down");
+        harness.assert_cursor_movement(cx, chosen);
+        harness.assert_focused(cx, MOVEMENTS[chosen]);
+        assert_eq!(
+            harness.storage.read_value(keys::CURSOR_MOVEMENT),
+            Some(serde_json::json!(stored))
+        );
+    }
+
+    harness.update(cx, |window, _| {
+        assert_eq!(
+            window.find("settings-reset-CursorMovement").label(),
+            Some("Reset Cursor movement to Smooth")
+        );
+    });
+    harness.click(cx, "settings-reset-CursorMovement");
+    harness.assert_cursor_movement(cx, 1);
+    assert!(!harness.shown(cx, "settings-reset-CursorMovement"));
+
+    harness.click(cx, MOVEMENTS[2]);
+    harness.click(cx, "settings-reset-page");
+    harness.assert_cursor_movement(cx, 1);
+    assert!(!harness.shown(cx, "settings-reset-page"));
+}
+
+#[gpui_kit::test]
+fn search_finds_cursor_movement_and_changes_it_there(cx: &mut TestAppContext) {
+    let harness = harness(cx);
+    harness.press(cx, OPEN_SETTINGS);
+    for word in ["cursor", "animation", "smooth"] {
+        harness.search(cx, word);
+        assert!(harness.shown(cx, "settings-row-CursorMovement"), "{word}");
+        harness.press(cx, "escape");
+    }
+    harness.search(cx, "animation");
+    harness.click(cx, MOVEMENTS[0]);
+    harness.assert_cursor_movement(cx, 0);
 }

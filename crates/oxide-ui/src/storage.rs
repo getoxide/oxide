@@ -15,6 +15,7 @@ use serde_json::Value;
 pub mod keys {
     pub const APPEARANCE: &str = "oxide:appearance:v1";
     pub const CODE_EDITOR: &str = "oxide:code-editor:v1";
+    pub const CURSOR_MOVEMENT: &str = "oxide:cursor-movement:v1";
     pub const LOCAL_SERVERS_OTHERS: &str = "oxide:local-servers-others:v1";
     pub const MERGED_PR_LINGER_SECS: &str = "oxide:merged-pr-linger-secs:v1";
     pub const OXYGEN: &str = "oxide:oxygen:v1";

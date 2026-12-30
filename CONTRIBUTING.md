@@ -122,6 +122,12 @@ Use the issue forms ([bug report](https://github.com/getoxide/oxide/issues/new?t
 
 **Auto-merge.** The *Dependabot auto-merge* workflow acts only on PRs authored by `dependabot[bot]`. `dependabotDecision` in `tools/ci/policy.mjs` decides: patches, and minors of packages at 1.0 or later, may auto-merge (squash) once `gate` is green. Majors, 0.x minors, 0.0.x patches, the `gpui-kit` group, and anything unreadable get the `manual-review` label and a comment. Auto-merge needs a GitHub App installed only on this repository (Contents, Pull requests and Workflows: read and write), whose ID and private key are the **Dependabot** secrets `AUTOMERGE_APP_ID` and `AUTOMERGE_APP_PRIVATE_KEY`. The App token is needed because a merge made with `GITHUB_TOKEN` triggers no `main` run, so the commit would never get a `gate` result. Without those secrets the workflow only labels and comments, and you merge by hand.
 
+**Updating `gpui-kit`.** The command line's moving cursor (`crates/oxide-terminal-ui/src/command_cursor.rs`) leans on parts of `gpui-kit` that no compiler or test guards, so recheck them by reading the new source and watching the cursor slide in the running app:
+
+- `editor_style` is a copy of the style `Input` sets on its field (`input/input.rs` in `gpui-component`). The field's style can't be read back, so a colour that drifts is only seen while the cursor moves.
+- `prepaint_caret_geometry` is `#[doc(hidden)]`.
+- The order of the drawing passes: the cursor's prepaint runs after the field's prepaint and before its paint, to hide the field's caret for that frame, and its paint runs after the field's, to read how far the field scrolled.
+
 **Licences, sources and advisories.** `deny.toml` is the policy: a licence allowlist (MPL-2.0 and Unlicense are allowed with a stated reason), wildcard versions denied, crates.io as the only source. The `supply-chain` CI job runs `cargo deny check bans licenses sources`, and dependency review rejects new high or critical advisories. The daily *Advisories* workflow runs `cargo deny check advisories` over the whole tree and opens, or comments on, one `needs-triage` issue when it fails. It is not a PR check, so a new advisory against an untouched crate never blocks unrelated work. Run `cargo deny check` locally (`cargo install --locked cargo-deny`).
 
 ## Coding agents

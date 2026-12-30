@@ -17,7 +17,7 @@ use oxide_ui::theme::{OxidePalette, OxideTheme};
 
 use super::SettingsView;
 use super::values::options_of;
-use crate::catalogue::{OptionId, OptionSpec, Query, SettingsPage, search};
+use crate::catalogue::{Control, OptionId, OptionSpec, Query, SettingsPage, search};
 use crate::components::{
     ButtonKind, Place, button, card_row, controls, error_text, highlighted, label, note_text, row,
 };
@@ -457,22 +457,24 @@ impl SettingsView {
                     .child(note_text(p, highlighted(p, note, query)))
             }))
             .children(self.option_error(id).map(|error| error_text(p, error)));
-        let content = if id == OptionId::Theme {
-            v_flex()
-                .w_full()
-                .gap(rems(0.75))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_h(rems(1.5))
-                        .child(text)
-                        .children(reset),
-                )
-                .child(control)
-                .into_any_element()
-        } else {
-            row(text, controls().children(reset).child(control))
-        };
+        // Cards need the row's whole width, so they go under the name.
+        let content =
+            if id == OptionId::Theme || matches!(option.control, Control::DescribedChoice { .. }) {
+                v_flex()
+                    .w_full()
+                    .gap(rems(0.75))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_h(rems(1.5))
+                            .child(text)
+                            .children(reset),
+                    )
+                    .child(control)
+                    .into_any_element()
+            } else {
+                row(text, controls().children(reset).child(control))
+            };
         div()
             .id(SharedString::from(format!("settings-row-{id:?}")))
             .test_support()
