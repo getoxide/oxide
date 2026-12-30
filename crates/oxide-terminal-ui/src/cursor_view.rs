@@ -306,14 +306,45 @@ fn paint_glyph(glyph: &CursorGlyph, clip: Bounds<Pixels>, window: &mut Window, c
     });
 }
 
+/// A cached view laid over its parent, painted again every time the layer is built.
+///
+/// A cached view is replayed from its last frame unless it was notified or what it inherits
+/// changed, so one rebuild of its surroundings by something else than itself would leave an old
+/// cursor over newer text. Every time this layer is built the view inherits another line height,
+/// which it draws nothing with, and is painted again.
+#[derive(Default)]
+pub(crate) struct RepaintedLayer {
+    /// How many times the layer was built.
+    builds: Cell<u16>,
+}
+
+impl RepaintedLayer {
+    pub(crate) fn over(&self, view: impl Into<AnyView>) -> Div {
+        self.builds.set(self.builds.get().wrapping_add(1));
+        let view = view.into().cached(
+            StyleRefinement::default()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .line_height(px(f32::from(self.builds.get())))
+            .child(view)
+    }
+}
+
 /// The one cursor of a Terminal: the view that draws it, and the slot its grid publishes to.
 /// The owner keeps both, so it never reads the view while rendering: a view that read it would
 /// be rebuilt, text and all, whenever the cursor alone is redrawn.
 pub(crate) struct TerminalCursor {
     view: Entity<TerminalCursorView>,
     link: Rc<CursorLink>,
-    /// How many times the layer was built.
-    builds: Cell<u16>,
+    layer: RepaintedLayer,
 }
 
 impl TerminalCursor {
@@ -323,7 +354,7 @@ impl TerminalCursor {
         Self {
             view: cx.new(|_| TerminalCursorView { link: shared }),
             link,
-            builds: Cell::new(0),
+            layer: RepaintedLayer::default(),
         }
     }
 
@@ -341,27 +372,11 @@ impl TerminalCursor {
     pub(crate) fn layer(&self, grid: TerminalGridElement) -> Div {
         let grid = grid.cursor_link(Rc::clone(&self.link));
         let fills = grid.fills_height();
-        // A cached view is replayed from its last frame unless it was notified or what it
-        // inherits changed, so one rebuild of the Terminal by something else than itself would
-        // leave an old cursor over newer text. Every time this layer is built the view inherits
-        // another line height, which it draws nothing with, and is painted again.
-        self.builds.set(self.builds.get().wrapping_add(1));
-        let cursor = AnyView::from(self.view.clone()).cached(
-            StyleRefinement::default()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-        );
-        let layer = div().relative().w_full().child(grid).child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .line_height(px(f32::from(self.builds.get())))
-                .child(cursor),
-        );
+        let layer = div()
+            .relative()
+            .w_full()
+            .child(grid)
+            .child(self.layer.over(self.view.clone()));
         if fills { layer.h_full() } else { layer }
     }
 

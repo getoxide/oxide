@@ -22,15 +22,15 @@ use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, Rope, RopeExt as
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{
-    AnyView, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Focusable as _, Font,
-    Hsla, IntoElement, ParentElement as _, Pixels, Point, Render, SharedString, StyleRefinement,
-    Styled as _, TextLayout, TextRun, Window, canvas, div, point, px, size,
+    App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Focusable as _, Font, Hsla,
+    IntoElement, Pixels, Point, Render, SharedString, Styled as _, TextLayout, TextRun, Window,
+    canvas, point, px, size,
 };
 use oxide_ui::preferences::{CursorMovement, cursor_movement};
 use oxide_ui::theme::OxideTheme;
 
 use crate::cursor_motion::{CursorMotion, CursorTarget, Quad, Rect};
-use crate::cursor_view::{CursorGlyph, CursorLink, paint_moving_cursor};
+use crate::cursor_view::{CursorGlyph, CursorLink, RepaintedLayer, paint_moving_cursor};
 
 /// The caret colour's alpha while the field's caret is not to be seen. Not zero: the field takes
 /// a transparent colour as unset and paints the caret in the text colour.
@@ -98,8 +98,7 @@ struct Moving {
 pub(crate) struct CommandCursor {
     view: Entity<CommandCursorView>,
     state: Rc<CommandCursorState>,
-    /// How many times the layer was built.
-    builds: Cell<u16>,
+    layer: RepaintedLayer,
 }
 
 impl CommandCursor {
@@ -121,30 +120,14 @@ impl CommandCursor {
         Self {
             view: cx.new(|_| CommandCursorView { state: shared }),
             state,
-            builds: Cell::new(0),
+            layer: RepaintedLayer::default(),
         }
     }
 
     /// The layer to put over the field, after it: it reads where the field has just put its caret.
     pub(crate) fn layer(&self, suggestion: Option<DrawnSuggestion>) -> Div {
         self.state.suggestion.replace(suggestion);
-        // Painted again whenever the field's surroundings are built again, as the Terminal
-        // cursor's view is.
-        self.builds.set(self.builds.get().wrapping_add(1));
-        let cursor = AnyView::from(self.view.clone()).cached(
-            StyleRefinement::default()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-        );
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .line_height(px(f32::from(self.builds.get())))
-            .child(cursor)
+        self.layer.over(self.view.clone())
     }
 
     /// The command line is not on screen: its cursor is next shown in place.
