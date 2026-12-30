@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use gpui_kit::component::button::ButtonVariant;
-use gpui_kit::component::{Icon, IconName, WindowExt as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, IconName, WindowExt as _, h_flex};
 use gpui_kit::{
     App, AsyncWindowContext, Context, EventEmitter, InteractiveElement as _, ParentElement as _,
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
@@ -1665,16 +1665,28 @@ fn open_confirm_modal(
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let warning_color = OxideTheme::read(cx).palette.warning;
-    let confirmed = Rc::new(Cell::new(false));
-    let confirmed_ok = Rc::clone(&confirmed);
-    let confirmed_close = Rc::clone(&confirmed);
+    let settled = Rc::new(Cell::new(false));
+    let settled_ok = Rc::clone(&settled);
+    let settled_close = Rc::clone(&settled);
     let on_confirm = Rc::new(on_confirm);
     let on_cancel = Rc::new(on_cancel);
+    let cancel_focus = cx.focus_handle();
+    let ok_focus = cx.focus_handle();
+    let cancel_focus_btn = cancel_focus;
+    let ok_focus_btn = ok_focus.clone();
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let confirmed_ok = Rc::clone(&confirmed_ok);
-        let confirmed_close = Rc::clone(&confirmed_close);
+        let settled_ok = Rc::clone(&settled_ok);
+        let settled_close = Rc::clone(&settled_close);
+        let settled_cancel_btn = Rc::clone(&settled_close);
         let on_confirm_cb = Rc::clone(&on_confirm);
+        let on_confirm_btn = Rc::clone(&on_confirm);
+        let settled_btn = Rc::clone(&settled_ok);
         let on_cancel_cb = Rc::clone(&on_cancel);
+        let on_cancel_btn = Rc::clone(&on_cancel);
+        let cancel_focus_btn = cancel_focus_btn.clone();
+        let ok_focus_btn = ok_focus_btn.clone();
+        let cancel_focus_key = cancel_focus_btn.clone();
+        let ok_focus_key = ok_focus_btn.clone();
         alert
             .confirm()
             .icon(
@@ -1692,20 +1704,60 @@ fn open_confirm_modal(
                     .aria_label(SharedString::from(detail.clone()))
                     .child(detail.clone()),
             )
-            .ok_text(ok_label)
-            .ok_variant(ButtonVariant::Danger)
-            .cancel_text("Cancel")
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .on_key_down(move |ev, window, cx| match ev.keystroke.key.as_str() {
+                        "left" => {
+                            cancel_focus_key.focus(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "right" => {
+                            ok_focus_key.focus(window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    })
+                    .child(
+                        Button::new("confirm-modal-cancel")
+                            .outline()
+                            .label("Cancel")
+                            .track_focus(&cancel_focus_btn)
+                            .on_click(move |_, window, cx| {
+                                if !settled_cancel_btn.get() {
+                                    settled_cancel_btn.set(true);
+                                    on_cancel_btn(window, cx);
+                                }
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("confirm-modal-ok")
+                            .danger()
+                            .label(ok_label)
+                            .track_focus(&ok_focus_btn)
+                            .on_click(move |_, window, cx| {
+                                settled_btn.set(true);
+                                on_confirm_btn(window, cx);
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
             .on_ok(move |_, window, cx| {
-                confirmed_ok.set(true);
+                settled_ok.set(true);
                 on_confirm_cb(window, cx);
                 true
             })
             .on_close(move |_, window, cx| {
-                if !confirmed_close.get() {
+                if !settled_close.get() {
+                    settled_close.set(true);
                     on_cancel_cb(window, cx);
                 }
             })
     });
+    ok_focus.focus(window, cx);
 }
 
 /// `programs` as a dialog names them: the first few, then how many more.

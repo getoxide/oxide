@@ -1,7 +1,7 @@
 //! The left column of Settings: the way back, the search field, the pages and, while the sidebar it
 //! sits in is hidden, the Footer.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, ThemeStyled as _, h_flex, v_flex,
@@ -123,8 +123,9 @@ impl SettingsView {
                     .child(
                         h_flex().w_full().child(
                             Button::new("settings-back")
-                                .ghost()
-                                .small()
+                                .outline()
+                                .w_full()
+                                .justify_start()
                                 .icon(Icon::new(LucideIcon::ArrowLeft))
                                 .label("Back to Oxide")
                                 .on_click(cx.listener(|this, _, window, cx| {

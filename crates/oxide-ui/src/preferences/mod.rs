@@ -150,6 +150,29 @@ pub fn set_footer_shown(shown: bool, cx: &mut App) {
     cx.set_global(FooterShown(shown));
 }
 
+/// The *Show conda environment* setting, which every Terminal follows.
+pub struct CondaEnvShown(bool);
+
+impl Global for CondaEnvShown {}
+
+/// Reads the stored setting at start-up; the conda environment indicator is hidden until turned on.
+fn init_conda_env_shown(storage: &UiStorage, cx: &mut App) {
+    let shown = storage.read::<bool>(keys::SHOW_CONDA_ENV).unwrap_or(false);
+    cx.set_global(CondaEnvShown(shown));
+}
+
+pub fn conda_env_shown(cx: &App) -> bool {
+    cx.try_global::<CondaEnvShown>()
+        .is_some_and(|conda| conda.0)
+}
+
+pub fn set_conda_env_shown(shown: bool, cx: &mut App) {
+    CoreGlobal::read(cx)
+        .storage
+        .write(keys::SHOW_CONDA_ENV, &shown);
+    cx.set_global(CondaEnvShown(shown));
+}
+
 /// How the cursor of a Terminal travels to its next place.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -299,6 +322,7 @@ pub fn set_servers_outside(shown: bool, cx: &mut App) {
 /// Reads the stored settings every window follows, at start-up.
 pub(crate) fn init_shared(storage: &UiStorage, cx: &mut App) {
     init_footer_shown(storage, cx);
+    init_conda_env_shown(storage, cx);
     cx.set_global(Oxygen(oxygen_mode(storage)));
     cx.set_global(ServersOutside(servers_outside_oxide(storage)));
     init_cursor_movement(storage, cx);

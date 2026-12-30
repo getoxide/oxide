@@ -146,6 +146,7 @@ pub(super) struct TerminalModel {
     pub(super) branch_choices: Vec<BranchChoice>,
     pub(super) branch_loading: bool,
     pub(super) branch_error: Option<String>,
+    pub(super) conda_env: Option<String>,
     pub(super) fullscreen_parser: Arc<Mutex<vt100::Parser<TerminalQueryHandler>>>,
     /// An empty screen the size of the PTY, which the measuring grid compares its cells against.
     pub(super) pty_screen: Rc<RefCell<vt100::Screen>>,
@@ -239,6 +240,7 @@ impl TerminalModel {
             branch_choices: Vec::new(),
             branch_loading: false,
             branch_error: None,
+            conda_env: None,
             fullscreen_parser: Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
                 block::nz(pty_rows),
                 block::nz(pty_cols),

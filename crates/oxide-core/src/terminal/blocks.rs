@@ -16,6 +16,7 @@ pub enum BlockEvent {
         exit_code: i32,
         cwd: String,
     },
+    CondaEnv(Option<String>),
 }
 
 /// Incremental parser for Oxide's OSC 633 shell markers, resilient to chunk splits. See the marker
@@ -108,6 +109,16 @@ impl BlockParser {
                     exit_code,
                     cwd,
                 });
+            } else if parts.first() == Some(&"conda") {
+                let name = if parts.len() > 1 {
+                    parts[1..].join(";")
+                } else {
+                    String::new()
+                };
+                let trimmed = name.trim();
+                events.push(BlockEvent::CondaEnv(
+                    (!trimmed.is_empty()).then(|| trimmed.to_string()),
+                ));
             }
         }
 
