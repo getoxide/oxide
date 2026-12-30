@@ -5,7 +5,7 @@ use std::path::{Component, Path};
 
 use crate::lsp::simplify_verbatim_path;
 use lsp_types::{
-    DocumentChangeOperation, DocumentChanges, OneOf, Position, Range, TextEdit, Uri, WorkspaceEdit,
+    DocumentChangeOperation, DocumentChanges, OneOf, Position, TextEdit, Uri, WorkspaceEdit,
 };
 
 /// Resolves a `file://` URI to a Project-relative forward-slash path, enforcing
@@ -263,53 +263,45 @@ pub fn apply_text_edits_to_str(text: &str, edits: &[TextEdit]) -> Result<String,
     Ok(out)
 }
 
-/// Coalesces multiple `TextEdit`s into a single bounding `TextEdit` so an open
-/// `EditorState` applies them in one atomic undoable transaction without
-/// resetting scroll position.
-pub fn coalesce_edits_for_editor(
+/// Validates and converts LSP `TextEdit`s to non-overlapping byte ranges for
+/// atomic application via `EditorState::replace_ranges`.
+pub fn resolve_text_edits_to_byte_ranges(
     text: &str,
     edits: &[TextEdit],
-) -> Result<Option<TextEdit>, String> {
+) -> Result<Vec<(std::ops::Range<usize>, String)>, String> {
     if edits.is_empty() {
-        return Ok(None);
-    }
-    if edits.len() == 1 {
-        return Ok(Some(edits[0].clone()));
+        return Ok(Vec::new());
     }
 
-    let mut min_start = usize::MAX;
-    let mut max_end = 0usize;
-    for edit in edits {
-        let start = utf16_position_to_byte_offset(text, edit.range.start);
-        let end = utf16_position_to_byte_offset(text, edit.range.end);
-        min_start = min_start.min(start.min(end));
-        max_end = max_end.max(start.max(end));
-    }
-
-    let slice = &text[min_start..max_end];
-    let relative_edits: Vec<TextEdit> = edits
+    let mut resolved: Vec<(std::ops::Range<usize>, String)> = edits
         .iter()
         .map(|edit| {
-            let start = utf16_position_to_byte_offset(text, edit.range.start) - min_start;
-            let end = utf16_position_to_byte_offset(text, edit.range.end) - min_start;
-            TextEdit {
-                range: Range::new(
-                    byte_offset_to_utf16_position(slice, start),
-                    byte_offset_to_utf16_position(slice, end),
-                ),
-                new_text: edit.new_text.clone(),
-            }
+            let start = utf16_position_to_byte_offset(text, edit.range.start);
+            let end = utf16_position_to_byte_offset(text, edit.range.end);
+            let (start, end) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            (start..end, edit.new_text.clone())
         })
         .collect();
 
-    let patched_slice = apply_text_edits_to_str(slice, &relative_edits)?;
-    Ok(Some(TextEdit {
-        range: Range::new(
-            byte_offset_to_utf16_position(text, min_start),
-            byte_offset_to_utf16_position(text, max_end),
-        ),
-        new_text: patched_slice,
-    }))
+    resolved.sort_by(|a, b| {
+        b.0.start
+            .cmp(&a.0.start)
+            .then_with(|| b.0.end.cmp(&a.0.end))
+    });
+
+    for pair in resolved.windows(2) {
+        let later = &pair[0].0;
+        let earlier = &pair[1].0;
+        if earlier.end > later.start {
+            return Err("Overlapping TextEdits in WorkspaceEdit".to_string());
+        }
+    }
+
+    Ok(resolved)
 }
 
 /// Reads all unopened target files, computes their edited contents, and writes them sequentially
@@ -392,6 +384,8 @@ fn apply_unopened_file_edits_with_hook(
 
 #[cfg(test)]
 mod tests {
+    use lsp_types::Range;
+
     use super::*;
     use std::str::FromStr;
 
@@ -446,11 +440,40 @@ mod tests {
         let direct = apply_text_edits_to_str(src, &edits).expect("apply direct");
         assert_eq!(direct, "let alpha = 1;\nlet beta = 2;\n");
 
-        let coalesced = coalesce_edits_for_editor(src, &edits)
-            .expect("coalesce")
-            .expect("some edit");
-        let via_coalesced = apply_text_edits_to_str(src, &[coalesced]).expect("apply coalesced");
-        assert_eq!(via_coalesced, direct);
+        let ranges = resolve_text_edits_to_byte_ranges(src, &edits).expect("resolve byte ranges");
+        assert_eq!(ranges.len(), 2);
+        let mut via_ranges = src.to_string();
+        for (range, new_text) in ranges {
+            via_ranges.replace_range(range, &new_text);
+        }
+        assert_eq!(via_ranges, direct);
+
+        // Reject overlapping edits.
+        let overlapping = vec![
+            TextEdit {
+                range: Range::new(Position::new(0, 4), Position::new(0, 8)),
+                new_text: "a".to_string(),
+            },
+            TextEdit {
+                range: Range::new(Position::new(0, 6), Position::new(0, 10)),
+                new_text: "b".to_string(),
+            },
+        ];
+        assert!(resolve_text_edits_to_byte_ranges(src, &overlapping).is_err());
+
+        // Handle non-ASCII UTF-16 positions (😀 is 2 UTF-16 code units, 4 UTF-8 bytes).
+        let unicode_src = "let x = \"😀\"; let y = 1;\n";
+        let unicode_edits = vec![TextEdit {
+            range: Range::new(Position::new(0, 18), Position::new(0, 19)),
+            new_text: "z".to_string(),
+        }];
+        let unicode_ranges =
+            resolve_text_edits_to_byte_ranges(unicode_src, &unicode_edits).expect("unicode");
+        let mut unicode_out = unicode_src.to_string();
+        for (range, new_text) in unicode_ranges {
+            unicode_out.replace_range(range, &new_text);
+        }
+        assert_eq!(unicode_out, "let x = \"😀\"; let z = 1;\n");
     }
 
     #[test]

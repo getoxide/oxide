@@ -1,5 +1,4 @@
-use gpui_kit::component::input::Rope;
-use lsp_types::{Position, SignatureHelp, SignatureInformation};
+use lsp_types::Position;
 use oxide_core::FileContent;
 
 use super::*;
@@ -289,78 +288,6 @@ fn a_jump_into_a_loading_file_waits_for_that_file() {
     assert_eq!(model.take_pending_jump("b.rs"), None);
     assert_eq!(model.take_pending_jump("a.rs"), Some(at("a.rs", 4)));
     assert_eq!(model.take_pending_jump("a.rs"), None);
-}
-
-fn help(overloads: usize, active: Option<u32>) -> SignatureHelp {
-    SignatureHelp {
-        signatures: (0..overloads)
-            .map(|index| SignatureInformation {
-                label: format!("call_{index}()"),
-                documentation: None,
-                parameters: None,
-                active_parameter: None,
-            })
-            .collect(),
-        active_signature: active,
-        active_parameter: None,
-    }
-}
-
-fn shown(model: &WorkbenchModel) -> Option<usize> {
-    model.signature_help().map(|sig| sig.active_signature)
-}
-
-#[test]
-fn only_the_latest_signature_request_of_the_active_file_is_shown() {
-    let mut model = WorkbenchModel::<()>::default();
-    open(&mut model, "a.rs", true, "f(");
-    let stale = model.begin_signature_request();
-    let current = model.begin_signature_request();
-
-    assert!(!model.receive_signature_help(stale, "a.rs", 2, Some(help(1, None))));
-    assert!(!model.receive_signature_help(current, "b.rs", 2, Some(help(1, None))));
-    assert_eq!(shown(&model), None);
-    assert!(model.receive_signature_help(current, "a.rs", 2, Some(help(2, Some(9)))));
-    assert_eq!(shown(&model), Some(1));
-
-    let next = model.begin_signature_request();
-    assert!(model.receive_signature_help(next, "a.rs", 2, Some(help(0, None))));
-    assert_eq!(shown(&model), None);
-}
-
-#[test]
-fn signature_overloads_cycle_both_ways() {
-    let mut model = WorkbenchModel::<()>::default();
-    open(&mut model, "a.rs", true, "f(");
-    assert!(!model.cycle_signature_overload(1));
-    let seq = model.begin_signature_request();
-    model.receive_signature_help(seq, "a.rs", 2, Some(help(3, None)));
-
-    assert!(model.cycle_signature_overload(-1));
-    assert_eq!(shown(&model), Some(2));
-    model.cycle_signature_overload(1);
-    assert_eq!(shown(&model), Some(0));
-}
-
-#[test]
-fn signature_help_closes_when_the_cursor_leaves_the_call() {
-    let mut model = WorkbenchModel::<()>::default();
-    open(&mut model, "a.rs", true, "f(a)");
-    let seq = model.begin_signature_request();
-    model.receive_signature_help(seq, "a.rs", 2, Some(help(1, None)));
-
-    assert!(!model.signature_cursor_moved("a.rs", 3, &Rope::from("f(a)")));
-    assert!(!model.signature_cursor_moved("b.rs", 4, &Rope::from("f(a)")));
-    assert!(model.signature_cursor_moved("a.rs", 4, &Rope::from("f(a)")));
-    assert_eq!(shown(&model), None);
-}
-
-#[test]
-fn a_cursor_is_inside_a_call_after_an_unclosed_parenthesis() {
-    let text = Rope::from("f(g(1), 2) + 3");
-    assert!(is_inside_call(&text, 4));
-    assert!(is_inside_call(&text, 8));
-    assert!(!is_inside_call(&text, 10));
 }
 
 #[test]

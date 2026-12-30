@@ -1616,7 +1616,7 @@ fn mod_shift_space_respects_terminal_priority_in_workspace_shell(cx: &mut TestAp
     window.read_entity(&shell, |s, cx| {
         if let Some(view) = s.code_view_for_project(project.id) {
             assert!(
-                view.read(cx).signature_help().is_none(),
+                view.read(cx).signature_help(cx).is_none(),
                 "Mod+Shift+Space must not trigger Signature Help when Terminal has focus"
             );
         }
@@ -5485,7 +5485,7 @@ fn dialog_traps_tab_activates_enter_and_restores_focus_on_escape(cx: &mut TestAp
     })
     .expect("escape restored");
 
-    // Re-open with Space; AlertDialog::confirm() focuses Cancel first, so Tab to Confirm then Enter.
+    // Re-open with Space; in GPUI Kit 1.2 AlertDialog::confirm() with Primary OK focuses Confirm first.
     press_key(cx, handle, "space");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -5493,7 +5493,6 @@ fn dialog_traps_tab_activates_enter_and_restores_focus_on_escape(cx: &mut TestAp
     })
     .expect("reopened");
 
-    press_key(cx, handle, "tab");
     press_key(cx, handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(300));
@@ -9314,20 +9313,27 @@ fn pr_surface_keyboard_comment_composer_and_popovers(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    // Type a comment, Shift+Tab to Preview button, toggle Preview and back to Write.
+    // Type a comment, Shift+Tab to the ToggleGroup (single tab stop on Write),
+    // rove right to Preview, toggle Preview and back to Write.
     cx.simulate_keystrokes(handle, "LGTM");
     for _ in 0..15 {
-        let preview_focused = cx
+        let write_focused = cx
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                window.find("pr-comment-md-tab-preview").focused() == Some(true)
+                window.find("pr-comment-md-tab-write").focused() == Some(true)
             })
             .unwrap();
-        if preview_focused {
+        if write_focused {
             break;
         }
         cx.simulate_keystrokes(handle, "shift-tab");
     }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-comment-md-tab-write").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "right");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
@@ -9347,7 +9353,7 @@ fn pr_surface_keyboard_comment_composer_and_popovers(cx: &mut TestAppContext) {
     .unwrap();
 
     // Switch back to Write, focus composer with 'c', and submit with Mod+Enter.
-    cx.simulate_keystrokes(handle, "shift-tab");
+    press_key(cx, handle, "left");
     press_key(cx, handle, "enter");
     cx.simulate_keystrokes(handle, "c");
     cx.update_window(handle, |_, window, cx| {

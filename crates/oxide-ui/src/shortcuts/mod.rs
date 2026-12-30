@@ -1733,21 +1733,6 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
-    // `gpui-kit` binds `enter` on `PopupMenu` to `Confirm`; also allow `space` to activate items.
-    let popup_menu = KeyBindingContextPredicate::parse("PopupMenu")
-        .ok()
-        .map(Rc::new);
-    if let Ok(binding) = KeyBinding::load(
-        "space",
-        Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
-        popup_menu,
-        false,
-        None,
-        cx,
-    ) {
-        bindings.push(binding);
-    }
-
     // Inside a searchable `Select`, `Input` binds `escape` to `input::Escape`; route it to
     // `Cancel` so Escape closes the dropdown and restores trigger focus.
     let select_input = KeyBindingContextPredicate::parse("Select > Input")
@@ -1881,21 +1866,6 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         {
             bindings.push(binding);
         }
-    }
-
-    // `gpui-base` binds `cmd-shift-z` (macOS) and `ctrl-y` to `Redo`, omitting `ctrl-shift-z`
-    // on Linux and Windows. Bind `ctrl-shift-z` on `Input` (not `OxideTerminal`) on non-macOS.
-    if !cfg!(target_os = "macos")
-        && let Ok(binding) = KeyBinding::load(
-            "ctrl-shift-z",
-            Box::new(InputRedo),
-            input_predicate,
-            false,
-            None,
-            cx,
-        )
-    {
-        bindings.push(binding);
     }
 
     let picker_github_input_ctx = format!("{PICKER_CLONE_GITHUB_CONTEXT} > Input");

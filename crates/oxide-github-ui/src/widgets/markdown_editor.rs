@@ -218,10 +218,12 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                         }
                     })
                 })
-                // Do not toggle `Textarea::disabled(disabled)`: in GPUI Kit 1.0,
-                // disabling an input clears its undo/redo history, which would wipe
-                // recoverable edits if a submission fails.
-                .child(Textarea::new(&textarea).small().aria_label(props.label))
+                .child(
+                    Textarea::new(&textarea)
+                        .small()
+                        .disabled(disabled)
+                        .aria_label(props.label),
+                )
                 .into_any_element()
         })
         .into_any_element()

@@ -55,7 +55,7 @@ impl CodeWorkbenchView {
             struct OpenTabPlan {
                 editor_state: Entity<EditorState>,
                 expected_text: String,
-                single_edit: Option<lsp_types::TextEdit>,
+                byte_edits: Vec<(Range<usize>, String)>,
             }
 
             let partitioned = this.update_in(cx, |this, _, cx| {
@@ -65,12 +65,14 @@ impl CodeWorkbenchView {
                 for (rel_path, edits) in validated {
                     if let Some(tab) = this.model.tab(&rel_path) {
                         let current_text = tab.editor_text(cx);
-                        let single_edit =
-                            workspace_edit::coalesce_edits_for_editor(&current_text, &edits)?;
+                        let byte_edits = workspace_edit::resolve_text_edits_to_byte_ranges(
+                            &current_text,
+                            &edits,
+                        )?;
                         open_plans.push(OpenTabPlan {
                             editor_state: tab.buffer.editor_state.clone(),
                             expected_text: current_text,
-                            single_edit,
+                            byte_edits,
                         });
                     } else {
                         unopened_entries.push((rel_path, edits));
@@ -120,11 +122,11 @@ impl CodeWorkbenchView {
             // Phase 4 (foreground): apply open-tab edits only after all unopened-file writes succeed.
             let applied = this.update_in(cx, |this, window, cx| {
                 for plan in open_plans {
-                    if let Some(single_edit) = plan.single_edit
+                    if !plan.byte_edits.is_empty()
                         && plan.editor_state.read(cx).value() == plan.expected_text
                     {
                         plan.editor_state.update(cx, |s, cx| {
-                            s.apply_lsp_edits(&vec![single_edit], window, cx);
+                            s.replace_ranges(plan.byte_edits, window, cx);
                         });
                     }
                 }
@@ -435,13 +437,13 @@ impl CodeWorkbenchView {
                     if editor_state.read(cx).value() != current_text {
                         return;
                     }
-                    match workspace_edit::coalesce_edits_for_editor(&current_text, &edits) {
-                        Ok(Some(single_edit)) => {
+                    match workspace_edit::resolve_text_edits_to_byte_ranges(&current_text, &edits) {
+                        Ok(byte_edits) if !byte_edits.is_empty() => {
                             editor_state.update(cx, |s, cx| {
-                                s.apply_lsp_edits(&vec![single_edit], window, cx);
+                                s.replace_ranges(byte_edits, window, cx);
                             });
                         }
-                        Ok(None) => {}
+                        Ok(_) => {}
                         Err(err) => {
                             this.save_error = Some(err);
                             cx.notify();
@@ -511,13 +513,13 @@ impl CodeWorkbenchView {
                     if editor_state.read(cx).value() != current_text {
                         return;
                     }
-                    match workspace_edit::coalesce_edits_for_editor(&current_text, &edits) {
-                        Ok(Some(single_edit)) => {
+                    match workspace_edit::resolve_text_edits_to_byte_ranges(&current_text, &edits) {
+                        Ok(byte_edits) if !byte_edits.is_empty() => {
                             editor_state.update(cx, |s, cx| {
-                                s.apply_lsp_edits(&vec![single_edit], window, cx);
+                                s.replace_ranges(byte_edits, window, cx);
                             });
                         }
-                        Ok(None) => {}
+                        Ok(_) => {}
                         Err(err) => {
                             this.save_error = Some(err);
                             cx.notify();
@@ -537,146 +539,18 @@ impl CodeWorkbenchView {
     pub(super) fn on_trigger_signature_help_action(
         &mut self,
         _: &TriggerSignatureHelp,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.model.active_path().map(str::to_string) else {
-            return;
-        };
         let Some(tab) = self.active_tab() else {
             return;
         };
         if tab.loading || tab.binary || tab.truncated {
             return;
         }
-        let is_retrigger = self.model.signature_help().is_some();
-        self.request_signature_help(
-            &path,
-            SignatureHelpTriggerKind::INVOKED,
-            None,
-            is_retrigger,
-            cx,
-        );
-    }
-
-    pub(super) fn on_editor_edits(
-        &mut self,
-        rel_path: &str,
-        state: &Entity<EditorState>,
-        ev: &InputEditsEvent,
-        cx: &mut Context<Self>,
-    ) {
-        if self.model.active_path() != Some(rel_path) {
-            return;
-        }
-        let Some(tab) = self.model.tab(rel_path) else {
-            return;
-        };
-        if tab.loading || tab.binary || tab.truncated {
-            return;
-        }
-        let srv = self.server_language_for(&tab.effective_language());
-        let Some(provider) = srv
-            .as_deref()
-            .and_then(|s| self.lsp.provider_for(s, rel_path, None))
-        else {
-            return;
-        };
-        let caps = provider.capabilities();
-        let (cursor, inside_call, char_before) = {
-            let s = state.read(cx);
-            let cursor = s.cursor();
-            let text = s.text();
-            let inside = is_inside_call(text, cursor);
-            let ch = if cursor > 0 {
-                text.slice(0..cursor)
-                    .chars()
-                    .last()
-                    .map(|c| c.to_string())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            (cursor, inside, ch)
-        };
-
-        let typed_closer = ev.edits().iter().any(|(edit, after)| {
-            let inserted = after.slice(edit.start_byte..edit.new_end_byte).to_string();
-            inserted == ")"
+        let editor_state = tab.buffer.editor_state.clone();
+        editor_state.update(cx, |s, cx| {
+            s.show_signature_help(window, cx);
         });
-        if (typed_closer || self.model.signature_help().is_some()) && !inside_call {
-            if self.model.dismiss_signature_help() {
-                cx.notify();
-            }
-            return;
-        }
-
-        if should_trigger_signature_help(&char_before, caps) {
-            let is_retrigger = self.model.signature_help().is_some();
-            self.request_signature_help(
-                rel_path,
-                SignatureHelpTriggerKind::TRIGGER_CHARACTER,
-                Some(&char_before),
-                is_retrigger,
-                cx,
-            );
-        } else {
-            self.model.follow_signature_cursor(rel_path, cursor);
-        }
-    }
-
-    fn request_signature_help(
-        &mut self,
-        rel_path: &str,
-        trigger_kind: SignatureHelpTriggerKind,
-        trigger_character: Option<&str>,
-        is_retrigger: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.model.tab(rel_path) else {
-            return;
-        };
-        let Some(srv) = self.server_language_for(&tab.effective_language()) else {
-            return;
-        };
-        let Some(provider) = self.lsp.provider_for(&srv, rel_path, None) else {
-            return;
-        };
-        if !provider.capabilities().signature_help_provider {
-            return;
-        }
-        let (text, cursor) = {
-            let s = tab.buffer.editor_state.read(cx);
-            (s.text().clone(), s.cursor())
-        };
-        let active_help = self.model.signature_help().map(|s| &s.help);
-        let task = provider.signature_help(
-            &text,
-            cursor,
-            &SignatureHelpRequest {
-                trigger_kind,
-                trigger_character,
-                is_retrigger,
-                active_signature_help: active_help,
-            },
-            cx,
-        );
-        let seq = self.model.begin_signature_request();
-        let path = rel_path.to_string();
-        self._signature_help_task = cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _updated = this.update(cx, |view, cx| {
-                let help = result.ok().flatten();
-                if view.model.receive_signature_help(seq, &path, cursor, help) {
-                    cx.notify();
-                }
-            });
-        });
-    }
-
-    pub(super) fn cycle_signature_overload(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.model.cycle_signature_overload(delta) {
-            cx.notify();
-        }
     }
 }

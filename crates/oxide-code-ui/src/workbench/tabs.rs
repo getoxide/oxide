@@ -180,14 +180,6 @@ impl CodeWorkbenchView {
                 _ => {}
             },
         );
-        let path_for_edits = rel_path.clone();
-        let edits_sub = cx.subscribe(
-            &editor_state,
-            move |this, state, ev: &InputEditsEvent, cx| {
-                this.on_editor_edits(&path_for_edits, &state, ev, cx);
-            },
-        );
-
         let path_for_obs = rel_path.clone();
         let observe_sub = cx.observe(&editor_state, move |this, state, cx| {
             let sel = state.read(cx).selected_range();
@@ -206,13 +198,6 @@ impl CodeWorkbenchView {
                 if has_symbols {
                     cx.notify();
                 }
-            }
-            let s = state.read(cx);
-            if this
-                .model
-                .signature_cursor_moved(&path_for_obs, s.cursor(), s.text())
-            {
-                cx.notify();
             }
         });
 
@@ -244,7 +229,6 @@ impl CodeWorkbenchView {
             git_hunks_task: None,
             _sub: sub,
             _observe_sub: observe_sub,
-            _edits_sub: edits_sub,
         };
         let mut new_tab = EditorTab::new(&rel_path, pin, buffer);
         new_tab.insert_spaces = self.settings.insert_spaces;
@@ -632,11 +616,12 @@ impl CodeWorkbenchView {
                     if let Ok(edits) = result
                         && !edits.is_empty()
                         && editor_state.read(cx).value() == current
-                        && let Ok(Some(single_edit)) =
-                            workspace_edit::coalesce_edits_for_editor(&current, &edits)
+                        && let Ok(byte_edits) =
+                            workspace_edit::resolve_text_edits_to_byte_ranges(&current, &edits)
+                        && !byte_edits.is_empty()
                     {
                         editor_state.update(cx, |s, cx| {
-                            s.apply_lsp_edits(&vec![single_edit], window, cx);
+                            s.replace_ranges(byte_edits, window, cx);
                         });
                     }
                     let latest = editor_state.read(cx).value().to_string();
