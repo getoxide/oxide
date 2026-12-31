@@ -127,16 +127,12 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
             "tar failed with status {status}"
         )));
     }
-    let new_bundle = std::fs::read_dir(&extract_dir)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("app"))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "update archive did not contain an .app bundle",
-            )
-        })?;
+    let new_bundle = crate::system::find_extracted_app_bundle(&extract_dir)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "update archive did not contain an .app bundle",
+        )
+    })?;
     let backup = staging.path().join("previous.app");
     std::fs::rename(&app_bundle, &backup)?;
     if let Err(err) = std::fs::rename(&new_bundle, &app_bundle) {

@@ -31,6 +31,35 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
     imp::install_update_package(payload, relaunch)
 }
 
+/// Finds the extracted `.app` bundle directory inside `extract_dir`, skipping AppleDouble
+/// `._`-prefixed files (like a `._Oxide.app` entry from an archive created without
+/// `COPYFILE_DISABLE`) and entries that are not directories.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "used by the macOS update installation")
+)]
+pub(crate) fn find_extracted_app_bundle(
+    extract_dir: &Path,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    for entry in std::fs::read_dir(extract_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("app") {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("._"))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 /// Environment variables injected by the AppImage runtime that must be stripped before spawning
 /// child processes or relaunching a replaced AppImage so stale FUSE mount library paths are not
 /// inherited.
@@ -269,11 +298,25 @@ pub fn flash_menu_bar_title(title: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        APPIMAGE_ENV_VARS, emit_dropped_paths, resolve_relaunch_bundle, start_external_file_drag,
-        strip_appimage_env, subscribe_dropped_files, windows_update_args,
+        APPIMAGE_ENV_VARS, emit_dropped_paths, find_extracted_app_bundle, resolve_relaunch_bundle,
+        start_external_file_drag, strip_appimage_env, subscribe_dropped_files, windows_update_args,
         write_dropped_image_bytes,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn find_extracted_app_bundle_skips_appledouble_files_and_non_directories() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        std::fs::write(dir.path().join("._Oxide.app"), b"appledouble")
+            .expect("write AppleDouble file");
+        std::fs::write(dir.path().join("fake.app"), b"plain file").expect("write fake .app file");
+        std::fs::create_dir(dir.path().join("Oxide.app")).expect("create app bundle dir");
+
+        assert_eq!(
+            find_extracted_app_bundle(dir.path()).expect("find extracted bundle"),
+            Some(dir.path().join("Oxide.app"))
+        );
+    }
 
     #[test]
     fn windows_update_args_use_passive_update_and_restart_only_when_requested() {

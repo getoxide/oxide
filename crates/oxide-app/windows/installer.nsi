@@ -180,6 +180,9 @@ Section "Install"
   ${EndIf}
 
   SetOutPath "$INSTDIR"
+  ; Try mode sets ${Errors} on a locked target instead of raising a blocking modal, so the
+  ; retry loop below and the uninstaller write recover from transient locks under /P /UPDATE /R.
+  SetOverwrite try
   ; Retry overwriting the binary while any exiting handle or scanner briefly holds a file lock.
   StrCpy $R2 0
   ${Do}
@@ -195,6 +198,7 @@ Section "Install"
     Sleep 250
   ${Loop}
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  SetOverwrite on
 
   WriteRegStr HKCU "${MANUF_KEY}" "" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCTNAME}"
