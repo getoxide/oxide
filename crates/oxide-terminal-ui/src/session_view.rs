@@ -50,6 +50,17 @@ const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const RUNNING_INDICATOR_DELAY: Duration = Duration::from_millis(250);
 /// When a command's processes are looked at again, for an agent a script takes a while to start.
 const AGENT_PROCESS_RECHECK: Duration = Duration::from_secs(2);
+/// A synchronized frame that never terminates is released after this long, so a program that
+/// dies mid-frame cannot leave the view frozen.
+const SYNC_OUTPUT_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+/// Output is redrawn at most once per display refresh. A platform that reports no refresh rate
+/// (X11) paces at this 120 Hz window.
+const DEFAULT_FALLBACK_FRAME_WINDOW: Duration = Duration::from_micros(8_333);
+/// The redraw window never goes below this, however fast the display is: drawing faster than
+/// 250 Hz spends more time on frames than output deserves.
+const MIN_OUTPUT_FRAME_WINDOW: Duration = Duration::from_micros(4_000);
+/// The redraw window never goes above this: the historical 60 Hz pacing, for slow displays.
+const MAX_OUTPUT_FRAME_WINDOW: Duration = Duration::from_millis(16);
 
 type PlaceChangeCallback = Arc<dyn Fn(TerminalPlace, &mut App)>;
 type RunningChangeCallback = Arc<dyn Fn(Option<RunningProgram>, &mut App)>;
@@ -169,6 +180,8 @@ pub struct TerminalSessionView {
     _sync_flush_task: Option<Task<()>>,
     _link_scan_task: Option<Task<()>>,
     last_output_notify: Option<Instant>,
+    /// How long output waits before a redraw, paced by the display's refresh rate.
+    output_frame_window: Duration,
     _notify_coalesce_task: Option<Task<()>>,
     rewrap_generation: u64,
     _rewrap_task: Option<Task<()>>,
@@ -290,6 +303,11 @@ impl TerminalSessionView {
                     _ => {}
                 },
             ),
+            // The redraw window follows the display the window sits on.
+            cx.observe_window_display(window, |this, window, cx| {
+                this.output_frame_window =
+                    output_frame_window_for_refresh(window.refresh_interval(cx));
+            }),
         ];
 
         let remote_task = auto_start.then(|| {
@@ -355,6 +373,7 @@ impl TerminalSessionView {
             _sync_flush_task: None,
             _link_scan_task: None,
             last_output_notify: None,
+            output_frame_window: output_frame_window_for_refresh(window.refresh_interval(cx)),
             _notify_coalesce_task: None,
             rewrap_generation: 0,
             _rewrap_task: None,
@@ -765,22 +784,36 @@ impl TerminalSessionView {
     fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let follow = self.follows_output();
         let force_notify = self.model.process_output(bytes, terminal_colors(cx));
+        let completed_sync_frame = self.model.take_completed_sync_frame();
         self.apply_effects(cx);
         if follow {
             self.scroll_handle.scroll_to_bottom();
         }
-        self.notify_output(force_notify, cx);
+        self.notify_output(force_notify, completed_sync_frame, cx);
         self.schedule_link_scan(cx);
     }
 
     /// Redraws for new output at most once a frame, and holds it back while the program asks for
-    /// synchronized output.
-    fn notify_output(&mut self, force_notify: bool, cx: &mut Context<Self>) {
+    /// synchronized output. A `?2026l` that a `?2026h` in the same chunk followed completes a
+    /// frame: it paints at once, and the next frame gets its own safety timer instead of inheriting
+    /// the finished frame's.
+    fn notify_output(
+        &mut self,
+        force_notify: bool,
+        completed_sync_frame: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.model.sync_output {
+            if completed_sync_frame {
+                self.last_output_notify = Some(Instant::now());
+                cx.notify();
+                // Drop the finished frame's timer so the new frame's runs the full timeout.
+                self._sync_flush_task = None;
+            }
             if self._sync_flush_task.is_none() {
                 self._sync_flush_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(50))
+                        .timer(SYNC_OUTPUT_FLUSH_TIMEOUT)
                         .await;
                     let _updated = this.update(cx, |this, cx| {
                         this.model.flush_sync_output();
@@ -792,7 +825,7 @@ impl TerminalSessionView {
             }
         } else {
             self._sync_flush_task = None;
-            let frame_window = Duration::from_millis(16);
+            let frame_window = self.output_frame_window;
             let since_last = self.last_output_notify.map(|t| t.elapsed());
             if force_notify || since_last.is_none_or(|d| d >= frame_window) {
                 self._notify_coalesce_task = None;
@@ -944,6 +977,15 @@ fn terminal_colors(cx: &App) -> TerminalColors {
         fg: hsla_to_rgb8(palette.terminal_fg),
         bg: hsla_to_rgb8(palette.terminal_bg),
     }
+}
+
+/// The window output coalescing waits between redraws, paced by the display's refresh interval:
+/// one refresh per redraw, clamped to [`MIN_OUTPUT_FRAME_WINDOW`]..[`MAX_OUTPUT_FRAME_WINDOW`].
+/// A platform that reports no rate paces at [`DEFAULT_FALLBACK_FRAME_WINDOW`].
+pub(crate) fn output_frame_window_for_refresh(refresh: Option<Duration>) -> Duration {
+    refresh
+        .unwrap_or(DEFAULT_FALLBACK_FRAME_WINDOW)
+        .clamp(MIN_OUTPUT_FRAME_WINDOW, MAX_OUTPUT_FRAME_WINDOW)
 }
 
 fn hsla_to_rgb8(color: Hsla) -> (u8, u8, u8) {

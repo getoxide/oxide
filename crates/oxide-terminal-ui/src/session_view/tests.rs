@@ -5241,7 +5241,17 @@ async fn synchronized_output_timeout_releases_an_unterminated_frame(
                 .is_some()
         );
     });
-    window.executor().advance_clock(Duration::from_millis(60));
+    // The safety flush waits the full 200 ms: a slow program must not be cut off at 50 ms.
+    window.executor().advance_clock(Duration::from_millis(50));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(
+            v.model.sync_output,
+            "an unterminated frame must not flush at 50 ms"
+        );
+        assert!(v._sync_flush_task.is_some());
+    });
+    window.executor().advance_clock(Duration::from_millis(160));
     window.run_until_parked();
     view.read_with(window, |v, _| {
         assert!(!v.model.sync_output);
@@ -5259,6 +5269,102 @@ async fn synchronized_output_timeout_releases_an_unterminated_frame(
             "NEW_FRAME"
         );
     });
+}
+
+#[gpui_kit::test]
+async fn back_to_back_sync_frames_paint_the_completed_frame_and_rearm_the_flush_timer(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "sync-back-to-back", cx);
+        v.process_pty_bytes(b"OLD_FRAME\r\n", cx);
+    });
+    window.run_until_parked();
+    view.update_in(window, |v, _, cx| {
+        v.process_pty_bytes(b"\x1b[?2026h\x1b[2J\x1b[HNEW_FRAME", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.sync_output);
+        assert!(v._sync_flush_task.is_some());
+        assert_eq!(
+            visible_screen(&v.model.blocks[0].parser.lock_recover()).contents(),
+            "OLD_FRAME"
+        );
+    });
+    // Frame 1's timer has not landed yet.
+    window.executor().advance_clock(Duration::from_millis(150));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.sync_output);
+    });
+    // A `?2026l` a `?2026h` in the same chunk completes frame 1 and opens frame 2.
+    view.update_in(window, |v, _, cx| {
+        // While the stream stays synchronized nothing else paints, so only the completed
+        // frame's repaint can set this.
+        v.last_output_notify = None;
+        v.process_pty_bytes(b"\x1b[?2026l\x1b[?2026h", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.sync_output, "frame 2 is still synchronized");
+        assert!(v._sync_flush_task.is_some(), "frame 2 arms its own timer");
+        assert!(
+            v.last_output_notify.is_some(),
+            "the completed frame repaints without waiting for the flush"
+        );
+        assert_eq!(
+            visible_screen(&v.model.blocks[0].parser.lock_recover()).contents(),
+            "NEW_FRAME"
+        );
+    });
+    // Frame 2's timer is fresh: 150 ms after the restart it has not landed, although 300 ms
+    // passed since frame 1 started. A stale timer would have flushed by now.
+    window.executor().advance_clock(Duration::from_millis(150));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(
+            v.model.sync_output,
+            "frame 2 must not flush 150 ms after its restart"
+        );
+    });
+    // And it lands after the full 200 ms from the restart.
+    window.executor().advance_clock(Duration::from_millis(60));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(!v.model.sync_output);
+        assert!(v._sync_flush_task.is_none());
+    });
+}
+
+#[test]
+fn the_output_frame_window_tracks_the_display_refresh_rate() {
+    // 60 Hz keeps the historical 16 ms window.
+    assert_eq!(
+        output_frame_window_for_refresh(Some(Duration::from_secs_f64(1.0 / 60.0))),
+        Duration::from_millis(16)
+    );
+    // 120 Hz halves it.
+    let hz120 = Duration::from_secs_f64(1.0 / 120.0);
+    assert_eq!(output_frame_window_for_refresh(Some(hz120)), hz120);
+    // 144 Hz shrinks it further.
+    let hz144 = Duration::from_secs_f64(1.0 / 144.0);
+    assert_eq!(output_frame_window_for_refresh(Some(hz144)), hz144);
+    // A display that reports no rate (X11) paces at the 120 Hz fallback.
+    assert_eq!(
+        output_frame_window_for_refresh(None),
+        DEFAULT_FALLBACK_FRAME_WINDOW
+    );
+    // Any reported rate stays within the clamp.
+    assert_eq!(
+        output_frame_window_for_refresh(Some(Duration::from_micros(1))),
+        Duration::from_micros(4_000)
+    );
+    assert_eq!(
+        output_frame_window_for_refresh(Some(Duration::from_secs(1))),
+        Duration::from_millis(16)
+    );
 }
 
 #[gpui_kit::test]
