@@ -121,7 +121,7 @@ pub use terminal::RemoteTerminalEvent;
 pub use terminal::{
     AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, DEFAULT_SSH_UPLOAD_MAX_MB,
     MAX_SSH_UPLOAD_MAX_MB, MIN_SSH_UPLOAD_MAX_MB, TerminalSettings, TerminalSshHost,
-    TerminalSummary, normalize_vt_sequences, validate_terminal_url,
+    TerminalSummary, VtSequenceNormalizer, normalize_vt_sequences, validate_terminal_url,
 };
 pub use updates::{
     AvailableUpdate, CHECK_INTERVAL, InstallChannel, InstallLocation, LastCheck, UpdateError,
