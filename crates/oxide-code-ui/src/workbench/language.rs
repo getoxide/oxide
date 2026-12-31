@@ -600,7 +600,26 @@ impl CodeWorkbenchView {
         let editor_state = tab.buffer.editor_state.clone();
         let diags = self.effective_diagnostics_for_tab(tab);
 
-        let hit = if !editor_bounds.contains(&pos) || diags.is_empty() {
+        // Outside the editor bounds or without diagnostics there is nothing to hover. When
+        // no hover state is pending and no popover is open, skip the dismiss and the defer
+        // entirely so routine movement over the gutter or an empty file does no extra work.
+        let outside = !editor_bounds.contains(&pos) || diags.is_empty();
+        if outside {
+            let hover_pending = self.diagnostic_hover_task.is_some()
+                || self.diagnostic_hover_range.is_some()
+                || self.diagnostic_hover_path.is_some();
+            let popover_open = tab
+                .buffer
+                .editor_state
+                .read(cx)
+                .diagnostic_popover()
+                .is_some();
+            if !hover_pending && !popover_open {
+                return;
+            }
+        }
+
+        let hit = if outside {
             None
         } else {
             let state_ref = editor_state.read(cx);
@@ -1149,5 +1168,109 @@ impl CodeWorkbenchView {
             },
         )
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn open_workbench_with_file(
+        cx: &mut gpui_kit::TestAppContext,
+        rel_path: &str,
+        content: &str,
+    ) -> (
+        gpui_kit::VisualTestContext,
+        Entity<CodeWorkbenchView>,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let full_path = repo.join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full_path, content).expect("write file");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| {
+                        cx.new(|cx| CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx))
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        view.update_in(&mut window, |v, win, cx| {
+            v.open_file(rel_path.to_string(), true, win, cx);
+        });
+        window.run_until_parked();
+        (window, view, temp)
+    }
+
+    #[gpui_kit::test]
+    async fn bracket_color_decorations_skip_a_line_over_the_guard(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        // One JSON line longer than LONG_LINE_GUARD_BYTES, full of structural brackets:
+        // the guard skips the line, so no bracket color decorations are emitted.
+        let chunk = r#"{"ts":1,"msg":"hello","data":{"a":[1,2]},"ok":true},"#;
+        let long_line = chunk.repeat(400);
+        assert!(oxide_code::brackets::text_has_long_lines(&long_line));
+        let (window, view, _temp) = open_workbench_with_file(cx, "logs/app.json", &long_line);
+
+        view.read_with(&window, |view, cx| {
+            let colors = view.active_bracket_color_ranges(cx);
+            assert!(
+                colors.is_empty(),
+                "a guarded line must not emit bracket color decorations, got {}",
+                colors.len()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn bracket_color_decorations_still_colorize_normal_lines(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (window, view, _temp) =
+            open_workbench_with_file(cx, "src/main.rs", "fn main() {\n    let a = [1, 2];\n}\n");
+
+        view.read_with(&window, |view, cx| {
+            // Three pairs — `()`, `{}` and `[]` — two decorations each.
+            assert_eq!(view.active_bracket_color_ranges(cx).len(), 6);
+        });
     }
 }
