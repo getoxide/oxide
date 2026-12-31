@@ -2713,8 +2713,10 @@ mod tests {
     async fn render_whitespace_selection_follows_the_editor_selection(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let mut settings = CodeEditorSettings::default();
-        settings.render_whitespace = RenderWhitespaceOption::Selection;
+        let settings = CodeEditorSettings {
+            render_whitespace: RenderWhitespaceOption::Selection,
+            ..Default::default()
+        };
         let (mut window, view, _temp) = open_workbench_with_settings(
             cx,
             &settings,
@@ -2762,8 +2764,10 @@ mod tests {
     async fn render_whitespace_all_shows_whitespace_without_a_selection(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let mut settings = CodeEditorSettings::default();
-        settings.render_whitespace = RenderWhitespaceOption::All;
+        let settings = CodeEditorSettings {
+            render_whitespace: RenderWhitespaceOption::All,
+            ..Default::default()
+        };
         let (_window, view, _temp) = open_workbench_with_settings(
             cx,
             &settings,
@@ -2780,8 +2784,10 @@ mod tests {
 
     #[gpui_kit::test]
     async fn render_whitespace_none_hides_whitespace(cx: &mut gpui_kit::TestAppContext) {
-        let mut settings = CodeEditorSettings::default();
-        settings.render_whitespace = RenderWhitespaceOption::None;
+        let settings = CodeEditorSettings {
+            render_whitespace: RenderWhitespaceOption::None,
+            ..Default::default()
+        };
         let (_window, view, _temp) = open_workbench_with_settings(
             cx,
             &settings,

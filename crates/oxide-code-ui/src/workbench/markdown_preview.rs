@@ -961,14 +961,12 @@ impl CodeWorkbenchView {
         cx: &mut App,
     ) -> Option<AnyElement> {
         let min_pane_width = rems(15.).to_pixels(window.rem_size());
-        let kind = match self.active_tab() {
-            Some(tab) => {
-                let PreviewCapability::DualMode(kind) = tab.preview_capability else {
-                    return None;
-                };
-                kind
-            }
-            None => return None,
+        let kind = {
+            let tab = self.active_tab()?;
+            let PreviewCapability::DualMode(kind) = tab.preview_capability else {
+                return None;
+            };
+            kind
         };
         let preview = self.render_active_dual_mode_preview(view, window, cx)?;
         let tab = self.active_tab()?;

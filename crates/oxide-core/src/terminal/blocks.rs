@@ -785,7 +785,7 @@ mod tests {
         }
         // Once the sequence is oversized nothing is held back: everything fed is emitted verbatim.
         let mut expected = vec![0x1b, b'['];
-        expected.extend(std::iter::repeat(b'1').take(MAX_CSI_BODY_BYTES + 2));
+        expected.extend(std::iter::repeat_n(b'1', MAX_CSI_BODY_BYTES + 2));
         assert_eq!(emitted, expected);
         assert!(normalizer.finish().is_empty());
     }
