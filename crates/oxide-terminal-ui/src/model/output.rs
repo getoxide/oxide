@@ -92,6 +92,10 @@ impl TerminalModel {
         {
             let mut parser = self.fullscreen_parser.lock_recover();
             let cb = parser.callbacks_mut();
+            // Release the held frame on the parser too, so a later cross-parser handoff
+            // snapshots a clean screen instead of inheriting a frame that no longer exists.
+            cb.sync_output = false;
+            cb.sync_output_bytes = 0;
             cb.sync_screen = None;
             cb.sync_revision = cb.sync_revision.wrapping_add(1);
         }
@@ -99,6 +103,8 @@ impl TerminalModel {
             {
                 let mut parser = block.parser.lock_recover();
                 let cb = parser.callbacks_mut();
+                cb.sync_output = false;
+                cb.sync_output_bytes = 0;
                 cb.sync_screen = None;
                 cb.sync_revision = cb.sync_revision.wrapping_add(1);
             }
@@ -108,6 +114,14 @@ impl TerminalModel {
                 block.line_cache.borrow_mut().clear();
             }
         }
+    }
+
+    /// Tells whether any parser completed a synchronized frame since the last call, taking the
+    /// flag so the view is notified once per frame even when the stream stays synchronized.
+    // The view takes the flag when the synchronized-repaint timer lands; the model sets it now.
+    #[allow(dead_code)]
+    pub(crate) fn take_completed_sync_frame(&mut self) -> bool {
+        std::mem::take(&mut self.completed_sync_frame)
     }
 
     /// Reads what the shell printed and tells what it changed.
@@ -460,6 +474,7 @@ impl TerminalModel {
 
                     let mut pending_replies = Vec::new();
                     let mut next_sync = self.sync_output;
+                    let mut completed_sync_frame = false;
                     if let Some(token) = &self.active_token
                         && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
                         && block.started
@@ -475,14 +490,16 @@ impl TerminalModel {
                             }
                         }
                         if !split.main.is_empty() {
-                            let (replies, sync_out, has_visible) = {
+                            let (replies, sync_out, has_visible, completed) = {
                                 let mut parser = block.parser.lock_recover();
-                                let (replies, sync_out) = feed_parser_with_callbacks(
+                                let outcome = feed_parser_with_callbacks(
                                     &mut parser,
                                     split.main.as_bytes(),
                                     colors,
                                     next_sync,
                                 );
+                                let (replies, sync_out) = (outcome.replies, outcome.sync_output);
+                                let completed = outcome.completed_sync_frame;
                                 let clears_screen = split.main.contains("\x1b[2J")
                                     || split.main.contains("\x1b[J")
                                     || split.main.contains("\x1b[0J")
@@ -500,10 +517,11 @@ impl TerminalModel {
                                 if let Some(title) = parser.callbacks_mut().window_title.take() {
                                     block.window_title = Some(title);
                                 }
-                                (replies, sync_out, has_visible)
+                                (replies, sync_out, has_visible, completed)
                             };
                             pending_replies = replies;
                             next_sync = sync_out;
+                            completed_sync_frame = completed;
                             block.has_visible_output = has_visible;
                             block.screen_cache = None;
                             block.metrics_dirty = true;
@@ -543,6 +561,9 @@ impl TerminalModel {
                         }
                     }
                     self.sync_output = next_sync;
+                    if completed_sync_frame {
+                        self.completed_sync_frame = true;
+                    }
                     if !pending_replies.is_empty() {
                         self.emit(Effect::Write(pending_replies));
                     }
