@@ -35,14 +35,17 @@ pub struct FormatEdit {
 /// - Headings, quotes and lists apply to every line the selection touches.
 pub fn toggle_format(value: &str, selection: Range<usize>, format: MarkdownFormat) -> FormatEdit {
     let mut selection = selection;
-    // A selection that ends at the start of a line does not touch that line.
-    if !selection.is_empty() && value[selection.clone()].ends_with('\n') {
+    // A selection that ends at the start of a line does not touch that line, nor blank ones above.
+    while !selection.is_empty() && value[selection.clone()].ends_with('\n') {
         selection.end -= 1;
     }
     match format {
         MarkdownFormat::Bold => toggle_inline(value, selection, Inline::Bold),
         MarkdownFormat::Italic => toggle_inline(value, selection, Inline::Italic),
-        MarkdownFormat::Code if value[selection.clone()].contains('\n') => {
+        MarkdownFormat::Code
+            if value[selection.clone()].contains('\n')
+                || (!selection.is_empty() && fences_around(value, &selection).is_some()) =>
+        {
             toggle_code_block(value, selection)
         }
         MarkdownFormat::Code => toggle_inline(value, selection, Inline::Code),
@@ -158,11 +161,37 @@ fn lines(value: &str, selection: &Range<usize>) -> Vec<Range<usize>> {
     }
 }
 
-/// `range` without the white space at its ends.
+/// `range` without the white space at its ends, nor the quote mark or list marker of a line it only
+/// touches there: a delimiter next to those would not be read as one.
 fn trimmed(value: &str, range: Range<usize>) -> Range<usize> {
-    let text = &value[range.clone()];
-    let start = range.start + (text.len() - text.trim_start().len());
-    start..start + text.trim().len()
+    let Range { mut start, mut end } = range;
+    loop {
+        let text = &value[start..end];
+        start += text.len() - text.trim_start().len();
+        end = start + text.trim().len();
+        if start == end {
+            return start..end;
+        }
+        let first = line_start(value, start);
+        let content = first
+            + LinePrefix::parse(&value[first..line_end(value, start)])
+                .marker
+                .end;
+        if start < content {
+            start = content.min(end);
+            continue;
+        }
+        let last = line_start(value, end);
+        let content = last
+            + LinePrefix::parse(&value[last..line_end(value, end)])
+                .marker
+                .end;
+        if last > start && end <= content {
+            end = last - 1;
+            continue;
+        }
+        return start..end;
+    }
 }
 
 /// The word with the caret strictly inside it.
@@ -249,9 +278,9 @@ fn block_around(value: &str, offset: usize) -> Range<usize> {
     first.start..last.end
 }
 
-/// Where the content of `block` starts, after a list marker or quote mark.
-fn content_start(value: &str, block: &Range<usize>) -> usize {
-    block.start + LinePrefix::parse(&value[block.clone()]).marker.end
+/// Where the content of a line or block starts, after a list marker or quote mark.
+fn content_start(value: &str, range: &Range<usize>) -> usize {
+    range.start + LinePrefix::parse(&value[range.clone()]).marker.end
 }
 
 /// A formatted part of the text: its two delimiters, around what they format.
@@ -532,8 +561,9 @@ fn toggle_inline(value: &str, selection: Range<usize>, style: Inline) -> FormatE
 
 fn toggle_inline_at_caret(value: &str, caret: usize, style: Inline) -> FormatEdit {
     let block = block_around(value, caret);
-    // The block's first line can only be formatted after its marker.
-    let caret = caret.max(content_start(value, &block));
+    // A line can only be formatted after its marker.
+    let line = line_start(value, caret)..line_end(value, caret);
+    let caret = caret.max(content_start(value, &line));
     let here = caret..caret;
     let jump = |to: usize| finish(value, Vec::new(), to..to);
 
@@ -684,22 +714,20 @@ fn remove_inline(
     let span = innermost(&spans, part)?;
     // Splitting inside another emphasis would cross it, so all of that one is taken out.
     let part = nested_around(value, block, span, part, style).unwrap_or_else(|| part.clone());
-    let left = &value[span.open.end..part.start];
-    let right = &value[part.end..span.close.start];
+    let left = trimmed(value, span.open.end..part.start);
+    let right = trimmed(value, part.end..span.close.start);
     let delimiter = &value[span.open.clone()];
     // Markdown wants no space inside a delimiter, so the spaces go outside.
     Some(vec![
-        if style.is_blank(left) {
+        if style.is_blank(&value[left.clone()]) {
             Edit::delete(span.open.clone(), Side::Before)
         } else {
-            let end = span.open.end + left.trim_end().len();
-            Edit::insert(end, delimiter, Side::Before)
+            Edit::insert(left.end, delimiter, Side::Before)
         },
-        if style.is_blank(right) {
+        if style.is_blank(&value[right.clone()]) {
             Edit::delete(span.close.clone(), Side::After)
         } else {
-            let start = span.close.start - right.trim_start().len();
-            Edit::insert(start, delimiter, Side::After)
+            Edit::insert(right.start, delimiter, Side::After)
         },
     ])
 }
@@ -728,6 +756,21 @@ fn is_fence(line: &str) -> bool {
     line.trim_start().starts_with("```")
 }
 
+/// The fences right above and below the lines `selection` touches, each with the line break that
+/// goes with it.
+fn fences_around(value: &str, selection: &Range<usize>) -> Option<(Range<usize>, Range<usize>)> {
+    let start = line_start(value, selection.start);
+    let end = line_end(value, selection.end);
+    let fences_above = value[..start].lines().filter(|l| is_fence(l)).count();
+    if fences_above % 2 == 0 || end == value.len() {
+        return None;
+    }
+    let above = line_start(value, start - 1)..start;
+    let below = end..line_end(value, end + 1);
+    (is_fence(&value[above.clone()]) && is_fence(&value[below.start + 1..below.end]))
+        .then_some((above, below))
+}
+
 /// Puts the selected lines in a fenced code block, or takes them out of theirs.
 fn toggle_code_block(value: &str, selection: Range<usize>) -> FormatEdit {
     let lines = lines(value, &selection);
@@ -742,17 +785,12 @@ fn toggle_code_block(value: &str, selection: Range<usize>) -> FormatEdit {
         ];
         return finish(value, edits, selection);
     }
-    let fences_above = value[..first.start].lines().filter(|l| is_fence(l)).count();
-    if fences_above % 2 == 1 && last.end < value.len() {
-        let above = line_start(value, first.start - 1)..first.start;
-        let below = last.end..line_end(value, last.end + 1);
-        if is_fence(&value[above.clone()]) && is_fence(&value[below.start + 1..below.end]) {
-            let edits = vec![
-                Edit::delete(above, Side::Before),
-                Edit::delete(below, Side::After),
-            ];
-            return finish(value, edits, selection);
-        }
+    if let Some((above, below)) = fences_around(value, &selection) {
+        let edits = vec![
+            Edit::delete(above, Side::Before),
+            Edit::delete(below, Side::After),
+        ];
+        return finish(value, edits, selection);
     }
 
     let longest = value[first.start..last.end]
@@ -1266,6 +1304,69 @@ mod tests {
                             "{format:?} on {text:?} at {start}..{end}: {:?} in {next:?}",
                             edit.selection
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delimiters_stay_out_of_quote_marks() {
+        check(
+            MarkdownFormat::Bold,
+            &[
+                ("> «one two\n> »three four", "> **«one two»**\n> three four"),
+                ("> one«\n> two»", "> one\n> **«two»**"),
+                ("> **one\n> |two**", "> **one**\n> |**two**"),
+                ("> **one|\n> two**", "> **one**|\n> **two**"),
+                ("> one\n>| two", "> one\n> **|**two"),
+            ],
+        );
+    }
+
+    #[test]
+    fn blank_lines_at_the_end_of_a_selection_are_left_out() {
+        check(
+            MarkdownFormat::Code,
+            &[
+                ("«one two\n\n»three", "`«one two»`\n\nthree"),
+                ("«a\nb\n\n»c", "```\n«a\nb»\n```\n\nc"),
+                ("```\n«a»\n```", "«a»"),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_same_command_twice_gives_the_text_back() {
+        let mut texts = vec![String::new()];
+        let mut last = texts.clone();
+        for _ in 0..5 {
+            last = last
+                .iter()
+                .flat_map(|text| {
+                    ["é", " ", "\n", "\n\n", "> ", "- "].map(|part| format!("{text}{part}"))
+                })
+                .collect();
+            texts.extend(last.iter().cloned());
+        }
+        for text in texts {
+            let ends: Vec<usize> = (0..=text.len())
+                .filter(|at| text.is_char_boundary(*at))
+                .collect();
+            for (index, start) in ends.iter().enumerate() {
+                for end in &ends[index..] {
+                    for format in [
+                        MarkdownFormat::Bold,
+                        MarkdownFormat::Italic,
+                        MarkdownFormat::Code,
+                    ] {
+                        let once = toggle_format(&text, *start..*end, format);
+                        let mut next = text.clone();
+                        next.replace_range(once.range, &once.text);
+                        let twice = toggle_format(&next, once.selection, format);
+                        let mut back = next.clone();
+                        back.replace_range(twice.range, &twice.text);
+                        assert_eq!(back, text, "{format:?} at {start}..{end} gave {next:?}");
                     }
                 }
             }
