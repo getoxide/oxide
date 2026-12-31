@@ -123,6 +123,7 @@ impl Render for TerminalSessionView {
                     && !this.model.running
                     && !this.model.fullscreen_parser_active()
                 {
+                    this.model.leave_history();
                     this.completion = None;
                     this.composer.update(cx, |input, cx| {
                         input.set_value("", window, cx);

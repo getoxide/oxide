@@ -694,6 +694,20 @@ async fn up_and_down_arrows_cycle_command_history_and_restore_draft(
     view.read_with(window, |v, cx| {
         assert_eq!(v.composer.read(cx).value(), "draft cmd");
     });
+
+    // Cancelling a recalled command must also discard the draft saved by Up.
+    window.simulate_keystrokes("up ctrl-c down");
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert!(v.composer.read(cx).value().is_empty());
+        assert!(!v.model.is_navigating_history());
+    });
+
+    window.simulate_keystrokes("up");
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "echo two");
+    });
 }
 
 #[test]
@@ -5071,6 +5085,52 @@ async fn selecting_in_second_block_clears_first_block_and_composer_selection(
         .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
         .unwrap_or_default();
     assert_eq!(copied, "SECOND_OUT");
+}
+
+#[gpui_kit::test]
+async fn copying_selected_command_text_preserves_history_and_draft(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+    view.update_in(window, |v, window, cx| {
+        v.model.history = vec![CommandHistory {
+            command: "echo selected".into(),
+            at: 100,
+            exit_code: Some(0),
+        }];
+        v.composer.update(cx, |input, cx| {
+            set_command_line(input, "draft", window, cx);
+        });
+        v.focus_composer(window, cx);
+    });
+    window.run_until_parked();
+    window.simulate_keystrokes("up");
+    window.run_until_parked();
+    view.update(window, |v, cx| {
+        v.composer.update(cx, |input, cx| {
+            input.set_selected_range(5..13, cx);
+        });
+    });
+    window.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    window.run_until_parked();
+
+    let copied = window.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("selected"));
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "echo selected");
+        assert!(v.model.is_navigating_history());
+    });
+    window.simulate_keystrokes("down");
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "draft");
+    });
+    assert!(writes.lock_recover().is_empty());
 }
 
 #[gpui_kit::test]
