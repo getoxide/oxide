@@ -150,12 +150,23 @@ actions!(
         TerminalZoomOut,
         TerminalZoomReset,
         SwitchTerminalBranch,
+        FormatBold,
+        FormatItalic,
+        FormatCode,
+        FormatLink,
+        FormatHeading,
+        FormatQuote,
+        FormatNumberedList,
+        FormatBulletedList,
+        FormatTaskList,
     ]
 );
 
 pub const WORKSPACE_CONTEXT: &str = "OxideWorkspace";
 pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
 pub const CODE_CONTEXT: &str = "OxideCode";
+/// The text field of a Markdown editor: issue and pull request descriptions and comments.
+pub const MARKDOWN_EDITOR_CONTEXT: &str = "OxideMarkdownEditor";
 pub const SETTINGS_CONTEXT: &str = "OxideSettings";
 /// The workspace while Settings cover it, wherever the focus is.
 pub const SETTINGS_OPEN_CONTEXT: &str = "OxideSettingsOpen";
@@ -279,6 +290,15 @@ pub enum ShortcutActionId {
     TerminalZoomOut,
     TerminalZoomReset,
     SwitchTerminalBranch,
+    FormatBold,
+    FormatItalic,
+    FormatCode,
+    FormatLink,
+    FormatHeading,
+    FormatQuote,
+    FormatNumberedList,
+    FormatBulletedList,
+    FormatTaskList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,14 +307,16 @@ pub enum ShortcutCategory {
     ProjectsAndTerminals,
     SurfacesAndPanels,
     Code,
+    Formatting,
 }
 
 impl ShortcutCategory {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Navigation,
         Self::ProjectsAndTerminals,
         Self::SurfacesAndPanels,
         Self::Code,
+        Self::Formatting,
     ];
 
     pub fn label(self) -> &'static str {
@@ -303,6 +325,7 @@ impl ShortcutCategory {
             Self::ProjectsAndTerminals => "Projects & Terminals",
             Self::SurfacesAndPanels => "Surfaces & Panels",
             Self::Code => "Code",
+            Self::Formatting => "Formatting",
         }
     }
 }
@@ -312,6 +335,15 @@ pub enum ShortcutScope {
     Global,
     Code,
     Terminal,
+    /// The text field of a Markdown editor.
+    Markdown,
+}
+
+impl ShortcutScope {
+    /// Whether the shortcut can act while a Terminal has the focus.
+    pub fn reaches_terminal(self) -> bool {
+        matches!(self, Self::Global | Self::Terminal)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1135,6 +1167,71 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         default_binding: "Mod+Shift+Space",
         scope: ShortcutScope::Code,
     },
+    // The same keys as on GitHub where a keyboard layout allows them. GitHub's own list keys are
+    // Shift with a digit, which macOS reports as the symbol on that key instead.
+    ShortcutSpec {
+        id: ShortcutActionId::FormatBold,
+        category: ShortcutCategory::Formatting,
+        label: "Bold",
+        default_binding: "Mod+B",
+        scope: ShortcutScope::Markdown,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatItalic,
+        category: ShortcutCategory::Formatting,
+        label: "Italic",
+        default_binding: "Mod+I",
+        scope: ShortcutScope::Markdown,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatCode,
+        category: ShortcutCategory::Formatting,
+        label: "Code",
+        default_binding: "Mod+E",
+        scope: ShortcutScope::Markdown,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatLink,
+        category: ShortcutCategory::Formatting,
+        label: "Link",
+        default_binding: "Mod+K",
+        scope: ShortcutScope::Markdown,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatHeading,
+        category: ShortcutCategory::Formatting,
+        label: "Heading",
+        default_binding: "Mod+Alt+3",
+        scope: ShortcutScope::Markdown,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatQuote,
+        category: ShortcutCategory::Formatting,
+        label: "Quote",
+        default_binding: "Mod+Alt+.",
+        scope: ShortcutScope::Markdown,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatNumberedList,
+        category: ShortcutCategory::Formatting,
+        label: "Numbered list",
+        default_binding: "Mod+Alt+7",
+        scope: ShortcutScope::Markdown,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatBulletedList,
+        category: ShortcutCategory::Formatting,
+        label: "Bulleted list",
+        default_binding: "Mod+Alt+8",
+        scope: ShortcutScope::Markdown,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatTaskList,
+        category: ShortcutCategory::Formatting,
+        label: "Task list",
+        default_binding: "Mod+Alt+9",
+        scope: ShortcutScope::Markdown,
+    },
 ];
 
 pub type ShortcutOverrides = BTreeMap<ShortcutActionId, String>;
@@ -1651,6 +1748,15 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
         ShortcutActionId::SwitchTerminalBranch => Box::new(SwitchTerminalBranch),
+        ShortcutActionId::FormatBold => Box::new(FormatBold),
+        ShortcutActionId::FormatItalic => Box::new(FormatItalic),
+        ShortcutActionId::FormatCode => Box::new(FormatCode),
+        ShortcutActionId::FormatLink => Box::new(FormatLink),
+        ShortcutActionId::FormatHeading => Box::new(FormatHeading),
+        ShortcutActionId::FormatQuote => Box::new(FormatQuote),
+        ShortcutActionId::FormatNumberedList => Box::new(FormatNumberedList),
+        ShortcutActionId::FormatBulletedList => Box::new(FormatBulletedList),
+        ShortcutActionId::FormatTaskList => Box::new(FormatTaskList),
     }
 }
 
@@ -1799,6 +1905,8 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
             }
             ShortcutScope::Code => CODE_CONTEXT.to_string(),
             ShortcutScope::Terminal => TERMINAL_CONTEXT.to_string(),
+            // At the depth of the field itself, to come before its own keys.
+            ShortcutScope::Markdown => format!("{MARKDOWN_EDITOR_CONTEXT} > Input"),
         };
         let predicate = KeyBindingContextPredicate::parse(&context_expr)
             .ok()
@@ -3253,5 +3361,32 @@ mod tests {
                 "NewTerminal must stay bound in workspace context"
             );
         });
+    }
+
+    #[test]
+    fn formatting_shortcuts_share_no_keys_and_stay_out_of_the_terminal() {
+        let formatting: Vec<_> = SHORTCUT_SPECS
+            .iter()
+            .filter(|s| s.category == ShortcutCategory::Formatting)
+            .collect();
+        assert_eq!(formatting.len(), 9);
+        for spec in formatting {
+            assert_eq!(spec.scope, ShortcutScope::Markdown);
+            assert!(!spec.scope.reaches_terminal());
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect(spec.label);
+            // macOS reports Shift with a digit or a symbol as another key, which never matches.
+            assert!(!parsed.shift, "{}", spec.label);
+            for is_mac in [true, false] {
+                for other in SHORTCUT_SPECS.iter().filter(|other| other.id != spec.id) {
+                    assert!(
+                        ParsedShortcut::parse(other.default_binding)
+                            .is_none_or(|other| !other.same_on_os(&parsed, is_mac)),
+                        "{} and {} share their keys",
+                        spec.label,
+                        other.label
+                    );
+                }
+            }
+        }
     }
 }

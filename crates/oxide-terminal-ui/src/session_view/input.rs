@@ -13,7 +13,7 @@ use crate::completion_menu::CompletionMenu;
 use crate::history_modal::TerminalHistoryModal;
 use crate::model::{KITTY_DISAMBIGUATE, translate_pty_key};
 use oxide_ui::bridge::run_core;
-use oxide_ui::shortcuts::{SHORTCUT_SPECS, ShortcutActionId, ShortcutScope, ShortcutsGlobal};
+use oxide_ui::shortcuts::{SHORTCUT_SPECS, ShortcutActionId, ShortcutsGlobal};
 
 /// Returns whether `keystroke` should copy the active terminal selection on `os`.
 ///
@@ -174,7 +174,7 @@ impl TerminalSessionView {
                 let Some(spec) = SHORTCUT_SPECS.iter().find(|spec| spec.id == *id) else {
                     return false;
                 };
-                if spec.scope == ShortcutScope::Code {
+                if !spec.scope.reaches_terminal() {
                     return false;
                 }
                 let allowed_in_terminal = !parsed.is_terminal_conflict(is_mac)

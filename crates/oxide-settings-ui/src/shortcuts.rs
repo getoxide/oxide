@@ -4,8 +4,8 @@
 
 use gpui_kit::Keystroke;
 use oxide_ui::shortcuts::{
-    ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
-    ShortcutSpec, ShortcutsGlobal, format_shortcut, format_shortcut_parts,
+    ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutSpec,
+    ShortcutsGlobal, format_shortcut, format_shortcut_parts,
 };
 
 use crate::catalogue::Query;
@@ -17,6 +17,7 @@ pub fn category_name(category: ShortcutCategory) -> &'static str {
         ShortcutCategory::ProjectsAndTerminals => "Terminals",
         ShortcutCategory::SurfacesAndPanels => "Panels",
         ShortcutCategory::Code => "Code",
+        ShortcutCategory::Formatting => "Formatting",
     }
 }
 
@@ -202,7 +203,7 @@ fn row(shortcuts: &ShortcutsGlobal, spec: &ShortcutSpec, is_mac: bool) -> Shortc
         terminal_conflict: ParsedShortcut::parse(binding)
             .is_some_and(|parsed| parsed.is_terminal_conflict(is_mac))
             && (changed
-                || (spec.scope != ShortcutScope::Code
+                || (spec.scope.reaches_terminal()
                     && spec.id != ShortcutActionId::NewTerminalPicker)),
     }
 }
@@ -427,7 +428,7 @@ mod tests {
         );
         assert_eq!(
             labels(&defaults, "ctrl 3", false),
-            ["Select terminal 3", "Switch to file tab 3"]
+            ["Select terminal 3", "Switch to file tab 3", "Heading"]
         );
         for (category, name) in [
             (ShortcutCategory::Navigation, "navigation"),

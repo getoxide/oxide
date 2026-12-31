@@ -9,66 +9,122 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, KeyDownEvent,
-    ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window, div, px,
+    Action, AnyElement, App, Div, Entity, EntityInputHandler as _, InteractiveElement as _,
+    IntoElement as _, KeyDownEvent, ParentElement as _, SharedString, Styled as _,
+    TestSupportExt as _, Window, div, px,
 };
 
 use oxide_ui::assets::LucideIcon;
+use oxide_ui::shortcuts::{
+    FormatBold, FormatBulletedList, FormatCode, FormatHeading, FormatItalic, FormatLink,
+    FormatNumberedList, FormatQuote, FormatTaskList, MARKDOWN_EDITOR_CONTEXT, ShortcutActionId,
+    ShortcutsGlobal,
+};
 use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::markdown::{MarkdownContext, render_markdown};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MarkdownFormat {
-    Heading,
-    Bold,
-    Italic,
-    Quote,
-    Code,
-    Link,
-    Bullets,
-    Numbers,
-    Tasks,
-}
+use super::markdown_format::{MarkdownFormat, toggle_format};
 
-const TOOLBAR_ITEMS: &[(MarkdownFormat, &str, LucideIcon)] = &[
-    (MarkdownFormat::Heading, "Heading", LucideIcon::Heading),
-    (MarkdownFormat::Bold, "Bold", LucideIcon::Bold),
-    (MarkdownFormat::Italic, "Italic", LucideIcon::Italic),
-    (MarkdownFormat::Quote, "Quote", LucideIcon::Quote),
-    (MarkdownFormat::Code, "Code", LucideIcon::Code),
-    (MarkdownFormat::Link, "Link", LucideIcon::Link),
-    (MarkdownFormat::Bullets, "Bulleted list", LucideIcon::List),
+/// The toolbar: each button's format, icon and shortcut.
+const TOOLBAR_ITEMS: &[(MarkdownFormat, &str, LucideIcon, ShortcutActionId)] = &[
+    (
+        MarkdownFormat::Heading,
+        "Heading",
+        LucideIcon::Heading,
+        ShortcutActionId::FormatHeading,
+    ),
+    (
+        MarkdownFormat::Bold,
+        "Bold",
+        LucideIcon::Bold,
+        ShortcutActionId::FormatBold,
+    ),
+    (
+        MarkdownFormat::Italic,
+        "Italic",
+        LucideIcon::Italic,
+        ShortcutActionId::FormatItalic,
+    ),
+    (
+        MarkdownFormat::Quote,
+        "Quote",
+        LucideIcon::Quote,
+        ShortcutActionId::FormatQuote,
+    ),
+    (
+        MarkdownFormat::Code,
+        "Code",
+        LucideIcon::Code,
+        ShortcutActionId::FormatCode,
+    ),
+    (
+        MarkdownFormat::Link,
+        "Link",
+        LucideIcon::Link,
+        ShortcutActionId::FormatLink,
+    ),
+    (
+        MarkdownFormat::Bullets,
+        "Bulleted list",
+        LucideIcon::List,
+        ShortcutActionId::FormatBulletedList,
+    ),
     (
         MarkdownFormat::Numbers,
         "Numbered list",
         LucideIcon::ListOrdered,
+        ShortcutActionId::FormatNumberedList,
     ),
-    (MarkdownFormat::Tasks, "Task list", LucideIcon::ListTodo),
+    (
+        MarkdownFormat::Tasks,
+        "Task list",
+        LucideIcon::ListTodo,
+        ShortcutActionId::FormatTaskList,
+    ),
 ];
 
-/// Appends or wraps `value` with the requested Markdown formatting snippet.
-pub fn apply_markdown_format(value: &str, format: MarkdownFormat) -> String {
-    let prefix = if value.is_empty() || value.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    let inline_sep = if value.is_empty() || value.ends_with([' ', '\n', '\t']) {
-        ""
-    } else {
-        " "
-    };
-    match format {
-        MarkdownFormat::Heading => format!("{value}{prefix}### Heading"),
-        MarkdownFormat::Bold => format!("{value}{inline_sep}**bold**"),
-        MarkdownFormat::Italic => format!("{value}{inline_sep}*italic*"),
-        MarkdownFormat::Quote => format!("{value}{prefix}> quote"),
-        MarkdownFormat::Code => format!("{value}{inline_sep}`code`"),
-        MarkdownFormat::Link => format!("{value}{inline_sep}[text](url)"),
-        MarkdownFormat::Bullets => format!("{value}{prefix}- item"),
-        MarkdownFormat::Numbers => format!("{value}{prefix}1. item"),
-        MarkdownFormat::Tasks => format!("{value}{prefix}- [ ] task"),
-    }
+/// Applies `format` at the selection as one undo step, and gives the field the focus.
+fn format_selection(
+    textarea: &Entity<TextareaState>,
+    format: MarkdownFormat,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    textarea.update(cx, |state, cx| {
+        state.focus(window, cx);
+        // An input method is still composing text here: its own edit comes first.
+        if state.marked_text_range(window, cx).is_some() {
+            return;
+        }
+        let edit = toggle_format(&state.value(), state.selected_range(), format);
+        if !edit.range.is_empty() || !edit.text.is_empty() {
+            state.begin_undo_group();
+            state.set_selected_range(edit.range, cx);
+            state.replace(edit.text, window, cx);
+            state.set_selected_range(edit.selection, cx);
+            state.end_undo_group();
+        } else {
+            state.set_selected_range(edit.selection, cx);
+        }
+    });
+}
+
+/// Runs `format` when the field in `el` gets the action `A`.
+fn on_format<A: Action>(el: Div, textarea: &Entity<TextareaState>, format: MarkdownFormat) -> Div {
+    let textarea = textarea.clone();
+    el.on_action(move |_: &A, window, cx| format_selection(&textarea, format, window, cx))
+}
+
+fn with_format_actions(el: Div, textarea: &Entity<TextareaState>) -> Div {
+    let el = on_format::<FormatHeading>(el, textarea, MarkdownFormat::Heading);
+    let el = on_format::<FormatBold>(el, textarea, MarkdownFormat::Bold);
+    let el = on_format::<FormatItalic>(el, textarea, MarkdownFormat::Italic);
+    let el = on_format::<FormatQuote>(el, textarea, MarkdownFormat::Quote);
+    let el = on_format::<FormatCode>(el, textarea, MarkdownFormat::Code);
+    let el = on_format::<FormatLink>(el, textarea, MarkdownFormat::Link);
+    let el = on_format::<FormatBulletedList>(el, textarea, MarkdownFormat::Bullets);
+    let el = on_format::<FormatNumberedList>(el, textarea, MarkdownFormat::Numbers);
+    on_format::<FormatTaskList>(el, textarea, MarkdownFormat::Tasks)
 }
 
 pub type PreviewToggleCallback = Arc<dyn Fn(bool, &mut Window, &mut App) + Send + Sync>;
@@ -150,34 +206,25 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                         }),
                 )
                 .when(!preview, |row| {
-                    row.child(
-                        h_flex().gap(px(2.0)).items_center().flex_wrap().children(
-                            TOOLBAR_ITEMS
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, &(fmt, label, icon))| {
-                                    let ta = textarea.clone();
-                                    Button::new(SharedString::from(format!(
-                                        "{id_prefix}-fmt-{idx}"
-                                    )))
+                    row.child(h_flex().gap(px(2.0)).items_center().flex_wrap().children(
+                        TOOLBAR_ITEMS.iter().enumerate().map(
+                            |(idx, &(fmt, label, icon, shortcut))| {
+                                let ta = textarea.clone();
+                                let tooltip = cx
+                                    .global::<ShortcutsGlobal>()
+                                    .title_with_shortcut(label, shortcut);
+                                Button::new(SharedString::from(format!("{id_prefix}-fmt-{idx}")))
                                     .ghost()
                                     .xsmall()
                                     .icon(icon)
-                                    .tooltip(label)
+                                    .tooltip(tooltip)
                                     .disabled(disabled)
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            ta.update(cx, |state, cx| {
-                                                let cur = state.value().to_string();
-                                                let next = apply_markdown_format(&cur, fmt);
-                                                state.set_value(next, window, cx);
-                                                state.focus(window, cx);
-                                            });
-                                        },
-                                    )
-                                }),
+                                    .on_click(move |_, window, cx| {
+                                        format_selection(&ta, fmt, window, cx);
+                                    })
+                            },
                         ),
-                    )
+                    ))
                 }),
         )
         .child(if preview {
@@ -207,6 +254,8 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                 .w_full()
                 .min_w_0()
                 .p_1p5()
+                .key_context(MARKDOWN_EDITOR_CONTEXT)
+                .when(!disabled, |el| with_format_actions(el, &textarea))
                 .when_some(on_submit, |el, submit| {
                     el.capture_key_down(move |ev: &KeyDownEvent, window, cx| {
                         let m = &ev.keystroke.modifiers;
@@ -227,25 +276,4 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                 .into_any_element()
         })
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_markdown_snippets() {
-        assert_eq!(
-            apply_markdown_format("hello", MarkdownFormat::Bold),
-            "hello **bold**"
-        );
-        assert_eq!(
-            apply_markdown_format("hello", MarkdownFormat::Bullets),
-            "hello\n- item"
-        );
-        assert_eq!(
-            apply_markdown_format("", MarkdownFormat::Tasks),
-            "- [ ] task"
-        );
-    }
 }
