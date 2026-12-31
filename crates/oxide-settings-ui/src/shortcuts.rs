@@ -202,9 +202,8 @@ fn row(shortcuts: &ShortcutsGlobal, spec: &ShortcutSpec, is_mac: bool) -> Shortc
         shared_with: sharing.into_iter().map(|other| other.label).collect(),
         terminal_conflict: ParsedShortcut::parse(binding)
             .is_some_and(|parsed| parsed.is_terminal_conflict(is_mac))
-            && (changed
-                || (spec.scope.reaches_terminal()
-                    && spec.id != ShortcutActionId::NewTerminalPicker)),
+            && spec.scope.reaches_terminal()
+            && (changed || spec.id != ShortcutActionId::NewTerminalPicker),
     }
 }
 
@@ -428,7 +427,11 @@ mod tests {
         );
         assert_eq!(
             labels(&defaults, "ctrl 3", false),
-            ["Select terminal 3", "Switch to file tab 3", "Heading"]
+            if cfg!(target_os = "macos") {
+                vec!["Select terminal 3", "Switch to file tab 3", "Heading"]
+            } else {
+                vec!["Select terminal 3", "Switch to file tab 3"]
+            }
         );
         for (category, name) in [
             (ShortcutCategory::Navigation, "navigation"),

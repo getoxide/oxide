@@ -1168,7 +1168,8 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         scope: ShortcutScope::Code,
     },
     // The same keys as on GitHub where a keyboard layout allows them. GitHub's own list keys are
-    // Shift with a digit, which macOS reports as the symbol on that key instead.
+    // Shift with a digit, which arrives as the symbol on that key instead. Ctrl+Alt is AltGr on
+    // Windows and types a character with a digit on many layouts, so Alt stands alone there.
     ShortcutSpec {
         id: ShortcutActionId::FormatBold,
         category: ShortcutCategory::Formatting,
@@ -1201,35 +1202,55 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         id: ShortcutActionId::FormatHeading,
         category: ShortcutCategory::Formatting,
         label: "Heading",
-        default_binding: "Mod+Alt+3",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+3"
+        } else {
+            "Alt+3"
+        },
         scope: ShortcutScope::Markdown,
     },
     ShortcutSpec {
         id: ShortcutActionId::FormatQuote,
         category: ShortcutCategory::Formatting,
         label: "Quote",
-        default_binding: "Mod+Alt+.",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+."
+        } else {
+            "Alt+."
+        },
         scope: ShortcutScope::Markdown,
     },
     ShortcutSpec {
         id: ShortcutActionId::FormatNumberedList,
         category: ShortcutCategory::Formatting,
         label: "Numbered list",
-        default_binding: "Mod+Alt+7",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+7"
+        } else {
+            "Alt+7"
+        },
         scope: ShortcutScope::Markdown,
     },
     ShortcutSpec {
         id: ShortcutActionId::FormatBulletedList,
         category: ShortcutCategory::Formatting,
         label: "Bulleted list",
-        default_binding: "Mod+Alt+8",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+8"
+        } else {
+            "Alt+8"
+        },
         scope: ShortcutScope::Markdown,
     },
     ShortcutSpec {
         id: ShortcutActionId::FormatTaskList,
         category: ShortcutCategory::Formatting,
         label: "Task list",
-        default_binding: "Mod+Alt+9",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+9"
+        } else {
+            "Alt+9"
+        },
         scope: ShortcutScope::Markdown,
     },
 ];

@@ -7,7 +7,7 @@ pub mod detail_tabs;
 pub mod error_banner;
 pub mod github_link_drag;
 pub mod markdown_editor;
-pub mod markdown_format;
+pub(crate) mod markdown_format;
 pub mod people;
 pub mod reactions;
 pub mod search_field;

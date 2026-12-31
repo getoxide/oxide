@@ -1097,17 +1097,24 @@ fn markdown_shortcuts_format_while_typing(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn every_markdown_shortcut_formats_the_selection_and_undoes_in_one_step(cx: &mut TestAppContext) {
+    let block_keys = |key: &str| {
+        if cfg!(target_os = "macos") {
+            format!("alt-secondary-{key}")
+        } else {
+            format!("alt-{key}")
+        }
+    };
     let (handle, textarea) = open_format_editor(cx, false);
     for (keys, expected, selection) in [
-        ("secondary-b", "one **two**", 6..9),
-        ("secondary-i", "one *two*", 5..8),
-        ("secondary-e", "one `two`", 5..8),
-        ("secondary-k", "one [two](url)", 10..13),
-        ("alt-secondary-3", "### one two", 8..11),
-        ("alt-secondary-.", "> one two", 6..9),
-        ("alt-secondary-7", "1. one two", 7..10),
-        ("alt-secondary-8", "- one two", 6..9),
-        ("alt-secondary-9", "- [ ] one two", 10..13),
+        ("secondary-b".to_string(), "one **two**", 6..9),
+        ("secondary-i".to_string(), "one *two*", 5..8),
+        ("secondary-e".to_string(), "one `two`", 5..8),
+        ("secondary-k".to_string(), "one [two](url)", 10..13),
+        (block_keys("3"), "### one two", 8..11),
+        (block_keys("."), "> one two", 6..9),
+        (block_keys("7"), "1. one two", 7..10),
+        (block_keys("8"), "- one two", 6..9),
+        (block_keys("9"), "- [ ] one two", 10..13),
     ] {
         cx.update_window(handle, |_, window, cx| {
             textarea.update(cx, |s, cx| {
@@ -1118,7 +1125,7 @@ fn every_markdown_shortcut_formats_the_selection_and_undoes_in_one_step(cx: &mut
         })
         .expect("reset text");
 
-        cx.simulate_keystrokes(handle, keys);
+        cx.simulate_keystrokes(handle, &keys);
         cx.read_entity(&textarea, |s, _| {
             assert_eq!(s.value(), expected, "{keys}");
             assert_eq!(s.selected_range(), selection, "{keys}");
@@ -1156,6 +1163,6 @@ fn the_markdown_toolbar_formats_the_selection_and_keeps_undo(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn markdown_shortcuts_leave_a_disabled_editor_alone(cx: &mut TestAppContext) {
     let (handle, textarea) = open_format_editor(cx, true);
-    cx.simulate_keystrokes(handle, "secondary-b alt-secondary-8");
+    cx.simulate_keystrokes(handle, "secondary-b secondary-i");
     cx.read_entity(&textarea, |s, _| assert_eq!(s.value(), ""));
 }

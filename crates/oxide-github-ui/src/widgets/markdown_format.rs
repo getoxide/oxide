@@ -89,7 +89,8 @@ impl Edit {
 
 /// Joins `edits` into one replacement and moves `selection` along with the text around it.
 fn finish(value: &str, mut edits: Vec<Edit>, selection: Range<usize>) -> FormatEdit {
-    edits.sort_by_key(|edit| edit.range.start);
+    // What is inserted at a place comes before what is deleted from there.
+    edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
     let moved = |offset: usize| {
         let (mut added, mut removed) = (0, 0);
         for edit in &edits {
@@ -200,8 +201,57 @@ impl Inline {
     /// Whether `text` holds nothing this format could apply to.
     fn is_blank(self, text: &str) -> bool {
         text.chars()
-            .all(|c| c.is_whitespace() || (c == '*' && self != Self::Code))
+            .all(|c| c.is_whitespace() || (matches!(c, '*' | '_') && self != Self::Code))
     }
+
+    /// Whether a run of `len` emphasis characters holds this format: two are bold, one is italic
+    /// and three are both.
+    fn is_in_run(self, len: usize) -> bool {
+        match self {
+            Self::Bold => len >= 2,
+            Self::Italic => len % 2 == 1,
+            Self::Code => false,
+        }
+    }
+}
+
+/// Whether the line `below` goes on with the paragraph, list item or quote of the line `above`.
+fn continues(above: &str, below: &str) -> bool {
+    let (first, second) = (LinePrefix::parse(above), LinePrefix::parse(below));
+    let is_written = |line: &str, prefix: &LinePrefix| !line[prefix.marker.end..].trim().is_empty();
+    is_written(above, &first)
+        && is_written(below, &second)
+        && first.kind != Some(Marker::Heading)
+        && second.kind.is_none()
+        && first.quote.is_some() == second.quote.is_some()
+        && !is_fence(above)
+        && !is_fence(below)
+}
+
+/// The paragraph, list item or heading around `offset`: how far a delimiter can reach its pair.
+fn block_around(value: &str, offset: usize) -> Range<usize> {
+    let mut first = line_start(value, offset)..line_end(value, offset);
+    let mut last = first.clone();
+    while first.start > 0 {
+        let above = line_start(value, first.start - 1)..first.start - 1;
+        if !continues(&value[above.clone()], &value[first.clone()]) {
+            break;
+        }
+        first = above;
+    }
+    while last.end < value.len() {
+        let below = last.end + 1..line_end(value, last.end + 1);
+        if !continues(&value[last.clone()], &value[below.clone()]) {
+            break;
+        }
+        last = below;
+    }
+    first.start..last.end
+}
+
+/// Where the content of `block` starts, after a list marker or quote mark.
+fn content_start(value: &str, block: &Range<usize>) -> usize {
+    block.start + LinePrefix::parse(&value[block.clone()]).marker.end
 }
 
 /// A formatted part of the text: its two delimiters, around what they format.
@@ -212,12 +262,21 @@ struct Span {
 }
 
 impl Span {
+    /// The span with its delimiters.
+    fn whole(&self) -> Range<usize> {
+        self.open.start..self.close.end
+    }
+
     fn encloses(&self, range: &Range<usize>) -> bool {
         self.open.end <= range.start && range.end <= self.close.start
     }
 
     fn is_within(&self, range: &Range<usize>) -> bool {
         range.start <= self.open.start && self.close.end <= range.end
+    }
+
+    fn overlaps(&self, range: &Range<usize>) -> bool {
+        self.open.start < range.end && range.start < self.close.end
     }
 }
 
@@ -229,15 +288,25 @@ struct Run {
     can_close: bool,
 }
 
-/// Every span of `style` in one line of `value`.
+/// Every span of `style` in one block of `value`.
+fn spans(value: &str, block: &Range<usize>, selection: &Range<usize>, style: Inline) -> Vec<Span> {
+    scan(value, block, selection, style).0
+}
+
+/// Every span of `style` in one block of `value`, and the emphasis runs left without a pair.
 ///
 /// A delimiter that touches the selection counts even where Markdown would not accept it yet, so
 /// a format that was just started (`**|**`) or ends in a space (`**bold |**`) is still found.
-fn spans(value: &str, line: &Range<usize>, selection: &Range<usize>, style: Inline) -> Vec<Span> {
+fn scan(
+    value: &str,
+    block: &Range<usize>,
+    selection: &Range<usize>,
+    style: Inline,
+) -> (Vec<Span>, Vec<Range<usize>>) {
     let bytes = value.as_bytes();
     let run_end = |from: usize, byte: u8| {
         let mut end = from;
-        while end < line.end
+        while end < block.end
             && bytes[end] == byte
             && (end == from || (end != selection.start && end != selection.end))
         {
@@ -247,16 +316,16 @@ fn spans(value: &str, line: &Range<usize>, selection: &Range<usize>, style: Inli
     };
 
     let mut code = Vec::new();
-    let mut stars = Vec::new();
-    let mut at = line.start;
-    while at < line.end {
+    let (mut stars, mut underscores) = (Vec::new(), Vec::new());
+    let mut at = block.start;
+    while at < block.end {
         match bytes[at] {
             b'\\' => at += 2,
             b'`' => {
                 let open = at..run_end(at, b'`');
                 let mut next = open.end;
                 let mut close = None;
-                while next < line.end {
+                while next < block.end {
                     if bytes[next] == b'`' {
                         let run = next..run_end(next, b'`');
                         next = run.end;
@@ -274,29 +343,47 @@ fn spans(value: &str, line: &Range<usize>, selection: &Range<usize>, style: Inli
                     code.push(Span { open, close });
                 }
             }
-            b'*' => {
-                let range = at..run_end(at, b'*');
+            byte @ (b'*' | b'_') => {
+                let range = at..run_end(at, byte);
                 at = range.end;
-                let before = value[line.start..range.start].chars().next_back();
-                let after = value[range.end..line.end].chars().next();
-                stars.push(Run {
-                    can_open: after.is_some_and(|c| !c.is_whitespace())
+                let before = value[block.start..range.start].chars().next_back();
+                let after = value[range.end..block.end].chars().next();
+                let is_written = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+                // An underscore inside a word is only one of its characters.
+                let is_word =
+                    |c: Option<char>| byte == b'_' && c.is_some_and(char::is_alphanumeric);
+                let run = Run {
+                    can_open: (is_written(after) && !is_word(before))
                         || range.end == selection.start,
-                    can_close: before.is_some_and(|c| !c.is_whitespace())
+                    can_close: (is_written(before) && !is_word(after))
                         || range.start == selection.end,
                     range,
-                });
+                };
+                if byte == b'*' {
+                    stars.push(run);
+                } else {
+                    underscores.push(run);
+                }
             }
             _ => at += 1,
         }
     }
     if style == Inline::Code {
-        return code;
+        return (code, Vec::new());
     }
 
+    let (mut found, mut unpaired) = pair_runs(stars, style);
+    let (more, rest) = pair_runs(underscores, style);
+    found.extend(more);
+    unpaired.extend(rest);
+    (found, unpaired)
+}
+
+/// Pairs the runs of one emphasis character, innermost first as Markdown does.
+fn pair_runs(runs: Vec<Run>, style: Inline) -> (Vec<Span>, Vec<Range<usize>>) {
     let mut found = Vec::new();
     let mut openers: Vec<Range<usize>> = Vec::new();
-    for run in stars {
+    for run in runs {
         let mut rest = run.range;
         while run.can_close
             && !rest.is_empty()
@@ -324,18 +411,18 @@ fn spans(value: &str, line: &Range<usize>, selection: &Range<usize>, style: Inli
             openers.push(rest);
         }
     }
-    found
+    (found, openers)
 }
 
 /// `part` without a delimiter at one end whose pair is right outside the other end, which is what
-/// a selection over several lines holds of its first and last formatted parts.
+/// a selection over several blocks holds of its first and last formatted parts.
 fn without_edge_delimiter(
     value: &str,
-    line: &Range<usize>,
+    block: &Range<usize>,
     part: Range<usize>,
     style: Inline,
 ) -> Range<usize> {
-    for span in spans(value, line, &part, style) {
+    for span in spans(value, block, &part, style) {
         if span.open.end <= part.start
             && part.start < span.close.start
             && span.close.end <= part.end
@@ -354,65 +441,132 @@ fn without_edge_delimiter(
     part
 }
 
+/// `part` with all of every code span it touches: emphasis inside code is only text.
+fn around_code(
+    value: &str,
+    block: &Range<usize>,
+    mut part: Range<usize>,
+    style: Inline,
+) -> Range<usize> {
+    if style == Inline::Code {
+        return part;
+    }
+    while let Some(span) = spans(value, block, &part, Inline::Code)
+        .into_iter()
+        .find(|span| span.overlaps(&part) && !span.is_within(&part))
+    {
+        part = part.start.min(span.open.start)..part.end.max(span.close.end);
+    }
+    part
+}
+
+/// `part` with all of every other emphasis it covers half of, since two spans cannot cross.
+fn around_crossed(
+    value: &str,
+    block: &Range<usize>,
+    mut part: Range<usize>,
+    style: Inline,
+) -> Range<usize> {
+    let Some(other) = other_emphasis(style) else {
+        return part;
+    };
+    while let Some(span) = spans(value, block, &part, other)
+        .into_iter()
+        .find(|span| span.overlaps(&part) && !span.encloses(&part) && !span.is_within(&part))
+    {
+        part = part.start.min(span.open.start)..part.end.max(span.close.end);
+    }
+    part
+}
+
+fn other_emphasis(style: Inline) -> Option<Inline> {
+    match style {
+        Inline::Bold => Some(Inline::Italic),
+        Inline::Italic => Some(Inline::Bold),
+        Inline::Code => None,
+    }
+}
+
 fn toggle_inline(value: &str, selection: Range<usize>, style: Inline) -> FormatEdit {
     if selection.is_empty() {
         return toggle_inline_at_caret(value, selection.start, style);
     }
-    // Emphasis cannot cross a list item or a paragraph, so each line is formatted by itself.
-    let parts: Vec<(Range<usize>, Range<usize>)> = lines(value, &selection)
-        .into_iter()
-        .filter_map(|line| {
-            let content = line.start + LinePrefix::parse(&value[line.clone()]).marker.end;
-            let start = selection.start.max(content);
-            let end = selection.end.min(line.end).max(start);
-            let part = trimmed(value, start..end);
-            let part = without_edge_delimiter(value, &line, part, style);
-            (!part.is_empty()).then_some((line, part))
-        })
-        .collect();
-    let (Some((_, first)), Some((_, last))) = (parts.first(), parts.last()) else {
-        return finish(value, Vec::new(), selection);
-    };
-    let kept = first.start..last.end;
-
-    let active: Vec<Option<Vec<Edit>>> = parts
-        .iter()
-        .map(|(line, part)| remove_inline(value, line, part, style))
-        .collect();
-    let all_active = active.iter().all(Option::is_some);
-    let mut edits = Vec::new();
-    for ((line, part), removal) in parts.iter().zip(active) {
-        match removal {
-            Some(removal) if all_active => edits.extend(removal),
-            Some(_) => {}
-            None => edits.extend(add_inline(value, line, part, style)),
+    // Emphasis cannot leave a paragraph or a list item, so each is formatted by itself.
+    let mut parts: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    let mut at = selection.start;
+    while at <= selection.end {
+        let block = block_around(value, at);
+        at = block.end + 1;
+        let start = selection.start.max(content_start(value, &block));
+        let end = selection.end.min(block.end).max(start);
+        let part = trimmed(value, start..end);
+        if !part.is_empty() {
+            let part = around_code(value, &block, part, style);
+            let part = without_edge_delimiter(value, &block, part, style);
+            parts.push((block, part));
         }
     }
+
+    let removals: Vec<Option<Vec<Edit>>> = parts
+        .iter()
+        .map(|(block, part)| remove_inline(value, block, part, style))
+        .collect();
+    let edits = if removals.iter().all(Option::is_some) {
+        removals.into_iter().flatten().flatten().collect()
+    } else {
+        let mut edits = Vec::new();
+        for ((block, part), removal) in parts.iter_mut().zip(removals) {
+            if removal.is_none() {
+                *part = around_crossed(value, block, part.clone(), style);
+                edits.extend(add_inline(value, block, part, style));
+            }
+        }
+        edits
+    };
+    let kept = match (parts.first(), parts.last()) {
+        (Some((_, first)), Some((_, last))) => first.start..last.end,
+        _ => selection,
+    };
     finish(value, edits, kept)
 }
 
 fn toggle_inline_at_caret(value: &str, caret: usize, style: Inline) -> FormatEdit {
-    let line = line_start(value, caret)..line_end(value, caret);
-    let content = line.start + LinePrefix::parse(&value[line.clone()]).marker.end;
-    let caret = caret.max(content);
+    let block = block_around(value, caret);
+    // The block's first line can only be formatted after its marker.
+    let caret = caret.max(content_start(value, &block));
     let here = caret..caret;
+    let jump = |to: usize| finish(value, Vec::new(), to..to);
 
     if let Some(word) = word_around(value, caret) {
-        let edits = remove_inline(value, &line, &word, style)
-            .unwrap_or_else(|| add_inline(value, &line, &word, style));
+        let word = around_code(value, &block, word, style);
+        let edits = remove_inline(value, &block, &word, style).unwrap_or_else(|| {
+            let word = around_crossed(value, &block, word, style);
+            add_inline(value, &block, &word, style)
+        });
         return finish(value, edits, here);
     }
-    if let Some(edits) = remove_inline(value, &line, &here, style) {
+    let spans = spans(value, &block, &here, style);
+    if let Some(span) = innermost(&spans, &here) {
+        // At the end of another emphasis inside this one, both can only end together.
+        if style.is_blank(&value[caret..span.close.start])
+            && nested_around(value, &block, span, &here, style).is_some()
+        {
+            return jump(span.close.end);
+        }
+        let edits = remove_inline(value, &block, &here, style).unwrap_or_default();
         return finish(value, edits, here);
     }
     // Right outside a formatted part, step back into it instead of opening a second one.
-    for span in spans(value, &line, &here, style) {
+    for span in &spans {
         if span.close.end == caret {
-            return finish(value, Vec::new(), span.close.start..span.close.start);
+            return jump(span.close.start);
         }
         if span.open.start == caret {
-            return finish(value, Vec::new(), span.open.end..span.open.end);
+            return jump(span.open.end);
         }
+    }
+    if let Some(edit) = end_format_from_above(value, &block, caret, style) {
+        return edit;
     }
     let edits = vec![
         Edit::insert(caret, style.delimiter(), Side::Before),
@@ -421,15 +575,99 @@ fn toggle_inline_at_caret(value: &str, caret: usize, style: Inline) -> FormatEdi
     finish(value, edits, here)
 }
 
+/// Ends a format that was started in an earlier paragraph or list item, where the caret has only
+/// its closing delimiter left in front. Every block in between gets its own pair.
+fn end_format_from_above(
+    value: &str,
+    block: &Range<usize>,
+    caret: usize,
+    style: Inline,
+) -> Option<FormatEdit> {
+    let stars = |range: &Range<usize>| value[range.clone()].bytes().all(|b| b == b'*');
+    let run = value[caret..block.end]
+        .bytes()
+        .take_while(|b| *b == b'*')
+        .count();
+    if !style.is_in_run(run) {
+        return None;
+    }
+    let len = style.delimiter().len();
+    let pair = |part: &Range<usize>| {
+        [
+            Edit::insert(part.start, style.delimiter(), Side::Before),
+            Edit::insert(part.end, style.delimiter(), Side::Before),
+        ]
+    };
+
+    let mut edits = vec![Edit::delete(caret..caret + len, Side::After)];
+    let part = trimmed(value, content_start(value, block)..caret);
+    if !part.is_empty() {
+        edits.extend(pair(&part));
+    }
+    let mut start = block.start;
+    while start > 0 {
+        let above = block_around(value, start - 1);
+        start = above.start;
+        let end = above.end..above.end;
+        let (_, unpaired) = scan(value, &above, &end, style);
+        let opener = unpaired
+            .into_iter()
+            .rev()
+            .find(|run| style.is_in_run(run.len()) && stars(run));
+        if let Some(opener) = opener {
+            let part = trimmed(value, opener.end..above.end);
+            edits.push(if part.is_empty() {
+                Edit::delete(opener.end - len..opener.end, Side::Before)
+            } else {
+                Edit::insert(part.end, style.delimiter(), Side::Before)
+            });
+            return Some(finish(value, edits, caret..caret));
+        }
+        let part = trimmed(
+            value,
+            content_start(value, &above).min(above.end)..above.end,
+        );
+        if !part.is_empty() {
+            edits.extend(add_inline(value, &above, &part, style));
+        }
+    }
+    None
+}
+
+fn innermost<'a>(spans: &'a [Span], part: &Range<usize>) -> Option<&'a Span> {
+    spans
+        .iter()
+        .filter(|span| span.encloses(part))
+        .min_by_key(|span| span.close.start - span.open.end)
+}
+
+/// The other emphasis around `part` inside `span`, unless the two share their whole text.
+fn nested_around(
+    value: &str,
+    block: &Range<usize>,
+    span: &Span,
+    part: &Range<usize>,
+    style: Inline,
+) -> Option<Range<usize>> {
+    spans(value, block, part, other_emphasis(style)?)
+        .into_iter()
+        .filter(|other| other.encloses(part) && span.encloses(&other.whole()))
+        .find(|other| {
+            !style.is_blank(&value[span.open.end..other.open.start])
+                || !style.is_blank(&value[other.close.end..span.close.start])
+        })
+        .map(|other| other.whole())
+}
+
 /// The edits that take `style` off `part`, or `None` when it does not have it. The rest of a
 /// longer formatted part keeps it.
 fn remove_inline(
     value: &str,
-    line: &Range<usize>,
+    block: &Range<usize>,
     part: &Range<usize>,
     style: Inline,
 ) -> Option<Vec<Edit>> {
-    let spans = spans(value, line, part, style);
+    let spans = spans(value, block, part, style);
     if !part.is_empty()
         && let Some(span) = spans.iter().find(|span| {
             span.is_within(part)
@@ -443,10 +681,9 @@ fn remove_inline(
         ]);
     }
 
-    let span = spans
-        .iter()
-        .filter(|span| span.encloses(part))
-        .min_by_key(|span| span.close.start - span.open.end)?;
+    let span = innermost(&spans, part)?;
+    // Splitting inside another emphasis would cross it, so all of that one is taken out.
+    let part = nested_around(value, block, span, part, style).unwrap_or_else(|| part.clone());
     let left = &value[span.open.end..part.start];
     let right = &value[part.end..span.close.start];
     let delimiter = &value[span.open.clone()];
@@ -468,11 +705,11 @@ fn remove_inline(
 }
 
 /// The edits that give `style` to all of `part`, joining the parts that already have it.
-fn add_inline(value: &str, line: &Range<usize>, part: &Range<usize>, style: Inline) -> Vec<Edit> {
+fn add_inline(value: &str, block: &Range<usize>, part: &Range<usize>, style: Inline) -> Vec<Edit> {
     let mut open = Some(Edit::insert(part.start, style.delimiter(), Side::Before));
     let mut close = Some(Edit::insert(part.end, style.delimiter(), Side::After));
     let mut joined = Vec::new();
-    for span in spans(value, line, part, style) {
+    for span in spans(value, block, part, style) {
         if span.is_within(part) {
             joined.push(Edit::delete(span.open, Side::Before));
             joined.push(Edit::delete(span.close, Side::After));
@@ -531,9 +768,30 @@ fn toggle_code_block(value: &str, selection: Range<usize>) -> FormatEdit {
     finish(value, edits, selection)
 }
 
-/// Makes the selected text a link and selects the part that is still to be written.
+/// The address of the link that `part` is in.
+fn link_address(value: &str, part: &Range<usize>) -> Option<Range<usize>> {
+    let line = line_start(value, part.start)..line_end(value, part.start);
+    let text = &value[line.clone()];
+    text.match_indices("](").find_map(|(middle, _)| {
+        let start = line.start + text[..middle].rfind('[')?;
+        let address = line.start + middle + 2;
+        let end = address + value[address..line.end].find(')')?;
+        let is_inside = if part.is_empty() {
+            start < part.start && part.end <= end
+        } else {
+            start <= part.start && part.end <= end + 1
+        };
+        is_inside.then_some(address..end)
+    })
+}
+
+/// Makes the selected text a link and selects the part that is still to be written. In a link,
+/// selects its address.
 fn insert_link(value: &str, selection: Range<usize>) -> FormatEdit {
     const URL: &str = "url";
+    if let Some(address) = link_address(value, &selection) {
+        return finish(value, Vec::new(), address);
+    }
     let part = if selection.is_empty() {
         word_around(value, selection.start).unwrap_or(selection)
     } else {
@@ -681,11 +939,8 @@ fn toggle_quote(value: &str, selection: Range<usize>) -> FormatEdit {
             )),
             None if !remove => {
                 // A blank line needs the mark too, or it would split the quote in two.
-                let mark = if line.is_empty() && !single {
-                    ">"
-                } else {
-                    "> "
-                };
+                let is_blank = value[line.clone()].trim_end_matches('\r').is_empty();
+                let mark = if is_blank && !single { ">" } else { "> " };
                 Some(Edit::insert(line.start, mark, Side::Before))
             }
             _ => None,
@@ -821,13 +1076,16 @@ mod tests {
     }
 
     #[test]
-    fn several_lines_are_formatted_one_by_one() {
+    fn each_paragraph_and_list_item_is_formatted_by_itself() {
         check(
             MarkdownFormat::Bold,
             &[
                 ("«- one\n\n- two»", "- **«one**\n\n- **two»**"),
                 ("- **«one**\n\n- **two»**", "- «one\n\n- two»"),
-                ("«**one**\ntwo»", "«**one**\n**two»**"),
+                ("«one\ntwo»", "**«one\ntwo»**"),
+                ("**«one\ntwo»**", "«one\ntwo»"),
+                ("«**one**\ntwo»", "**«one\ntwo»**"),
+                ("> «one\n> two»", "> **«one\n> two»**"),
                 ("«one\n»two", "**«one»**\ntwo"),
             ],
         );
@@ -860,6 +1118,11 @@ mod tests {
                 ("see «docs» now", "see [docs](«url») now"),
                 ("see do|cs now", "see [docs](«url») now"),
                 ("«https://example.com»", "[|](https://example.com)"),
+                // In a link the command goes on to its address.
+                ("see [docs|](url) now", "see [docs](«url») now"),
+                ("see [do|cs](url) now", "see [docs](«url») now"),
+                ("«[docs](url)»", "[docs](«url»)"),
+                ("[docs](url)|", "[docs](url)[|](url)"),
             ],
         );
     }
@@ -910,5 +1173,102 @@ mod tests {
                 (">> one|", "> one|"),
             ],
         );
+    }
+
+    #[test]
+    fn a_format_ends_after_new_lines_were_typed_in_it() {
+        check(
+            MarkdownFormat::Bold,
+            &[
+                ("**hi\nthere|**", "**hi\nthere**|"),
+                ("**hi\n\nthere|**", "**hi**\n\n**there**|"),
+                ("**hi\n\nthere |**", "**hi**\n\n**there** |"),
+                ("**hi\n\n|**", "**hi**\n\n|"),
+                ("**\n\nhi|**", "\n\n**hi**|"),
+                ("- **a\n- b\n- c|**", "- **a**\n- **b**\n- **c**|"),
+            ],
+        );
+        check(
+            MarkdownFormat::Italic,
+            &[
+                ("*hi\nthere|*", "*hi\nthere*|"),
+                ("*hi\n\nthere|*", "*hi*\n\n*there*|"),
+            ],
+        );
+    }
+
+    #[test]
+    fn formats_never_cross_each_other() {
+        check(
+            MarkdownFormat::Bold,
+            &[
+                ("`a «b` c»", "**«`a b` c»**"),
+                ("`a b|c`", "**`a b|c`**"),
+                ("**«`ab`»**", "«`ab`»"),
+            ],
+        );
+        check(
+            MarkdownFormat::Italic,
+            &[
+                ("**a «b** c»", "*«**a b** c»*"),
+                ("*a **b|***", "*a **b***|"),
+                ("***«x»** y*", "**«x»** *y*"),
+            ],
+        );
+    }
+
+    #[test]
+    fn underscore_emphasis_is_found_and_underscores_in_words_are_not() {
+        check(
+            MarkdownFormat::Italic,
+            &[("_«x»_", "«x»"), ("«_x_»", "«x»"), ("«a_b_c»", "*«a_b_c»*")],
+        );
+        check(MarkdownFormat::Bold, &[("__«x»__", "«x»")]);
+    }
+
+    #[test]
+    fn every_short_text_gives_a_valid_edit() {
+        let formats = [
+            MarkdownFormat::Heading,
+            MarkdownFormat::Bold,
+            MarkdownFormat::Italic,
+            MarkdownFormat::Quote,
+            MarkdownFormat::Code,
+            MarkdownFormat::Link,
+            MarkdownFormat::Bullets,
+            MarkdownFormat::Numbers,
+            MarkdownFormat::Tasks,
+        ];
+        let mut texts = vec![String::new()];
+        let mut last = texts.clone();
+        for _ in 0..4 {
+            last = last
+                .iter()
+                .flat_map(|text| {
+                    ["é", " ", "\n", "\n\n", "**", "*", "_", "`", "- "]
+                        .map(|part| format!("{text}{part}"))
+                })
+                .collect();
+            texts.extend(last.iter().cloned());
+        }
+        for text in texts {
+            let ends: Vec<usize> = (0..=text.len())
+                .filter(|at| text.is_char_boundary(*at))
+                .collect();
+            for (index, start) in ends.iter().enumerate() {
+                for end in &ends[index..] {
+                    for format in formats {
+                        let edit = toggle_format(&text, *start..*end, format);
+                        let mut next = text.clone();
+                        next.replace_range(edit.range, &edit.text);
+                        assert!(
+                            next.get(edit.selection.clone()).is_some(),
+                            "{format:?} on {text:?} at {start}..{end}: {:?} in {next:?}",
+                            edit.selection
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -25,62 +25,80 @@ use oxide_ui::widgets::markdown::{MarkdownContext, render_markdown};
 
 use super::markdown_format::{MarkdownFormat, toggle_format};
 
-/// The toolbar: each button's format, icon and shortcut.
-const TOOLBAR_ITEMS: &[(MarkdownFormat, &str, LucideIcon, ShortcutActionId)] = &[
-    (
-        MarkdownFormat::Heading,
-        "Heading",
-        LucideIcon::Heading,
-        ShortcutActionId::FormatHeading,
-    ),
-    (
-        MarkdownFormat::Bold,
-        "Bold",
-        LucideIcon::Bold,
-        ShortcutActionId::FormatBold,
-    ),
-    (
-        MarkdownFormat::Italic,
-        "Italic",
-        LucideIcon::Italic,
-        ShortcutActionId::FormatItalic,
-    ),
-    (
-        MarkdownFormat::Quote,
-        "Quote",
-        LucideIcon::Quote,
-        ShortcutActionId::FormatQuote,
-    ),
-    (
-        MarkdownFormat::Code,
-        "Code",
-        LucideIcon::Code,
-        ShortcutActionId::FormatCode,
-    ),
-    (
-        MarkdownFormat::Link,
-        "Link",
-        LucideIcon::Link,
-        ShortcutActionId::FormatLink,
-    ),
-    (
-        MarkdownFormat::Bullets,
-        "Bulleted list",
-        LucideIcon::List,
-        ShortcutActionId::FormatBulletedList,
-    ),
-    (
-        MarkdownFormat::Numbers,
-        "Numbered list",
-        LucideIcon::ListOrdered,
-        ShortcutActionId::FormatNumberedList,
-    ),
-    (
-        MarkdownFormat::Tasks,
-        "Task list",
-        LucideIcon::ListTodo,
-        ShortcutActionId::FormatTaskList,
-    ),
+/// One formatting command: its toolbar button and its shortcut.
+struct FormatCommand {
+    format: MarkdownFormat,
+    label: &'static str,
+    icon: LucideIcon,
+    shortcut: ShortcutActionId,
+    /// [`on_format`] for the action of `shortcut`.
+    listen: fn(Div, &Entity<TextareaState>, MarkdownFormat) -> Div,
+}
+
+const FORMAT_COMMANDS: &[FormatCommand] = &[
+    FormatCommand {
+        format: MarkdownFormat::Heading,
+        label: "Heading",
+        icon: LucideIcon::Heading,
+        shortcut: ShortcutActionId::FormatHeading,
+        listen: on_format::<FormatHeading>,
+    },
+    FormatCommand {
+        format: MarkdownFormat::Bold,
+        label: "Bold",
+        icon: LucideIcon::Bold,
+        shortcut: ShortcutActionId::FormatBold,
+        listen: on_format::<FormatBold>,
+    },
+    FormatCommand {
+        format: MarkdownFormat::Italic,
+        label: "Italic",
+        icon: LucideIcon::Italic,
+        shortcut: ShortcutActionId::FormatItalic,
+        listen: on_format::<FormatItalic>,
+    },
+    FormatCommand {
+        format: MarkdownFormat::Quote,
+        label: "Quote",
+        icon: LucideIcon::Quote,
+        shortcut: ShortcutActionId::FormatQuote,
+        listen: on_format::<FormatQuote>,
+    },
+    FormatCommand {
+        format: MarkdownFormat::Code,
+        label: "Code",
+        icon: LucideIcon::Code,
+        shortcut: ShortcutActionId::FormatCode,
+        listen: on_format::<FormatCode>,
+    },
+    FormatCommand {
+        format: MarkdownFormat::Link,
+        label: "Link",
+        icon: LucideIcon::Link,
+        shortcut: ShortcutActionId::FormatLink,
+        listen: on_format::<FormatLink>,
+    },
+    FormatCommand {
+        format: MarkdownFormat::Bullets,
+        label: "Bulleted list",
+        icon: LucideIcon::List,
+        shortcut: ShortcutActionId::FormatBulletedList,
+        listen: on_format::<FormatBulletedList>,
+    },
+    FormatCommand {
+        format: MarkdownFormat::Numbers,
+        label: "Numbered list",
+        icon: LucideIcon::ListOrdered,
+        shortcut: ShortcutActionId::FormatNumberedList,
+        listen: on_format::<FormatNumberedList>,
+    },
+    FormatCommand {
+        format: MarkdownFormat::Tasks,
+        label: "Task list",
+        icon: LucideIcon::ListTodo,
+        shortcut: ShortcutActionId::FormatTaskList,
+        listen: on_format::<FormatTaskList>,
+    },
 ];
 
 /// Applies `format` at the selection as one undo step, and gives the field the focus.
@@ -116,15 +134,9 @@ fn on_format<A: Action>(el: Div, textarea: &Entity<TextareaState>, format: Markd
 }
 
 fn with_format_actions(el: Div, textarea: &Entity<TextareaState>) -> Div {
-    let el = on_format::<FormatHeading>(el, textarea, MarkdownFormat::Heading);
-    let el = on_format::<FormatBold>(el, textarea, MarkdownFormat::Bold);
-    let el = on_format::<FormatItalic>(el, textarea, MarkdownFormat::Italic);
-    let el = on_format::<FormatQuote>(el, textarea, MarkdownFormat::Quote);
-    let el = on_format::<FormatCode>(el, textarea, MarkdownFormat::Code);
-    let el = on_format::<FormatLink>(el, textarea, MarkdownFormat::Link);
-    let el = on_format::<FormatBulletedList>(el, textarea, MarkdownFormat::Bullets);
-    let el = on_format::<FormatNumberedList>(el, textarea, MarkdownFormat::Numbers);
-    on_format::<FormatTaskList>(el, textarea, MarkdownFormat::Tasks)
+    FORMAT_COMMANDS.iter().fold(el, |el, command| {
+        (command.listen)(el, textarea, command.format)
+    })
 }
 
 pub type PreviewToggleCallback = Arc<dyn Fn(bool, &mut Window, &mut App) + Send + Sync>;
@@ -207,23 +219,22 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                 )
                 .when(!preview, |row| {
                     row.child(h_flex().gap(px(2.0)).items_center().flex_wrap().children(
-                        TOOLBAR_ITEMS.iter().enumerate().map(
-                            |(idx, &(fmt, label, icon, shortcut))| {
-                                let ta = textarea.clone();
-                                let tooltip = cx
-                                    .global::<ShortcutsGlobal>()
-                                    .title_with_shortcut(label, shortcut);
-                                Button::new(SharedString::from(format!("{id_prefix}-fmt-{idx}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(icon)
-                                    .tooltip(tooltip)
-                                    .disabled(disabled)
-                                    .on_click(move |_, window, cx| {
-                                        format_selection(&ta, fmt, window, cx);
-                                    })
-                            },
-                        ),
+                        FORMAT_COMMANDS.iter().enumerate().map(|(idx, command)| {
+                            let ta = textarea.clone();
+                            let tooltip = cx
+                                .global::<ShortcutsGlobal>()
+                                .title_with_shortcut(command.label, command.shortcut);
+                            let format = command.format;
+                            Button::new(SharedString::from(format!("{id_prefix}-fmt-{idx}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(command.icon)
+                                .tooltip(tooltip)
+                                .disabled(disabled)
+                                .on_click(move |_, window, cx| {
+                                    format_selection(&ta, format, window, cx);
+                                })
+                        }),
                     ))
                 }),
         )
