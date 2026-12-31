@@ -1163,7 +1163,6 @@ impl CodeWorkbenchView {
         let storage = CoreGlobal::read(cx).storage.clone();
         self.settings = preferences::code_editor(&storage);
         self.custom_server_languages = Self::load_custom_server_languages(cx);
-        let soft_wrap = self.settings.word_wrap != WordWrapOption::Off;
         let line_numbers = self.settings.line_numbers != LineNumbersOption::Off;
         let tab_size = TabSize {
             tab_size: usize::from(self.settings.tab_size),
@@ -1174,7 +1173,8 @@ impl CodeWorkbenchView {
             self.settings.auto_indent,
             AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
         );
-        let show_whitespaces = self.settings.render_whitespace != RenderWhitespaceOption::None;
+        let word_wrap = self.settings.word_wrap;
+        let render_whitespace = self.settings.render_whitespace;
         let indent_guides = self.settings.indent_guides;
         let scroll_beyond = if self.settings.scroll_beyond_last_line {
             None
@@ -1192,6 +1192,17 @@ impl CodeWorkbenchView {
             } else {
                 tab_size
             };
+            // Resolve the wrap/whitespace options per tab: the long-line guard overrides the
+            // global settings for a tab whose buffer has a line over the guard, so a settings
+            // reload can never flip a long-line tab back to `soft_wrap(false)` or show
+            // whitespace over a huge line.
+            let has_selection = !tab.buffer.editor_state.read(cx).selected_range().is_empty();
+            let soft_wrap = model::effective_soft_wrap(word_wrap, tab.has_long_lines);
+            let show_whitespaces = model::effective_show_whitespaces(
+                render_whitespace,
+                has_selection,
+                tab.has_long_lines,
+            );
             tab.buffer.editor_state.update(cx, |s, cx| {
                 s.set_soft_wrap(soft_wrap, window, cx);
                 s.set_line_number(line_numbers, window, cx);
@@ -1225,13 +1236,60 @@ impl CodeWorkbenchView {
         }
     }
 
+    /// The soft-wrap and whitespace options this view resolves for the tab at `rel_path`, given
+    /// its long-line guard state, the editor's current selection, and the editor settings. This is
+    /// the seam where the long-line guard and the `RenderWhitespaceOption::Selection` rule live.
+    pub fn effective_editor_options(&self, rel_path: &str, cx: &App) -> Option<(bool, bool)> {
+        let tab = self.model.tab(rel_path)?;
+        let has_selection = !tab.buffer.editor_state.read(cx).selected_range().is_empty();
+        Some((
+            model::effective_soft_wrap(self.settings.word_wrap, tab.has_long_lines),
+            model::effective_show_whitespaces(
+                self.settings.render_whitespace,
+                has_selection,
+                tab.has_long_lines,
+            ),
+        ))
+    }
+
+    /// Re-applies the long-line-guard-aware soft-wrap and whitespace options to the tab at
+    /// `rel_path`. Called when an edit crosses the long-line guard so the forced options stay in
+    /// step with the guard without waiting for a settings reload.
+    pub(super) fn apply_effective_editor_options(
+        &mut self,
+        rel_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.model.tab(rel_path) else {
+            return;
+        };
+        if tab.binary || tab.loading || !tab.has_text_buffer() {
+            return;
+        }
+        let has_selection = !tab.buffer.editor_state.read(cx).selected_range().is_empty();
+        let soft_wrap = model::effective_soft_wrap(self.settings.word_wrap, tab.has_long_lines);
+        let show_whitespaces = model::effective_show_whitespaces(
+            self.settings.render_whitespace,
+            has_selection,
+            tab.has_long_lines,
+        );
+        let editor_state = tab.buffer.editor_state.clone();
+        editor_state.update(cx, |s, cx| {
+            s.set_soft_wrap(soft_wrap, window, cx);
+            s.set_show_whitespaces(show_whitespaces, window, cx);
+        });
+    }
+
     fn create_editor_state(
         &self,
         lang: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
-        let soft_wrap = self.settings.word_wrap != WordWrapOption::Off;
+        // A brand-new tab has no content yet, so it has no long lines and no selection; the
+        // effective options still run through the guard helpers to keep one resolution path.
+        let soft_wrap = model::effective_soft_wrap(self.settings.word_wrap, false);
         let line_numbers = self.settings.line_numbers != LineNumbersOption::Off;
         let tab_size = TabSize {
             tab_size: usize::from(self.settings.tab_size),
@@ -1243,7 +1301,8 @@ impl CodeWorkbenchView {
             self.settings.auto_indent,
             AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
         );
-        let show_whitespaces = self.settings.render_whitespace != RenderWhitespaceOption::None;
+        let show_whitespaces =
+            model::effective_show_whitespaces(self.settings.render_whitespace, false, false);
         let indent_guides = self.settings.indent_guides;
         let scroll_beyond = if self.settings.scroll_beyond_last_line {
             None

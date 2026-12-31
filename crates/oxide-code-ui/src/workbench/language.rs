@@ -170,6 +170,7 @@ impl CodeWorkbenchView {
         &mut self,
         rel_path: &str,
         state: &Entity<EditorState>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Materialized once per keystroke and shared with the helpers below; `value()` rebuilds
@@ -206,8 +207,15 @@ impl CodeWorkbenchView {
             dirty,
             dirty_changed,
             was_unpinned,
+            long_lines_changed,
             ..
         } = change;
+        if long_lines_changed {
+            // The edit crossed the long-line guard in either direction; re-apply the forced
+            // wrap/whitespace options now so the guard takes effect (or lifts) immediately,
+            // rather than at the next settings reload.
+            self.apply_effective_editor_options(rel_path, window, cx);
+        }
         if dirty_changed {
             CoreGlobal::read(cx).core.set_editor_dirty(key, dirty);
         }
