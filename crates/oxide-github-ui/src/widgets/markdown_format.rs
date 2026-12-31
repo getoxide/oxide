@@ -252,7 +252,7 @@ fn continues(above: &str, below: &str) -> bool {
         && is_written(below, &second)
         && first.kind != Some(Marker::Heading)
         && second.kind.is_none()
-        && first.quote.is_some() == second.quote.is_some()
+        && first.depth == second.depth
         && !is_fence(above)
         && !is_fence(below)
 }
@@ -868,6 +868,8 @@ enum Marker {
 struct LinePrefix {
     /// The first quote mark and the space after it.
     quote: Option<Range<usize>>,
+    /// How many quotes the line is in.
+    depth: usize,
     /// The marker, empty where one would go when the line has none.
     marker: Range<usize>,
     kind: Option<Marker>,
@@ -882,6 +884,7 @@ impl LinePrefix {
                 .count()
         };
         let mut quote = None;
+        let mut depth = 0;
         let mut start = 0;
         while line[start + spaces(start)..].starts_with('>') {
             let mark = start + spaces(start);
@@ -890,6 +893,7 @@ impl LinePrefix {
                 start += 1;
             }
             quote.get_or_insert(mark..start);
+            depth += 1;
         }
         start += spaces(start);
 
@@ -916,6 +920,7 @@ impl LinePrefix {
         };
         Self {
             quote,
+            depth,
             marker: start..start + len,
             kind,
         }
@@ -1320,6 +1325,8 @@ mod tests {
                 ("> **one\n> |two**", "> **one**\n> |**two**"),
                 ("> **one|\n> two**", "> **one**|\n> **two**"),
                 ("> one\n>| two", "> one\n> **|**two"),
+                ("> «one\n> > two»", "> **«one**\n> > **two»**"),
+                ("> - «one\n> > two»", "> - **«one**\n> > **two»**"),
             ],
         );
     }
