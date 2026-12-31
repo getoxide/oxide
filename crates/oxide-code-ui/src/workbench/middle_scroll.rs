@@ -19,10 +19,11 @@ impl CodeWorkbenchView {
                     return;
                 };
                 tab.buffer.code_middle_scroll_tick = false;
-                let Some(ms) = tab.buffer.code_middle_scroll else {
+                let Some(ms) = tab.buffer.code_middle_scroll.as_mut() else {
                     return;
                 };
-                let (vx, vy) = middle_scroll_velocity(ms, true, true);
+                let dt_secs = middle_scroll_dt(ms, Instant::now());
+                let (vx, vy) = middle_scroll_delta_for_dt(*ms, dt_secs, true, true);
                 if vx != 0.0 || vy != 0.0 {
                     let offset = tab.buffer.editor_state.read(cx).scroll_offset();
                     tab.buffer.editor_state.update(cx, |state, cx| {
@@ -98,6 +99,7 @@ impl CodeWorkbenchView {
                 cursor: position,
                 moved_while_held: false,
                 locked: false,
+                last_tick: None,
             });
         }
     }

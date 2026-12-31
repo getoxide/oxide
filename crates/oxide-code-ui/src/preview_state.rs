@@ -27,44 +27,65 @@ pub(crate) struct MiddleScrollState {
     pub(crate) cursor: Point<Pixels>,
     pub(crate) moved_while_held: bool,
     pub(crate) locked: bool,
+    pub(crate) last_tick: Option<Instant>,
 }
 
 const MIDDLE_SCROLL_DEADZONE: f32 = 10.0;
-const MIDDLE_SCROLL_GAIN: f32 = 0.24;
-const MIDDLE_SCROLL_MAX_STEP: f32 = 48.0;
+/// Matches the original 60Hz feel: 0.24px per frame per overshoot pixel * 60 frames.
+const MIDDLE_SCROLL_GAIN_PER_SEC: f32 = 14.4;
+/// Matches the original 60Hz feel: 48px per frame * 60 frames.
+const MIDDLE_SCROLL_MAX_SPEED_PER_SEC: f32 = 2880.0;
 
-/// Computes per-frame `(vx, vy)` scroll deltas for a middle-click autoscroll state.
-pub(crate) fn middle_scroll_velocity(
+/// Computes `(vx, vy)` scroll deltas in pixels for `dt_secs` of elapsed time.
+pub(crate) fn middle_scroll_delta_for_dt(
     state: MiddleScrollState,
+    dt_secs: f32,
     allow_x: bool,
     allow_y: bool,
 ) -> (f32, f32) {
     let dx = f32::from(state.cursor.x - state.origin.x);
     let dy = f32::from(state.cursor.y - state.origin.y);
-    let step = |delta: f32| -> f32 {
+    let speed = |delta: f32| -> f32 {
         let abs = delta.abs();
         if abs <= MIDDLE_SCROLL_DEADZONE {
             0.0
         } else {
             delta.signum()
-                * ((abs - MIDDLE_SCROLL_DEADZONE) * MIDDLE_SCROLL_GAIN)
-                    .clamp(0.0, MIDDLE_SCROLL_MAX_STEP)
+                * ((abs - MIDDLE_SCROLL_DEADZONE) * MIDDLE_SCROLL_GAIN_PER_SEC)
+                    .clamp(0.0, MIDDLE_SCROLL_MAX_SPEED_PER_SEC)
         }
     };
     (
-        if allow_x { step(dx) } else { 0.0 },
-        if allow_y { step(dy) } else { 0.0 },
+        if allow_x { speed(dx) * dt_secs } else { 0.0 },
+        if allow_y { speed(dy) * dt_secs } else { 0.0 },
     )
 }
 
-/// Steps a middle-click autoscroll handle; returns `true` when actively scrolling outside deadzone.
-pub(crate) fn step_middle_scroll(
-    state: MiddleScrollState,
+/// Elapsed seconds since the previous middle-scroll tick, clamped to `[0.001, 0.05]`; the very
+/// first tick defaults to one 60Hz frame. Advances `last_tick` to `now`.
+pub(crate) fn middle_scroll_dt(state: &mut MiddleScrollState, now: Instant) -> f32 {
+    let dt_secs = match state.last_tick {
+        None => 1.0 / 60.0,
+        Some(prev) => now
+            .saturating_duration_since(prev)
+            .as_secs_f32()
+            .clamp(0.001, 0.05),
+    };
+    state.last_tick = Some(now);
+    dt_secs
+}
+
+/// Steps a middle-click autoscroll handle by wall-clock elapsed time; returns `true` when
+/// actively scrolling outside deadzone.
+pub(crate) fn step_middle_scroll_at(
+    state: &mut MiddleScrollState,
+    now: Instant,
     handle: &ScrollHandle,
     allow_x: bool,
     allow_y: bool,
 ) -> bool {
-    let (vx, vy) = middle_scroll_velocity(state, allow_x, allow_y);
+    let dt_secs = middle_scroll_dt(state, now);
+    let (vx, vy) = middle_scroll_delta_for_dt(*state, dt_secs, allow_x, allow_y);
     if vx == 0.0 && vy == 0.0 {
         return false;
     }
@@ -412,6 +433,86 @@ pub(crate) fn bytes_fingerprint(bytes: &[u8]) -> (u64, u64) {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     (bytes.len() as u64, hasher.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn middle_scroll_state_with_dy(dy: f32) -> MiddleScrollState {
+        MiddleScrollState {
+            origin: point(px(0.0), px(0.0)),
+            cursor: point(px(0.0), px(dy)),
+            moved_while_held: false,
+            locked: false,
+            last_tick: None,
+        }
+    }
+
+    #[test]
+    fn middle_scroll_distance_is_frame_rate_independent() {
+        // A 100px cursor offset sits 90px past the deadzone, so the autoscroll speed is
+        // 90 * 14.4 = 1296px/s regardless of the display refresh rate.
+        let state = middle_scroll_state_with_dy(100.0);
+        let expected = (100.0 - MIDDLE_SCROLL_DEADZONE) * MIDDLE_SCROLL_GAIN_PER_SEC;
+        for (hz, dt_secs) in [
+            (60.0, 1.0 / 60.0),
+            (144.0, 1.0 / 144.0),
+            (240.0, 1.0 / 240.0),
+        ] {
+            let mut total = 0.0;
+            for _ in 0..hz as usize {
+                let (_, vy) = middle_scroll_delta_for_dt(state, dt_secs, false, true);
+                total += vy.abs();
+            }
+            assert!(
+                (total - expected).abs() < 0.01,
+                "{hz}Hz traveled {total:.2}px over 1.0s, expected {expected:.2}px"
+            );
+        }
+    }
+
+    #[test]
+    fn middle_scroll_deadzone_suppresses_motion() {
+        let at_deadzone = middle_scroll_state_with_dy(MIDDLE_SCROLL_DEADZONE);
+        let (vx, vy) = middle_scroll_delta_for_dt(at_deadzone, 1.0, true, true);
+        assert_eq!(vx, 0.0);
+        assert_eq!(vy, 0.0);
+
+        // 0.5px past the deadzone: 0.5 * 14.4 = 7.2px per second.
+        let outside = middle_scroll_state_with_dy(MIDDLE_SCROLL_DEADZONE + 0.5);
+        let (_, vy) = middle_scroll_delta_for_dt(outside, 1.0, false, true);
+        assert!((vy - 7.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn middle_scroll_speed_clamps_at_max() {
+        // (1000 - 10) * 14.4 = 14256px/s, far above the 2880px/s ceiling.
+        let state = middle_scroll_state_with_dy(1000.0);
+        let (_, vy) = middle_scroll_delta_for_dt(state, 1.0, false, true);
+        assert!((vy - MIDDLE_SCROLL_MAX_SPEED_PER_SEC).abs() < 1e-3);
+    }
+
+    #[test]
+    fn middle_scroll_respects_axis_gating() {
+        let state = middle_scroll_state_with_dy(100.0);
+        let (vx, vy) = middle_scroll_delta_for_dt(state, 1.0, false, false);
+        assert_eq!(vx, 0.0);
+        assert_eq!(vy, 0.0);
+        let (vx, _) = middle_scroll_delta_for_dt(state, 1.0, true, false);
+        assert_eq!(vx, 0.0);
+        let (_, vy) = middle_scroll_delta_for_dt(state, 1.0, false, true);
+        assert!(vy != 0.0);
+    }
+
+    #[test]
+    fn middle_scroll_dt_defaults_on_first_tick() {
+        let mut state = middle_scroll_state_with_dy(100.0);
+        let now = Instant::now();
+        let dt_secs = middle_scroll_dt(&mut state, now);
+        assert!((dt_secs - 1.0 / 60.0).abs() < 1e-6);
+        assert_eq!(state.last_tick, Some(now));
+    }
 }
 
 pub(crate) enum LocalMarkdownImage {

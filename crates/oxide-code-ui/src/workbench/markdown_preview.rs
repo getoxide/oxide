@@ -340,8 +340,9 @@ impl Render for MarkdownPreviewSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Middle-click autoscroll steps the virtualized list directly; the
         // scroll handle no longer drives the preview surface.
-        if let Some(ms) = self.middle_scroll {
-            let (_, vy) = middle_scroll_velocity(ms, false, true);
+        if let Some(ms) = self.middle_scroll.as_mut() {
+            let dt_secs = middle_scroll_dt(ms, Instant::now());
+            let (_, vy) = middle_scroll_delta_for_dt(*ms, dt_secs, false, true);
             if vy != 0.0 {
                 self.list_state.scroll_by(px(vy));
                 window.request_animation_frame();
@@ -954,17 +955,23 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn render_active_dual_mode_split(
-        &self,
+        &mut self,
         view: &WeakEntity<Self>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let tab = self.active_tab()?;
         let min_pane_width = rems(15.).to_pixels(window.rem_size());
-        let PreviewCapability::DualMode(kind) = tab.preview_capability else {
-            return None;
+        let kind = match self.active_tab() {
+            Some(tab) => {
+                let PreviewCapability::DualMode(kind) = tab.preview_capability else {
+                    return None;
+                };
+                kind
+            }
+            None => return None,
         };
         let preview = self.render_active_dual_mode_preview(view, window, cx)?;
+        let tab = self.active_tab()?;
         let editor = self.render_editor(tab, view, cx);
         let palette = OxideTheme::read(cx).palette;
         let prefix = kind.element_prefix();
@@ -1090,14 +1097,19 @@ impl CodeWorkbenchView {
     }
 
     pub(super) fn render_active_dual_mode_preview(
-        &self,
+        &mut self,
         view: &WeakEntity<Self>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let tab = self.active_tab()?;
+        let tab = self.active_tab_mut()?;
         if tab.preview_capability.delimited_kind().is_some() {
-            crate::preview_render::render_delimited_preview(&tab.preview_state, view, window, cx)
+            crate::preview_render::render_delimited_preview(
+                &mut tab.preview_state,
+                view,
+                window,
+                cx,
+            )
         } else if tab.preview_capability.is_svg() {
             Some(crate::preview_render::render_svg_preview(
                 &tab.preview_state,
@@ -1199,7 +1211,14 @@ impl CodeWorkbenchView {
             surface.update(cx, |surface, surface_cx| {
                 surface.prepared = Rc::clone(&prepared);
                 surface.copied_code_block = self.copied_code_block;
-                surface.middle_scroll = middle_scroll;
+                // Keep the surface's tick so cursor updates do not reset the autoscroll dt.
+                let mut next_middle_scroll = middle_scroll;
+                if let (Some(next), Some(current)) =
+                    (&mut next_middle_scroll, surface.middle_scroll)
+                {
+                    next.last_tick = current.last_tick;
+                }
+                surface.middle_scroll = next_middle_scroll;
                 surface.is_dark = is_dark;
                 surface.markdown_tables = tables_mode;
                 surface_cx.notify();

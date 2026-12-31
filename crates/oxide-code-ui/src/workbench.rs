@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::text::TextView;
@@ -97,8 +97,8 @@ use super::preview::{
 use super::preview_render::human_readable_size;
 use super::preview_state::{
     InlineRaster, LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState,
-    RasterLoad, RasterPreviewError, cancel_smooth_scroll, middle_scroll_velocity,
-    render_middle_scroll_indicator, smooth_scroll_anchor_y, start_smooth_scroll,
+    RasterLoad, RasterPreviewError, cancel_smooth_scroll, middle_scroll_delta_for_dt,
+    middle_scroll_dt, render_middle_scroll_indicator, smooth_scroll_anchor_y, start_smooth_scroll,
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::visuals::bracket_pair_colors;
