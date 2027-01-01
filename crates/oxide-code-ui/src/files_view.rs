@@ -179,8 +179,6 @@ pub struct FilesView {
     pending_scroll_to: Option<String>,
     type_ahead_query: String,
     _type_ahead_reset_task: Option<Task<()>>,
-    copied_path: Option<String>,
-    _copy_reset_task: Option<Task<()>>,
     scroll_handle: UniformListScrollHandle,
     new_file_parent: Option<String>,
     new_file_is_dir: bool,
@@ -231,8 +229,6 @@ impl FilesView {
             pending_scroll_to: None,
             type_ahead_query: String::new(),
             _type_ahead_reset_task: None,
-            copied_path: None,
-            _copy_reset_task: None,
             scroll_handle: UniformListScrollHandle::new(),
             new_file_parent: None,
             new_file_is_dir: false,
@@ -409,8 +405,6 @@ impl FilesView {
             self.selected_path = None;
             self.type_ahead_query.clear();
             self._type_ahead_reset_task = None;
-            self.copied_path = None;
-            self._copy_reset_task = None;
             self.cancel_new_file(cx);
             self.error = None;
             self.folder_missing = false;
@@ -894,20 +888,6 @@ impl FilesView {
 
     fn copy_relative_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(rel_path.to_string()));
-        self.copied_path = Some(rel_path.to_string());
-        cx.notify();
-        let target = rel_path.to_string();
-        self._copy_reset_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let _updated = weak.update(cx, |this, cx| {
-                if this.copied_path.as_deref() == Some(target.as_str()) {
-                    this.copied_path = None;
-                    cx.notify();
-                }
-            });
-        }));
     }
 
     /// Opens a file of the folder in the Code workspace of the innermost Project holding it,
@@ -1042,20 +1022,6 @@ impl FilesView {
     fn copy_entry_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         let full = self.full_path_string(rel_path);
         cx.write_to_clipboard(ClipboardItem::new_string(full));
-        self.copied_path = Some(rel_path.to_string());
-        cx.notify();
-        let target = rel_path.to_string();
-        self._copy_reset_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let _updated = weak.update(cx, |this, cx| {
-                if this.copied_path.as_deref() == Some(target.as_str()) {
-                    this.copied_path = None;
-                    cx.notify();
-                }
-            });
-        }));
     }
 
     fn rebuild_flattened_rows(&mut self) {
@@ -1833,15 +1799,10 @@ impl Render for FilesView {
                                                     })
                                             });
                                         let is_menu_row = this.menu_row.is_open_for(&path);
-                                        let is_copied =
-                                            this.copied_path.as_deref() == Some(path.as_str());
                                         let indent = px(8.0 + (row.depth as f32) * 14.0);
                                         let drag_payload = this.drag_payload(&path, &name, is_dir);
                                         let row_id = SharedString::from(format!("file-row-{path}"));
-                                        let copy_btn_id =
-                                            SharedString::from(format!("file-copy-{path}"));
                                         let path_for_click = path.clone();
-                                        let path_for_copy = path.clone();
                                         let path_for_ctx = path;
                                         let entity_ctx = entity.clone();
 
@@ -2002,27 +1963,6 @@ impl Render for FilesView {
                                                     )
                                                 },
                                             )
-                                            .when(is_row_highlighted, |el| {
-                                                el.child(
-                                                    Button::new(copy_btn_id)
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(if is_copied {
-                                                            IconName::Check
-                                                        } else {
-                                                            IconName::Copy
-                                                        })
-                                                        .tooltip(if is_copied {
-                                                            "Copied!"
-                                                        } else {
-                                                            "Copy path"
-                                                        })
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.copy_entry_path(&path_for_copy, cx);
-                                                        })),
-                                                )
-                                            })
                                             .into_any_element()
                                     })
                                     .collect()
