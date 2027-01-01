@@ -173,12 +173,26 @@ impl Core {
         self.updates.set_feed(&plan.feed);
     }
 
-    /// Asks the feed for a newer version and records the answer, or the failure.
+    /// Whether the periodic check should run now: an hour after the last check that reached the
+    /// feed, five minutes after one that did not, never during an install.
+    pub fn update_check_due(&self) -> bool {
+        self.updates.check_due(unix_now())
+    }
+
+    /// Asks the feed for a newer version and records the answer, or the failure. Every outcome goes
+    /// to the log, so a report of a missing update shows when Oxide last asked.
     pub fn check_for_updates(&self) -> UpdateState {
         let current = self.update_state().current_version;
         match fetch_manifest(&self.updates.feed(), &current) {
             Ok(manifest) => {
                 let offered = is_newer(&current, &manifest.version).then_some(manifest.version);
+                oxide_platform::log::info(
+                    "updates",
+                    &match &offered {
+                        Some(version) => format!("check: {version} is available"),
+                        None => "check: up to date".to_string(),
+                    },
+                );
                 let _state = self.record_update_check(offered.as_deref(), unix_now());
             }
             Err(reason) => {

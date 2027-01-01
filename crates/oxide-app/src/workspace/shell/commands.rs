@@ -952,6 +952,7 @@ impl WorkspaceShell {
         );
         if let Some(available) = update_state.available.as_ref()
             && !update_installing
+            && !update_state.restarting
         {
             let label = if update_restart_ready {
                 "Restart to Update".to_string()

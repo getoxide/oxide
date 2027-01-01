@@ -2522,7 +2522,10 @@ impl Render for WorkspaceShell {
         );
         let update_in_app_allowed = update_state.channel == oxide_core::InstallChannel::InApp
             && update_state.install_location == oxide_core::InstallLocation::Allowed;
-        let update_tooltip = if update_restart_ready {
+        let update_restarting = update_state.restarting;
+        let update_tooltip = if update_restarting {
+            "Oxide is restarting into the update"
+        } else if update_restart_ready {
             "Restart Oxide to apply the downloaded update"
         } else if update_in_app_allowed {
             "Download, verify, and install this update"
@@ -2669,6 +2672,7 @@ impl Render for WorkspaceShell {
                     update_available_version: update_version.as_deref(),
                     update_installing,
                     update_restart_ready,
+                    update_restarting,
                     update_tooltip: Some(update_tooltip),
                     menu_bar: if cfg!(target_os = "macos") {
                         None

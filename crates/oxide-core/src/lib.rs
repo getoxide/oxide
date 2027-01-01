@@ -124,8 +124,8 @@ pub use terminal::{
     TerminalSummary, VtSequenceNormalizer, normalize_vt_sequences, validate_terminal_url,
 };
 pub use updates::{
-    AvailableUpdate, CHECK_INTERVAL, InstallChannel, InstallLocation, LastCheck, UpdateError,
-    UpdateOperation, UpdateState,
+    AvailableUpdate, InstallChannel, InstallLocation, LastCheck, UpdateError, UpdateOperation,
+    UpdateState,
 };
 
 use oxide_platform::registry::ProcessRegistry;

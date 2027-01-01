@@ -1,5 +1,5 @@
 //! The window's side of in-app updates (ADR-0021): the state the UI reads, the timer that checks at
-//! launch and every 4 hours, and the check, install and restart triggers. Core does the work.
+//! launch and then hourly, and the check, install and restart triggers. Core does the work.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,6 +9,11 @@ use oxide_core::diag::SenderExt as _;
 use oxide_core::{Core, UpdateState, diag};
 
 use crate::bridge::CoreGlobal;
+
+/// How often the poll loop asks Core whether a check is due. Timers stand still while the computer
+/// sleeps, so the loop waits briefly and Core compares wall-clock times: a check that fell due
+/// during sleep runs within a minute of waking.
+const DUE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How a restart to update asks the app to quit, given at start-up by whoever owns the windows.
 /// Returns false when nothing could be asked, so the restart is dropped.
@@ -52,7 +57,8 @@ impl UpdateModel {
     }
 }
 
-/// Configures Core's updates, creates [`UpdatesGlobal`], and starts the 4-hour poll loop.
+/// Configures Core's updates, creates [`UpdatesGlobal`], and starts the loop that runs each
+/// check when Core says it is due.
 pub(crate) fn init(core: &Arc<Core>, restart: RestartHook, cx: &mut App) {
     core.init_updates(env!("CARGO_PKG_VERSION"));
     let initial_state = core.update_state();
@@ -63,21 +69,21 @@ pub(crate) fn init(core: &Arc<Core>, restart: RestartHook, cx: &mut App) {
             Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
                 loop {
                     let core = cx.update(|cx| Arc::clone(&CoreGlobal::read(cx).core));
-                    let next_state = cx
-                        .background_executor()
-                        .spawn(async move { core.check_for_updates() })
-                        .await;
-                    if this
-                        .update(cx, |model: &mut UpdateModel, cx| {
-                            model.set_state(next_state, cx)
-                        })
-                        .is_err()
-                    {
-                        break;
+                    if core.update_check_due() {
+                        let next_state = cx
+                            .background_executor()
+                            .spawn(async move { core.check_for_updates() })
+                            .await;
+                        if this
+                            .update(cx, |model: &mut UpdateModel, cx| {
+                                model.set_state(next_state, cx)
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    cx.background_executor()
-                        .timer(oxide_core::CHECK_INTERVAL)
-                        .await;
+                    cx.background_executor().timer(DUE_POLL_INTERVAL).await;
                 }
             }))
         } else {
@@ -186,13 +192,27 @@ pub fn restart_with(core: &Arc<Core>, cx: &mut App) {
     if !core.request_update_restart() {
         return;
     }
-    let core = Arc::clone(core);
+    show_core_state(cx);
     let restart = UpdatesGlobal::read(cx).restart;
     // Defer past the caller's synchronous `Window` / shell borrow (e.g. titlebar or settings
     // `on_click`), otherwise the hook's window update fails re-entrantly and silently cancels.
     cx.defer(move |cx| {
         if !restart(cx) {
-            core.cancel_update_restart_request();
+            cancel_restart(cx);
         }
     });
+}
+
+/// The quit that was meant to restart Oxide will not happen: a later quit is a plain quit, and the
+/// window offers "Restart to update" so the user can restart when it suits them.
+pub fn cancel_restart(cx: &mut App) {
+    CoreGlobal::read(cx).core.cancel_update_restart_request();
+    show_core_state(cx);
+}
+
+/// Copies Core's update state to the model the window draws from.
+fn show_core_state(cx: &mut App) {
+    let state = CoreGlobal::read(cx).core.update_state();
+    let model = UpdatesGlobal::read(cx).model.clone();
+    model.update(cx, |model, cx| model.set_state(state, cx));
 }

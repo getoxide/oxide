@@ -2025,6 +2025,7 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
                     update_available_version: Some("9.9.9"),
                     update_installing: false,
                     update_restart_ready: false,
+                    update_restarting: false,
                     update_tooltip: None,
                     menu_bar: None,
                     on_toggle_sidebar: Box::new(|_, _| {}),
@@ -2096,6 +2097,7 @@ fn titlebar_ssh_upload_button_toggles_popover_and_shows_file(cx: &mut TestAppCon
                     update_available_version: None,
                     update_installing: false,
                     update_restart_ready: false,
+                    update_restarting: false,
                     update_tooltip: None,
                     menu_bar: None,
                     on_toggle_sidebar: Box::new(|_, _| {}),
@@ -10226,6 +10228,7 @@ fn titlebar_all_actions_and_ssh_upload_popover_keyboard_operable(cx: &mut TestAp
                         update_available_version: Some("9.9.9"),
                         update_installing: false,
                         update_restart_ready: false,
+                        update_restarting: false,
                         update_tooltip: None,
                         menu_bar: None,
                         on_toggle_sidebar: Box::new(|_, _| {}),
@@ -10959,6 +10962,47 @@ fn command_palette_update_restart_reaches_the_production_shell(cx: &mut TestAppC
     assert_update_restart_trigger(cx, "command-palette");
 }
 
+/// Settings offer "Restart to apply" only once the automatic restart was cancelled.
+#[gpui_kit::test]
+fn settings_offer_a_manual_restart_only_after_the_automatic_one_is_cancelled(
+    cx: &mut TestAppContext,
+) {
+    let (_temp, core, handle, _) = open_installed_update_workspace(cx);
+    core.set_editor_dirty("unsaved-file-1".into(), true);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-open-settings", cx);
+        window.render_frame(cx);
+        window.scroll(
+            "settings-content",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("updates-restart-now").is_some());
+    })
+    .expect("open settings");
+
+    cx.update(|cx| oxide_ui::updates::restart_with(&core, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("quit-oxide-prompt").is_some());
+        assert!(window.try_find("updates-restart-now").is_none());
+    })
+    .expect("restart prompt");
+
+    press_key(cx, handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("updates-restart-now").is_some());
+    })
+    .expect("cancelled restart");
+}
+
 /// Post-install restart uses the same production-shell hook and cancel/retry preserves the flag.
 #[gpui_kit::test]
 fn automatic_update_restart_asks_and_cancellation_stays_retriable(cx: &mut TestAppContext) {
@@ -10970,6 +11014,13 @@ fn automatic_update_restart_asks_and_cancellation_stays_retriable(cx: &mut TestA
         window.render_frame(cx);
         assert!(window.try_find("quit-oxide-prompt").is_some());
         assert!(core.update_restart_requested_for_test());
+        let button = window.find("titlebar-update");
+        assert_eq!(button.label(), Some("Restarting…"));
+        assert_eq!(
+            button.disabled(),
+            Some(true),
+            "a restart under way offers no manual restart"
+        );
     })
     .expect("restart prompt");
 
@@ -10991,6 +11042,11 @@ fn automatic_update_restart_asks_and_cancellation_stays_retriable(cx: &mut TestA
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        assert_eq!(
+            window.find("titlebar-update").label(),
+            Some("Restart to update"),
+            "a cancelled restart leaves the button to restart later"
+        );
         window.click("titlebar-update", cx);
     })
     .expect("retry restart");

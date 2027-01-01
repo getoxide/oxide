@@ -33,8 +33,11 @@ pub fn feed_endpoints(feed: &str) -> Vec<&str> {
         vec![feed]
     }
 }
-/// How often Oxide asks the feed, after the check at launch.
-pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
+/// Seconds of wall-clock time between a check that reached the feed and the next one. Time the
+/// computer spent asleep counts, so a check that fell due meanwhile runs soon after it wakes.
+const CHECK_INTERVAL_SECS: i64 = 60 * 60;
+/// Seconds of wall-clock time before a check that could not reach the feed is tried again.
+const CHECK_RETRY_SECS: i64 = 5 * 60;
 
 /// The kind of package the running binary was built into, as detected from the bundle layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +272,9 @@ pub struct UpdateState {
     pub available: Option<AvailableUpdate>,
     /// What the install of `available` is doing right now.
     pub operation: UpdateOperation,
+    /// The installed update's restart was asked for and not cancelled: the quit flow is under way,
+    /// perhaps waiting for the user's answer about running programs or unsaved files.
+    pub restarting: bool,
     /// Why the last install failed; cleared when the next one starts. The installed Oxide keeps running.
     pub error: Option<String>,
 }
@@ -332,7 +338,6 @@ impl std::fmt::Display for UpdateError {
 
 pub(crate) struct UpdateTracker {
     state: Mutex<UpdateState>,
-    restart_requested: AtomicBool,
     /// A confirmed update restart is under way: the exit that follows must relaunch Oxide.
     exit_restarts: AtomicBool,
     /// The feed address this install reads.
@@ -353,9 +358,9 @@ impl UpdateTracker {
                 checking: false,
                 available: None,
                 operation: UpdateOperation::Idle,
+                restarting: false,
                 error: None,
             }),
-            restart_requested: AtomicBool::new(false),
             exit_restarts: AtomicBool::new(false),
             feed: Mutex::new(STABLE_FEED.to_string()),
             staged: Mutex::new(None),
@@ -371,6 +376,7 @@ impl UpdateTracker {
         state.checking = false;
         state.available = None;
         state.operation = UpdateOperation::Idle;
+        state.restarting = false;
         state.error = None;
     }
 
@@ -396,6 +402,24 @@ impl UpdateTracker {
 
     pub(crate) fn snapshot(&self) -> UpdateState {
         self.state.lock_recover().clone()
+    }
+
+    /// Whether the periodic check should run at `now` (Unix seconds). Never during another check or
+    /// an install. A last check that lies ahead of `now` comes from a clock that was turned back,
+    /// and counts as overdue.
+    pub(crate) fn check_due(&self, now: i64) -> bool {
+        let state = self.state.lock_recover();
+        if !state.channel.checks() || state.checking || state.operation != UpdateOperation::Idle {
+            return false;
+        }
+        state.last_check.is_none_or(|last| {
+            let wait = if last.succeeded {
+                CHECK_INTERVAL_SECS
+            } else {
+                CHECK_RETRY_SECS
+            };
+            last.at > now || now - last.at >= wait
+        })
     }
 
     /// Starts a check on demand (or the periodic one). It excludes installs and other checks.
@@ -520,19 +544,17 @@ impl UpdateTracker {
     /// installed, and false for a duplicate call while a restart request is already in flight,
     /// which leaves the pending request in place instead of cancelling it.
     pub(crate) fn request_restart(&self) -> bool {
-        let installed = matches!(
-            self.state.lock_recover().operation,
-            UpdateOperation::Installed { .. }
-        );
-        if installed {
-            return !self.restart_requested.swap(true, Ordering::SeqCst);
+        let mut state = self.state.lock_recover();
+        if !matches!(state.operation, UpdateOperation::Installed { .. }) || state.restarting {
+            return false;
         }
-        false
+        state.restarting = true;
+        true
     }
 
     /// Whether the quit being confirmed is an update restart; clears the request.
     pub(crate) fn take_restart_request(&self) -> bool {
-        let restart = self.restart_requested.swap(false, Ordering::SeqCst);
+        let restart = std::mem::take(&mut self.state.lock_recover().restarting);
         if restart {
             self.exit_restarts.store(true, Ordering::SeqCst);
         }
@@ -548,7 +570,7 @@ impl UpdateTracker {
 
     /// The user cancelled the quit that was meant to restart.
     pub(crate) fn cancel_restart_request(&self) {
-        self.restart_requested.store(false, Ordering::SeqCst);
+        self.state.lock_recover().restarting = false;
     }
 }
 
@@ -573,7 +595,7 @@ impl Core {
 
     /// Reads the pending restart request without consuming it, for UI cancellation/retry tests.
     pub fn update_restart_requested_for_test(&self) -> bool {
-        self.updates.restart_requested.load(Ordering::SeqCst)
+        self.updates.snapshot().restarting
     }
 
     /// Reads the confirmed exit restart flag for cancellation assertions.
@@ -1096,6 +1118,67 @@ mod tests {
         tracker.begin_installing();
         tracker.finish_install(false);
         assert!(tracker.request_restart());
+    }
+
+    #[test]
+    fn the_next_check_is_due_an_hour_after_one_that_reached_the_feed() {
+        let tracker = tracker("0.1.0", InstallChannel::InApp);
+        assert!(tracker.check_due(10_000), "the check at launch");
+        tracker.record_check(None, 10_000);
+        assert!(!tracker.check_due(10_000));
+        assert!(!tracker.check_due(13_599));
+        assert!(tracker.check_due(13_600));
+        assert!(
+            tracker.check_due(96_400),
+            "a computer that slept for a day is overdue as soon as it wakes"
+        );
+    }
+
+    #[test]
+    fn a_failed_check_is_tried_again_after_five_minutes() {
+        let tracker = tracker("0.1.0", InstallChannel::InApp);
+        tracker.record_check(None, 10_000);
+        tracker.record_check_failure(13_600);
+        assert!(!tracker.check_due(13_899));
+        assert!(tracker.check_due(13_900));
+    }
+
+    #[test]
+    fn a_clock_turned_back_does_not_postpone_the_next_check() {
+        let tracker = tracker("0.1.0", InstallChannel::InApp);
+        tracker.record_check(None, 10_000);
+        assert!(tracker.check_due(9_000));
+    }
+
+    #[test]
+    fn no_check_is_due_during_another_operation_or_where_oxide_never_checks() {
+        let development = tracker("0.1.0", InstallChannel::Development);
+        assert!(!development.check_due(10_000));
+
+        let checking = tracker("0.1.0", InstallChannel::InApp);
+        checking.begin_check().unwrap();
+        assert!(!checking.check_due(10_000));
+
+        let installing = ready("0.1.0", "0.2.0");
+        assert!(installing.check_due(100_000));
+        installing.begin_install().unwrap();
+        assert!(!installing.check_due(100_000), "downloading");
+        installing.begin_installing();
+        assert!(!installing.check_due(100_000), "installing");
+        installing.finish_install(false);
+        assert!(!installing.check_due(100_000), "waiting for the restart");
+    }
+
+    #[test]
+    fn the_state_says_a_restart_is_under_way_until_it_is_cancelled() {
+        let tracker = ready("0.1.0", "0.2.0");
+        tracker.begin_install().unwrap();
+        tracker.begin_installing();
+        assert!(!tracker.finish_install(false).restarting);
+        tracker.request_restart();
+        assert!(tracker.snapshot().restarting);
+        tracker.cancel_restart_request();
+        assert!(!tracker.snapshot().restarting);
     }
 
     #[test]
