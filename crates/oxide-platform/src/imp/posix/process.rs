@@ -250,13 +250,13 @@ mod tests {
             &[],
             crate::system::APPIMAGE_ENV_VARS,
         );
-        let removed: Vec<&std::ffi::OsStr> = cmd
+        let removed: Vec<&OsStr> = cmd
             .get_envs()
             .filter_map(|(key, val)| val.is_none().then_some(key))
             .collect();
         for expected in crate::system::APPIMAGE_ENV_VARS {
             assert!(
-                removed.iter().any(|k| *k == std::ffi::OsStr::new(expected)),
+                removed.iter().any(|k| *k == OsStr::new(expected)),
                 "expected {expected} to be removed from after-exit command"
             );
         }
