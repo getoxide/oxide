@@ -200,6 +200,8 @@ pub struct WorkspaceShell {
     sidebar_drop_flash: Option<SidebarDropFlash>,
     sidebar_drop_flash_gen: u64,
     ssh_upload_popover_open: bool,
+    /// The "Installing oxide-remote…" dialog, closed when the install ends.
+    installing_remote_dialog: Option<gpui_kit::component::dialog::DialogId>,
     remote_github_contexts: HashMap<u32, GithubContext>,
     remote_github_query_key: Option<(u32, String, bool)>,
     remote_github_task: Option<gpui_kit::Task<()>>,
@@ -476,6 +478,7 @@ impl WorkspaceShell {
             sidebar_drop_flash: None,
             sidebar_drop_flash_gen: 0,
             ssh_upload_popover_open: false,
+            installing_remote_dialog: None,
             remote_github_contexts: HashMap::new(),
             remote_github_query_key: None,
             remote_github_task: None,
@@ -2522,7 +2525,10 @@ impl Render for WorkspaceShell {
         );
         let update_in_app_allowed = update_state.channel == oxide_core::InstallChannel::InApp
             && update_state.install_location == oxide_core::InstallLocation::Allowed;
-        let update_tooltip = if update_restart_ready {
+        let update_restarting = update_state.restarting;
+        let update_tooltip = if update_restarting {
+            "Oxide is restarting into the update"
+        } else if update_restart_ready {
             "Restart Oxide to apply the downloaded update"
         } else if update_in_app_allowed {
             "Download, verify, and install this update"
@@ -2669,6 +2675,7 @@ impl Render for WorkspaceShell {
                     update_available_version: update_version.as_deref(),
                     update_installing,
                     update_restart_ready,
+                    update_restarting,
                     update_tooltip: Some(update_tooltip),
                     menu_bar: if cfg!(target_os = "macos") {
                         None
@@ -3109,5 +3116,44 @@ mod tests {
             !cx.update(|cx| shell.update(cx, |s, cx| s.request_quit(cx))),
             "a quit request while the prompt is open starts no new quit"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_end_of_an_oxide_remote_install_leaves_the_quit_prompt_open(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(Core::open(temp.path()).expect("open core"));
+        let storage = crate::UiStorage::in_memory();
+        cx.update(|cx| crate::init_app(&core, storage, cx));
+        cx.executor().allow_parking();
+        let (handle, shell) = open_shell_window(cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_installing_oxide_remote_dialog("1.0.0", window, cx);
+            });
+        });
+        core.set_editor_dirty("unsaved-file-1".into(), true);
+        cx.update(|cx| shell.update(cx, |s, cx| s.request_quit(cx)));
+        cx.run_until_parked();
+
+        window.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.close_installing_oxide_remote_dialog(window, cx);
+            });
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("quit-oxide-prompt").is_some(),
+                "the prompt still waits for its answer"
+            );
+            assert!(window.try_find("oxide-remote-install-progress").is_none());
+        });
     }
 }

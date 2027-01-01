@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, IconName, WindowExt as _, h_flex};
 use gpui_kit::{
-    App, AsyncWindowContext, Context, EventEmitter, InteractiveElement as _, ParentElement as _,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
-    Window, div, px,
+    App, AsyncApp, AsyncWindowContext, Context, EventEmitter, InteractiveElement as _,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    TestSupportExt as _, Window, div, px,
 };
 use oxide_core::{GithubTarget, ProjectSummary, TerminalPlace};
 
@@ -34,6 +34,7 @@ use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{self, MAX_FILES_FRACTION, MIN_FILES_FRACTION};
 use oxide_ui::storage::{UiStorage, keys};
 use oxide_ui::theme::OxideTheme;
+use oxide_ui::updates;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTool {
@@ -1554,9 +1555,6 @@ impl WorkspaceModel {
             .filter_map(|t| t.running.as_ref().map(|r| r.command.clone()))
             .collect();
         let core = Arc::clone(&CoreGlobal::read(cx).core);
-        // The prompt's cancel handler and the failed-open handler each need the Core.
-        let core_on_open_error = Arc::clone(&core);
-        let core_after_prompt = Arc::clone(&core);
         self.quit_prompt_open = true;
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
             let (dirty_count, mut programs) = cx
@@ -1606,7 +1604,7 @@ impl WorkspaceModel {
                             m.quit_prompt_open = false;
                         });
                         // A cancelled quit also cancels the update restart that asked for it.
-                        core_after_prompt.cancel_update_restart_request();
+                        updates::cancel_restart(cx);
                     },
                 );
             });
@@ -1616,7 +1614,7 @@ impl WorkspaceModel {
                 });
                 // The prompt never appeared, so nothing can confirm it: cancel the update
                 // restart that asked for this quit, or a later plain quit relaunches Oxide.
-                core_on_open_error.cancel_update_restart_request();
+                AsyncApp::update(cx, updates::cancel_restart);
             }
         })
         .detach();

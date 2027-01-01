@@ -68,8 +68,8 @@ impl WorkspaceShell {
             cx,
             move |core| core.connect_ssh_host(&target, options),
             move |this, outcome, window, cx| {
-                if installing_dialog && window.has_active_dialog(cx) {
-                    window.close_dialog(cx);
+                if installing_dialog {
+                    this.close_installing_oxide_remote_dialog(window, cx);
                 }
                 match outcome {
                     Ok(SshConnectOutcome::Connected(info)) => {
@@ -852,9 +852,7 @@ impl WorkspaceShell {
             cx,
             move |core| core.install_remote_daemon(&key),
             move |this, result, window, cx| {
-                if window.has_active_dialog(cx) {
-                    window.close_dialog(cx);
-                }
+                this.close_installing_oxide_remote_dialog(window, cx);
                 match result {
                     Ok(info) => {
                         let is_persistent = matches!(
@@ -997,14 +995,26 @@ impl WorkspaceShell {
         });
     }
 
-    fn open_installing_oxide_remote_dialog(
+    /// Closes the installing dialog alone: another one, such as the quit prompt of an update
+    /// restart, may have opened above it and still waits for its answer.
+    pub(super) fn close_installing_oxide_remote_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.installing_remote_dialog.take() {
+            window.close_dialog_by_id(id, cx);
+        }
+    }
+
+    pub(super) fn open_installing_oxide_remote_dialog(
         &mut self,
         version: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let version = version.to_owned();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let id = window.open_dialog(cx, move |dialog, _, cx| {
             let palette = OxideTheme::read(cx).palette;
             dialog
                 .title("Installing oxide-remote…")
@@ -1036,6 +1046,7 @@ impl WorkspaceShell {
                         .child(Progress::new("oxide-remote-install-progress").value(60.0)),
                 )
         });
+        self.installing_remote_dialog = Some(id);
     }
 
     /// Opens the list of SSH hosts, from the command palette.
