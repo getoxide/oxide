@@ -10962,7 +10962,7 @@ fn command_palette_update_restart_reaches_the_production_shell(cx: &mut TestAppC
     assert_update_restart_trigger(cx, "command-palette");
 }
 
-/// Settings offer "Restart to apply" only once the automatic restart was cancelled.
+/// Settings hide "Restart to apply" while a restart is under way and bring it back once cancelled.
 #[gpui_kit::test]
 fn settings_offer_a_manual_restart_only_after_the_automatic_one_is_cancelled(
     cx: &mut TestAppContext,

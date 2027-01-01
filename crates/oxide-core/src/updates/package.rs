@@ -321,6 +321,17 @@ fn download_update(
     Ok(payload)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl Core {
+    /// An in-app install that reads `feed` and last reached it `ago`, for tests of the schedule.
+    pub fn set_last_update_check_for_test(&self, feed: &str, ago: Duration) {
+        self.configure_updates(super::InstallChannel::InApp, "1.0.0");
+        self.updates.set_feed(feed);
+        let ago = i64::try_from(ago.as_secs()).unwrap_or(i64::MAX);
+        let _state = self.record_update_check(None, unix_now() - ago);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead as _, BufReader, Write as _};

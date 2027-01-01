@@ -3,7 +3,7 @@
 > Amended by [ADR-0024](0024-native-gpui-frontend.md): in-app updates now run in pure Rust inside `crates/oxide-app/src/updates.rs` (`minisign-verify` + `reqwest` + `oxide_platform::system::install_update_package`) instead of the Tauri updater plugin, keeping the same feed URLs, manifest format, minisign key, and Linux repositories.
 > Amended by [ADR-0025](0025-native-packaging-without-bundler.md) (the in-app update packages are built by Oxide's own packaging, not the Tauri bundler).
 > Amended by [ADR-0037](0037-sign-and-notarize-macos-builds.md) (macOS is no longer ad-hoc signed: the update package is the Developer ID signed, notarized and stapled app).
-> Amended 2027-01-01: checks run hourly instead of every 4 hours, measured in wall-clock time so that time asleep counts, and a failed check is tried again after five minutes. The restart after an install is automatic; a "Restart to update" button appears only when the user cancels it at the prompt about running programs or unsaved files.
+> Amended 2027-01-01: checks run hourly instead of every 4 hours, measured in wall-clock time so that time asleep counts, and a failed check is tried again after five minutes. The restart after an install is automatic; a "Restart to update" button appears only when the user cancels it at the prompt about running programs or unsaved files, or when that prompt cannot be shown (a quit prompt is already open). No periodic check runs while an installed update waits for its restart.
 
 Oxide keeps itself up to date again. How it updates depends on how it was installed, and every channel takes the same GitHub release at the moment a Release Manager publishes it.
 

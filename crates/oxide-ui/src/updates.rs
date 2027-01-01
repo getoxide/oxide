@@ -65,31 +65,7 @@ pub(crate) fn init(core: &Arc<Core>, restart: RestartHook, cx: &mut App) {
     let checks_enabled = initial_state.channel.checks();
 
     let model = cx.new(|cx| {
-        let poll_task = if checks_enabled {
-            Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
-                loop {
-                    let core = cx.update(|cx| Arc::clone(&CoreGlobal::read(cx).core));
-                    if core.update_check_due() {
-                        let next_state = cx
-                            .background_executor()
-                            .spawn(async move { core.check_for_updates() })
-                            .await;
-                        if this
-                            .update(cx, |model: &mut UpdateModel, cx| {
-                                model.set_state(next_state, cx)
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    cx.background_executor().timer(DUE_POLL_INTERVAL).await;
-                }
-            }))
-        } else {
-            None
-        };
-
+        let poll_task = checks_enabled.then(|| poll_checks(cx));
         UpdateModel {
             state: initial_state,
             _poll_task: poll_task,
@@ -97,6 +73,30 @@ pub(crate) fn init(core: &Arc<Core>, restart: RestartHook, cx: &mut App) {
     });
 
     cx.set_global(UpdatesGlobal { model, restart });
+}
+
+/// Runs each periodic check once Core says it is due, for as long as the model lives.
+fn poll_checks(cx: &mut Context<UpdateModel>) -> Task<()> {
+    cx.spawn(async move |this, cx: &mut AsyncApp| {
+        loop {
+            let core = cx.update(|cx| Arc::clone(&CoreGlobal::read(cx).core));
+            if core.update_check_due() {
+                let next_state = cx
+                    .background_executor()
+                    .spawn(async move { core.check_for_updates() })
+                    .await;
+                if this
+                    .update(cx, |model: &mut UpdateModel, cx| {
+                        model.set_state(next_state, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            cx.background_executor().timer(DUE_POLL_INTERVAL).await;
+        }
+    })
 }
 
 /// Triggers an on-demand update check from Settings.
@@ -215,4 +215,44 @@ fn show_core_state(cx: &mut App) {
     let state = CoreGlobal::read(cx).core.update_state();
     let model = UpdatesGlobal::read(cx).model.clone();
     model.update(cx, |model, cx| model.set_state(state, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::UiStorage;
+
+    /// The sleep bug: one long timer stands still while the computer sleeps. The loop has to ask
+    /// again every minute, and Core's wall-clock answer decides.
+    #[gpui_kit::test]
+    fn an_overdue_check_runs_within_a_minute_and_an_early_one_does_not(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::open(temp.path()).unwrap());
+        cx.update(|cx| crate::init(&core, UiStorage::in_memory(), |_| false, cx));
+        // Nothing listens on this port any more, so a check that runs is recorded as failed.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        let feed = format!("http://127.0.0.1:{port}/latest.json");
+        let last_check_succeeded = || core.update_state().last_check.unwrap().succeeded;
+
+        core.set_last_update_check_for_test(&feed, Duration::ZERO);
+        let model = cx.update(|cx| UpdatesGlobal::read(cx).model.clone());
+        model.update(cx, |model, cx| model._poll_task = Some(poll_checks(cx)));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert!(last_check_succeeded(), "checked again too early");
+
+        core.set_last_update_check_for_test(&feed, Duration::from_secs(3_600));
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert!(!last_check_succeeded(), "the overdue check did not run");
+        model.read_with(cx, |model, _| {
+            assert_eq!(model.state().last_check, core.update_state().last_check);
+        });
+    }
 }
