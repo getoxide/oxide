@@ -320,6 +320,10 @@ impl VtSequenceNormalizer {
     /// sequences are buffered until a later [`Self::push`] completes them or [`Self::finish`]
     /// flushes them.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        // Fast path: nothing buffered and no escape to rewrite, so the input goes out verbatim.
+        if self.pending.is_empty() && memchr::memchr(0x1b, bytes).is_none() {
+            return bytes.to_vec();
+        }
         self.pending.extend_from_slice(bytes);
         let mut out: Vec<u8> = Vec::new();
         let mut cursor = 0;
@@ -337,6 +341,13 @@ impl VtSequenceNormalizer {
             if rest.len() == 1 {
                 // A bare ESC at the end of the stream: wait for the byte that follows.
                 break;
+            }
+            if rest[1] == 0x1b {
+                // Adjacent ESCs (ESC ESC [ ...): emit only the first ESC, so the next iteration
+                // parses the second one as the start of a sequence instead of swallowing it.
+                out.push(0x1b);
+                cursor += 1;
+                continue;
             }
             if rest[1] != b'[' {
                 // Any other two-byte escape (ESC 7, ESC c, ESC ] ...): passed through untouched.
@@ -727,6 +738,13 @@ mod tests {
         for (input, expected) in cases {
             assert_stable_across_splits(input, expected);
         }
+    }
+
+    #[test]
+    fn normalizer_parses_the_second_escape_of_an_adjacent_pair() {
+        // ESC ESC [ ...: the first ESC passes through and the second starts a rewritten sequence.
+        assert_stable_across_splits(b"\x1b\x1b[?1047h", b"\x1b\x1b[?47h");
+        assert_stable_across_splits(b"\x1b\x1b[38:2::10:20:30m", b"\x1b\x1b[38;2;10;20;30m");
     }
 
     #[test]

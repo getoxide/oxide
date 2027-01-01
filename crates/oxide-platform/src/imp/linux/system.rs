@@ -9,10 +9,15 @@ use std::sync::OnceLock;
 /// The AppImage path captured before an update swap, so relaunching never loses it.
 static CACHED_APPIMAGE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+/// The AppImage path, resolved against the working directory so a bare `$APPIMAGE` name is
+/// absolute before it is cached, staged next to the install, or handed to the after-exit relaunch.
 fn appimage_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("APPIMAGE")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
+    let raw = std::env::var_os("APPIMAGE").filter(|value| !value.is_empty())?;
+    let cwd = std::env::current_dir().ok();
+    Some(crate::system::resolve_appimage_path(
+        std::path::PathBuf::from(raw),
+        cwd.as_deref(),
+    ))
 }
 
 fn clear_appimage_env(command: &mut std::process::Command) {

@@ -197,7 +197,20 @@ Section "Install"
     ${EndIf}
     Sleep 250
   ${Loop}
-  WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; Retry writing the uninstaller the same way: a scanner or the exiting app can hold it briefly.
+  StrCpy $R2 0
+  ${Do}
+    ClearErrors
+    WriteUninstaller "$INSTDIR\uninstall.exe"
+    ${IfNot} ${Errors}
+      ${Break}
+    ${EndIf}
+    IntOp $R2 $R2 + 1
+    ${If} $R2 >= 20
+      Abort "Failed to write the uninstaller; file is still locked."
+    ${EndIf}
+    Sleep 250
+  ${Loop}
   SetOverwrite on
 
   WriteRegStr HKCU "${MANUF_KEY}" "" "$INSTDIR"

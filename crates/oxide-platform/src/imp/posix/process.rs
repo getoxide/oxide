@@ -30,10 +30,12 @@ const AFTER_EXIT_MAX_POLLS: u32 = 150;
 const AFTER_EXIT_PATH_FALLBACK: &str = "/usr/bin:/bin";
 
 /// Shell loop run by [`spawn_after_exit`]: waits up to [`AFTER_EXIT_MAX_POLLS`] polls for process
-/// `$1` to end, then runs the rest.
+/// `$1` to end, then runs the rest. The fallback `PATH` is scoped to the `sleep` call only, so
+/// the exec'd program keeps the environment the helper was spawned with; `sleep 0.2` falls back
+/// to the POSIX integer `sleep 1` where a shell builtin `sleep` rejects the fraction.
 fn after_exit_script(max_polls: u32) -> String {
     format!(
-        r#"PATH="${{PATH:-{fallback}}}:{fallback}"; export PATH; i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt {max} ]; do i=$((i + 1)); sleep {poll}; done; shift; exec "$@""#,
+        r#"i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt {max} ]; do i=$((i + 1)); PATH="${{PATH:+$PATH:}}{fallback}" sleep {poll} 2>/dev/null || PATH="${{PATH:+$PATH:}}{fallback}" sleep 1; done; shift; exec "$@""#,
         fallback = AFTER_EXIT_PATH_FALLBACK,
         max = max_polls,
         poll = AFTER_EXIT_POLL_SECONDS
@@ -211,6 +213,7 @@ fn base_name(token: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn a_program_sharing_the_shells_group_is_interrupted_alone() {
@@ -274,6 +277,14 @@ mod tests {
             script.contains(&format!("sleep {AFTER_EXIT_POLL_SECONDS}")),
             "the poll interval is missing: {script}"
         );
+        assert!(
+            script.contains("sleep 1"),
+            "the POSIX integer sleep fallback is missing: {script}"
+        );
+        assert!(
+            !script.contains("export PATH"),
+            "PATH must stay scoped to sleep and not leak into the exec'd program: {script}"
+        );
     }
 
     #[test]
@@ -291,7 +302,12 @@ mod tests {
                 &after_exit_script(2),
                 "oxide-after-exit",
                 &watched.id().to_string(),
-                "/usr/bin/touch",
+                // Portable stand-in for `touch`: PATH is stripped, so the program must be an
+                // absolute path; the marker is the inner shell's `$1` ("oxide-marker" is its `$0`).
+                "/bin/sh",
+                "-c",
+                ": > \"$1\"",
+                "oxide-marker",
                 marker.to_str().unwrap(),
             ])
             .env_remove("PATH")
@@ -318,8 +334,13 @@ mod tests {
             .unwrap();
         spawn_after_exit(
             watched.id(),
-            Path::new("/usr/bin/touch"),
-            &[marker.as_os_str()],
+            Path::new("/bin/sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new(": > \"$1\""),
+                OsStr::new("oxide-marker"),
+                marker.as_os_str(),
+            ],
         )
         .unwrap();
         std::thread::sleep(Duration::from_millis(600));

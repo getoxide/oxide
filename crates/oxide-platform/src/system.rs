@@ -88,6 +88,36 @@ pub(crate) fn appimage_parent_dir(target: &Path) -> std::io::Result<&Path> {
     }
 }
 
+/// Resolves a possibly relative `$APPIMAGE` path against `cwd`, so a bare name like
+/// `Oxide.AppImage` becomes an absolute path before it is cached, staged, or handed to the
+/// after-exit relaunch helper (`exec "$@"` would otherwise resolve it against the helper's own
+/// working directory, not Oxide's). An absolute path is kept as it is. When `cwd` is unknown, a
+/// bare name (empty parent) gets an explicit `./` prefix; a relative path with a parent is kept.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by the Linux AppImage implementation")
+)]
+pub(crate) fn resolve_appimage_path(
+    path: std::path::PathBuf,
+    cwd: Option<&Path>,
+) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    match cwd {
+        Some(cwd) => cwd.join(path),
+        None if path
+            .parent()
+            .is_some_and(|parent| parent.as_os_str().is_empty()) =>
+        {
+            let mut prefixed = std::ffi::OsString::from("./");
+            prefixed.push(path);
+            std::path::PathBuf::from(prefixed)
+        }
+        None => path,
+    }
+}
+
 /// Strips AppImage runtime environment variables from `command` when `is_appimage` is true.
 #[cfg_attr(
     not(target_os = "linux"),
@@ -318,8 +348,9 @@ pub fn flash_menu_bar_title(title: &str) {
 mod tests {
     use super::{
         APPIMAGE_ENV_VARS, appimage_parent_dir, emit_dropped_paths, find_extracted_app_bundle,
-        resolve_relaunch_bundle, start_external_file_drag, strip_appimage_env,
-        subscribe_dropped_files, windows_update_args, write_dropped_image_bytes,
+        resolve_appimage_path, resolve_relaunch_bundle, start_external_file_drag,
+        strip_appimage_env, subscribe_dropped_files, windows_update_args,
+        write_dropped_image_bytes,
     };
     use std::path::{Path, PathBuf};
 
@@ -343,6 +374,40 @@ mod tests {
                 .expect_err("root has no parent")
                 .kind(),
             std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn resolve_appimage_path_makes_a_relative_appimage_path_absolute() {
+        let cwd = Path::new("/home/ada");
+        // A bare name resolves against the working directory.
+        assert_eq!(
+            resolve_appimage_path(PathBuf::from("Oxide.AppImage"), Some(cwd)),
+            PathBuf::from("/home/ada/Oxide.AppImage")
+        );
+        // A relative path with a parent resolves against it too.
+        assert_eq!(
+            resolve_appimage_path(PathBuf::from("bin/Oxide.AppImage"), Some(cwd)),
+            PathBuf::from("/home/ada/bin/Oxide.AppImage")
+        );
+        // An absolute path is kept as it is, whatever the cwd.
+        assert_eq!(
+            resolve_appimage_path(PathBuf::from("/opt/Oxide.AppImage"), Some(cwd)),
+            PathBuf::from("/opt/Oxide.AppImage")
+        );
+        assert_eq!(
+            resolve_appimage_path(PathBuf::from("/opt/Oxide.AppImage"), None),
+            PathBuf::from("/opt/Oxide.AppImage")
+        );
+        // Without a cwd a bare name still gets an unambiguous ./ prefix.
+        assert_eq!(
+            resolve_appimage_path(PathBuf::from("Oxide.AppImage"), None),
+            PathBuf::from("./Oxide.AppImage")
+        );
+        // Without a cwd a path with a parent is kept as it is.
+        assert_eq!(
+            resolve_appimage_path(PathBuf::from("bin/Oxide.AppImage"), None),
+            PathBuf::from("bin/Oxide.AppImage")
         );
     }
 
