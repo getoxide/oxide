@@ -171,6 +171,12 @@ impl FilesView {
     }
 
     fn scroll_at_edge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A drag that ended while a frame was queued must not keep stepping or scheduling.
+        if !cx.has_active_drag() {
+            self.file_drag = None;
+            cx.notify();
+            return;
+        }
         let position = window.mouse_position();
         let list = self.scroll_handle.0.borrow().base_handle.clone();
         let direction = edge_scroll_direction(position, list.bounds());
@@ -188,11 +194,14 @@ impl FilesView {
         if step != px(0.0) {
             let mut offset = list.offset();
             let scrolled = (offset.y + step).clamp(-list.max_offset().y, px(0.0));
-            if scrolled != offset.y {
-                offset.y = scrolled;
-                list.set_offset(offset);
-                cx.notify();
+            if scrolled == offset.y {
+                // At the scroll limit: stop the frame loop. The fallback poll wakes it again if
+                // the pointer moves away from the edge and the direction reverses.
+                return;
             }
+            offset.y = scrolled;
+            list.set_offset(offset);
+            cx.notify();
         }
         // The next frame steps again while the drag rests at the edge; the fallback poll alone is
         // too coarse to look smooth at 144Hz or 240Hz.
@@ -334,9 +343,13 @@ fn edge_scroll_direction(position: Point<Pixels>, list: Bounds<Pixels>) -> f32 {
 /// frame steps by its own elapsed time, the distance covered in a second is the same at any
 /// frame rate.
 fn advance_edge_scroll(at_edge: &mut Duration, direction: f32, dt: Duration) -> Pixels {
+    if direction == 0.0 {
+        *at_edge = Duration::ZERO;
+        return px(0.0);
+    }
     let dt = dt.min(MAX_SCROLL_DT);
     *at_edge += dt;
-    if direction == 0.0 || *at_edge < SCROLL_DELAY {
+    if *at_edge < SCROLL_DELAY {
         return px(0.0);
     }
     px(SCROLL_SPEED_PER_SEC * direction * dt.as_secs_f32())
@@ -788,11 +801,16 @@ mod tests {
 
     #[test]
     fn edge_scroll_ignores_a_direction_of_zero() {
-        let mut at_edge = Duration::ZERO;
+        let mut at_edge = SCROLL_DELAY;
         for _ in 0..100 {
             assert_eq!(
                 advance_edge_scroll(&mut at_edge, 0.0, Duration::from_millis(16)),
                 px(0.0)
+            );
+            assert_eq!(
+                at_edge,
+                Duration::ZERO,
+                "a zero direction resets the rest at the edge"
             );
         }
     }

@@ -346,6 +346,10 @@ impl Render for MarkdownPreviewSurface {
             if vy != 0.0 {
                 self.list_state.scroll_by(px(vy));
                 window.request_animation_frame();
+            } else {
+                // Inside the deadzone the tick carried no motion: forget it, so pausing there
+                // and then moving out never charges the pause's elapsed time as one frame.
+                ms.last_tick = None;
             }
         }
         let view = self.workbench.clone();

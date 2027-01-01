@@ -118,8 +118,6 @@ impl TerminalModel {
 
     /// Tells whether any parser completed a synchronized frame since the last call, taking the
     /// flag so the view is notified once per frame even when the stream stays synchronized.
-    // The view takes the flag when the synchronized-repaint timer lands; the model sets it now.
-    #[allow(dead_code)]
     pub(crate) fn take_completed_sync_frame(&mut self) -> bool {
         std::mem::take(&mut self.completed_sync_frame)
     }

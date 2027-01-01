@@ -183,36 +183,44 @@ impl CodeWorkbenchView {
         let path_for_obs = rel_path.clone();
         let observe_sub = cx.observe_in(&editor_state, window, move |this, state, window, cx| {
             let sel = state.read(cx).selected_range();
-            let (changed, has_symbols) = this
+            // The selection and guard state are read before `sync_tab_visuals` moves
+            // `last_selection` forward, so the whitespace push below can tell a real change from
+            // a cursor move within one whitespace state.
+            let (changed, has_symbols, prev_has_selection, has_long_lines) = this
                 .model
                 .tab(&path_for_obs)
                 .map(|t| {
                     (
                         !t.loading && t.buffer.last_selection != sel,
                         !t.symbols.is_empty(),
+                        !t.buffer.last_selection.is_empty(),
+                        t.has_long_lines,
                     )
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false, false));
             if changed {
                 this.sync_tab_visuals(&path_for_obs, false, false, cx);
                 // `RenderWhitespaceOption::Selection` follows the editor's selection, so keep the
                 // tab's whitespace state in step when the selection changes. The helper encodes the
                 // long-line guard too: a guarded tab stays whitespace-off whatever the selection.
+                // `set_show_whitespaces` notifies the editor on every call, so only push it when
+                // the resolved boolean actually changed.
                 if this.settings.render_whitespace == RenderWhitespaceOption::Selection {
-                    let show = this
-                        .model
-                        .tab(&path_for_obs)
-                        .map(|t| {
-                            model::effective_show_whitespaces(
-                                RenderWhitespaceOption::Selection,
-                                !sel.is_empty(),
-                                t.has_long_lines,
-                            )
-                        })
-                        .unwrap_or(false);
-                    state.update(cx, |s, cx| {
-                        s.set_show_whitespaces(show, window, cx);
-                    });
+                    let prev_show = model::effective_show_whitespaces(
+                        RenderWhitespaceOption::Selection,
+                        prev_has_selection,
+                        has_long_lines,
+                    );
+                    let show = model::effective_show_whitespaces(
+                        RenderWhitespaceOption::Selection,
+                        !sel.is_empty(),
+                        has_long_lines,
+                    );
+                    if show != prev_show {
+                        state.update(cx, |s, cx| {
+                            s.set_show_whitespaces(show, window, cx);
+                        });
+                    }
                 }
                 if has_symbols {
                     cx.notify();
@@ -334,9 +342,9 @@ impl CodeWorkbenchView {
                                 should_focus_editor && workbench_focus_handle.is_focused(window);
                             editor_state.update(cx, |s, cx| {
                                 s.set_tab_size(detected_tab_size, cx);
-                                s.set_value(content_for_editor, window, cx);
-                                // Apply the long-line-guard-aware wrap/whitespace options now that
-                                // the content (and its guard state) has loaded.
+                                // Apply the long-line-guard-aware wrap/whitespace options before the
+                                // content lands, so a 900KB single line is never laid out unwrapped
+                                // even for one frame.
                                 s.set_soft_wrap(
                                     model::effective_soft_wrap(word_wrap, has_long_lines),
                                     window,
@@ -351,6 +359,7 @@ impl CodeWorkbenchView {
                                     window,
                                     cx,
                                 );
+                                s.set_value(content_for_editor, window, cx);
                                 if let Some(jump) = pending {
                                     let pos = EditorPosition::new(jump.line, jump.col);
                                     s.unfold_at(pos, cx);
@@ -1119,9 +1128,9 @@ impl CodeWorkbenchView {
                 editor_state.update(cx, |s, cx| {
                     let prev_pos = s.cursor_position();
                     let prev_scroll = s.scroll_offset();
-                    s.set_value(content_for_editor, window, cx);
-                    // Apply the long-line-guard-aware wrap/whitespace options now that the
-                    // reloaded content (and its guard state) is in the editor.
+                    // Apply the long-line-guard-aware wrap/whitespace options before the reloaded
+                    // content lands, so a 900KB single line is never laid out unwrapped even for
+                    // one frame.
                     s.set_soft_wrap(
                         model::effective_soft_wrap(word_wrap, has_long_lines),
                         window,
@@ -1132,6 +1141,7 @@ impl CodeWorkbenchView {
                         window,
                         cx,
                     );
+                    s.set_value(content_for_editor, window, cx);
                     let line_count = s.text().lines_len();
                     let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
                     let line_len = s.text().line_len(line as usize) as u32;
@@ -2706,6 +2716,67 @@ mod tests {
         window.run_until_parked();
         window.update(|win, cx| {
             win.render_frame(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn reload_settings_keeps_the_long_line_guard_on_an_open_tab(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        // `word_wrap Off` and `render_whitespace All` are the settings the guard must override on
+        // a long-line tab, both when the file opens and when the settings are reloaded.
+        let settings = CodeEditorSettings {
+            word_wrap: WordWrapOption::Off,
+            render_whitespace: RenderWhitespaceOption::All,
+            ..Default::default()
+        };
+        let chunk = "{\"ts\":1,\"msg\":\"hello world\",\"data\":{\"a\":[1,2]},\"ok\":true}\t✔\t";
+        let mut long_line = String::new();
+        while long_line.len() < 900 * 1024 {
+            long_line.push_str(chunk);
+        }
+        assert!(oxide_code::brackets::text_has_long_lines(&long_line));
+
+        let (mut window, view, _temp) =
+            open_workbench_with_settings(cx, &settings, "logs/app.log", &long_line);
+
+        view.read_with(&window, |v, cx| {
+            let (soft_wrap, show_whitespaces) = v
+                .effective_editor_options("logs/app.log", cx)
+                .expect("resolved options for the open tab");
+            assert!(
+                soft_wrap,
+                "the guard forces soft wrap on even with word_wrap Off"
+            );
+            assert!(
+                !show_whitespaces,
+                "the guard forces whitespace off over a huge line"
+            );
+        });
+
+        // A settings reload must not flip a guarded tab back to the raw settings.
+        view.update_in(&mut window, |v, win, cx| {
+            v.reload_settings(win, cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(&window, |v, cx| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(
+                tab.has_long_lines,
+                "the tab must still be guarded after the reload"
+            );
+            let (soft_wrap, show_whitespaces) = v
+                .effective_editor_options("logs/app.log", cx)
+                .expect("resolved options for the open tab");
+            assert!(
+                soft_wrap,
+                "reload_settings must keep the guard's soft wrap on a long-line tab"
+            );
+            assert!(
+                !show_whitespaces,
+                "reload_settings must keep the guard's whitespace off over a huge line"
+            );
         });
     }
 

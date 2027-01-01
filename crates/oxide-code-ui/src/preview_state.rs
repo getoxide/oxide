@@ -61,15 +61,16 @@ pub(crate) fn middle_scroll_delta_for_dt(
     )
 }
 
-/// Elapsed seconds since the previous middle-scroll tick, clamped to `[0.001, 0.05]`; the very
-/// first tick defaults to one 60Hz frame. Advances `last_tick` to `now`.
+/// Elapsed seconds since the previous middle-scroll tick, clamped to `[0.0, 0.05]`; the very
+/// first tick defaults to one 60Hz frame. Advances `last_tick` to `now`. A zero floor keeps an
+/// extra render from fabricating 1ms of movement.
 pub(crate) fn middle_scroll_dt(state: &mut MiddleScrollState, now: Instant) -> f32 {
     let dt_secs = match state.last_tick {
         None => 1.0 / 60.0,
         Some(prev) => now
             .saturating_duration_since(prev)
             .as_secs_f32()
-            .clamp(0.001, 0.05),
+            .clamp(0.0, 0.05),
     };
     state.last_tick = Some(now);
     dt_secs
@@ -87,6 +88,9 @@ pub(crate) fn step_middle_scroll_at(
     let dt_secs = middle_scroll_dt(state, now);
     let (vx, vy) = middle_scroll_delta_for_dt(*state, dt_secs, allow_x, allow_y);
     if vx == 0.0 && vy == 0.0 {
+        // Inside the deadzone the tick carried no motion: forget it, so pausing there and then
+        // moving out never charges the pause's elapsed time as one frame.
+        state.last_tick = None;
         return false;
     }
     let max = handle.max_offset();
@@ -512,6 +516,45 @@ mod tests {
         let dt_secs = middle_scroll_dt(&mut state, now);
         assert!((dt_secs - 1.0 / 60.0).abs() < 1e-6);
         assert_eq!(state.last_tick, Some(now));
+    }
+
+    #[test]
+    fn middle_scroll_deadzone_pause_never_jumps_when_leaving() {
+        use std::time::Duration;
+
+        let handle = ScrollHandle::default();
+        let mut state = middle_scroll_state_with_dy(0.0);
+
+        // A tick inside the deadzone carries no motion and forgets its tick.
+        assert!(!step_middle_scroll_at(
+            &mut state,
+            Instant::now(),
+            &handle,
+            true,
+            true
+        ));
+        assert_eq!(
+            state.last_tick, None,
+            "a deadzone tick must not be charged later"
+        );
+
+        // Rest inside the deadzone for longer than the 0.05s dt ceiling.
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Move outside the deadzone: the first tick outside charges the default first-frame dt,
+        // not the pause's elapsed time.
+        state.cursor = point(px(0.0), px(100.0));
+        let dt_secs = middle_scroll_dt(&mut state, Instant::now());
+        assert!(
+            (dt_secs - 1.0 / 60.0).abs() < 1e-6,
+            "leaving the deadzone charged {dt_secs:.4}s instead of one 60Hz frame"
+        );
+        let (_, vy) = middle_scroll_delta_for_dt(state, dt_secs, false, true);
+        let lurch = 90.0 * MIDDLE_SCROLL_GAIN_PER_SEC * 0.05;
+        assert!(
+            vy.abs() < lurch / 2.0,
+            "one frame moved {vy:.1}px; the 0.05s lurch would be {lurch:.1}px"
+        );
     }
 }
 

@@ -29,6 +29,10 @@ impl CodeWorkbenchView {
                     tab.buffer.editor_state.update(cx, |state, cx| {
                         state.set_scroll_offset(point(offset.x - px(vx), offset.y - px(vy)), cx);
                     });
+                } else {
+                    // Inside the deadzone the tick carried no motion: forget it, so pausing there
+                    // and then moving out never charges the pause's elapsed time as one frame.
+                    ms.last_tick = None;
                 }
                 if tab.buffer.code_middle_scroll.is_some() {
                     this.schedule_code_middle_scroll_tick(window, cx);
