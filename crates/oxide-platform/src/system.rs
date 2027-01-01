@@ -67,7 +67,26 @@ pub(crate) fn find_extracted_app_bundle(
     not(target_os = "linux"),
     allow(dead_code, reason = "used by the Linux AppImage implementation")
 )]
-pub(crate) const APPIMAGE_ENV_VARS: &[&str] = &["APPIMAGE", "APPDIR", "LD_LIBRARY_PATH", "ARGV0"];
+pub(crate) const APPIMAGE_ENV_VARS: &[&str] =
+    &["APPIMAGE", "APPDIR", "LD_LIBRARY_PATH", "ARGV0", "OWD"];
+
+/// The directory the AppImage lives in, for staging an update next to it. `$APPIMAGE` is often a
+/// bare relative name (`Oxide.AppImage`), whose `parent()` is the empty path and cannot be used as
+/// a staging directory; that means the current directory.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by the Linux AppImage implementation")
+)]
+pub(crate) fn appimage_parent_dir(target: &Path) -> std::io::Result<&Path> {
+    match target.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(parent) => Ok(parent),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "AppImage path has no parent directory",
+        )),
+    }
+}
 
 /// Strips AppImage runtime environment variables from `command` when `is_appimage` is true.
 #[cfg_attr(
@@ -298,11 +317,34 @@ pub fn flash_menu_bar_title(title: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        APPIMAGE_ENV_VARS, emit_dropped_paths, find_extracted_app_bundle, resolve_relaunch_bundle,
-        start_external_file_drag, strip_appimage_env, subscribe_dropped_files, windows_update_args,
-        write_dropped_image_bytes,
+        APPIMAGE_ENV_VARS, appimage_parent_dir, emit_dropped_paths, find_extracted_app_bundle,
+        resolve_relaunch_bundle, start_external_file_drag, strip_appimage_env,
+        subscribe_dropped_files, windows_update_args, write_dropped_image_bytes,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn appimage_env_vars_include_the_working_directory() {
+        assert!(APPIMAGE_ENV_VARS.contains(&"OWD"));
+    }
+
+    #[test]
+    fn appimage_parent_dir_falls_back_to_the_current_directory_for_a_bare_name() {
+        assert_eq!(
+            appimage_parent_dir(Path::new("Oxide.AppImage")).expect("parent dir"),
+            Path::new(".")
+        );
+        assert_eq!(
+            appimage_parent_dir(Path::new("/opt/Oxide.AppImage")).expect("parent dir"),
+            Path::new("/opt")
+        );
+        assert_eq!(
+            appimage_parent_dir(Path::new("/"))
+                .expect_err("root has no parent")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn find_extracted_app_bundle_skips_appledouble_files_and_non_directories() {

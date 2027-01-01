@@ -4,6 +4,10 @@ use crate::diag;
 use crate::system::DetectedBundle;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
+
+/// The AppImage path captured before an update swap, so relaunching never loses it.
+static CACHED_APPIMAGE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 fn appimage_path() -> Option<std::path::PathBuf> {
     std::env::var_os("APPIMAGE")
@@ -118,12 +122,10 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
             "in-app updates are only supported for AppImage builds on Linux",
         )
     })?;
-    let parent = target.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "AppImage path has no parent directory",
-        )
-    })?;
+    // Capture the AppImage path before replacing it so a later `relaunch_current_app()` never
+    // resolves a moved or replaced file.
+    let _cached = CACHED_APPIMAGE_PATH.get_or_init(|| target.clone());
+    let parent = crate::system::appimage_parent_dir(&target)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".oxide-update-")
         .tempfile_in(parent)?;
@@ -145,7 +147,10 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
 pub fn relaunch_current_app() -> std::io::Result<()> {
     let is_appimage =
         std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some();
-    let target = match appimage_path() {
+    let target = match crate::system::resolve_relaunch_bundle(
+        CACHED_APPIMAGE_PATH.get().cloned(),
+        appimage_path(),
+    ) {
         Some(path) => path,
         None => std::env::current_exe()?,
     };

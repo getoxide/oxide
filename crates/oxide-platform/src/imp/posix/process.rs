@@ -20,9 +20,25 @@ pub fn spawn_in_own_group(command: &mut Command) -> &mut Command {
     command
 }
 
-/// Shell loop run by [`spawn_after_exit`]: waits for process `$1` to end, then runs the rest.
-const AFTER_EXIT_SCRIPT: &str =
-    r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; shift; exec "$@""#;
+/// How often the after-exit loop checks whether `$1` is gone.
+const AFTER_EXIT_POLL_SECONDS: f64 = 0.2;
+/// How many times it checks: a process stuck in exit (uninterruptible, blocked on a FUSE mount)
+/// must not hold the relaunch helper forever. 150 × 0.2s = 30s.
+const AFTER_EXIT_MAX_POLLS: u32 = 150;
+/// Directory prefixes the helper falls back to, so `sleep` resolves even when the AppImage runtime
+/// left a stripped or empty `PATH` behind.
+const AFTER_EXIT_PATH_FALLBACK: &str = "/usr/bin:/bin";
+
+/// Shell loop run by [`spawn_after_exit`]: waits up to [`AFTER_EXIT_MAX_POLLS`] polls for process
+/// `$1` to end, then runs the rest.
+fn after_exit_script(max_polls: u32) -> String {
+    format!(
+        r#"PATH="${{PATH:-{fallback}}}:{fallback}"; export PATH; i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt {max} ]; do i=$((i + 1)); sleep {poll}; done; shift; exec "$@""#,
+        fallback = AFTER_EXIT_PATH_FALLBACK,
+        max = max_polls,
+        poll = AFTER_EXIT_POLL_SECONDS
+    )
+}
 
 /// Builds the detached helper command used by [`spawn_after_exit_with_env`], removing any keys in
 /// `env_remove` from the child environment.
@@ -35,7 +51,7 @@ pub(crate) fn build_after_exit_command(
     let mut command = crate::command::os_command("sh");
     command
         .arg("-c")
-        .arg(AFTER_EXIT_SCRIPT)
+        .arg(after_exit_script(AFTER_EXIT_MAX_POLLS))
         .arg("oxide-after-exit")
         .arg(pid.to_string())
         .arg(program)
@@ -241,6 +257,55 @@ mod tests {
                 "expected {expected} to be removed from after-exit command"
             );
         }
+    }
+
+    #[test]
+    fn after_exit_script_is_bounded_and_sleeps_under_a_stripped_path() {
+        let script = after_exit_script(AFTER_EXIT_MAX_POLLS);
+        assert!(
+            script.contains(&format!("[ \"$i\" -lt {AFTER_EXIT_MAX_POLLS} ]")),
+            "the wait loop is unbounded: {script}"
+        );
+        assert!(
+            script.contains(AFTER_EXIT_PATH_FALLBACK),
+            "the script relies on an inherited PATH for sleep: {script}"
+        );
+        assert!(
+            script.contains(&format!("sleep {AFTER_EXIT_POLL_SECONDS}")),
+            "the poll interval is missing: {script}"
+        );
+    }
+
+    #[test]
+    fn after_exit_script_execs_the_program_once_the_poll_cap_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let mut watched = crate::command::os_command("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut command = crate::command::os_command("sh");
+        command
+            .args([
+                "-c",
+                &after_exit_script(2),
+                "oxide-after-exit",
+                &watched.id().to_string(),
+                "/usr/bin/touch",
+                marker.to_str().unwrap(),
+            ])
+            .env_remove("PATH")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let status = command.status().unwrap();
+        watched.kill().unwrap();
+        watched.wait().unwrap();
+        assert!(status.success(), "after-exit helper failed: {status}");
+        assert!(
+            marker.exists(),
+            "the helper neither waited out its cap nor ran the program"
+        );
     }
 
     #[test]
