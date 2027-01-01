@@ -515,15 +515,26 @@ impl WorkspaceShell {
         }));
     }
 
-    /// Quits Oxide through the same prompt as Cmd-Q, in the window this shell draws in. False when
-    /// that window is gone.
+    /// Saves what must survive a quit: every Code view's session and the window's placement, as
+    /// [`Self::on_quit`] does before the quit flow asks about unsaved work.
+    fn persist_for_quit(&self, window: &Window, cx: &App) {
+        for cv in self.code_views.values() {
+            cv.read(cx).persist_session(cx);
+        }
+        super::window_state::save(window, cx);
+    }
+
+    /// Quits Oxide through the same prompt as Cmd-Q, in the window this shell draws in. True only
+    /// when this request started the quit flow: false when that window is gone or a quit prompt
+    /// is already open, so an in-flight restart quit is not masked as a newly-started one.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         let model = self.model.clone();
         self.window_handle
             .update(cx, |_, window, cx| {
+                self.persist_for_quit(window, cx);
                 model.update(cx, |m, cx| m.request_quit(window, cx))
             })
-            .is_ok()
+            .unwrap_or(false)
     }
 
     pub fn model(&self) -> &Entity<WorkspaceModel> {
@@ -1862,10 +1873,7 @@ impl WorkspaceShell {
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        for cv in self.code_views.values() {
-            cv.read(cx).persist_session(cx);
-        }
-        super::window_state::save(window, cx);
+        self.persist_for_quit(window, cx);
         self.model.update(cx, |m, cx| m.request_quit(window, cx));
     }
 
@@ -2994,5 +3002,112 @@ mod tests {
         assert!(model.read_with(window, |m, _| m.show_tools()));
         let prs = window.update(|_, cx| shell.read(cx).prs_view().clone());
         assert_eq!(prs.read_with(window, |p, _| p.open_number()), Some(7));
+    }
+
+    /// Opens the shell the way `gpui_kit::open_window` mounts it in production: the component
+    /// dialogs the quit flow opens attach to that `Root`-wrapped window.
+    fn open_shell_window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WorkspaceShell>) {
+        use std::future::Future as _;
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+            })
+        });
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        match task
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(res) => res.expect("open test window"),
+            std::task::Poll::Pending => panic!("open_window task did not finish"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn request_quit_persists_code_sessions_and_window_placement(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = temp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo");
+        std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write file");
+        let core = Arc::new(Core::open(temp.path().join("home")).expect("open core"));
+        let project = core
+            .add_project(repo_dir.to_str().expect("utf8 path"))
+            .expect("add project");
+        let storage = crate::UiStorage::in_memory();
+        cx.update(|cx| crate::init_app(&core, storage.clone(), cx));
+        cx.executor().allow_parking();
+        let (handle, shell) = open_shell_window(cx);
+        let mut window = VisualTestContext::from_window(handle, cx);
+
+        // The Code tab gives the session something to persist; the dirty file keeps the quit
+        // flow at its confirmation modal instead of quitting outright.
+        core.set_editor_dirty("unsaved-file-1".into(), true);
+        window.update(|win, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_file_in_project(project.id, "main.rs".to_string(), false, win, cx);
+            });
+        });
+        cx.run_until_parked();
+        window.update(|_, cx| {
+            let view = shell
+                .read(cx)
+                .code_view_for_project(project.id)
+                .expect("code view for the project");
+            assert!(
+                view.read(cx).has_open_tabs(),
+                "the Code view has an open tab"
+            );
+        });
+
+        // `request_quit` updates the window itself, which fails re-entrantly inside one (see
+        // `oxide_ui::updates::restart_with`), so it is driven from outside any window update.
+        assert!(
+            cx.update(|cx| shell.update(cx, |s, cx| s.request_quit(cx))),
+            "the first quit request starts the quit flow"
+        );
+        cx.run_until_parked();
+
+        assert!(
+            CodeWorkbenchView::saved_code_session(&storage, &project.id.to_string()).is_some(),
+            "quitting persists the Code session"
+        );
+        let saved = storage
+            .read::<crate::workspace::window_state::SavedWindow>(oxide_ui::storage::keys::WINDOW)
+            .expect("quitting persists the window placement");
+        let bounds = window.update(|w, _| w.window_bounds());
+        let gpui_kit::WindowBounds::Windowed(rect) = bounds else {
+            panic!("the test window is windowed");
+        };
+        assert_eq!(
+            saved.mode,
+            crate::workspace::window_state::WindowMode::Windowed
+        );
+        assert_eq!(saved.width, rect.size.width.as_f32());
+        assert_eq!(saved.height, rect.size.height.as_f32());
+    }
+
+    #[gpui_kit::test]
+    fn request_quit_reports_false_while_a_quit_prompt_is_open(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(Core::open(temp.path()).expect("open core"));
+        let storage = crate::UiStorage::in_memory();
+        cx.update(|cx| crate::init_app(&core, storage, cx));
+        cx.executor().allow_parking();
+        let (_handle, shell) = open_shell_window(cx);
+
+        // The dirty file keeps the quit flow at its confirmation modal.
+        core.set_editor_dirty("unsaved-file-1".into(), true);
+
+        assert!(
+            cx.update(|cx| shell.update(cx, |s, cx| s.request_quit(cx))),
+            "the first quit request starts the quit flow"
+        );
+        cx.run_until_parked();
+
+        assert!(
+            !cx.update(|cx| shell.update(cx, |s, cx| s.request_quit(cx))),
+            "a quit request while the prompt is open starts no new quit"
+        );
     }
 }

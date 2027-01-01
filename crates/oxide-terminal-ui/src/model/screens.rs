@@ -270,12 +270,13 @@ impl TerminalModel {
         colors: TerminalColors,
         suppress_side_effects: bool,
     ) {
-        let (prev_sb, was_alt, replies, sync_output, next_sb, is_alt) = {
+        let (prev_sb, was_alt, replies, sync_output, completed, next_sb, is_alt) = {
             let mut parser = self.fullscreen_parser.lock_recover();
             let prev_sb = parser.screen().scrollback_len();
             let was_alt = parser.screen().alternate_screen();
-            let (replies, sync_output) =
-                feed_parser_with_callbacks(&mut parser, bytes, colors, self.sync_output);
+            let outcome = feed_parser_with_callbacks(&mut parser, bytes, colors, self.sync_output);
+            let (replies, sync_output) = (outcome.replies, outcome.sync_output);
+            let completed = outcome.completed_sync_frame;
             if suppress_side_effects {
                 parser.callbacks_mut().pending_clipboard = None;
             }
@@ -284,7 +285,15 @@ impl TerminalModel {
             if !is_alt {
                 parser.callbacks_mut().kitty_keyboard.clear_alt();
             }
-            (prev_sb, was_alt, replies, sync_output, next_sb, is_alt)
+            (
+                prev_sb,
+                was_alt,
+                replies,
+                sync_output,
+                completed,
+                next_sb,
+                is_alt,
+            )
         };
         if !suppress_side_effects {
             self.apply_clipboard_writes();
@@ -296,6 +305,9 @@ impl TerminalModel {
             self.emit(Effect::Write(replies));
         }
         self.sync_output = sync_output;
+        if completed {
+            self.completed_sync_frame = true;
+        }
     }
 
     /// Takes any validated write-only OSC 52 clipboard payloads for the OS clipboard.

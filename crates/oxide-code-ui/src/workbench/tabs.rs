@@ -172,7 +172,7 @@ impl CodeWorkbenchView {
             window,
             move |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
-                    this.on_editor_changed(&path_for_sub, state, cx);
+                    this.on_editor_changed(&path_for_sub, state, window, cx);
                 }
                 InputEvent::Blur if this.settings.auto_save == AutoSaveOption::OnFocusChange => {
                     this.auto_save_path(&path_for_sub, window, cx);
@@ -181,20 +181,47 @@ impl CodeWorkbenchView {
             },
         );
         let path_for_obs = rel_path.clone();
-        let observe_sub = cx.observe(&editor_state, move |this, state, cx| {
+        let observe_sub = cx.observe_in(&editor_state, window, move |this, state, window, cx| {
             let sel = state.read(cx).selected_range();
-            let (changed, has_symbols) = this
+            // The selection and guard state are read before `sync_tab_visuals` moves
+            // `last_selection` forward, so the whitespace push below can tell a real change from
+            // a cursor move within one whitespace state.
+            let (changed, has_symbols, prev_has_selection, has_long_lines) = this
                 .model
                 .tab(&path_for_obs)
                 .map(|t| {
                     (
                         !t.loading && t.buffer.last_selection != sel,
                         !t.symbols.is_empty(),
+                        !t.buffer.last_selection.is_empty(),
+                        t.has_long_lines,
                     )
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false, false));
             if changed {
                 this.sync_tab_visuals(&path_for_obs, false, false, cx);
+                // `RenderWhitespaceOption::Selection` follows the editor's selection, so keep the
+                // tab's whitespace state in step when the selection changes. The helper encodes the
+                // long-line guard too: a guarded tab stays whitespace-off whatever the selection.
+                // `set_show_whitespaces` notifies the editor on every call, so only push it when
+                // the resolved boolean actually changed.
+                if this.settings.render_whitespace == RenderWhitespaceOption::Selection {
+                    let prev_show = model::effective_show_whitespaces(
+                        RenderWhitespaceOption::Selection,
+                        prev_has_selection,
+                        has_long_lines,
+                    );
+                    let show = model::effective_show_whitespaces(
+                        RenderWhitespaceOption::Selection,
+                        !sel.is_empty(),
+                        has_long_lines,
+                    );
+                    if show != prev_show {
+                        state.update(cx, |s, cx| {
+                            s.set_show_whitespaces(show, window, cx);
+                        });
+                    }
+                }
                 if has_symbols {
                     cx.notify();
                 }
@@ -286,6 +313,12 @@ impl CodeWorkbenchView {
                                 tab.indentation_detected = false;
                             }
                         }
+                        // Snapshot the guard state and the settings that drive the wrap/whitespace
+                        // options so the editor update below can apply them without borrowing the
+                        // tab (or `self`) across the window update.
+                        let has_long_lines = tab.has_long_lines;
+                        let word_wrap = this.settings.word_wrap;
+                        let render_whitespace = this.settings.render_whitespace;
                         let detected_tab_size = TabSize {
                             tab_size: usize::from(tab.tab_size),
                             hard_tabs: !tab.insert_spaces,
@@ -309,6 +342,23 @@ impl CodeWorkbenchView {
                                 should_focus_editor && workbench_focus_handle.is_focused(window);
                             editor_state.update(cx, |s, cx| {
                                 s.set_tab_size(detected_tab_size, cx);
+                                // Apply the long-line-guard-aware wrap/whitespace options before the
+                                // content lands, so a 900KB single line is never laid out unwrapped
+                                // even for one frame.
+                                s.set_soft_wrap(
+                                    model::effective_soft_wrap(word_wrap, has_long_lines),
+                                    window,
+                                    cx,
+                                );
+                                s.set_show_whitespaces(
+                                    model::effective_show_whitespaces(
+                                        render_whitespace,
+                                        false,
+                                        has_long_lines,
+                                    ),
+                                    window,
+                                    cx,
+                                );
                                 s.set_value(content_for_editor, window, cx);
                                 if let Some(jump) = pending {
                                     let pos = EditorPosition::new(jump.line, jump.col);
@@ -1067,7 +1117,10 @@ impl CodeWorkbenchView {
 
         let editor_state = tab.buffer.editor_state.clone();
         let content_for_editor = fc.content.clone();
+        let has_long_lines = tab.has_long_lines;
         let effective_lang = tab.effective_language();
+        let word_wrap = self.settings.word_wrap;
+        let render_whitespace = self.settings.render_whitespace;
         let srv = self.server_language_for(&effective_lang);
         let window_handle = self.window_handle.get();
         if let Some(window_handle) = window_handle {
@@ -1075,6 +1128,19 @@ impl CodeWorkbenchView {
                 editor_state.update(cx, |s, cx| {
                     let prev_pos = s.cursor_position();
                     let prev_scroll = s.scroll_offset();
+                    // Apply the long-line-guard-aware wrap/whitespace options before the reloaded
+                    // content lands, so a 900KB single line is never laid out unwrapped even for
+                    // one frame.
+                    s.set_soft_wrap(
+                        model::effective_soft_wrap(word_wrap, has_long_lines),
+                        window,
+                        cx,
+                    );
+                    s.set_show_whitespaces(
+                        model::effective_show_whitespaces(render_whitespace, false, has_long_lines),
+                        window,
+                        cx,
+                    );
                     s.set_value(content_for_editor, window, cx);
                     let line_count = s.text().lines_len();
                     let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
@@ -2525,6 +2591,285 @@ mod tests {
         window.run_until_parked();
         view.read_with(window, |v, _| {
             assert_eq!(v.tab_disambiguation_hint("src/auth/mod.rs"), None);
+        });
+    }
+
+    /// Opens a workbench on `rel_path` (with `content`) using `settings`, mirroring the other
+    /// test helpers but letting each test pin the editor preferences it cares about.
+    fn open_workbench_with_settings(
+        cx: &mut gpui_kit::TestAppContext,
+        settings: &CodeEditorSettings,
+        rel_path: &str,
+        content: &str,
+    ) -> (
+        gpui_kit::VisualTestContext,
+        Entity<CodeWorkbenchView>,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let full_path = repo.join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full_path, content).expect("write file");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = oxide_ui::storage::UiStorage::in_memory();
+        preferences::set_code_editor(&storage, settings);
+        cx.update(|cx| {
+            crate::test_support::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let wh = window.window_handle();
+                        cx.new(|cx| {
+                            CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx)
+                                .with_window_handle(wh)
+                        })
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        view.update_in(&mut window, |v, win, cx| {
+            v.open_file(rel_path.to_string(), true, win, cx);
+        });
+        window.run_until_parked();
+        (window, view, temp)
+    }
+
+    #[gpui_kit::test]
+    async fn long_line_guard_forces_wrap_and_hides_whitespace_on_a_huge_log(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        // One line well over LONG_LINE_GUARD_BYTES, full of JSON brackets, spaces, tabs and a
+        // non-ASCII glyph. Default settings: word_wrap Off, bracket_pair_colorization on,
+        // render_whitespace Selection.
+        let chunk = "{\"ts\":1,\"msg\":\"hello world\",\"data\":{\"a\":[1,2]},\"ok\":true}\t✔\t";
+        let mut long_line = String::new();
+        while long_line.len() < 900 * 1024 {
+            long_line.push_str(chunk);
+        }
+        assert!(oxide_code::brackets::text_has_long_lines(&long_line));
+
+        let (mut window, view, _temp) = open_workbench_with_settings(
+            cx,
+            &CodeEditorSettings::default(),
+            "logs/app.log",
+            &long_line,
+        );
+
+        view.read_with(&window, |v, cx| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(
+                tab.has_long_lines,
+                "a 900KB single line must trip the long-line guard"
+            );
+            let (soft_wrap, show_whitespaces) = v
+                .effective_editor_options("logs/app.log", cx)
+                .expect("resolved options for the open tab");
+            assert!(
+                soft_wrap,
+                "the guard must force soft wrap on even with word_wrap Off"
+            );
+            assert!(
+                !show_whitespaces,
+                "the guard must force whitespace off over a huge line"
+            );
+            assert!(
+                v.active_bracket_color_ranges(cx).is_empty(),
+                "the guarded line must not flood the bracket colorizer"
+            );
+        });
+
+        // A mouse move across the huge wrapped line plus a frame render must work cleanly.
+        window.simulate_mouse_move(point(px(100.), px(100.)), None, Default::default());
+        window.run_until_parked();
+        window.update(|win, cx| {
+            win.render_frame(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn reload_settings_keeps_the_long_line_guard_on_an_open_tab(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        // `word_wrap Off` and `render_whitespace All` are the settings the guard must override on
+        // a long-line tab, both when the file opens and when the settings are reloaded.
+        let settings = CodeEditorSettings {
+            word_wrap: WordWrapOption::Off,
+            render_whitespace: RenderWhitespaceOption::All,
+            ..Default::default()
+        };
+        let chunk = "{\"ts\":1,\"msg\":\"hello world\",\"data\":{\"a\":[1,2]},\"ok\":true}\t✔\t";
+        let mut long_line = String::new();
+        while long_line.len() < 900 * 1024 {
+            long_line.push_str(chunk);
+        }
+        assert!(oxide_code::brackets::text_has_long_lines(&long_line));
+
+        let (mut window, view, _temp) =
+            open_workbench_with_settings(cx, &settings, "logs/app.log", &long_line);
+
+        view.read_with(&window, |v, cx| {
+            let (soft_wrap, show_whitespaces) = v
+                .effective_editor_options("logs/app.log", cx)
+                .expect("resolved options for the open tab");
+            assert!(
+                soft_wrap,
+                "the guard forces soft wrap on even with word_wrap Off"
+            );
+            assert!(
+                !show_whitespaces,
+                "the guard forces whitespace off over a huge line"
+            );
+        });
+
+        // A settings reload must not flip a guarded tab back to the raw settings.
+        view.update_in(&mut window, |v, win, cx| {
+            v.reload_settings(win, cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(&window, |v, cx| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(
+                tab.has_long_lines,
+                "the tab must still be guarded after the reload"
+            );
+            let (soft_wrap, show_whitespaces) = v
+                .effective_editor_options("logs/app.log", cx)
+                .expect("resolved options for the open tab");
+            assert!(
+                soft_wrap,
+                "reload_settings must keep the guard's soft wrap on a long-line tab"
+            );
+            assert!(
+                !show_whitespaces,
+                "reload_settings must keep the guard's whitespace off over a huge line"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn render_whitespace_selection_follows_the_editor_selection(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let settings = CodeEditorSettings {
+            render_whitespace: RenderWhitespaceOption::Selection,
+            ..Default::default()
+        };
+        let (mut window, view, _temp) = open_workbench_with_settings(
+            cx,
+            &settings,
+            "src/notes.txt",
+            "fn main() {\n    let a = [1, 2];\n}\n",
+        );
+
+        // With no selection, `Selection` hides whitespace.
+        view.read_with(&window, |v, cx| {
+            let (_, show) = v
+                .effective_editor_options("src/notes.txt", cx)
+                .expect("resolved options");
+            assert!(
+                !show,
+                "`Selection` hides whitespace when there is no selection"
+            );
+        });
+
+        // A non-empty selection makes `Selection` show whitespace.
+        view.update_in(&mut window, |v, _window, cx| {
+            let editor_state = v
+                .active_tab()
+                .expect("active tab")
+                .buffer
+                .editor_state
+                .clone();
+            editor_state.update(cx, |s, cx| {
+                s.set_selected_range(0..5, cx);
+            });
+        });
+        window.run_until_parked();
+
+        view.read_with(&window, |v, cx| {
+            let (_, show) = v
+                .effective_editor_options("src/notes.txt", cx)
+                .expect("resolved options");
+            assert!(
+                show,
+                "`Selection` shows whitespace when the selection is non-empty"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn render_whitespace_all_shows_whitespace_without_a_selection(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let settings = CodeEditorSettings {
+            render_whitespace: RenderWhitespaceOption::All,
+            ..Default::default()
+        };
+        let (_window, view, _temp) = open_workbench_with_settings(
+            cx,
+            &settings,
+            "src/notes.txt",
+            "fn main() {\n    let a = [1, 2];\n}\n",
+        );
+        view.read_with(&_window, |v, cx| {
+            let (_, show) = v
+                .effective_editor_options("src/notes.txt", cx)
+                .expect("resolved options");
+            assert!(show, "`All` shows whitespace regardless of the selection");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn render_whitespace_none_hides_whitespace(cx: &mut gpui_kit::TestAppContext) {
+        let settings = CodeEditorSettings {
+            render_whitespace: RenderWhitespaceOption::None,
+            ..Default::default()
+        };
+        let (_window, view, _temp) = open_workbench_with_settings(
+            cx,
+            &settings,
+            "src/notes.txt",
+            "fn main() {\n    let a = [1, 2];\n}\n",
+        );
+        view.read_with(&_window, |v, cx| {
+            let (_, show) = v
+                .effective_editor_options("src/notes.txt", cx)
+                .expect("resolved options");
+            assert!(!show, "`None` hides whitespace regardless of the selection");
         });
     }
 }

@@ -825,12 +825,13 @@ fn ansi_cursor_save_restore_works_on_main_and_alt_without_colliding_with_kitty()
     };
 
     // Main screen: save at (row 3, col 5) with bold, move away and reset attrs, restore & write.
-    let (replies, _) = query::feed_parser_with_callbacks(
+    let replies = query::feed_parser_with_callbacks(
         &mut parser,
         b"\x1b[4;6H\x1b[1m\x1b[s\x1b[0m\x1b[10;1H\x1b[uX",
         colors,
         false,
-    );
+    )
+    .replies;
     assert!(replies.is_empty());
     assert_eq!(parser.screen().cursor_position(), (3, 6));
     let cell = parser.screen().cell(3, 5).expect("cell at restored pos");
@@ -838,12 +839,13 @@ fn ansi_cursor_save_restore_works_on_main_and_alt_without_colliding_with_kitty()
     assert!(cell.bold());
 
     // Alternate screen: interleave Kitty keyboard protocol push/query with CSI s / CSI u.
-    let (replies, _) = query::feed_parser_with_callbacks(
+    let replies = query::feed_parser_with_callbacks(
         &mut parser,
         b"\x1b[?1049h\x1b[>1u\x1b[2;4H\x1b[3m\x1b[s\x1b[?u\x1b[0m\x1b[8;1H\x1b[uY\x1b[<1u\x1b[?u",
         colors,
         false,
-    );
+    )
+    .replies;
     // ConPTY takes no Kitty input, so Windows never engages the protocol and ignores the
     // Kitty push/pop/query there; cursor save/restore still works on every platform.
     let expected_replies: &[u8] = if cfg!(windows) {
@@ -866,19 +868,20 @@ fn synchronized_output_reads_the_previous_complete_frame_until_termination() {
     let mut parser =
         vt100::Parser::new_with_callbacks(nz(4), nz(40), 0, TerminalQueryHandler::default());
     query::feed_parser_with_callbacks(&mut parser, b"OLD\r\n", COLORS, false);
-    let (replies, sync) = query::feed_parser_with_callbacks(
+    let outcome = query::feed_parser_with_callbacks(
         &mut parser,
         b"\x1b[?2026h\x1b[2J\x1b[HNEW\r\n",
         COLORS,
         false,
     );
-    assert!(replies.is_empty());
-    assert!(sync);
+    assert!(outcome.replies.is_empty());
+    assert!(outcome.sync_output);
     let visible = visible_screen(&parser);
     assert_eq!(visible.contents(), "OLD");
     assert_ne!(visible.contents(), parser.screen().contents());
 
-    let (_, sync) = query::feed_parser_with_callbacks(&mut parser, b"\x1b[?2026l", COLORS, true);
+    let sync =
+        query::feed_parser_with_callbacks(&mut parser, b"\x1b[?2026l", COLORS, true).sync_output;
     assert!(!sync);
     assert_eq!(visible_screen(&parser).contents(), "NEW");
 }
@@ -890,7 +893,7 @@ fn unterminated_synchronized_output_flushes_on_the_byte_cap() {
     query::feed_parser_with_callbacks(&mut parser, b"OLD\r\n", COLORS, false);
     let mut bytes = b"\x1b[?2026h\x1b[2J\x1b[HNEW\r\n".to_vec();
     bytes.resize(SYNC_OUTPUT_MAX_BYTES, b'x');
-    let (_, sync) = query::feed_parser_with_callbacks(&mut parser, &bytes, COLORS, false);
+    let sync = query::feed_parser_with_callbacks(&mut parser, &bytes, COLORS, false).sync_output;
     assert!(!sync);
     assert!(parser.callbacks().sync_screen.is_none());
     assert_eq!(
@@ -932,6 +935,153 @@ fn model_safety_flush_releases_frozen_frames_and_invalidates_block_caches() {
         0,
         "safety flush must invalidate cached rows"
     );
+}
+
+/// Asserts two parsers ended their stream in the same grid, cursor and screen state.
+fn assert_same_screen_state(
+    a: &vt100::Parser<TerminalQueryHandler>,
+    b: &vt100::Parser<TerminalQueryHandler>,
+) {
+    assert_eq!(a.screen().contents(), b.screen().contents());
+    assert_eq!(a.screen().cursor_position(), b.screen().cursor_position());
+    assert_eq!(a.screen().alternate_screen(), b.screen().alternate_screen());
+}
+
+#[test]
+fn sequences_split_across_reads_match_a_whole_read() {
+    // Cursor save/restore (`\x1b[s` / `\x1b[u`) and the alternate-screen mode 1047, cut at
+    // every possible boundary by feeding one byte at a time, including the split
+    // `\x1b[?104` + `7h`.
+    let payload: &[u8] = b"AB\x1b[s\r\nXXXX\x1b[uCD\x1b[?1047h";
+
+    // The fullscreen parser, with no command running.
+    let mut whole = model();
+    whole.process_output(payload, COLORS);
+    let mut split = model();
+    for &byte in payload {
+        split.process_output(&[byte], COLORS);
+    }
+    assert_same_screen_state(
+        &whole.fullscreen_parser.lock_recover(),
+        &split.fullscreen_parser.lock_recover(),
+    );
+
+    // The same stream through an interactive SSH session's fullscreen viewport.
+    let mut whole_ssh = model();
+    whole_ssh.set_running(true, "ssh build-host".into());
+    whole_ssh.process_output(payload, COLORS);
+    let mut split_ssh = model();
+    split_ssh.set_running(true, "ssh build-host".into());
+    for &byte in payload {
+        split_ssh.process_output(&[byte], COLORS);
+    }
+    assert_same_screen_state(
+        &whole_ssh.fullscreen_parser.lock_recover(),
+        &split_ssh.fullscreen_parser.lock_recover(),
+    );
+
+    // The same stream inside a normal-screen Command block.
+    let mut whole_block = model();
+    let whole_token = whole_block.begin_block("split".into());
+    let mut chunk = started(&whole_token).into_bytes();
+    chunk.extend_from_slice(payload);
+    whole_block.process_output(&chunk, COLORS);
+    let mut split_block = model();
+    let split_token = split_block.begin_block("split".into());
+    for &byte in started(&split_token).as_bytes() {
+        split_block.process_output(&[byte], COLORS);
+    }
+    for &byte in payload {
+        split_block.process_output(&[byte], COLORS);
+    }
+    assert_same_screen_state(
+        &whole_block
+            .active_block_parser()
+            .expect("whole block parser")
+            .lock_recover(),
+        &split_block
+            .active_block_parser()
+            .expect("split block parser")
+            .lock_recover(),
+    );
+}
+
+#[test]
+fn colon_sgr_subparameters_resolve_to_the_semicolon_form() {
+    let mut parser =
+        vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalQueryHandler::default());
+    query::feed_parser_with_callbacks(
+        &mut parser,
+        b"\x1b[38:2::255:100:50mA\x1b[0m\x1b[4:3mB\x1b[0m",
+        COLORS,
+        false,
+    );
+    let a = parser.screen().cell(0, 0).expect("cell A");
+    assert_eq!(a.fgcolor(), vt100::Color::Rgb(255, 100, 50));
+    let b = parser.screen().cell(0, 1).expect("cell B");
+    assert!(b.underline());
+}
+
+#[test]
+fn flush_sync_output_resets_sync_state_on_every_parser() {
+    let mut model = model();
+    let token = model.begin_block("sync-test".into());
+    model.process_output(format!("{}OLD\r\n", started(&token)).as_bytes(), COLORS);
+    model.process_output(b"\x1b[?2026h\x1b[2J\x1b[HNEW\r\n", COLORS);
+    {
+        let parser = model
+            .active_block_parser()
+            .expect("active block parser")
+            .lock_recover();
+        let cb = parser.callbacks();
+        assert!(cb.sync_output);
+        assert!(cb.sync_output_bytes > 0);
+    }
+
+    model.flush_sync_output();
+
+    let fs = model.fullscreen_parser.lock_recover();
+    let cb = fs.callbacks();
+    assert!(!cb.sync_output);
+    assert_eq!(cb.sync_output_bytes, 0);
+    assert!(cb.sync_screen.is_none());
+    let parser = model
+        .active_block_parser()
+        .expect("active block parser")
+        .lock_recover();
+    let cb = parser.callbacks();
+    assert!(!cb.sync_output);
+    assert_eq!(cb.sync_output_bytes, 0);
+    assert!(cb.sync_screen.is_none());
+    assert!(!model.sync_output);
+}
+
+#[test]
+fn back_to_back_sync_close_and_open_completes_the_frame() {
+    let mut parser =
+        vt100::Parser::new_with_callbacks(nz(4), nz(40), 0, TerminalQueryHandler::default());
+    query::feed_parser_with_callbacks(
+        &mut parser,
+        b"\x1b[?2026h\x1b[2J\x1b[HNEW\r\n",
+        COLORS,
+        false,
+    );
+    // `?2026l` ends the frame and `?2026h` opens a new one within the same chunk.
+    let outcome =
+        query::feed_parser_with_callbacks(&mut parser, b"\x1b[?2026l\x1b[?2026h", COLORS, true);
+    assert!(outcome.completed_sync_frame);
+    assert!(outcome.sync_output);
+    assert!(parser.callbacks().sync_screen.is_some());
+
+    // The model accumulates the flag until the view takes it.
+    let mut model = model();
+    let token = model.begin_block("sync-test".into());
+    model.process_output(format!("{}OLD\r\n", started(&token)).as_bytes(), COLORS);
+    model.process_output(b"\x1b[?2026h\x1b[2J\x1b[HNEW\r\n", COLORS);
+    assert!(!model.take_completed_sync_frame());
+    model.process_output(b"\x1b[?2026l\x1b[?2026h", COLORS);
+    assert!(model.take_completed_sync_frame());
+    assert!(!model.take_completed_sync_frame());
 }
 
 #[test]

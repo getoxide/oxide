@@ -139,9 +139,11 @@ describe("packageMacos", () => {
       writeFileSync(binaryPath, "fake-mach-o");
       const bundleDir = join(dir, "bundle");
       const recorded = [];
+      const tarCalls = [];
 
-      const run = (cmd, args) => {
+      const run = (cmd, args, env) => {
         if (cmd === "tar") {
+          tarCalls.push({ args, env });
           execFileSync(cmd, args);
           return;
         }
@@ -165,6 +167,13 @@ describe("packageMacos", () => {
       assert.ok(entries.some((e) => e === "Oxide.app/Contents/Info.plist"), "Oxide.app must be at archive root");
       assert.ok(entries.some((e) => e === "Oxide.app/Contents/MacOS/oxide-app"), "binary must be inside Oxide.app");
       assert.ok(entries.every((e) => e.startsWith("Oxide.app/")), `unexpected root entry in tar: ${entries.join(", ")}`);
+
+      assert.equal(tarCalls.length, 1);
+      assert.equal(
+        tarCalls[0].env?.COPYFILE_DISABLE,
+        "1",
+        "tar must run with COPYFILE_DISABLE=1 so AppleDouble ._* files stay out of the update archive",
+      );
 
       assert.equal(recorded[0].cmd, "codesign");
       assert.equal(recorded[1].cmd, "dmgbuild");

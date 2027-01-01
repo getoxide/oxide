@@ -288,44 +288,225 @@ impl AltScreenFilter {
     }
 }
 
-/// Normalizes VT sequences that `vt100` does not handle directly:
+/// How many bytes of a CSI body are buffered while waiting for the sequence to complete. A
+/// sequence whose body grows past this is malformed (or not one this module rewrites) and is
+/// emitted verbatim instead of being held, so a malformed stream never buffers unboundedly.
+const MAX_CSI_BODY_BYTES: usize = 64;
+
+/// Stateful stream normalizer for the VT sequences [`normalize_vt_sequences`] rewrites. It
+/// buffers an incomplete trailing ESC/CSI prefix across [`Self::push`] calls, so a stream split at
+/// arbitrary boundaries normalizes to the same bytes as a one-shot feed.
+#[derive(Debug, Default)]
+pub struct VtSequenceNormalizer {
+    pending: Vec<u8>,
+}
+
+impl VtSequenceNormalizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops any buffered incomplete sequence.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Ends the stream: emits whatever incomplete sequence is still buffered, verbatim.
+    pub fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Normalizes `bytes`, returning the bytes that are safe to emit now. Incomplete trailing
+    /// sequences are buffered until a later [`Self::push`] completes them or [`Self::finish`]
+    /// flushes them.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        // Fast path: nothing buffered and no escape to rewrite, so the input goes out verbatim.
+        if self.pending.is_empty() && memchr::memchr(0x1b, bytes).is_none() {
+            return bytes.to_vec();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out: Vec<u8> = Vec::new();
+        let mut cursor = 0;
+        while cursor < self.pending.len() {
+            let Some(rel) = memchr::memchr(0x1b, &self.pending[cursor..]) else {
+                out.extend_from_slice(&self.pending[cursor..]);
+                cursor = self.pending.len();
+                break;
+            };
+            let esc = cursor + rel;
+            // Plain text before the escape is emitted right away; only the sequence is held.
+            out.extend_from_slice(&self.pending[cursor..esc]);
+            cursor = esc;
+            let rest = &self.pending[esc..];
+            if rest.len() == 1 {
+                // A bare ESC at the end of the stream: wait for the byte that follows.
+                break;
+            }
+            if rest[1] == 0x1b {
+                // Adjacent ESCs (ESC ESC [ ...): emit only the first ESC, so the next iteration
+                // parses the second one as the start of a sequence instead of swallowing it.
+                out.push(0x1b);
+                cursor += 1;
+                continue;
+            }
+            if rest[1] != b'[' {
+                // Any other two-byte escape (ESC 7, ESC c, ESC ] ...): passed through untouched.
+                out.extend_from_slice(&rest[..2]);
+                cursor += 2;
+                continue;
+            }
+            // CSI: scan the body for the final byte (0x40..=0x7E), bounded by the pending cap.
+            let body = &rest[2..];
+            let scan_len = body.len().min(MAX_CSI_BODY_BYTES);
+            let mut final_rel = None;
+            let mut invalid = false;
+            for (i, &b) in body[..scan_len].iter().enumerate() {
+                if (0x20..=0x3F).contains(&b) {
+                    continue;
+                }
+                if (0x40..=0x7E).contains(&b) {
+                    final_rel = Some(i);
+                    break;
+                }
+                invalid = true;
+                break;
+            }
+            match final_rel {
+                Some(rel_final) => {
+                    let body_end = esc + 2 + rel_final;
+                    let final_byte = self.pending[body_end];
+                    emit_csi(&mut out, &self.pending[esc + 2..body_end], final_byte);
+                    cursor = body_end + 1;
+                }
+                None if invalid || body.len() >= MAX_CSI_BODY_BYTES => {
+                    // Malformed or oversized: emit the ESC and let the rest be re-scanned as text.
+                    out.push(0x1b);
+                    cursor = esc + 1;
+                }
+                // Incomplete at the chunk boundary: wait for more bytes.
+                None => break,
+            }
+        }
+        if cursor >= self.pending.len() {
+            self.pending.clear();
+            if self.pending.capacity() > 64 * 1024 {
+                self.pending.shrink_to_fit();
+            }
+        } else if cursor > 0 {
+            self.pending.drain(..cursor);
+        }
+        out
+    }
+}
+
+/// Emits one complete CSI sequence (`ESC [ body final_byte`), applying the rewrites.
+fn emit_csi(out: &mut Vec<u8>, body: &[u8], final_byte: u8) {
+    match final_byte {
+        b'h' | b'l' if body == b"?1047" => {
+            out.extend_from_slice(b"\x1b[?47");
+            out.push(final_byte);
+        }
+        b's' if body.is_empty() => out.extend_from_slice(b"\x1b7"),
+        b'u' if body.is_empty() => out.extend_from_slice(b"\x1b8"),
+        b'm' if !body.starts_with(b"?") && body.contains(&b':') => {
+            out.extend_from_slice(b"\x1b[");
+            out.extend(rewrite_colon_sgr(body));
+            out.push(final_byte);
+        }
+        _ => {
+            out.extend_from_slice(b"\x1b[");
+            out.extend_from_slice(body);
+            out.push(final_byte);
+        }
+    }
+}
+
+/// Rewrites the `:`-separated subparameters of an SGR body to the `;`-separated form.
+fn rewrite_colon_sgr(body: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(body.len());
+    for (i, param) in body.split(|&b| b == b';').enumerate() {
+        if i > 0 {
+            out.push(b';');
+        }
+        push_rewritten_sgr_param(&mut out, param);
+    }
+    out
+}
+
+/// Appends one SGR parameter, rewriting its colon subparameters where a rule exists.
+fn push_rewritten_sgr_param(out: &mut Vec<u8>, param: &[u8]) {
+    if !param.contains(&b':') {
+        out.extend_from_slice(param);
+        return;
+    }
+    let subs: Vec<&[u8]> = param.split(|&b| b == b':').collect();
+    let head = subs[0];
+    let Some(second) = subs.get(1).copied() else {
+        out.extend_from_slice(param);
+        return;
+    };
+    if head == b"38" || head == b"48" {
+        if second == b"5" && subs.len() == 3 {
+            // 38:5:idx / 48:5:idx -> 38;5;idx / 48;5;idx
+            out.extend_from_slice(head);
+            out.extend_from_slice(b";5;");
+            out.extend_from_slice(subs[2]);
+            return;
+        }
+        if second == b"2" && (subs.len() == 5 || subs.len() == 6) {
+            // 38:2:R:G:B / 38:2:[cs]:R:G:B -> 38;2;R;G;B (the colorspace subparameter is dropped).
+            let rgb = if subs.len() == 6 {
+                &subs[3..]
+            } else {
+                &subs[2..]
+            };
+            out.extend_from_slice(head);
+            out.extend_from_slice(b";2;");
+            for (i, part) in rgb.iter().enumerate() {
+                if i > 0 {
+                    out.push(b';');
+                }
+                out.extend_from_slice(part);
+            }
+            return;
+        }
+    } else if head == b"4" {
+        if second == b"0" {
+            // 4:0 -> 24 (underline off).
+            out.extend_from_slice(b"24");
+            return;
+        }
+        if second.len() == 1 && matches!(second[0], b'1'..=b'5') {
+            // 4:1 .. 4:5 -> 4 (underline).
+            out.push(b'4');
+            return;
+        }
+    }
+    out.extend_from_slice(param);
+}
+
+/// Normalizes VT sequences that `vt100` does not handle directly (see [`VtSequenceNormalizer`]):
 /// - `\x1b[?1047h` / `\x1b[?1047l` -> `\x1b[?47h` / `\x1b[?47l` (alternate-screen mode 1047)
 /// - `\x1b[s` / `\x1b[u` -> `\x1b7` / `\x1b8` (ANSI cursor save/restore, without touching Kitty
 ///   keyboard protocol sequences `\x1b[?u`, `\x1b[>u`, `\x1b[<u`, `\x1b[=u` or parameterized
-///   `DECSLRM` `\x1b[Pl;Pr s`).
+///   `DECSLRM` `\x1b[Pl;Pr s`)
+/// - ISO-8613-6 colon SGR subparameters (`38:2:...`, `38:5:...`, `48:2:...`, `48:5:...`, `4:...`)
+///   are rewritten to the semicolon form `vt100` understands.
+///
+/// Convenience wrapper for a one-shot feed; returns the input borrowed when nothing changed.
 pub fn normalize_vt_sequences(bytes: &[u8]) -> Cow<'_, [u8]> {
-    const REPLACEMENTS: [(&[u8], &[u8]); 4] = [
-        (b"\x1b[?1047h", b"\x1b[?47h"),
-        (b"\x1b[?1047l", b"\x1b[?47l"),
-        (b"\x1b[s", b"\x1b7"),
-        (b"\x1b[u", b"\x1b8"),
-    ];
-
-    // Every target starts with ESC, so the scan only ever looks at ESC offsets.
-    let mut out: Vec<u8> = Vec::new();
-    let mut copied = 0;
-    let mut rewritten = false;
-    for pos in memchr::memchr_iter(0x1b, bytes) {
-        let Some((from, to)) = REPLACEMENTS
-            .iter()
-            .find(|(target, _)| bytes[pos..].starts_with(target))
-        else {
-            continue;
-        };
-        if !rewritten {
-            out.reserve(bytes.len());
-            rewritten = true;
-        }
-        out.extend_from_slice(&bytes[copied..pos]);
-        out.extend_from_slice(to);
-        copied = pos + from.len();
-    }
-
-    if !rewritten {
+    // Only an ESC can start a rewritten sequence, so an input without one is unchanged.
+    if memchr::memchr(0x1b, bytes).is_none() {
         return Cow::Borrowed(bytes);
     }
-    out.extend_from_slice(&bytes[copied..]);
-    Cow::Owned(out)
+    let mut normalizer = VtSequenceNormalizer::default();
+    let mut out = normalizer.push(bytes);
+    out.extend_from_slice(&normalizer.finish());
+    if out.as_slice() == bytes {
+        Cow::Borrowed(bytes)
+    } else {
+        Cow::Owned(out)
+    }
 }
 
 #[cfg(test)]
@@ -511,5 +692,140 @@ mod tests {
             normalize_vt_sequences(b"\x1b[?u\x1b[>1u\x1b[<1u\x1b[=1;1u"),
             Cow::Borrowed(_)
         ));
+    }
+
+    /// Feeds `input` through a fresh normalizer in `chunk`-sized pieces, then finishes.
+    fn stream_all(input: &[u8], chunk: usize) -> Vec<u8> {
+        let mut normalizer = VtSequenceNormalizer::default();
+        let mut out = Vec::new();
+        for part in input.chunks(chunk.max(1)) {
+            out.extend_from_slice(&normalizer.push(part));
+        }
+        out.extend_from_slice(&normalizer.finish());
+        out
+    }
+
+    /// Asserts that `input` normalizes to `expected` one byte at a time, in one shot, and at every
+    /// two-way split, so no chunk boundary changes the result.
+    fn assert_stable_across_splits(input: &[u8], expected: &[u8]) {
+        assert_eq!(stream_all(input, 1), expected, "one byte at a time");
+        assert_eq!(stream_all(input, input.len()), expected, "one shot");
+        for split in 0..=input.len() {
+            let mut normalizer = VtSequenceNormalizer::default();
+            let mut out = normalizer.push(&input[..split]);
+            out.extend_from_slice(&normalizer.push(&input[split..]));
+            out.extend_from_slice(&normalizer.finish());
+            assert_eq!(
+                out,
+                expected,
+                "split at {split} of {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+
+    #[test]
+    fn normalizer_rewrites_cursor_and_alt_screen_under_any_split() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"a\x1b[?1047hb\x1b[?1047lc", b"a\x1b[?47hb\x1b[?47lc"),
+            (b"\x1b[shello\x1b[u", b"\x1b7hello\x1b8"),
+            (b"\x1b[?1047l", b"\x1b[?47l"),
+            (
+                b"x\x1b[sy\x1b[u\x1b[?1047hz\x1b[?1047lw",
+                b"x\x1b7y\x1b8\x1b[?47hz\x1b[?47lw",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_stable_across_splits(input, expected);
+        }
+    }
+
+    #[test]
+    fn normalizer_parses_the_second_escape_of_an_adjacent_pair() {
+        // ESC ESC [ ...: the first ESC passes through and the second starts a rewritten sequence.
+        assert_stable_across_splits(b"\x1b\x1b[?1047h", b"\x1b\x1b[?47h");
+        assert_stable_across_splits(b"\x1b\x1b[38:2::10:20:30m", b"\x1b\x1b[38;2;10;20;30m");
+    }
+
+    #[test]
+    fn normalizer_leaves_kitty_decsfrm_plain_sgr_and_osc_untouched() {
+        let input =
+            b"\x1b[?u\x1b[>1u\x1b[<1u\x1b[=1;1u\x1b[2;10s\x1b[31mred\x1b[m\x1b]633;Oxide;t\x07\x1b";
+        assert_stable_across_splits(input, input);
+    }
+
+    #[test]
+    fn normalizer_expands_iso_8613_6_colon_sgr_under_any_split() {
+        let cases: &[(&[u8], &[u8])] = &[
+            // Truecolor: with and without an (empty or numeric) colorspace subparameter.
+            (b"\x1b[38:2:10:20:30m", b"\x1b[38;2;10;20;30m"),
+            (b"\x1b[38:2::10:20:30m", b"\x1b[38;2;10;20;30m"),
+            (b"\x1b[38:2:3:10:20:30m", b"\x1b[38;2;10;20;30m"),
+            (b"\x1b[48:2:10:20:30m", b"\x1b[48;2;10;20;30m"),
+            (b"\x1b[48:2::10:20:30m", b"\x1b[48;2;10;20;30m"),
+            // 256-color.
+            (b"\x1b[38:5:9m", b"\x1b[38;5;9m"),
+            (b"\x1b[48:5:200m", b"\x1b[48;5;200m"),
+            // Underline subparameters.
+            (b"\x1b[4:1m", b"\x1b[4m"),
+            (b"\x1b[4:2m", b"\x1b[4m"),
+            (b"\x1b[4:3m", b"\x1b[4m"),
+            (b"\x1b[4:4m", b"\x1b[4m"),
+            (b"\x1b[4:5m", b"\x1b[4m"),
+            (b"\x1b[4:0m", b"\x1b[24m"),
+            // Combined parameters.
+            (
+                b"\x1b[1;38:2::255:100:50;4:3m",
+                b"\x1b[1;38;2;255;100;50;4m",
+            ),
+            (
+                b"\x1b[38:5:9;48:2::10:20:30;4:0m",
+                b"\x1b[38;5;9;48;2;10;20;30;24m",
+            ),
+            // Colon forms with no rule are left alone.
+            (b"\x1b[3:3m", b"\x1b[3:3m"),
+            (b"\x1b[38:3:1:2:3m", b"\x1b[38:3:1:2:3m"),
+            (b"\x1b[4:6m", b"\x1b[4:6m"),
+            (b"\x1b[38:2:10:20m", b"\x1b[38:2:10:20m"),
+        ];
+        for (input, expected) in cases {
+            assert_stable_across_splits(input, expected);
+        }
+    }
+
+    #[test]
+    fn normalizer_gives_up_on_an_oversized_incomplete_csi() {
+        let mut normalizer = VtSequenceNormalizer::default();
+        assert!(normalizer.push(b"\x1b[").is_empty());
+        let mut emitted = Vec::new();
+        for _ in 0..MAX_CSI_BODY_BYTES + 2 {
+            emitted.extend_from_slice(&normalizer.push(b"1"));
+        }
+        // Once the sequence is oversized nothing is held back: everything fed is emitted verbatim.
+        let mut expected = vec![0x1b, b'['];
+        expected.extend(std::iter::repeat_n(b'1', MAX_CSI_BODY_BYTES + 2));
+        assert_eq!(emitted, expected);
+        assert!(normalizer.finish().is_empty());
+    }
+
+    #[test]
+    fn normalizer_finish_flushes_and_reset_discards_a_buffered_prefix() {
+        let mut normalizer = VtSequenceNormalizer::default();
+        assert_eq!(normalizer.push(b"a\x1b["), b"a".to_vec());
+        assert_eq!(normalizer.finish(), b"\x1b[".to_vec());
+
+        normalizer.push(b"\x1b");
+        normalizer.reset();
+        assert!(normalizer.finish().is_empty());
+        assert_eq!(normalizer.push(b"b"), b"b".to_vec());
+    }
+
+    #[test]
+    fn wrapper_matches_the_streaming_normalizer() {
+        let input = b"a\x1b[?1047hb\x1b[1;38:2::255:100:50;4:3mc\x1b[s\x1b[u";
+        let expected = b"a\x1b[?47hb\x1b[1;38;2;255;100;50;4mc\x1b7\x1b8";
+        assert_eq!(normalize_vt_sequences(input).as_ref(), expected);
+        assert_eq!(stream_all(input, 1), expected);
+        assert!(matches!(normalize_vt_sequences(b"plain"), Cow::Borrowed(_)));
     }
 }

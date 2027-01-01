@@ -927,7 +927,7 @@ mod tests {
             .map(|i| format!("crates/pkg_{:03}/src/module_{:02}.rs", i / 10, i % 10))
             .collect();
 
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let hits = filter_cached_files(&paths, "pkg_079", &[], QUICK_OPEN_MAX_RESULTS);
         let misses =
             filter_cached_files(&paths, "zzz_no_match_anywhere", &[], QUICK_OPEN_MAX_RESULTS);

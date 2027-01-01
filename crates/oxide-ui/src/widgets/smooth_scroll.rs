@@ -98,7 +98,7 @@ impl TrackpadInertiaCore {
             .iter()
             .fold((0.0, 0.0), |(x, y), (dx, dy, _)| (x + dx, y + dy));
         let elapsed = if self.samples.len() > 1 {
-            elapsed.max(1.0 / 120.0)
+            elapsed.max(MIN_DT_SECS)
         } else {
             INERTIA_SAMPLE_WINDOW.as_secs_f32()
         };
@@ -742,6 +742,25 @@ mod tests {
         low.release(t0 + Duration::from_millis(8));
         assert!(low.is_idle());
         assert_eq!(low.advance(t0 + Duration::from_millis(16)), None);
+    }
+
+    #[test]
+    fn trackpad_inertia_two_sample_bursts_keep_their_true_velocity() {
+        // A burst of two samples one frame apart must report the velocity those frames actually
+        // carried: flooring the span at 1/120s would understate 144Hz and 240Hz bursts.
+        for (hz, label) in [(144u32, "144Hz"), (240, "240Hz")] {
+            let frame = Duration::from_secs_f64(1.0 / f64::from(hz));
+            let mut core = TrackpadInertiaCore::new(TrackpadPlatform::Linux);
+            let t0 = Instant::now();
+            assert!(core.push_pixels(0.0, -30.0, TouchPhase::Moved, t0));
+            assert!(core.push_pixels(0.0, -30.0, TouchPhase::Moved, t0 + frame));
+            let expected = -60.0 / frame.as_secs_f32();
+            assert!(
+                (core.velocity_y - expected).abs() < expected.abs() * 0.01,
+                "{label} burst velocity was clamped: got {}, expected {expected}",
+                core.velocity_y
+            );
+        }
     }
 
     #[test]

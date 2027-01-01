@@ -6,7 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { APP_IDENTITY, RELEASE_MANIFEST } from "../ci/policy.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
-const defaultRun = (cmd, args) => execFileSync(cmd, args, { stdio: "inherit" });
+const defaultRun = (cmd, args, env) =>
+  execFileSync(cmd, args, { stdio: "inherit", env: { ...process.env, ...env } });
 
 function escapeXml(value) {
   return String(value)
@@ -203,7 +204,9 @@ export function packageMacos({
     }
 
     rmSync(tarPath, { force: true });
-    run("tar", ["-czf", tarPath, "-C", workDir, appDirName]);
+    // COPYFILE_DISABLE keeps AppleDouble ._* files out of the archive, so the updater never
+    // extracts a ._Oxide.app entry next to the real bundle.
+    run("tar", ["-czf", tarPath, "-C", workDir, appDirName], { COPYFILE_DISABLE: "1" });
 
     const settingsPath = join(workDir, "dmgbuild-settings.py");
     writeFileSync(settingsPath, dmgbuildSettings({ appPath: appDir }), "utf8");

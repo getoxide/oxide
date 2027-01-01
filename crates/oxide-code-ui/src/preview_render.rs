@@ -12,10 +12,12 @@ use gpui_kit::{
     TestSupportExt as _, WeakEntity, Window, div, px, rems,
 };
 
+use std::time::Instant;
+
 use super::preview::DelimitedTable;
 use super::preview_state::{
     MiddleScrollState, PreviewState, RasterPreviewError, cancel_smooth_scroll,
-    render_middle_scroll_indicator, step_middle_scroll,
+    render_middle_scroll_indicator, step_middle_scroll_at,
 };
 use super::workbench::CodeWorkbenchView;
 use oxide_ui::theme::OxideTheme;
@@ -140,20 +142,21 @@ fn render_delimited_row(
 }
 
 pub(crate) fn render_delimited_preview(
-    state: &PreviewState,
+    state: &mut PreviewState,
     view: &WeakEntity<CodeWorkbenchView>,
     window: &mut Window,
     cx: &App,
 ) -> Option<AnyElement> {
-    let table = state.delimited_table.as_ref()?;
     let palette = OxideTheme::read(cx).palette;
     let scroll_handle = state.delimited_scroll_handle.clone();
     let middle_scroll = state.delimited_middle_scroll;
-    if let Some(ms) = middle_scroll
-        && step_middle_scroll(ms, &scroll_handle, true, true)
-    {
-        window.request_animation_frame();
+    if let Some(ms) = state.delimited_middle_scroll.as_mut() {
+        let now = Instant::now();
+        if step_middle_scroll_at(ms, now, &scroll_handle, true, true) {
+            window.request_animation_frame();
+        }
     }
+    let table = state.delimited_table.as_ref()?;
     let rows_truncated = table.total_rows() > table.rows().len();
     let columns_truncated = table.total_columns() > table.displayed_columns();
     let truncation = match (rows_truncated, columns_truncated) {

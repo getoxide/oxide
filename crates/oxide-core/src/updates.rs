@@ -516,16 +516,18 @@ impl UpdateTracker {
         self.state.lock_recover().operation == UpdateOperation::Installed { staged: true }
     }
 
-    /// Remembers that the next confirmed quit is an update restart. False when nothing is installed.
+    /// Remembers that the next confirmed quit is an update restart. False when nothing is
+    /// installed, and false for a duplicate call while a restart request is already in flight,
+    /// which leaves the pending request in place instead of cancelling it.
     pub(crate) fn request_restart(&self) -> bool {
         let installed = matches!(
             self.state.lock_recover().operation,
             UpdateOperation::Installed { .. }
         );
         if installed {
-            self.restart_requested.store(true, Ordering::SeqCst);
+            return !self.restart_requested.swap(true, Ordering::SeqCst);
         }
-        installed
+        false
     }
 
     /// Whether the quit being confirmed is an update restart; clears the request.
@@ -1094,6 +1096,20 @@ mod tests {
         tracker.begin_installing();
         tracker.finish_install(false);
         assert!(tracker.request_restart());
+    }
+
+    #[test]
+    fn a_duplicate_restart_request_leaves_the_pending_restart_in_place() {
+        let tracker = ready("0.1.0", "0.2.0");
+        tracker.begin_install().unwrap();
+        tracker.begin_installing();
+        tracker.finish_install(false);
+        assert!(tracker.request_restart());
+        assert!(
+            !tracker.request_restart(),
+            "a duplicate call while the request is in flight must not cancel it"
+        );
+        assert!(tracker.take_restart_request());
     }
 
     fn tracker(current: &str, channel: InstallChannel) -> UpdateTracker {
