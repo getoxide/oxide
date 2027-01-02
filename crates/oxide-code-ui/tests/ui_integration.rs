@@ -3909,15 +3909,13 @@ fn markdown_tables_scroll_or_wrap_to_the_reading_column(cx: &mut TestAppContext)
     }
 }
 
-/// Dragging the horizontal scrollbar thumb of a `Scroll`-mode Markdown table
-/// must scroll the table sideways (issue: the bar shows but will not drag).
+/// The horizontal scrollbar thumb of a `Scroll`-mode Markdown table stays
+/// hidden until the pointer reaches its track, then drags the table sideways.
 ///
-/// The grab is deliberately cold — no hover first. A scrollbar hidden by the
-/// platform's auto-hide mode registers no drag handler at all, so a bar that
-/// only becomes grabbable after hovering would let the bug slip through; the
-/// table's scrollbar must respond to the press the moment it is visible.
+/// A cold grab while the bar is hidden must not scroll; after hovering the
+/// track the bar slides in and its thumb responds to the drag.
 #[gpui_kit::test]
-fn markdown_table_horizontal_scrollbar_thumb_drag(cx: &mut TestAppContext) {
+fn markdown_table_horizontal_scrollbar_hover_and_thumb_drag(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let repo_dir = temp.path().join("markdown-table-scrollbar");
@@ -3979,7 +3977,7 @@ fn markdown_table_horizontal_scrollbar_thumb_drag(cx: &mut TestAppContext) {
         };
         let before = cell_left(window);
 
-        // Cold grab on the bar's left end, where the thumb sits at offset 0.
+        // At rest the bar is hidden and ignores a press on its track.
         let bar_point = point(
             wrapper_bounds.left() + px(10.),
             wrapper_bounds.bottom() - px(8.),
@@ -3995,11 +3993,30 @@ fn markdown_table_horizontal_scrollbar_thumb_drag(cx: &mut TestAppContext) {
             MouseButton::Left,
             cx,
         );
+        let while_hidden = cell_left(window);
+        assert!(
+            (while_hidden - before).abs() < 1.0,
+            "hidden table scrollbar must not react before the pointer reaches it: before={before}, after={while_hidden}"
+        );
+
+        // Hovering the track reveals the bar; its thumb is then draggable.
+        window.pointer_move(bar_point, None, cx);
+        window.pointer_down(bar_point, MouseButton::Left, cx);
+        window.pointer_move(
+            point(bar_point.x + px(150.), bar_point.y),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_up(
+            point(bar_point.x + px(150.), bar_point.y),
+            MouseButton::Left,
+            cx,
+        );
 
         let after = cell_left(window);
         assert!(
             after < before - 50.0,
-            "dragging the table scrollbar thumb must scroll the table: before={before}, after={after}"
+            "dragging the revealed table scrollbar thumb must scroll the table: before={before}, after={after}"
         );
     })
     .unwrap();

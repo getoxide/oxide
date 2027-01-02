@@ -632,16 +632,14 @@ impl Render for MarkdownPreviewSurface {
                         // scroll handle off its call site, so every
                         // table in a document shares one scroll
                         // position, and its overlay scrollbar follows
-                        // the platform scrollbar mode — a hidden
-                        // scrollbar registers no drag handler at all,
-                        // which is the "the bar shows but will not
-                        // drag" bug. Here the handle is per-table and
-                        // the scrollbar stays visible whenever the
-                        // table overflows, so its thumb can always be
-                        // grabbed. The layout mirrors `Scrollable`'s
-                        // horizontal axis: a clipping root, a scroll
-                        // area sized to it, and content sized by its
-                        // own table.
+                        // the platform scrollbar mode. Here the handle
+                        // is per-table and the bar is
+                        // `ScrollbarMode::Hover`: it stays out of the
+                        // way at rest and appears when the pointer
+                        // reaches its track, where it can be dragged.
+                        // The layout mirrors `Scrollable`'s horizontal
+                        // axis: a clipping root, a scroll area sized to
+                        // it, and content sized by its own table.
                         div()
                             .id(wrap_id)
                             .test_support()
@@ -719,7 +717,7 @@ impl Render for MarkdownPreviewSurface {
                             .child(
                                 div().absolute().inset_0().child(
                                     Scrollbar::horizontal(&table_scroll)
-                                        .mode(ScrollbarMode::Always)
+                                        .mode(ScrollbarMode::Hover)
                                         .viewport_from_layout(),
                                 ),
                             )
