@@ -122,6 +122,8 @@ pub enum OptionId {
     RestoreSession,
     Oxygen,
     ShowFooter,
+    HoverSidebar,
+    HoverDock,
     ServersOutside,
     Updates,
     Theme,
@@ -281,6 +283,24 @@ pub static OPTIONS: &[OptionSpec] = &[
         None,
         Control::Block,
         "Updates upgrade release download install restart check for updates new",
+    ),
+    option(
+        OptionId::HoverSidebar,
+        SettingsPage::General,
+        "Reveal panels on hover",
+        "Left sidebar",
+        Some("Move the pointer to the left edge to preview Terminals and Files."),
+        Control::Switch,
+        "preview panels reveal hover focus mode",
+    ),
+    option(
+        OptionId::HoverDock,
+        SettingsPage::General,
+        "Reveal panels on hover",
+        "Right dock",
+        Some("Move the pointer to the right edge to preview Issues and Pull requests."),
+        Control::Switch,
+        "preview panels reveal hover focus mode",
     ),
     option(
         OptionId::Theme,
@@ -839,7 +859,13 @@ mod tests {
         );
         assert_eq!(
             SettingsPage::General.groups(),
-            ["Startup", "Power", "Footer", "Updates"]
+            [
+                "Startup",
+                "Power",
+                "Footer",
+                "Updates",
+                "Reveal panels on hover"
+            ]
         );
         assert_eq!(
             SettingsPage::Code.groups(),

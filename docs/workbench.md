@@ -9,6 +9,29 @@ selected Terminal's current folder, not an editor: it follows the shell's `cd`, 
 click selects a file, and a double click (or Enter/Space on a focused row) opens it in
 the Code half of the Project holding it.
 
+## Sidebar and focus mode
+
+Use the top-left title bar button to hide or restore the Terminals and Files
+sidebar. Oxide remembers its width and visibility across launches.
+
+**Toggle Focus Mode** hides both side panels. Press **⌘⇧M** on macOS or
+**Ctrl+Shift+M** on Windows and Linux to enter focus mode, then press it again
+to restore the layout. Opening either panel manually leaves focus mode and
+shows only that panel. Focus mode ends when you quit Oxide.
+
+Change the shortcut under **Settings → Shortcuts → Navigation → Toggle focus mode**.
+
+### Preview a hidden panel
+
+Pause at the left or right edge below the title bar to slide the hidden panel
+over the workspace. The Terminal keeps its width and keyboard focus. You can
+browse Files or switch between Issues and Pull requests even in focus mode.
+
+Move back to the centre to dismiss the preview, or use the corresponding title
+bar button to keep the panel open. While you edit a field or use a context menu,
+the preview waits for you to finish. Both edges are enabled by default. Change
+either under **Settings → General → Reveal panels on hover**.
+
 ## Terminal
 
 Commands entered in the bottom composer run in one persistent PowerShell session

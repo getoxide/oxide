@@ -231,7 +231,7 @@ fn settings_cover_the_sidebar_and_the_dock_and_give_them_back(cx: &mut TestAppCo
     assert!(harness.open(cx));
     assert!(!harness.shown(cx, "workspace-sidebar"));
     assert!(!harness.shown(cx, "workspace-tools-dock"));
-    assert!(!harness.shown(cx, "titlebar-show-sidebar"));
+    assert!(!harness.shown(cx, "titlebar-toggle-sidebar"));
     assert!(harness.shown(cx, "titlebar-open-settings"));
     assert!(harness.shown(cx, "workspace-footer"));
 
@@ -1071,4 +1071,322 @@ fn search_finds_cursor_movement_and_changes_it_there(cx: &mut TestAppContext) {
     harness.search(cx, "animation");
     harness.click(cx, MOVEMENTS[0]);
     harness.assert_cursor_movement(cx, 0);
+}
+
+#[gpui_kit::test]
+fn focus_mode_can_be_rebound_and_restores_the_panels(cx: &mut TestAppContext) {
+    let h = harness_sized(cx, 1280., 1050.);
+    let default = if cfg!(target_os = "macos") {
+        "cmd-shift-m"
+    } else {
+        "ctrl-shift-m"
+    };
+    h.click(cx, "titlebar-toggle-dock");
+    h.click(cx, "dock-tab-prs");
+    h.press(cx, default);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    assert!(!h.shown(cx, "workspace-tools-dock"));
+    assert!(preferences::sidebar_visible(&h.storage));
+    h.press(cx, default);
+    assert!(h.shown(cx, "workspace-sidebar"));
+    assert!(h.shown(cx, "prs-surface"));
+
+    h.press(cx, OPEN_SETTINGS);
+    h.click(cx, "settings-tab-shortcuts");
+    h.click(cx, "sc-bind-ToggleFocusMode");
+    h.press(cx, FREE_KEYS);
+    assert_eq!(h.keys(cx, ShortcutActionId::ToggleFocusMode), "Mod+Shift+Y");
+    h.press(cx, "escape");
+    h.press(cx, default);
+    assert!(h.shown(cx, "workspace-sidebar"));
+    h.press(cx, FREE_KEYS);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    assert!(!h.shown(cx, "workspace-tools-dock"));
+    h.click(cx, "titlebar-toggle-sidebar");
+    assert!(h.shown(cx, "workspace-sidebar"));
+    assert!(!h.shown(cx, "workspace-tools-dock"));
+
+    h.press(cx, FREE_KEYS);
+    h.click(cx, "titlebar-toggle-dock");
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    assert!(h.shown(cx, "prs-surface"));
+}
+
+#[gpui_kit::test]
+fn compact_panel_buttons_reveal_the_requested_side(cx: &mut TestAppContext) {
+    let h = harness_sized(cx, 900., 800.);
+    for _ in 0..2 {
+        h.click(cx, "titlebar-toggle-dock");
+        assert!(!h.shown(cx, "workspace-sidebar"));
+        assert!(h.shown(cx, "workspace-tools-dock"));
+        h.click(cx, "titlebar-toggle-sidebar");
+        assert!(h.shown(cx, "workspace-sidebar"));
+        assert!(!h.shown(cx, "workspace-tools-dock"));
+    }
+    assert!(preferences::sidebar_visible(&h.storage));
+}
+
+impl Harness {
+    fn move_pointer(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+        self.update(cx, |window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                    position: gpui_kit::point(px(x), px(y)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+        });
+    }
+
+    fn advance(&self, cx: &mut TestAppContext, ms: u64) {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(ms));
+        self.update(cx, |_, _| {});
+    }
+}
+
+#[gpui_kit::test]
+fn hover_previews_leave_focus_mode_and_terminal_bounds_intact(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let focus = if cfg!(target_os = "macos") {
+        "cmd-shift-m"
+    } else {
+        "ctrl-shift-m"
+    };
+    h.press(cx, focus);
+    let centre = h.update(cx, |w, _| w.find("workspace-centre").bounds());
+    h.move_pointer(cx, 2., 200.);
+    h.advance(cx, 100);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    h.move_pointer(cx, 500., 200.);
+    h.advance(cx, 200);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    h.move_pointer(cx, 2., 200.);
+    h.advance(cx, 150);
+    h.advance(cx, 90);
+    h.update(cx, |w, _| {
+        let moving = w.find("panel-preview").bounds();
+        assert!(moving.left() < centre.left() && moving.right() > centre.left());
+    });
+    h.advance(cx, 90);
+    assert!(h.shown(cx, "workspace-sidebar"));
+    assert!(h.shown(cx, "workspace-footer"));
+    h.update(cx, |w, cx| {
+        assert_eq!(w.find("workspace-centre").bounds(), centre);
+        assert_eq!(w.find("panel-preview").bounds().left(), centre.left());
+        let terminal = h.shell.read(cx).active_terminal_view(cx).unwrap();
+        assert!(terminal.read(cx).has_input_focus(w, cx));
+    });
+    h.move_pointer(cx, 600., 300.);
+    h.advance(cx, 200);
+    h.move_pointer(cx, 140., 300.);
+    h.advance(cx, 500);
+    assert!(h.shown(cx, "workspace-sidebar"));
+    h.move_pointer(cx, 600., 300.);
+    h.advance(cx, 300);
+    h.advance(cx, 151);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+
+    h.move_pointer(cx, 1278., 300.);
+    h.advance(cx, 151);
+    h.advance(cx, 181);
+    h.click(cx, "dock-tab-prs");
+    assert!(h.shown(cx, "prs-surface"));
+    assert!(h.shown(cx, "panel-preview"));
+    h.update(cx, |w, _| {
+        assert_eq!(w.find("workspace-centre").bounds(), centre)
+    });
+    h.press(cx, focus);
+    assert!(h.shown(cx, "workspace-sidebar"));
+    assert!(!h.shown(cx, "workspace-tools-dock"));
+    assert!(preferences::sidebar_visible(&h.storage));
+}
+
+#[gpui_kit::test]
+fn hover_settings_are_independent_and_the_titlebar_pins_a_preview(cx: &mut TestAppContext) {
+    let h = harness_sized(cx, 1280., 1200.);
+    h.click(cx, "titlebar-toggle-sidebar");
+    h.press(cx, OPEN_SETTINGS);
+    h.click(cx, "settings-HoverSidebar");
+    let stored = h
+        .storage
+        .read::<preferences::PanelHover>(keys::PANEL_HOVER)
+        .unwrap();
+    assert!(!stored.sidebar && stored.dock);
+    h.press(cx, "escape");
+    h.move_pointer(cx, 1., 400.);
+    h.advance(cx, 400);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    h.move_pointer(cx, 1279., 10.);
+    h.advance(cx, 400);
+    assert!(!h.shown(cx, "workspace-tools-dock"));
+    h.move_pointer(cx, 1279., 400.);
+    h.advance(cx, 151);
+    h.advance(cx, 181);
+    assert!(h.shown(cx, "panel-preview"));
+    h.click(cx, "titlebar-toggle-dock");
+    h.move_pointer(cx, 555., 400.);
+    h.advance(cx, 600);
+    assert!(h.shown(cx, "workspace-tools-dock"));
+    assert!(!h.shown(cx, "panel-preview"));
+    assert!(!preferences::sidebar_visible(&h.storage));
+    h.click(cx, "titlebar-toggle-dock");
+    h.press(cx, OPEN_SETTINGS);
+    h.click(cx, "settings-HoverDock");
+    h.press(cx, "escape");
+    h.move_pointer(cx, 1279., 400.);
+    h.advance(cx, 400);
+    assert!(!h.shown(cx, "workspace-tools-dock"));
+}
+
+#[gpui_kit::test]
+fn hover_respects_reduced_motion_drags_and_sidebar_menus(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    h.click(cx, "titlebar-toggle-sidebar");
+    h.update(cx, |w, cx| {
+        w.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: gpui_kit::point(px(1.), px(200.)),
+                pressed_button: Some(gpui_kit::MouseButton::Left),
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    });
+    h.advance(cx, 500);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    h.move_pointer(cx, 2., 200.);
+    h.advance(cx, 150);
+    h.update(cx, |w, cx| {
+        assert_eq!(w.find("panel-preview").bounds().left(), px(0.));
+        w.right_click(("sidebar-terminal", 1u32), cx);
+    });
+    h.move_pointer(cx, 505., 300.);
+    h.advance(cx, 500);
+    h.update(cx, |w, _| {
+        assert!(w.try_find(("ctx-term-rename", 1u32)).is_some())
+    });
+    h.press(cx, "escape");
+    h.advance(cx, 300);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+
+    h.move_pointer(cx, 2., 200.);
+    h.advance(cx, 150);
+    h.update(cx, |w, cx| {
+        h.shell.update(cx, |s, cx| s.start_rename_tab(1, w, cx));
+    });
+    h.move_pointer(cx, 600., 300.);
+    h.advance(cx, 500);
+    assert!(h.shown(cx, "terminal-rename-input"));
+    h.press(cx, "escape");
+    h.advance(cx, 300);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+}
+
+#[gpui_kit::test]
+fn hover_switches_edges_reverses_dismissal_and_closes_on_window_exit(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    h.click(cx, "titlebar-toggle-sidebar");
+    let exit = |cx: &mut TestAppContext| {
+        h.update(cx, |window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseExited(gpui_kit::MouseExitEvent {
+                    position: gpui_kit::point(px(-1.), px(300.)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+        });
+    };
+
+    // Outside the six-pixel strip and a brief pass through it must both be inert.
+    h.move_pointer(cx, 7., 300.);
+    h.advance(cx, 500);
+    assert!(!h.shown(cx, "panel-preview"));
+    h.move_pointer(cx, 1., 300.);
+    h.advance(cx, 100);
+    exit(cx);
+    h.advance(cx, 500);
+    assert!(!h.shown(cx, "panel-preview"));
+
+    h.move_pointer(cx, 1., 300.);
+    h.advance(cx, 150);
+    h.advance(cx, 180);
+    assert!(h.shown(cx, "workspace-sidebar"));
+    h.move_pointer(cx, 1279., 300.);
+    h.advance(cx, 150);
+    h.advance(cx, 180);
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    assert!(h.shown(cx, "workspace-tools-dock"));
+
+    h.move_pointer(cx, 600., 300.);
+    h.advance(cx, 300);
+    h.advance(cx, 75);
+    let closing = h.update(cx, |w, _| w.find("panel-preview").bounds());
+    assert!(closing.right() > px(1280.) && closing.left() < px(1280.));
+    h.move_pointer(cx, 1278., 300.);
+    h.advance(cx, 180);
+    h.update(cx, |w, _| {
+        assert_eq!(w.find("panel-preview").bounds().right(), px(1280.))
+    });
+    exit(cx);
+    h.advance(cx, 300);
+    h.advance(cx, 150);
+    assert!(!h.shown(cx, "panel-preview"));
+    assert!(!preferences::sidebar_visible(&h.storage));
+}
+
+#[gpui_kit::test]
+fn hover_in_a_compact_window_preserves_the_pinned_panel_and_settings_cancel_it(
+    cx: &mut TestAppContext,
+) {
+    let h = harness_sized(cx, 900., 800.);
+    h.click(cx, "titlebar-toggle-dock");
+    let dock = h.update(cx, |w, _| w.find("workspace-tools-dock").bounds());
+    h.move_pointer(cx, 1., 450.);
+    h.advance(cx, 150);
+    h.advance(cx, 180);
+    assert!(h.shown(cx, "workspace-sidebar"));
+    h.update(cx, |w, _| {
+        assert_eq!(w.find("workspace-tools-dock").bounds(), dock)
+    });
+    h.press(cx, OPEN_SETTINGS);
+    h.move_pointer(cx, 1., 450.);
+    h.advance(cx, 600);
+    assert!(!h.shown(cx, "panel-preview"));
+    h.press(cx, "escape");
+    assert!(!h.shown(cx, "workspace-sidebar"));
+    assert!(h.shown(cx, "workspace-tools-dock"));
+    assert!(preferences::sidebar_visible(&h.storage));
+}
+
+#[test]
+fn focus_mode_uses_command_on_macos_and_control_on_windows_and_linux() {
+    let id = ShortcutActionId::ToggleFocusMode;
+    let defaults = ShortcutsGlobal::from_overrides(Default::default());
+    let custom = ShortcutsGlobal::from_overrides([(id, "Mod+Shift+Y".into())].into());
+    for (is_mac, default_key, custom_key) in [
+        (true, "cmd-shift-m", "cmd-shift-y"),
+        (false, "ctrl-shift-m", "ctrl-shift-y"),
+    ] {
+        let default_key = gpui_kit::Keystroke::parse(default_key).unwrap();
+        let custom_key = gpui_kit::Keystroke::parse(custom_key).unwrap();
+        let original = defaults.parsed_binding(id).unwrap();
+        let rebound = custom.parsed_binding(id).unwrap();
+        assert!(original.matches_keystroke(&default_key, is_mac));
+        assert!(!original.is_terminal_conflict(is_mac));
+        assert!(!rebound.matches_keystroke(&default_key, is_mac));
+        assert!(rebound.matches_keystroke(&custom_key, is_mac));
+        assert!(!rebound.is_terminal_conflict(is_mac));
+        assert!(
+            !defaults
+                .parsed()
+                .iter()
+                .any(|(other, binding)| { *other != id && binding.same_on_os(original, is_mac) })
+        );
+    }
 }

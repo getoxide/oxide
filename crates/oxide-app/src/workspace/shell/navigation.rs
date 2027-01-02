@@ -4,7 +4,6 @@ use gpui_kit::{App, Context, Window};
 
 use super::WorkspaceShell;
 use crate::workspace::model::RightTool;
-use crate::workspace::panel_layout::{LayoutPriority, workspace_layout};
 use crate::workspace::split_layout::{Half, SplitMode, shown_half, split_mode, visible_mode};
 use oxide_ui::preferences::footer_shown;
 use oxide_ui::shortcuts::{
@@ -63,15 +62,7 @@ impl WorkspaceShell {
     fn visible_landmarks(&self, window: &Window, cx: &App) -> Vec<FocusLandmark> {
         let viewport_width: f32 = window.viewport_size().width.into();
         let m = self.model.read(cx);
-        let layout = workspace_layout(
-            viewport_width,
-            m.sidebar_width,
-            m.tools_width,
-            m.show_tools() && !m.show_settings,
-            m.show_sidebar && !m.show_settings,
-            LayoutPriority::Tools,
-            false,
-        );
+        let layout = m.panel_layout(viewport_width);
         let sidebar_w = if layout.sidebar_visible {
             layout.sidebar.value
         } else {
@@ -85,7 +76,7 @@ impl WorkspaceShell {
         let centre_width = (viewport_width - sidebar_w - tools_w).max(0.0);
 
         let mut landmarks = Vec::new();
-        if layout.sidebar_visible {
+        if layout.sidebar_visible || self.hover.shows(super::Side::Sidebar) {
             landmarks.push(FocusLandmark::TerminalsView);
             landmarks.push(FocusLandmark::FilesView);
         }
@@ -119,10 +110,10 @@ impl WorkspaceShell {
         if matches!(effective_mode, SplitMode::Code | SplitMode::Split) {
             landmarks.push(FocusLandmark::CodeHalf);
         }
-        if layout.tools_visible {
+        if layout.tools_visible || self.hover.shows(super::Side::Tools) {
             landmarks.push(FocusLandmark::RightDock);
         }
-        if layout.sidebar_visible && footer_shown(cx) {
+        if (layout.sidebar_visible || self.hover.shows(super::Side::Sidebar)) && footer_shown(cx) {
             landmarks.push(FocusLandmark::Footer);
         }
         landmarks

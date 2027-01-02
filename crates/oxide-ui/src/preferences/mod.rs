@@ -128,6 +128,36 @@ pub fn set_restore_session(storage: &UiStorage, enabled: bool) {
     }
 }
 
+/// Independent hover previews shared by all windows.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelHover {
+    pub sidebar: bool,
+    pub dock: bool,
+}
+
+impl Default for PanelHover {
+    fn default() -> Self {
+        Self {
+            sidebar: true,
+            dock: true,
+        }
+    }
+}
+
+impl Global for PanelHover {}
+
+impl PanelHover {
+    pub fn read(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    pub fn save(self, cx: &mut App) {
+        CoreGlobal::read(cx).storage.write(keys::PANEL_HOVER, &self);
+        cx.set_global(self);
+    }
+}
+
 /// The *Show footer* setting, which every window and the Settings page follow.
 pub struct FooterShown(bool);
 
@@ -322,6 +352,11 @@ pub fn set_servers_outside(shown: bool, cx: &mut App) {
 /// Reads the stored settings every window follows, at start-up.
 pub(crate) fn init_shared(storage: &UiStorage, cx: &mut App) {
     init_footer_shown(storage, cx);
+    cx.set_global(
+        storage
+            .read::<PanelHover>(keys::PANEL_HOVER)
+            .unwrap_or_default(),
+    );
     init_conda_env_shown(storage, cx);
     cx.set_global(Oxygen(oxygen_mode(storage)));
     cx.set_global(ServersOutside(servers_outside_oxide(storage)));
@@ -337,6 +372,15 @@ pub(crate) fn servers_outside_oxide(storage: &UiStorage) -> bool {
 
 pub(crate) fn set_servers_outside_oxide(storage: &UiStorage, shown: bool) {
     storage.write(keys::LOCAL_SERVERS_OTHERS, &shown);
+}
+
+/// Only explicit sidebar changes persist. Focus mode and window fitting are temporary.
+pub fn sidebar_visible(storage: &UiStorage) -> bool {
+    storage.read(keys::SIDEBAR_VISIBLE).unwrap_or(true)
+}
+
+pub fn set_sidebar_visible(storage: &UiStorage, visible: bool) {
+    storage.write(keys::SIDEBAR_VISIBLE, &visible);
 }
 
 /// The sidebar's width in pixels; `None` is the default width.

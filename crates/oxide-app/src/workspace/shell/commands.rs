@@ -29,9 +29,9 @@ use oxide_ui::shortcuts::{
     SelectAllOccurrences, SelectLine, SelectNextOccurrence, ShortcutActionId, ShortcutsGlobal,
     ShowHover, ShrinkSelection, SortLinesAscending, SortLinesDescending, SwitchTerminalBranch,
     TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleBlockComment, ToggleCentreHalf,
-    ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar, ToggleSplitFocus,
-    ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp, UndoCursor, Unfold,
-    UnfoldAll, WorkspaceSymbols, format_shortcut,
+    ToggleFocusMode, ToggleLineComment, ToggleMaximizeHalf, TogglePreview, ToggleSidebar,
+    ToggleSplitFocus, ToggleSplitPreview, ToggleTools, TriggerCompletions, TriggerSignatureHelp,
+    UndoCursor, Unfold, UnfoldAll, WorkspaceSymbols, format_shortcut,
 };
 use oxide_ui::updates::{self, UpdatesGlobal};
 
@@ -192,6 +192,13 @@ impl WorkspaceShell {
                 "Toggle Sidebar",
                 hint(ShortcutActionId::ToggleSidebar),
                 Rc::new(|s, w, cx| s.on_toggle_sidebar(&ToggleSidebar, w, cx)),
+            ),
+            shell_cmd(
+                "toggle-focus-mode",
+                "View",
+                "Toggle Focus Mode",
+                hint(ShortcutActionId::ToggleFocusMode),
+                Rc::new(|s, w, cx| s.on_toggle_focus_mode(&ToggleFocusMode, w, cx)),
             ),
             shell_cmd(
                 "toggle-tools",

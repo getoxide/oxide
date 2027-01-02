@@ -22,6 +22,7 @@ actions!(
         OpenSettings,
         CheckForUpdates,
         ToggleSidebar,
+        ToggleFocusMode,
         ToggleTools,
         NewTerminalPicker,
         NewRemoteTerminalPicker,
@@ -168,6 +169,7 @@ pub const PICKER_CLONE_GITHUB_CONTEXT: &str = "OxidePickerCloneGithub";
 pub enum ShortcutActionId {
     OpenSettings,
     ToggleSidebar,
+    ToggleFocusMode,
     ToggleTools,
     NewTerminalPicker,
     NewRemoteTerminalPicker,
@@ -392,6 +394,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Navigation,
         label: "Toggle right dock",
         default_binding: "Mod+\\",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleFocusMode,
+        category: ShortcutCategory::Navigation,
+        label: "Toggle focus mode",
+        default_binding: "Mod+Shift+M",
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
@@ -1540,6 +1549,7 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
     match id {
         ShortcutActionId::OpenSettings => Box::new(OpenSettings),
         ShortcutActionId::ToggleSidebar => Box::new(ToggleSidebar),
+        ShortcutActionId::ToggleFocusMode => Box::new(ToggleFocusMode),
         ShortcutActionId::ToggleTools => Box::new(ToggleTools),
         ShortcutActionId::NewTerminalPicker => Box::new(NewTerminalPicker),
         ShortcutActionId::NewRemoteTerminalPicker => Box::new(NewRemoteTerminalPicker),
@@ -2121,6 +2131,7 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Right Dock", ToggleTools),
+                MenuItem::action("Toggle Focus Mode", ToggleFocusMode),
                 MenuItem::separator(),
                 MenuItem::action("Focus Next Region", FocusNextRegion),
                 MenuItem::action("Focus Previous Region", FocusPreviousRegion),
