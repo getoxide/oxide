@@ -21,6 +21,34 @@ use oxide_ui::theme::OxideTheme;
 use oxide_ui::widgets::image_inspection::ImageInspectionState;
 use oxide_ui::widgets::markdown::MarkdownSegmentId;
 
+/// One virtualized Markdown preview block: the frontmatter properties card, or a
+/// single renderable unit of the document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkdownListEntry {
+    Metadata,
+    CenteredLinks {
+        idx: usize,
+    },
+    Text {
+        idx: usize,
+    },
+    TablePart {
+        idx: usize,
+        part_ix: usize,
+    },
+    /// Consecutive inline badge images drawn as one wrapping row; `end` is exclusive.
+    InlineRemoteRow {
+        start: usize,
+        end: usize,
+    },
+    Image {
+        idx: usize,
+    },
+    Mermaid {
+        idx: usize,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MiddleScrollState {
     pub(crate) origin: Point<Pixels>,
@@ -633,6 +661,7 @@ pub(crate) struct PreviewState {
     pub(crate) vector_task: Option<Task<()>>,
     pub(crate) image_inspection: Option<Entity<ImageInspectionState>>,
     pub(crate) markdown_list_state: ListState,
+    pub(crate) markdown_list_entries: Rc<RefCell<Vec<MarkdownListEntry>>>,
     pub(crate) markdown_scroll_handle: ScrollHandle,
     pub(crate) markdown_middle_scroll: Option<MiddleScrollState>,
     pub(crate) markdown_smooth_scroll: Rc<RefCell<SmoothScrollAnimator>>,
@@ -658,6 +687,7 @@ impl Default for PreviewState {
             vector_task: None,
             image_inspection: None,
             markdown_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            markdown_list_entries: Rc::default(),
             markdown_scroll_handle: ScrollHandle::default(),
             markdown_middle_scroll: None,
             markdown_smooth_scroll: Rc::default(),

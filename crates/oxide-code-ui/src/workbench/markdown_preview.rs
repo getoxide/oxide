@@ -1,7 +1,7 @@
 //! Drawing the Markdown, Mermaid and split previews.
 
 use super::*;
-use crate::preview_state::SmoothScrollAnimator;
+use crate::preview_state::{MarkdownListEntry, SmoothScrollAnimator};
 use gpui_kit::base::text::TextViewState;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::{ListState, list};
@@ -82,11 +82,12 @@ impl CachedMarkdownPreview {
     }
 }
 
-/// Splits `markdown` into ordered `(is_table, chunk)` pieces: each GFM table
-/// (a header row followed by a `|---|` rule, extended over the pipe rows below
-/// it) is one `true` piece, and the prose around it is `false` pieces. Empty
-/// or whitespace-only pieces are dropped.
-fn split_markdown_tables(markdown: &str) -> Vec<(bool, String)> {
+/// Splits `markdown` into ordered `(is_table, chunk, start_line)` pieces: each
+/// GFM table (a header row followed by a `|---|` rule, extended over the pipe
+/// rows below it) is one `true` piece, and the prose around it is `false`
+/// pieces. Empty or whitespace-only pieces are dropped. `start_line` is the
+/// 0-based line index in `markdown` where `chunk` begins.
+fn split_markdown_tables_with_lines(markdown: &str) -> Vec<(bool, String, usize)> {
     fn is_separator(line: &str) -> bool {
         let trimmed = line.trim();
         trimmed.contains('-')
@@ -97,22 +98,30 @@ fn split_markdown_tables(markdown: &str) -> Vec<(bool, String)> {
     }
 
     let lines: Vec<&str> = markdown.lines().collect();
-    let mut chunks: Vec<(bool, String)> = Vec::new();
+    let mut chunks: Vec<(bool, String, usize)> = Vec::new();
     let mut plain = String::new();
+    let mut plain_start: Option<usize> = None;
     let mut ix = 0;
     while ix < lines.len() {
         let line = lines[ix];
         let starts_table =
             line.contains('|') && lines.get(ix + 1).is_some_and(|next| is_separator(next));
         if !starts_table {
+            if plain_start.is_none() {
+                plain_start = Some(ix);
+            }
             plain.push_str(line);
             plain.push('\n');
             ix += 1;
             continue;
         }
         if !plain.trim().is_empty() {
-            chunks.push((false, std::mem::take(&mut plain)));
+            chunks.push((false, std::mem::take(&mut plain), plain_start.unwrap_or(0)));
+        } else {
+            plain.clear();
         }
+        plain_start = None;
+        let table_start = ix;
         let mut table = String::new();
         // The header row and the rule beneath it.
         for _ in 0..2 {
@@ -130,12 +139,157 @@ fn split_markdown_tables(markdown: &str) -> Vec<(bool, String)> {
             table.push('\n');
             ix += 1;
         }
-        chunks.push((true, table));
+        chunks.push((true, table, table_start));
     }
     if !plain.trim().is_empty() {
-        chunks.push((false, plain));
+        chunks.push((false, plain, plain_start.unwrap_or(0)));
     }
     chunks
+}
+
+/// Splits `markdown` into ordered `(is_table, chunk)` pieces: each GFM table
+/// (a header row followed by a `|---|` rule, extended over the pipe rows below
+/// it) is one `true` piece, and the prose around it is `false` pieces. Empty
+/// or whitespace-only pieces are dropped.
+fn split_markdown_tables(markdown: &str) -> Vec<(bool, String)> {
+    split_markdown_tables_with_lines(markdown)
+        .into_iter()
+        .map(|(is_table, chunk, _)| (is_table, chunk))
+        .collect()
+}
+
+/// Document structure shared when mapping a heading onto the virtualized
+/// Markdown preview list.
+pub(super) struct MarkdownHeadingContext<'a> {
+    pub(super) tab_path: &'a str,
+    pub(super) has_metadata: bool,
+    pub(super) items: &'a [oxide_ui::widgets::markdown::LocalMarkdownItem],
+    pub(super) segments: &'a [MarkdownSegment],
+    pub(super) segment_ids: &'a [MarkdownSegmentId],
+    pub(super) tables_mode: preferences::MarkdownTablesOption,
+    pub(super) project_id: Option<u32>,
+}
+
+/// Resolves the virtualized list index, `MarkdownViewCache` key, and local
+/// source byte range for a heading found inside `ctx.items`. When `Scroll`-mode
+/// tables split a text segment into `TablePart` chunks, this maps the heading
+/// onto the exact chunk that painted it instead of looking up the unsplit
+/// segment key.
+pub(super) fn resolve_markdown_heading_target(
+    ctx: &MarkdownHeadingContext<'_>,
+    target_segment_id: MarkdownSegmentId,
+    source_range: Range<usize>,
+) -> Option<(usize, SharedString, Range<usize>)> {
+    let mut list_ix = usize::from(ctx.has_metadata);
+    let mut idx = 0usize;
+    while idx < ctx.items.len() {
+        if ctx.items[idx].centered_links.is_some() {
+            list_ix += 1;
+            idx += 1;
+            continue;
+        }
+        match &ctx.segments[idx] {
+            MarkdownSegment::Text(markdown) => {
+                let base_key = format!(
+                    "code-markdown-preview:{}:{}",
+                    ctx.tab_path,
+                    ctx.segment_ids[idx].key()
+                );
+                let parts = if ctx.tables_mode == preferences::MarkdownTablesOption::Scroll {
+                    let split = split_markdown_tables_with_lines(markdown);
+                    if split.iter().any(|(is_table, _, _)| *is_table) {
+                        split
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if parts.is_empty() {
+                    if ctx.segment_ids[idx] == target_segment_id {
+                        return Some((list_ix, SharedString::from(base_key), source_range));
+                    }
+                    list_ix += 1;
+                } else {
+                    if ctx.segment_ids[idx] == target_segment_id {
+                        let line_start = markdown[..source_range.start]
+                            .rfind('\n')
+                            .map_or(0, |pos| pos + 1);
+                        let col_start = source_range.start - line_start;
+                        let heading_len = source_range.end - source_range.start;
+                        let heading_line_ix = markdown[..source_range.start]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count();
+                        for (part_ix, (_, chunk, chunk_start_line)) in parts.iter().enumerate() {
+                            let chunk_lines = chunk.lines().count();
+                            let chunk_end_line = chunk_start_line + chunk_lines;
+                            if heading_line_ix >= *chunk_start_line
+                                && heading_line_ix < chunk_end_line
+                            {
+                                let rel_line_ix = heading_line_ix - *chunk_start_line;
+                                let local_line_start = if rel_line_ix == 0 {
+                                    0
+                                } else {
+                                    chunk
+                                        .bytes()
+                                        .enumerate()
+                                        .filter(|&(_, b)| b == b'\n')
+                                        .nth(rel_line_ix - 1)
+                                        .map_or(0, |(pos, _)| pos + 1)
+                                };
+                                let local_start = local_line_start + col_start;
+                                let local_end = (local_start + heading_len).min(chunk.len());
+                                return Some((
+                                    list_ix + part_ix,
+                                    SharedString::from(format!("{base_key}:{part_ix}")),
+                                    local_start..local_end,
+                                ));
+                            }
+                        }
+                    }
+                    list_ix += parts.len();
+                }
+                idx += 1;
+            }
+            MarkdownSegment::Image { url, .. } if is_inline_remote_item(url, ctx.project_id) => {
+                while idx < ctx.items.len()
+                    && let MarkdownSegment::Image { url, .. } = &ctx.segments[idx]
+                    && is_inline_remote_item(url, ctx.project_id)
+                {
+                    idx += 1;
+                }
+                list_ix += 1;
+            }
+            MarkdownSegment::Image { .. } | MarkdownSegment::Mermaid { .. } => {
+                list_ix += 1;
+                idx += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Formats a hovered Markdown link destination for the browser-style status
+/// pill in the bottom-left corner of the preview.
+pub(super) fn format_hovered_markdown_link(markdown_path: &str, href: &str) -> SharedString {
+    match normalize_markdown_link(markdown_path, href) {
+        Some(MarkdownLink::External(url)) => SharedString::from(url),
+        Some(MarkdownLink::File(path)) => match href.trim().split_once('#') {
+            Some((_, fragment)) if !fragment.is_empty() => {
+                SharedString::from(format!("{path}#{fragment}"))
+            }
+            _ => SharedString::from(path),
+        },
+        Some(MarkdownLink::Anchor(slug)) => {
+            if slug.is_empty() {
+                SharedString::from("#")
+            } else {
+                SharedString::from(format!("#{slug}"))
+            }
+        }
+        None => SharedString::from(href.trim().to_string()),
+    }
 }
 
 /// Scrolls a Markdown preview so that `line`, in window coordinates, is at its top.
@@ -197,34 +351,6 @@ fn is_inline_remote_item(url: &str, project_id: Option<u32>) -> bool {
         || parse_release_badge(url).is_some()
         || (url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
             && !(project_id.is_some() && is_github_image_url(url)))
-}
-
-/// One virtualized Markdown preview block: the frontmatter properties card, or a
-/// single renderable unit of the document.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MarkdownListEntry {
-    Metadata,
-    CenteredLinks {
-        idx: usize,
-    },
-    Text {
-        idx: usize,
-    },
-    TablePart {
-        idx: usize,
-        part_ix: usize,
-    },
-    /// Consecutive inline badge images drawn as one wrapping row; `end` is exclusive.
-    InlineRemoteRow {
-        start: usize,
-        end: usize,
-    },
-    Image {
-        idx: usize,
-    },
-    Mermaid {
-        idx: usize,
-    },
 }
 
 /// Flattens the prepared preview into the index the virtualized renderer draws.
@@ -328,12 +454,22 @@ struct MarkdownPreviewSurface {
     smooth_scroll: Rc<RefCell<SmoothScrollAnimator>>,
     middle_scroll: Option<MiddleScrollState>,
     copied_code_block: Option<u64>,
+    hovered_link: Option<SharedString>,
     is_dark: bool,
     markdown_tables: preferences::MarkdownTablesOption,
     project_id: Option<u32>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
     list_state: ListState,
-    entries: Vec<MarkdownListEntry>,
+    entries: Rc<RefCell<Vec<MarkdownListEntry>>>,
+}
+
+impl MarkdownPreviewSurface {
+    fn set_hovered_link(&mut self, next: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.hovered_link != next {
+            self.hovered_link = next;
+            cx.notify();
+        }
+    }
 }
 
 impl Render for MarkdownPreviewSurface {
@@ -358,10 +494,10 @@ impl Render for MarkdownPreviewSurface {
 
         // The flat block index drives `ListState`; measured item heights and the
         // scroll offset are only cleared when the index itself changes, so scroll
-        // frames never reset the list.
+        // frames and tab switches never reset the list.
         let entries = markdown_list_entries(&prepared, self.project_id);
-        if entries != self.entries {
-            self.entries = entries.clone();
+        if entries != *self.entries.borrow() {
+            *self.entries.borrow_mut() = entries.clone();
             self.list_state.reset(entries.len());
         }
         let total_entries = entries.len();
@@ -375,8 +511,11 @@ impl Render for MarkdownPreviewSurface {
         let tab_path = self.tab_path.clone();
         let copied_code_block = self.copied_code_block;
         let reveal_scroll = scroll_handle.clone();
+        let surface_weak = cx.weak_entity();
+        let hovered_link = self.hovered_link.clone();
 
         let list_view = view.clone();
+        let list_tab_path = tab_path.clone();
         let markdown_list = list(self.list_state.clone(), move |ix, window, cx| {
             let palette = OxideTheme::read(cx).palette;
             let Some(entry) = entries.get(ix).copied() else {
@@ -386,6 +525,8 @@ impl Render for MarkdownPreviewSurface {
                 let view_for_copy = list_view.clone();
                 let view_for_link = list_view.clone();
                 let reveal_scroll = reveal_scroll.clone();
+                let surface_for_hover = surface_weak.clone();
+                let path_for_hover = list_tab_path.clone();
                 TextView::new(state)
                     .style(md_style.clone())
                     .inline_code_style(inline_code_style.clone())
@@ -441,6 +582,14 @@ impl Render for MarkdownPreviewSurface {
                     .on_link_click(move |url, _, window, cx| {
                         let _updated = view_for_link.update(cx, |this, cx| {
                             this.open_markdown_link(url.as_ref(), window, cx);
+                        });
+                    })
+                    .on_link_hover(move |url, _, cx| {
+                        let next = url.map(|href| {
+                            format_hovered_markdown_link(&path_for_hover, href.as_ref())
+                        });
+                        let _updated = surface_for_hover.update(cx, |surface, cx| {
+                            surface.set_hovered_link(next, cx);
                         });
                     })
             };
@@ -534,6 +683,8 @@ impl Render for MarkdownPreviewSurface {
                         }
                         let view = list_view.clone();
                         let href = link.href.clone();
+                        let surface_for_hover = surface_weak.clone();
+                        let display_target = format_hovered_markdown_link(&list_tab_path, &href);
                         row_children.push(
                             div()
                                 .id(SharedString::from(format!(
@@ -547,6 +698,12 @@ impl Render for MarkdownPreviewSurface {
                                 .text_color(palette.text_accent)
                                 .underline()
                                 .hover(|s| s.text_color(palette.accent_hover))
+                                .on_hover(move |hovered, _, cx| {
+                                    let next = (*hovered).then(|| display_target.clone());
+                                    let _updated = surface_for_hover.update(cx, |surface, cx| {
+                                        surface.set_hovered_link(next, cx);
+                                    });
+                                })
                                 .on_click(move |_, window, cx| {
                                     let _updated = view.update(cx, |this, cx| {
                                         this.open_markdown_link(&href, window, cx);
@@ -632,16 +789,14 @@ impl Render for MarkdownPreviewSurface {
                         // scroll handle off its call site, so every
                         // table in a document shares one scroll
                         // position, and its overlay scrollbar follows
-                        // the platform scrollbar mode — a hidden
-                        // scrollbar registers no drag handler at all,
-                        // which is the "the bar shows but will not
-                        // drag" bug. Here the handle is per-table and
-                        // the scrollbar stays visible whenever the
-                        // table overflows, so its thumb can always be
-                        // grabbed. The layout mirrors `Scrollable`'s
-                        // horizontal axis: a clipping root, a scroll
-                        // area sized to it, and content sized by its
-                        // own table.
+                        // the platform scrollbar mode. Here the handle
+                        // is per-table and the bar is
+                        // `ScrollbarMode::Hover`: it stays out of the
+                        // way at rest and appears when the pointer
+                        // reaches its track, where it can be dragged.
+                        // The layout mirrors `Scrollable`'s horizontal
+                        // axis: a clipping root, a scroll area sized to
+                        // it, and content sized by its own table.
                         div()
                             .id(wrap_id)
                             .test_support()
@@ -719,7 +874,7 @@ impl Render for MarkdownPreviewSurface {
                             .child(
                                 div().absolute().inset_0().child(
                                     Scrollbar::horizontal(&table_scroll)
-                                        .mode(ScrollbarMode::Always)
+                                        .mode(ScrollbarMode::Hover)
                                         .viewport_from_layout(),
                                 ),
                             )
@@ -902,6 +1057,30 @@ impl Render for MarkdownPreviewSurface {
                     .child(markdown_list.size_full()),
             )
             .child(Scrollbar::vertical(&self.list_state))
+            .when_some(hovered_link, |el, target| {
+                let palette = OxideTheme::read(cx).palette;
+                let theme = cx.theme();
+                el.child(
+                    div()
+                        .id("markdown-link-hover-preview")
+                        .test_support()
+                        .aria_label(target.clone())
+                        .absolute()
+                        .bottom_2()
+                        .left_2()
+                        .max_w(rems(36.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(target),
+                )
+            })
             .when_some(
                 self.middle_scroll
                     .filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
@@ -1193,12 +1372,13 @@ impl CodeWorkbenchView {
                 smooth_scroll: Rc::clone(&tab.preview_state.markdown_smooth_scroll),
                 middle_scroll,
                 copied_code_block: self.copied_code_block,
+                hovered_link: None,
                 is_dark,
                 markdown_tables: tables_mode,
                 project_id: self.project_id,
                 markdown_views: Rc::clone(&self.markdown_views),
                 list_state: tab.preview_state.markdown_list_state.clone(),
-                entries: Vec::new(),
+                entries: Rc::clone(&tab.preview_state.markdown_list_entries),
             },
         );
         let changed = {
@@ -1631,6 +1811,64 @@ mod tests {
                 (true, "| b |\n| - |\n| 2 |\n".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn format_hovered_markdown_link_shows_resolved_destination() {
+        assert_eq!(
+            format_hovered_markdown_link("riassunti/attacchi/A3.md", "./A5-dos-ddos-botnet.md")
+                .as_ref(),
+            "riassunti/attacchi/A5-dos-ddos-botnet.md"
+        );
+        assert_eq!(
+            format_hovered_markdown_link("riassunti/attacchi/A3.md", "../difesa/D1.md").as_ref(),
+            "riassunti/difesa/D1.md"
+        );
+        assert_eq!(
+            format_hovered_markdown_link("A3.md", "#ciclo-di-vita").as_ref(),
+            "#ciclo-di-vita"
+        );
+        assert_eq!(
+            format_hovered_markdown_link("A3.md", "https://example.com/docs").as_ref(),
+            "https://example.com/docs"
+        );
+        assert_eq!(
+            format_hovered_markdown_link("A3.md", "../outside.md").as_ref(),
+            "../outside.md"
+        );
+    }
+
+    #[test]
+    fn resolve_markdown_heading_target_finds_headings_across_scroll_mode_tables() {
+        let md = "# Intro\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n## Ciclo di vita\n\nText.\n";
+        let items = oxide_ui::widgets::markdown::split_local_markdown_items(md);
+        let segments: Vec<_> = items.iter().map(|i| i.segment.clone()).collect();
+        let segment_ids = markdown_segment_ids(&segments);
+        let (segment_id, source_range, title) =
+            find_markdown_heading(&items, &segment_ids, "ciclo-di-vita").expect("heading");
+        assert_eq!(title, "Ciclo di vita");
+
+        let (list_ix, key, local_range) = resolve_markdown_heading_target(
+            &MarkdownHeadingContext {
+                tab_path: "docs/A3.md",
+                has_metadata: false,
+                items: &items,
+                segments: &segments,
+                segment_ids: &segment_ids,
+                tables_mode: preferences::MarkdownTablesOption::Scroll,
+                project_id: None,
+            },
+            segment_id,
+            source_range,
+        )
+        .expect("resolved heading target");
+        assert_eq!(list_ix, 2);
+        assert_eq!(
+            key.as_ref(),
+            format!("code-markdown-preview:docs/A3.md:{}:2", segment_id.key())
+        );
+        let parts = split_markdown_tables(md);
+        assert_eq!(&parts[2].1[local_range], "Ciclo di vita");
     }
 
     /// A raster with exactly the pixels it covers is sharp on every display.
