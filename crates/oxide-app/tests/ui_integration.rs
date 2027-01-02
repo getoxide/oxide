@@ -71,6 +71,46 @@ fn open_test_window<V: Render + 'static>(
 }
 
 #[gpui_kit::test]
+fn sidebar_preference_survives_reopening_but_focus_mode_does_not(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let width = window.find("workspace-sidebar").bounds().size.width;
+        window.click("titlebar-toggle-sidebar", cx);
+        let terminal = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal");
+        assert!(terminal.read(cx).has_input_focus(window, cx));
+        let reopened = cx.new(WorkspaceModel::new);
+        assert!(!reopened.read(cx).show_sidebar);
+        window.click("titlebar-toggle-sidebar", cx);
+        assert_eq!(window.find("workspace-sidebar").bounds().size.width, width);
+        shell
+            .read(cx)
+            .model()
+            .clone()
+            .update(cx, |m, cx| m.toggle_focus_mode(cx));
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-sidebar").is_none());
+    })
+    .expect("update window");
+    let (reopened, _) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.update_window(reopened, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-sidebar").is_some());
+    })
+    .expect("reopen window");
+}
+
+#[gpui_kit::test]
 fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -116,12 +156,9 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
 
         // Collapse and restore sidebar.
-        // The titlebar has no hide button any more (only the shortcut hides the sidebar), so toggle the model.
-        let toggle_model = shell.read(cx).model().clone();
-        toggle_model.update(cx, |m, cx| m.toggle_sidebar(cx));
-        window.render_frame(cx);
+        window.click("titlebar-toggle-sidebar", cx);
         assert!(window.try_find("workspace-sidebar").is_none());
-        window.click("titlebar-show-sidebar", cx);
+        window.click("titlebar-toggle-sidebar", cx);
         assert!(window.try_find("workspace-sidebar").is_some());
 
         // The sidebar shows the Terminals and the Files view together, split by a divider whose
@@ -4414,7 +4451,7 @@ fn titlebar_buttons_are_keyboard_reachable(cx: &mut TestAppContext) {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             for id in [
-                "titlebar-show-sidebar",
+                "titlebar-toggle-sidebar",
                 "titlebar-error-dismiss",
                 "titlebar-open-settings",
                 "titlebar-toggle-dock",
@@ -10274,7 +10311,7 @@ fn titlebar_all_actions_and_ssh_upload_popover_keyboard_operable(cx: &mut TestAp
     .expect("update window");
 
     let expected = [
-        "titlebar-show-sidebar",
+        "titlebar-toggle-sidebar",
         "titlebar-error-dismiss",
         "titlebar-update",
         "titlebar-ssh-upload",

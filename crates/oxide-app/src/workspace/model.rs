@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 use oxide_core::{GithubTarget, ProjectSummary, TerminalPlace};
 
+use super::panel_layout::{LayoutPriority, WorkspaceLayout, workspace_layout};
 use super::session::{
     PersistedSshHost, PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session,
     write_session,
@@ -101,6 +102,9 @@ pub struct WorkspaceModel {
     pub ssh_states: BTreeMap<String, SshConnectionState>,
     pub ssh_transport_modes: BTreeMap<String, oxide_core::SshTransportMode>,
     pub show_sidebar: bool,
+    /// Temporarily suppress both panels without overwriting the user's layout.
+    focus_mode: bool,
+    panel_priority: LayoutPriority,
     /// Each Terminal's own right dock, by tab id; one never touched is closed, on Issues.
     docks: BTreeMap<Option<u32>, Dock>,
     /// Links already taken by a Terminal: a pull request opens by itself only once.
@@ -232,7 +236,9 @@ impl WorkspaceModel {
             folded_ssh_hosts,
             ssh_states,
             ssh_transport_modes: BTreeMap::new(),
-            show_sidebar: true,
+            show_sidebar: preferences::sidebar_visible(&storage),
+            focus_mode: false,
+            panel_priority: LayoutPriority::Tools,
             docks: BTreeMap::new(),
             shown_pull_requests: HashSet::new(),
             link_checks: VecDeque::new(),
@@ -323,11 +329,38 @@ impl WorkspaceModel {
         .detach();
     }
 
+    pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = false;
+        self.focus_mode = !self.focus_mode;
+        cx.notify();
+    }
+
+    pub(super) fn panel_layout(&self, width: f32) -> WorkspaceLayout {
+        workspace_layout(
+            width,
+            self.sidebar_width,
+            self.tools_width,
+            self.show_tools() && !self.show_settings,
+            self.sidebar_requested() && !self.show_settings,
+            self.panel_priority,
+            false,
+        )
+    }
+
+    fn sidebar_requested(&self) -> bool {
+        self.show_sidebar && !self.focus_mode
+    }
+
     /// Settings hide the sidebar, so from there this closes them and shows it.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         let show_settings = std::mem::take(&mut self.show_settings);
-        self.show_sidebar = show_settings || !self.show_sidebar;
-        cx.notify();
+        if show_settings || !self.sidebar_requested() {
+            self.show_sidebar(cx);
+        } else {
+            self.show_sidebar = false;
+            preferences::set_sidebar_visible(&CoreGlobal::read(cx).storage, false);
+            cx.notify();
+        }
     }
 
     fn dock(&self) -> Dock {
@@ -343,7 +376,7 @@ impl WorkspaceModel {
 
     /// Whether the selected Terminal's right dock (Issues / Pull requests) is open.
     pub fn show_tools(&self) -> bool {
-        self.dock().open
+        !self.focus_mode && self.dock().open
     }
 
     /// The Surface the selected Terminal's right dock shows.
@@ -351,14 +384,29 @@ impl WorkspaceModel {
         self.dock().tool
     }
 
+    fn prepare_dock(&mut self) {
+        self.panel_priority = LayoutPriority::Tools;
+        if std::mem::take(&mut self.focus_mode) {
+            self.show_sidebar = false;
+        }
+    }
+
     pub fn toggle_tools(&mut self, cx: &mut Context<Self>) {
         let show_settings = std::mem::take(&mut self.show_settings);
-        let dock = self.dock_mut();
-        dock.open = show_settings || !dock.open;
+        let open = show_settings || !self.show_tools();
+        self.prepare_dock();
+        self.dock_mut().open = open;
+        cx.notify();
+    }
+
+    /// Navigation within a dock never pins a temporary preview.
+    pub(super) fn switch_tool(&mut self, tool: RightTool, cx: &mut Context<Self>) {
+        self.dock_mut().tool = tool;
         cx.notify();
     }
 
     pub fn select_tool(&mut self, tool: RightTool, cx: &mut Context<Self>) {
+        self.prepare_dock();
         *self.dock_mut() = Dock { open: true, tool };
         self.show_settings = false;
         cx.notify();
@@ -559,10 +607,14 @@ impl WorkspaceModel {
 
     /// Shows the sidebar, and so the Files view, if it is hidden.
     pub fn show_sidebar(&mut self, cx: &mut Context<Self>) {
-        if !self.show_sidebar {
-            self.show_sidebar = true;
-            cx.notify();
+        if std::mem::take(&mut self.focus_mode) {
+            self.dock_mut().open = false;
         }
+        self.show_settings = false;
+        self.panel_priority = LayoutPriority::Sidebar;
+        self.show_sidebar = true;
+        preferences::set_sidebar_visible(&CoreGlobal::read(cx).storage, true);
+        cx.notify();
     }
 
     /// The Files view's share of the sidebar's height, for laying it out.

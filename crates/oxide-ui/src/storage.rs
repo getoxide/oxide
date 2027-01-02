@@ -20,6 +20,8 @@ pub mod keys {
     pub const MERGED_PR_LINGER_SECS: &str = "oxide:merged-pr-linger-secs:v1";
     pub const OXYGEN: &str = "oxide:oxygen:v1";
     pub const OXYGEN_KEEP_DISPLAY_ON: &str = "oxide:oxygen-keep-display-on:v1";
+    pub const PANEL_HOVER: &str = "oxide:panel-hover:v1";
+    pub const SIDEBAR_VISIBLE: &str = "oxide:sidebar-visible:v1";
     pub const SPLIT_LAYOUTS: &str = "oxide:split-layouts:v1";
     pub const RESTORE_SESSION: &str = "oxide:restore-session:v1";
     pub const SESSION: &str = "oxide:session:v2";

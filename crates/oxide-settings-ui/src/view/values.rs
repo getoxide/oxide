@@ -72,6 +72,8 @@ impl SettingsView {
         match id {
             OptionId::RestoreSession => preferences::restore_session(storage),
             OptionId::ShowFooter => preferences::footer_shown(cx),
+            OptionId::HoverSidebar => preferences::PanelHover::read(cx).sidebar,
+            OptionId::HoverDock => preferences::PanelHover::read(cx).dock,
             OptionId::ShowCondaEnv => preferences::conda_env_shown(cx),
             OptionId::ServersOutside => preferences::servers_outside(cx),
             OptionId::ShellConfig => self.terminal.values.shown.load_user_config,
@@ -83,6 +85,8 @@ impl SettingsView {
     fn default_switch(id: OptionId) -> bool {
         match id {
             OptionId::RestoreSession
+            | OptionId::HoverSidebar
+            | OptionId::HoverDock
             | OptionId::ShowFooter
             | OptionId::ShellConfig
             | OptionId::AutoOpenPullRequests => true,
@@ -102,6 +106,15 @@ impl SettingsView {
         match id {
             OptionId::RestoreSession => preferences::set_restore_session(&storage, on),
             OptionId::ShowFooter => preferences::set_footer_shown(on, cx),
+            OptionId::HoverSidebar | OptionId::HoverDock => {
+                let mut hover = preferences::PanelHover::read(cx);
+                if id == OptionId::HoverSidebar {
+                    hover.sidebar = on;
+                } else {
+                    hover.dock = on;
+                }
+                hover.save(cx);
+            }
             OptionId::ShowCondaEnv => preferences::set_conda_env_shown(on, cx),
             OptionId::ServersOutside => preferences::set_servers_outside(on, cx),
             OptionId::ShellConfig => {

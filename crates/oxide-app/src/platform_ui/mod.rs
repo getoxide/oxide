@@ -57,8 +57,14 @@ pub struct TitlebarProps<'a> {
 /// Renders the native-feeling custom titlebar across macOS, Linux, and Windows.
 pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl IntoElement {
     let shortcuts = cx.global::<ShortcutsGlobal>();
-    let show_sidebar_tip =
-        shortcuts.title_with_shortcut("Show sidebar", ShortcutActionId::ToggleSidebar);
+    let toggle_sidebar_tip = shortcuts.title_with_shortcut(
+        if props.sidebar_visible {
+            "Hide sidebar"
+        } else {
+            "Show sidebar"
+        },
+        ShortcutActionId::ToggleSidebar,
+    );
     let open_settings_tip =
         shortcuts.title_with_shortcut("Settings", ShortcutActionId::OpenSettings);
     let toggle_dock_tip =
@@ -106,16 +112,24 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                     .h_full()
                     .items_center()
                     .gap_2()
-                    .when(!props.sidebar_visible, |row| {
+                    .when(!props.settings_open, |row| {
                         let on_toggle = on_toggle_sidebar.clone();
                         row.child(
-                            Button::new("titlebar-show-sidebar")
+                            Button::new("titlebar-toggle-sidebar")
                                 .ghost()
                                 .small()
                                 .size(px(26.0))
                                 .occlude()
-                                .icon(Icon::new(IconName::PanelLeftOpen).size(px(16.0)))
-                                .tooltip(show_sidebar_tip)
+                                .selected(props.sidebar_visible)
+                                .icon(
+                                    Icon::new(if props.sidebar_visible {
+                                        IconName::PanelLeftClose
+                                    } else {
+                                        IconName::PanelLeftOpen
+                                    })
+                                    .size(px(16.0)),
+                                )
+                                .tooltip(toggle_sidebar_tip)
                                 .on_click(move |_, window, cx| {
                                     on_toggle(window, cx);
                                 }),

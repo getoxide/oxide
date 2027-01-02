@@ -198,6 +198,7 @@ impl SettingsView {
             cx.observe_global::<OxideTheme>(|_, cx| cx.notify()),
             cx.observe_global::<ShortcutsGlobal>(|_, cx| cx.notify()),
             cx.observe_global::<CursorMovementSetting>(|_, cx| cx.notify()),
+            cx.observe_global::<preferences::PanelHover>(|_, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|_, cx| cx.notify()),
             cx.observe_global::<Oxygen>(|_, cx| cx.notify()),
             cx.observe_global::<OxygenUnavailable>(|_, cx| cx.notify()),

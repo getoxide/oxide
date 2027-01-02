@@ -1,6 +1,8 @@
 //! Top-level [`WorkspaceShell`] view mounted inside `gpui_kit::open_window`.
 
 mod commands;
+mod hover;
+use hover::{PanelHoverState, Side};
 mod navigation;
 mod sidebar;
 mod ssh_hosts;
@@ -31,7 +33,6 @@ use oxide_ui::widgets::menu::OpenMenuRow;
 use oxide_ui::widgets::resize_handle::{HandleEdge, resize_handle};
 
 use super::model::{PullRequestOpened, RightTool, WorkspaceModel};
-use super::panel_layout::{LayoutPriority, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
 };
@@ -70,7 +71,7 @@ use oxide_ui::shortcuts::{
     SearchSettings, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
     SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9,
     ShortcutsGlobal, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
-    ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
+    ToggleFocusMode, ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
 use oxide_ui::theme::{OxidePalette, OxideTheme};
 use oxide_ui::updates::{self, UpdatesGlobal};
@@ -175,6 +176,7 @@ fn workspace_shell_of(window: &AnyWindowHandle, cx: &App) -> Option<Entity<Works
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
 pub struct WorkspaceShell {
     model: Entity<WorkspaceModel>,
+    hover: PanelHoverState,
     terminal_views: HashMap<u32, Entity<TerminalSessionView>>,
     code_views: HashMap<CodeTarget, Entity<CodeWorkbenchView>>,
     files_view: Entity<FilesView>,
@@ -330,7 +332,7 @@ impl WorkspaceShell {
             issues_view.update(cx, |iv, _| {
                 iv.set_on_open_pr(Arc::new(move |num, cx| {
                     model_for_open_pr
-                        .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+                        .update(cx, |m, cx| m.switch_tool(RightTool::PullRequests, cx));
                     let _updated = prs_for_issues.update(cx, |pv, cx| pv.open_detail(num, cx));
                 }));
             });
@@ -338,7 +340,7 @@ impl WorkspaceShell {
             let model_for_open_issue = model.clone();
             prs_view.update(cx, |pv, _| {
                 pv.set_on_open_issue(Arc::new(move |num, cx| {
-                    model_for_open_issue.update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+                    model_for_open_issue.update(cx, |m, cx| m.switch_tool(RightTool::Issues, cx));
                     let _updated = issues_for_prs.update(cx, |iv, cx| iv.open_detail(num, cx));
                 }));
             });
@@ -388,6 +390,7 @@ impl WorkspaceShell {
             cx.observe(&update_model, |_, _, cx| cx.notify()),
             cx.observe_global::<OxideTheme>(|_, cx| cx.notify()),
             // The *Show footer* switch takes effect at once.
+            cx.observe_global::<oxide_ui::preferences::PanelHover>(|_, cx| cx.notify()),
             cx.observe_global::<FooterShown>(|_, cx| cx.notify()),
             cx.observe_global::<ShortcutsGlobal>(move |_, cx| {
                 menu_bar_for_sub.update(cx, |bar, cx| bar.reload(cx));
@@ -407,6 +410,11 @@ impl WorkspaceShell {
                 let active = window.is_window_active();
                 this.model
                     .update(cx, |m, cx| m.set_window_active(active, cx));
+                if !active {
+                    this.hover = PanelHoverState::default();
+                    this.sync_children(window, cx);
+                    cx.notify();
+                }
                 if active {
                     this.restore_terminal_focus_if_unfocused(window, cx);
                     this.prs_view.update(cx, |pv, cx| pv.poll_if_active(cx));
@@ -415,7 +423,8 @@ impl WorkspaceShell {
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.schedule_window_save(window, cx);
             }),
-            cx.observe_keystrokes(|_, _, _, cx| {
+            cx.observe_keystrokes(|this, _, window, cx| {
+                this.resume_hover_dismissal(window, cx);
                 oxide_ui::widgets::set_keyboard_focus_visible(true, cx);
             }),
         ];
@@ -457,6 +466,7 @@ impl WorkspaceShell {
 
         let mut shell = Self {
             model,
+            hover: PanelHoverState::default(),
             terminal_views: HashMap::new(),
             code_views: HashMap::new(),
             files_view,
@@ -1062,7 +1072,7 @@ impl WorkspaceShell {
             self.remote_github_task = None;
             GithubContext::None
         };
-        let tools_visible = show_tools && !show_settings;
+        let tools_visible = (show_tools || self.hover.shows(Side::Tools)) && !show_settings;
         let snapshot = LastSyncedChildren {
             tab_ids: tab_ids.clone(),
             selected_tab_id: selected_tab.as_ref().map(|t| t.id),
@@ -1500,12 +1510,44 @@ impl WorkspaceShell {
         !terminal_focused
     }
 
-    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.toggle_sidebar(cx));
+    fn on_toggle_focus_mode(
+        &mut self,
+        _: &ToggleFocusMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover = PanelHoverState::default();
+        self.model.update(cx, |m, cx| m.toggle_focus_mode(cx));
+        self.restore_workspace_focus(window, cx);
     }
 
-    fn on_toggle_tools(&mut self, _: &ToggleTools, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.toggle_tools(cx));
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.update(cx, |m, cx| {
+            if m.panel_layout(window.viewport_size().width.into())
+                .sidebar_visible
+            {
+                m.toggle_sidebar(cx);
+            } else {
+                m.show_sidebar(cx);
+            }
+        });
+    }
+
+    fn on_toggle_tools(&mut self, _: &ToggleTools, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            if m.panel_layout(window.viewport_size().width.into())
+                .tools_visible
+            {
+                m.toggle_tools(cx);
+            } else {
+                m.select_tool(m.active_tool(), cx);
+            }
+        });
     }
 
     pub(super) fn ensure_settings_view(
@@ -2384,7 +2426,7 @@ impl WorkspaceShell {
                                                 .update(cx, |v, cx| v.reset_to_list(cx));
                                         } else {
                                             model_issues_key.update(cx, |m, cx| {
-                                                m.select_tool(RightTool::Issues, cx)
+                                                m.switch_tool(RightTool::Issues, cx)
                                             });
                                         }
                                         issues_view_focus.update(cx, |v, cx| v.focus(window, cx));
@@ -2399,7 +2441,7 @@ impl WorkspaceShell {
                                 issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
                             } else {
                                 model_issues
-                                    .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+                                    .update(cx, |m, cx| m.switch_tool(RightTool::Issues, cx));
                             }
                         },
                     ))
@@ -2425,7 +2467,7 @@ impl WorkspaceShell {
                                                 .update(cx, |v, cx| v.reset_to_list(cx));
                                         } else {
                                             model_prs_key.update(cx, |m, cx| {
-                                                m.select_tool(RightTool::PullRequests, cx)
+                                                m.switch_tool(RightTool::PullRequests, cx)
                                             });
                                         }
                                         prs_view_focus.update(cx, |v, cx| v.focus(window, cx));
@@ -2440,7 +2482,7 @@ impl WorkspaceShell {
                                 prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
                             } else {
                                 model_prs
-                                    .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+                                    .update(cx, |m, cx| m.switch_tool(RightTool::PullRequests, cx));
                             }
                         },
                     )),
@@ -2475,19 +2517,12 @@ impl Render for WorkspaceShell {
         if self.sidebar_drag.is_some() && !cx.has_active_drag() {
             self.sidebar_drag = None;
         }
+        self.prepare_preview(window, cx);
         self.restore_focus_if_hidden(window, cx);
         self.sync_sidebar_focus_handles(window, cx);
         let viewport_width: f32 = window.viewport_size().width.into();
         let m = self.model.read(cx);
-        let layout = workspace_layout(
-            viewport_width,
-            m.sidebar_width,
-            m.tools_width,
-            m.show_tools() && !m.show_settings,
-            m.show_sidebar && !m.show_settings,
-            LayoutPriority::Tools,
-            false,
-        );
+        let layout = m.panel_layout(viewport_width);
         let sidebar_visible = layout.sidebar_visible;
         let settings_open = m.show_settings;
         let dock_visible = layout.tools_visible;
@@ -2541,9 +2576,9 @@ impl Render for WorkspaceShell {
         let ssh_upload_popover_open = self.ssh_upload_popover_open && !ssh_uploads.is_empty();
         let shell_for_upload_popover = cx.entity().downgrade();
         let shell_for_cancel_upload = cx.entity().downgrade();
-        let model_sidebar = self.model.clone();
+        let shell_for_sidebar = cx.entity().downgrade();
         let shell_for_settings_toggle = cx.entity().downgrade();
-        let model_dock = self.model.clone();
+        let shell_for_dock = cx.entity().downgrade();
         let model_dismiss = self.model.clone();
         let model_close = self.model.clone();
         let model_drag_sidebar = self.model.clone();
@@ -2554,7 +2589,8 @@ impl Render for WorkspaceShell {
             let _ = self.ensure_settings_view(window, cx);
         }
 
-        if (sidebar_visible || settings_open) && footer_shown(cx) {
+        if (sidebar_visible || self.hover.shows(Side::Sidebar) || settings_open) && footer_shown(cx)
+        {
             let width = if settings_open {
                 navigation_text_width(cx)
             } else {
@@ -2579,6 +2615,7 @@ impl Render for WorkspaceShell {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::on_toggle_focus_mode))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_tools))
             .on_action(cx.listener(Self::on_open_settings))
@@ -2665,8 +2702,7 @@ impl Render for WorkspaceShell {
             )
             .child(render_titlebar(
                 TitlebarProps {
-                    // Settings bring their own way back, so nothing offers the sidebar there.
-                    sidebar_visible: sidebar_visible || settings_open,
+                    sidebar_visible,
                     settings_open,
                     dock_visible,
                     ssh_uploads,
@@ -2682,16 +2718,20 @@ impl Render for WorkspaceShell {
                     } else {
                         Some(self.menu_bar.clone())
                     },
-                    on_toggle_sidebar: Box::new(move |_, cx| {
-                        model_sidebar.update(cx, |m, cx| m.toggle_sidebar(cx));
+                    on_toggle_sidebar: Box::new(move |window, cx| {
+                        let _updated = shell_for_sidebar.update(cx, |shell, cx| {
+                            shell.on_toggle_sidebar(&ToggleSidebar, window, cx);
+                        });
                     }),
                     on_toggle_settings: Box::new(move |window, cx| {
                         let _updated = shell_for_settings_toggle.update(cx, |shell, cx| {
                             shell.on_open_settings(&OpenSettings, window, cx);
                         });
                     }),
-                    on_toggle_dock: Box::new(move |_, cx| {
-                        model_dock.update(cx, |m, cx| m.toggle_tools(cx));
+                    on_toggle_dock: Box::new(move |window, cx| {
+                        let _updated = shell_for_dock.update(cx, |shell, cx| {
+                            shell.on_toggle_tools(&ToggleTools, window, cx);
+                        });
                     }),
                     on_toggle_ssh_upload_popover: Box::new(move |open, _, cx| {
                         let _updated = shell_for_upload_popover.update(cx, |shell, cx| {
@@ -2723,6 +2763,7 @@ impl Render for WorkspaceShell {
             ))
             .child(
                 h_flex()
+                    .relative()
                     .items_stretch()
                     .flex_1()
                     .min_h_0()
@@ -2752,7 +2793,12 @@ impl Render for WorkspaceShell {
                     .child(self.render_centre(centre_width, window, cx))
                     .when(dock_visible, |row| {
                         row.child(self.render_right_dock(layout.tools.value, window, cx))
-                    }),
+                    })
+                    .when(
+                        !settings_open && (!sidebar_visible || !dock_visible),
+                        |row| row.child(self.edge_listener(layout, cx)),
+                    )
+                    .children(self.panel_preview(layout, window, cx)),
             )
     }
 }
