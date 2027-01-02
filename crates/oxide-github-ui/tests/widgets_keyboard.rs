@@ -1014,3 +1014,155 @@ fn timeline_cards_contain_text_selection(cx: &mut TestAppContext) {
         "Selection starting inside first card must not leak into second card (got {copied_text:?})"
     );
 }
+
+/// A Markdown editor alone in a window, with the focus in its text field.
+fn open_format_editor(
+    cx: &mut TestAppContext,
+    disabled: bool,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    Entity<gpui_kit::component::input::TextareaState>,
+) {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::input::TextareaState;
+    use oxide_github_ui::widgets::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
+    use oxide_ui::widgets::markdown::MarkdownContext;
+
+    struct FormatHost {
+        textarea: Entity<TextareaState>,
+        disabled: bool,
+    }
+
+    impl Render for FormatHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().p_4().child(render_markdown_editor(
+                MarkdownEditorProps {
+                    id_prefix: "test-fmt",
+                    label: "Comment",
+                    textarea: &self.textarea,
+                    preview_active: false,
+                    disabled: self.disabled,
+                    md: MarkdownContext {
+                        project_id: None,
+                        repo_slug: None,
+                        signed_images: &[],
+                        text_views: None,
+                        on_link_click: None,
+                    },
+                    on_toggle_preview: Arc::new(|_, _, _| {}),
+                    on_submit: None,
+                },
+                cx,
+            ))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let slot: Rc<RefCell<Option<Entity<TextareaState>>>> = Rc::new(RefCell::new(None));
+    let slot_init = Rc::clone(&slot);
+    let (handle, _) = open_test_window(cx, 700.0, 400.0, move |window, cx| {
+        let textarea = cx.new(|cx| TextareaState::new(window, cx));
+        *slot_init.borrow_mut() = Some(textarea.clone());
+        let view = cx.new(|_| FormatHost { textarea, disabled });
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let textarea = slot.borrow().clone().expect("textarea");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        textarea.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+    })
+    .expect("focus textarea");
+    (handle, textarea)
+}
+
+#[gpui_kit::test]
+fn markdown_shortcuts_format_while_typing(cx: &mut TestAppContext) {
+    let (handle, textarea) = open_format_editor(cx, false);
+    let value = |cx: &mut TestAppContext| cx.read_entity(&textarea, |s, _| s.value().to_string());
+
+    cx.simulate_input(handle, "say ");
+    cx.simulate_keystrokes(handle, "secondary-b");
+    cx.simulate_input(handle, "hi there ");
+    cx.simulate_keystrokes(handle, "secondary-b");
+    cx.simulate_input(handle, "and ");
+    cx.simulate_keystrokes(handle, "secondary-i");
+    cx.simulate_input(handle, "bye");
+    cx.simulate_keystrokes(handle, "secondary-i");
+    assert_eq!(value(cx), "say **hi there** and *bye*");
+}
+
+#[gpui_kit::test]
+fn every_markdown_shortcut_formats_the_selection_and_undoes_in_one_step(cx: &mut TestAppContext) {
+    let block_keys = |key: &str| {
+        if cfg!(target_os = "macos") {
+            format!("alt-secondary-{key}")
+        } else {
+            format!("alt-{key}")
+        }
+    };
+    let (handle, textarea) = open_format_editor(cx, false);
+    for (keys, expected, selection) in [
+        ("secondary-b".to_string(), "one **two**", 6..9),
+        ("secondary-i".to_string(), "one *two*", 5..8),
+        ("secondary-e".to_string(), "one `two`", 5..8),
+        ("secondary-k".to_string(), "one [two](url)", 10..13),
+        (block_keys("3"), "### one two", 8..11),
+        (block_keys("."), "> one two", 6..9),
+        (block_keys("7"), "1. one two", 7..10),
+        (block_keys("8"), "- one two", 6..9),
+        (block_keys("9"), "- [ ] one two", 10..13),
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            textarea.update(cx, |s, cx| {
+                s.set_value("one two", window, cx);
+                s.set_selected_range(4..7, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("reset text");
+
+        cx.simulate_keystrokes(handle, &keys);
+        cx.read_entity(&textarea, |s, _| {
+            assert_eq!(s.value(), expected, "{keys}");
+            assert_eq!(s.selected_range(), selection, "{keys}");
+        });
+
+        cx.simulate_keystrokes(handle, "secondary-z");
+        cx.read_entity(&textarea, |s, _| {
+            assert_eq!(s.value(), "one two", "undo after {keys}");
+            assert_eq!(s.selected_range(), 4..7, "undo after {keys}");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn the_markdown_toolbar_formats_the_selection_and_keeps_undo(cx: &mut TestAppContext) {
+    let (handle, textarea) = open_format_editor(cx, false);
+    cx.simulate_input(handle, "one two");
+    cx.update_window(handle, |_, window, cx| {
+        textarea.update(cx, |s, cx| s.set_selected_range(0..3, cx));
+        window.render_frame(cx);
+        window.click("test-fmt-fmt-1", cx);
+        window.render_frame(cx);
+    })
+    .expect("click Bold");
+    cx.read_entity(&textarea, |s, _| {
+        assert_eq!(s.value(), "**one** two");
+        assert_eq!(s.selected_range(), 2..5);
+    });
+
+    // The click gave the focus back, so the keyboard goes on from there.
+    cx.simulate_keystrokes(handle, "secondary-z");
+    cx.read_entity(&textarea, |s, _| assert_eq!(s.value(), "one two"));
+}
+
+#[gpui_kit::test]
+fn markdown_shortcuts_leave_a_disabled_editor_alone(cx: &mut TestAppContext) {
+    let (handle, textarea) = open_format_editor(cx, true);
+    cx.simulate_keystrokes(handle, "secondary-b secondary-i");
+    cx.read_entity(&textarea, |s, _| assert_eq!(s.value(), ""));
+}
