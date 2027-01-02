@@ -13,6 +13,13 @@ impl CodeWorkbenchView {
                 callback(url, window, cx);
             }
             Some(MarkdownLink::File(path)) => {
+                if path == markdown_path
+                    && let Some((_, fragment)) = href.split_once('#')
+                {
+                    let anchor = format!("#{fragment}");
+                    self.open_markdown_link(&anchor, window, cx);
+                    return;
+                }
                 let project_id = self.project_id;
                 let root_path = self.root_path.clone();
                 let path_for_read = path.clone();
@@ -61,10 +68,13 @@ impl CodeWorkbenchView {
                         return;
                     }
                     cancel_smooth_scroll(&tab.preview_state.markdown_smooth_scroll);
+                    let is_dark = OxideTheme::read(cx).palette.is_dark;
                     let document = extract_frontmatter(&tab.preview_state.content);
                     let items = cached_local_markdown_items(&document.markdown);
-                    let segments: Vec<MarkdownSegment> =
-                        items.iter().map(|item| item.segment.clone()).collect();
+                    let segments: Vec<MarkdownSegment> = items
+                        .iter()
+                        .map(|item| item.segment_for_theme(is_dark))
+                        .collect();
                     let segment_ids = markdown_segment_ids(&segments);
                     if let Some((segment_id, source_range, _plain_title)) =
                         find_markdown_heading(&items, &segment_ids, &slug)
@@ -151,6 +161,11 @@ impl CodeWorkbenchView {
                             window.refresh();
                             cx.notify();
                         }
+                    } else {
+                        self.save_error = Some(format!(
+                            "Couldn’t find the heading #{slug} in this Markdown file."
+                        ));
+                        cx.notify();
                     }
                 }
             }

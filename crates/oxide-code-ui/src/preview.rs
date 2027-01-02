@@ -566,7 +566,36 @@ pub(crate) fn github_heading_slug(raw: &str) -> String {
             }
         }
     }
-    slug
+    slug.trim_matches('-').to_string()
+}
+
+fn parse_html_anchor_id(line: &str) -> Option<(usize, usize, String)> {
+    let lower = line.to_ascii_lowercase();
+    let a_pos = lower.find("<a ")?;
+    let rest = &line[a_pos..];
+    let lower_rest = &lower[a_pos..];
+    let tag_end = rest.find('>')?;
+    let attrs = &rest[..tag_end];
+    let lower_attrs = &lower_rest[..tag_end];
+    for attr in ["id=", "name="] {
+        if let Some(pos) = lower_attrs.find(attr) {
+            let after_eq = &attrs[pos + attr.len()..];
+            let (quote, rest_val) = if let Some(v) = after_eq.strip_prefix('"') {
+                ('"', v)
+            } else if let Some(v) = after_eq.strip_prefix('\'') {
+                ('\'', v)
+            } else {
+                continue;
+            };
+            if let Some(end_q) = rest_val.find(quote) {
+                let id = rest_val[..end_q].trim();
+                if !id.is_empty() {
+                    return Some((a_pos, a_pos + tag_end + 1, id.to_lowercase()));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_atx_heading_range(line: &str) -> Option<(usize, usize)> {
@@ -658,6 +687,15 @@ pub(crate) fn find_markdown_heading(
             if trimmed.starts_with("~~~") {
                 in_fence = Some('~');
                 continue;
+            }
+            if let Some((rel_start, rel_end, anchor_id)) = parse_html_anchor_id(line)
+                && anchor_id == target_slug
+            {
+                return Some((
+                    segment_id,
+                    (line_start + rel_start)..(line_start + rel_end),
+                    anchor_id,
+                ));
             }
             let title_rel =
                 parse_atx_heading_range(line).or_else(|| parse_html_heading_range(line));
@@ -1021,6 +1059,22 @@ mod tests {
         assert_eq!(
             super::github_heading_slug("Linux: add the APT repository (Debian, Ubuntu)"),
             "linux-add-the-apt-repository-debian-ubuntu"
+        );
+        assert_eq!(
+            super::github_heading_slug("🔄 Ciclo di vita"),
+            "ciclo-di-vita"
+        );
+
+        let anchored_md =
+            "<a id=\"ciclo-di-vita\"></a>\n\n## Sezione\n\n<a name='altro-anchor'></a>\n";
+        let anchored_items = oxide_ui::widgets::markdown::split_local_markdown_items(anchored_md);
+        let anchored_segments: Vec<_> = anchored_items.iter().map(|i| i.segment.clone()).collect();
+        let anchored_ids = oxide_ui::widgets::markdown::markdown_segment_ids(&anchored_segments);
+        assert!(
+            super::find_markdown_heading(&anchored_items, &anchored_ids, "ciclo-di-vita").is_some()
+        );
+        assert!(
+            super::find_markdown_heading(&anchored_items, &anchored_ids, "altro-anchor").is_some()
         );
 
         let readme = include_str!("../../../README.md");

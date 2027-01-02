@@ -275,7 +275,12 @@ pub(super) fn resolve_markdown_heading_target(
 pub(super) fn format_hovered_markdown_link(markdown_path: &str, href: &str) -> SharedString {
     match normalize_markdown_link(markdown_path, href) {
         Some(MarkdownLink::External(url)) => SharedString::from(url),
-        Some(MarkdownLink::File(path)) => SharedString::from(path),
+        Some(MarkdownLink::File(path)) => match href.trim().split_once('#') {
+            Some((_, fragment)) if !fragment.is_empty() => {
+                SharedString::from(format!("{path}#{fragment}"))
+            }
+            _ => SharedString::from(path),
+        },
         Some(MarkdownLink::Anchor(slug)) => {
             if slug.is_empty() {
                 SharedString::from("#")

@@ -4335,10 +4335,16 @@ fn markdown_anchor_link_scrolls_past_scroll_mode_table(cx: &mut TestAppContext) 
         .unwrap();
 
     cx.update_window(handle, |_, window, cx| {
-        wb.update(cx, |view, cx| {
-            view.open_markdown_link("#ciclo-di-vita", window, cx);
-        });
         window.render_frame(cx);
+        let bounds = gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .find(|t| t.text().contains("ciclo di vita"))
+            .expect("ciclo di vita link text")
+            .bounds();
+        let click_point = point(bounds.left() + px(48.0), bounds.center().y);
+        window.pointer_down(click_point, MouseButton::Left, cx);
+        window.pointer_up(click_point, MouseButton::Left, cx);
+        window.draw(cx).clear(cx);
     })
     .unwrap();
     cx.run_until_parked();
