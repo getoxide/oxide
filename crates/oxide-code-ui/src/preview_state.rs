@@ -686,7 +686,7 @@ impl Default for PreviewState {
             vector_generation: 0,
             vector_task: None,
             image_inspection: None,
-            markdown_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            markdown_list_state: ListState::new(0, ListAlignment::Top, px(240.0)).measure_all(),
             markdown_list_entries: Rc::default(),
             markdown_scroll_handle: ScrollHandle::default(),
             markdown_middle_scroll: None,

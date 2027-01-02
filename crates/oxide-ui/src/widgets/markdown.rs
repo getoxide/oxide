@@ -477,7 +477,8 @@ fn clean_markdown_source(src: &str) -> String {
         let cleaned_line = if in_fence {
             line.to_string()
         } else {
-            line.replace("<br>", "\n")
+            split_marks_around_inline_code(line)
+                .replace("<br>", "\n")
                 .replace("<br/>", "\n")
                 .replace("<br />", "\n")
         };
@@ -1281,6 +1282,200 @@ fn trim_edge_breaks(chunk: &str) -> &str {
     chunk
 }
 
+fn matching_backtick_span_end(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let tick_len = bytes[start..].iter().take_while(|&&b| b == b'`').count();
+    if tick_len == 0 {
+        return None;
+    }
+    let mut i = start + tick_len;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == tick_len {
+                return Some(i + run);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn matching_inline_code_html_end(src: &str, start: usize) -> Option<usize> {
+    const TAGS: [&str; 4] = ["code", "kbd", "samp", "tt"];
+    let bytes = src.as_bytes();
+    let rest = &src[start..];
+    let lower_rest = rest.to_ascii_lowercase();
+    for tag in TAGS {
+        let open_prefix = format!("<{tag}");
+        if lower_rest.starts_with(&open_prefix)
+            && is_tag_name_boundary(bytes.get(start + open_prefix.len()).copied())
+            && let Some(open_end) = rest[open_prefix.len()..].find('>')
+        {
+            let content_start = start + open_prefix.len() + open_end + 1;
+            let close_needle = format!("</{tag}>");
+            let lower_after = src[content_start..].to_ascii_lowercase();
+            if let Some(rel_close) = lower_after.find(&close_needle) {
+                return Some(content_start + rel_close + close_needle.len());
+            }
+        }
+    }
+    None
+}
+
+fn wrap_mark_around_inline_code(inner: &str, open: &str, close: &str) -> String {
+    let bytes = inner.as_bytes();
+    let mut parts: Vec<(bool, &str)> = Vec::new();
+    let mut plain_start = 0usize;
+    let mut i = 0usize;
+    let mut saw_code = false;
+
+    while i < bytes.len() {
+        let code_end = if bytes[i] == b'`' {
+            matching_backtick_span_end(inner, i)
+        } else if bytes[i] == b'<' {
+            matching_inline_code_html_end(inner, i)
+        } else {
+            None
+        };
+        if let Some(end) = code_end {
+            if plain_start < i {
+                parts.push((false, &inner[plain_start..i]));
+            }
+            parts.push((true, &inner[i..end]));
+            saw_code = true;
+            i = end;
+            plain_start = end;
+            continue;
+        }
+        let ch = inner[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+    if !saw_code {
+        return format!("{open}{inner}{close}");
+    }
+    if plain_start < inner.len() {
+        parts.push((false, &inner[plain_start..]));
+    }
+
+    let mut out = String::with_capacity(inner.len() + open.len() + close.len() + 8);
+    for (is_code, part) in parts {
+        if is_code {
+            out.push_str(part);
+            continue;
+        }
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            out.push_str(part);
+            continue;
+        }
+        let lead_len = part.len() - part.trim_start().len();
+        let trail_start = part.trim_end().len();
+        out.push_str(&part[..lead_len]);
+        out.push_str(open);
+        out.push_str(&part[lead_len..trail_start]);
+        out.push_str(close);
+        out.push_str(&part[trail_start..]);
+    }
+    out
+}
+
+/// Moves inline code spans out of `<mark>...</mark>` and `==...==` highlights.
+///
+/// `gpui-base`'s `mark_highlight` applies the highlight foreground color after
+/// inline code styling, which makes inline code dark on its own dark pill
+/// background in dark themes.
+fn split_marks_around_inline_code(line: &str) -> String {
+    if !line.contains("==") && !contains_ascii_ignore_case(line, "<mark") {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let lower = line.to_ascii_lowercase();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`'
+            && let Some(end) = matching_backtick_span_end(line, i)
+        {
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'='
+            && bytes.get(i + 1) == Some(&b'=')
+            && bytes.get(i + 2) != Some(&b'=')
+            && (i == 0 || bytes[i - 1] != b'=')
+        {
+            let inner_start = i + 2;
+            let mut j = inner_start;
+            let mut close_pos = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`'
+                    && let Some(end) = matching_backtick_span_end(line, j)
+                {
+                    j = end;
+                    continue;
+                }
+                if bytes[j] == b'='
+                    && bytes.get(j + 1) == Some(&b'=')
+                    && bytes.get(j + 2) != Some(&b'=')
+                    && (j == inner_start || bytes[j - 1] != b'=')
+                {
+                    close_pos = Some(j);
+                    break;
+                }
+                let ch = line[j..].chars().next().unwrap_or(' ');
+                j += ch.len_utf8();
+            }
+            if let Some(end) = close_pos {
+                let inner = &line[inner_start..end];
+                out.push_str(&wrap_mark_around_inline_code(inner, "==", "=="));
+                i = end + 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'<'
+            && lower[i..].starts_with("<mark")
+            && is_tag_name_boundary(bytes.get(i + 5).copied())
+            && let Some(rel_open_end) = line[i + 5..].find('>')
+        {
+            let open_end = i + 5 + rel_open_end;
+            let open_tag = &line[i..=open_end];
+            let inner_start = open_end + 1;
+            let mut j = inner_start;
+            let mut close_pos = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`'
+                    && let Some(end) = matching_backtick_span_end(line, j)
+                {
+                    j = end;
+                    continue;
+                }
+                if bytes[j] == b'<' && lower[j..].starts_with("</mark>") {
+                    close_pos = Some(j);
+                    break;
+                }
+                let ch = line[j..].chars().next().unwrap_or(' ');
+                j += ch.len_utf8();
+            }
+            if let Some(end) = close_pos {
+                let inner = &line[inner_start..end];
+                let close_tag = &line[end..end + "</mark>".len()];
+                out.push_str(&wrap_mark_around_inline_code(inner, open_tag, close_tag));
+                i = end + "</mark>".len();
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
     let normalized = normalize_markdown_source(src);
     let no_comments = strip_html_comments(&normalized);
@@ -1314,12 +1509,17 @@ fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
                 continue;
             }
         }
-        let cleaned_line = if in_fence || in_html_block {
+        let cleaned_line = if in_fence {
             line.to_string()
         } else {
-            line.replace("<br>", "\n")
-                .replace("<br/>", "\n")
-                .replace("<br />", "\n")
+            let line = split_marks_around_inline_code(line);
+            if in_html_block {
+                line
+            } else {
+                line.replace("<br>", "\n")
+                    .replace("<br/>", "\n")
+                    .replace("<br />", "\n")
+            }
         };
         lines.push(cleaned_line);
     }
@@ -3971,5 +4171,50 @@ After
             parse_github_issue_or_pr_url("https://example.com/getoxide/oxide/issues/1"),
             None
         );
+    }
+
+    #[test]
+    fn splits_highlights_around_inline_code_without_breaking_fences() {
+        for (input, expected) in [
+            (
+                "==`bash -p` *(privileged mode)*==",
+                "`bash -p` ==*(privileged mode)*==",
+            ),
+            (
+                "<mark>`bash -p` *(privileged mode)*</mark>",
+                "`bash -p` <mark>*(privileged mode)*</mark>",
+            ),
+            (
+                "==Usa `mount` per verificare==",
+                "==Usa== `mount` ==per verificare==",
+            ),
+            (
+                "<mark style=\"background: yellow\"><code>ls -la</code> list</mark>",
+                "<code>ls -la</code> <mark style=\"background: yellow\">list</mark>",
+            ),
+            ("==`only code`==", "`only code`"),
+            ("==no code here==", "==no code here=="),
+            ("`==not a mark==`", "`==not a mark==`"),
+            ("a === b", "a === b"),
+            ("==``a `b` c`` tail==", "``a `b` c`` ==tail=="),
+        ] {
+            assert_eq!(split_marks_around_inline_code(input), expected, "{input}");
+        }
+
+        let fenced = "```md\n==`bash -p` mode==\n```\n\n==`bash -p` mode==";
+        let items = split_local_markdown_items(fenced);
+        let joined: String = items
+            .iter()
+            .filter_map(|item| match &item.segment {
+                MarkdownSegment::Text(text) => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("```md\n==`bash -p` mode==\n```"),
+            "{joined}"
+        );
+        assert!(joined.contains("\n\n`bash -p` ==mode=="), "{joined}");
     }
 }
