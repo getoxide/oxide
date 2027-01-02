@@ -156,6 +156,9 @@ pub(super) struct TerminalModel {
     block_parser: BlockParser,
     alt_screen_filter: AltScreenFilter,
     pub(super) sync_output: bool,
+    /// Set when any parser completed a synchronized frame since the last
+    /// [`TerminalModel::take_completed_sync_frame`].
+    pub(super) completed_sync_frame: bool,
     /// When the running command started, and the agent turn in it, for telling a new pull
     /// request from an older one.
     command_since: SystemTime,
@@ -258,6 +261,7 @@ impl TerminalModel {
             block_parser: BlockParser::default(),
             alt_screen_filter: AltScreenFilter::default(),
             sync_output: false,
+            completed_sync_frame: false,
             command_since: SystemTime::now(),
             turn_since: None,
             links_sighted: HashSet::new(),

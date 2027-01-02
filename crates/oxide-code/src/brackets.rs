@@ -2,6 +2,38 @@
 
 use std::ops::Range;
 
+/// Lines longer than this many bytes are not scanned for brackets. A pathological file — a
+/// 900 KB single-line JSON log, for example — would otherwise emit tens of thousands of
+/// decorations and re-scan the whole line on every change.
+pub const LONG_LINE_GUARD_BYTES: usize = 10_000;
+
+/// Returns `true` when any line of `text` (split on `\n`) is longer than
+/// [`LONG_LINE_GUARD_BYTES`] bytes.
+pub fn text_has_long_lines(text: &str) -> bool {
+    text.split('\n')
+        .any(|line| line.len() > LONG_LINE_GUARD_BYTES)
+}
+
+/// Byte ranges `(line_start, line_end)` of the lines of `text` longer than `max_line_bytes`,
+/// where `line_end` is the offset of the terminating `\n` (`text.len()` for the last line).
+fn long_line_ranges(text: &str, max_line_bytes: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut line_start = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if idx - line_start > max_line_bytes {
+                ranges.push((line_start, idx));
+            }
+            line_start = idx + 1;
+        }
+    }
+    if bytes.len() - line_start > max_line_bytes {
+        ranges.push((line_start, bytes.len()));
+    }
+    ranges
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BracketPairInfo {
     pub open: Range<usize>,
@@ -108,7 +140,8 @@ fn is_rust_char_literal_end(text: &str, quote_pos: usize) -> Option<usize> {
 }
 
 /// Scans `text` for balanced `()`, `[]`, and `{}` pairs, skipping strings and comments
-/// according to `language`.
+/// according to `language`. Lines longer than [`LONG_LINE_GUARD_BYTES`] bytes are skipped
+/// whole, so pathological files cannot flood the scanner (and its decoration output).
 pub fn scan_brackets(text: &str, language: &str) -> Vec<BracketPairInfo> {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -122,7 +155,20 @@ pub fn scan_brackets(text: &str, language: &str) -> Vec<BracketPairInfo> {
     let backticks = has_backtick_strings(language);
     let skip_strings = !matches!(language, "plaintext" | "diff");
 
+    let long_lines = long_line_ranges(text, LONG_LINE_GUARD_BYTES);
+    let mut long_line_idx = 0;
+
     while i < len {
+        // Advance past long lines fully behind the scanner, then skip the rest of the long
+        // line the scanner has entered (even one a string or comment started inside).
+        while long_line_idx < long_lines.len() && long_lines[long_line_idx].1 <= i {
+            long_line_idx += 1;
+        }
+        if long_line_idx < long_lines.len() && i >= long_lines[long_line_idx].0 {
+            i = long_lines[long_line_idx].1;
+            continue;
+        }
+
         let b = bytes[i];
 
         // Line comments
@@ -442,6 +488,73 @@ fn demo<'a>(x: Vec<i32>) {
                 .iter()
                 .any(|p| p.depth == 1 && p.open.start == array_open)
         );
+    }
+
+    #[test]
+    fn text_has_long_lines_flags_only_lines_over_the_guard() {
+        // A line of exactly the guard length is not "long"; one byte more is.
+        let at_limit = "a".repeat(LONG_LINE_GUARD_BYTES);
+        assert!(!text_has_long_lines(&at_limit));
+        assert!(!text_has_long_lines(&format!("{at_limit}\nshort line\n")));
+
+        let over_limit = "a".repeat(LONG_LINE_GUARD_BYTES + 1);
+        assert!(text_has_long_lines(&over_limit));
+        assert!(text_has_long_lines(&format!(
+            "fn ok() {{}}\n{over_limit}\nlast\n"
+        )));
+
+        // The guard counts bytes, not characters.
+        assert!(text_has_long_lines(
+            &"é".repeat(LONG_LINE_GUARD_BYTES / 2 + 1)
+        ));
+        assert!(!text_has_long_lines(&"é".repeat(LONG_LINE_GUARD_BYTES / 2)));
+    }
+
+    #[test]
+    fn scan_brackets_skips_long_lines_and_keeps_normal_ones() {
+        // A line over the guard carries brackets that must not be scanned or emitted.
+        let long_line = format!("{}(ignored {{}})\n", "x".repeat(LONG_LINE_GUARD_BYTES + 1));
+        let text = format!("fn a() {{}}\n{long_line}fn b() {{}}\n");
+        let long_start = "fn a() {}\n".len();
+        let long_end = long_start + long_line.len();
+
+        let pairs = scan_brackets(&text, "rust");
+        // Only the two short `fn` lines contribute: `()` and `{}` each.
+        assert_eq!(pairs.len(), 4, "{pairs:?}");
+        for pair in &pairs {
+            assert!(
+                pair.open.start < long_start || pair.open.start >= long_end,
+                "pair {pair:?} was emitted from the long line"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_brackets_keeps_stack_intact_across_a_skipped_long_line() {
+        // An odd number of quotes on the long line would open a string that swallows the
+        // rest of the file without the guard; the guard skips the line whole instead.
+        let long_line = format!("{}\"", "x".repeat(LONG_LINE_GUARD_BYTES + 1));
+        let text = format!("fn f() {{\n{long_line}\n    let x = g();\n}}\n");
+        let pairs = scan_brackets(&text, "rust");
+        // `fn f() (...)` and the `{ ... }` body with `g()` at depth 1 — the long line
+        // contributes nothing.
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+        assert!(pairs.iter().any(|p| p.depth == 1));
+    }
+
+    #[test]
+    fn scan_brackets_emits_no_pairs_for_a_huge_single_line() {
+        // A 900 KB single-line JSON log: the guard skips the line, so neither the scan nor
+        // the decorations it feeds pay for its tens of thousands of brackets.
+        let chunk = r#"{"ts":1,"msg":"hello","data":{"a":[1,2]},"ok":true},"#;
+        let line: String = chunk.repeat(900_000 / chunk.len() + 1);
+        assert!(line.len() > 900_000);
+
+        let started = Instant::now();
+        let pairs = scan_brackets(&line, "json");
+        let elapsed = started.elapsed();
+        assert!(pairs.is_empty(), "{} pairs on a guarded line", pairs.len());
+        assert!(elapsed.as_millis() < 100, "scan took {elapsed:?}");
     }
 
     // Scanning must stay linear in file size: re-validating the remainder of the file for

@@ -694,6 +694,20 @@ async fn up_and_down_arrows_cycle_command_history_and_restore_draft(
     view.read_with(window, |v, cx| {
         assert_eq!(v.composer.read(cx).value(), "draft cmd");
     });
+
+    // Cancelling a recalled command must also discard the draft saved by Up.
+    window.simulate_keystrokes("up ctrl-c down");
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert!(v.composer.read(cx).value().is_empty());
+        assert!(!v.model.is_navigating_history());
+    });
+
+    window.simulate_keystrokes("up");
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "echo two");
+    });
 }
 
 #[test]
@@ -1906,6 +1920,32 @@ async fn ssh_bar_displays_sanitized_target_and_title_and_toggles_inline_blocks(
         assert!(v.model.ssh_session.is_some());
         assert!(v.model.is_fullscreen_viewport());
     });
+}
+
+#[gpui_kit::test]
+async fn ctrl_c_cancels_only_the_idle_command_line(cx: &mut gpui_kit::TestAppContext) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+    view.update(window, |v, cx| start_block(v, "echo hi", cx));
+    end_block(&view, window, "echo hi", 0);
+    view.update_in(window, |v, window, cx| {
+        v.composer.update(cx, |input, cx| {
+            set_command_line(input, "echo one\necho two", window, cx);
+        });
+        v.focus_composer(window, cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value().as_str(), "echo one\necho two");
+    });
+    window.simulate_keystrokes("ctrl-c");
+    window.run_until_parked();
+
+    view.read_with(window, |v, cx| {
+        assert!(v.composer.read(cx).value().is_empty());
+        assert_eq!(v.model.blocks.len(), 1);
+    });
+    assert!(writes.lock_recover().is_empty());
 }
 
 #[gpui_kit::test]
@@ -5048,12 +5088,61 @@ async fn selecting_in_second_block_clears_first_block_and_composer_selection(
 }
 
 #[gpui_kit::test]
+async fn copying_selected_command_text_preserves_history_and_draft(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    let writes = attach_write_sink(&view, window);
+    view.update_in(window, |v, window, cx| {
+        v.model.history = vec![CommandHistory {
+            command: "echo selected".into(),
+            at: 100,
+            exit_code: Some(0),
+        }];
+        v.composer.update(cx, |input, cx| {
+            set_command_line(input, "draft", window, cx);
+        });
+        v.focus_composer(window, cx);
+    });
+    window.run_until_parked();
+    window.simulate_keystrokes("up");
+    window.run_until_parked();
+    view.update(window, |v, cx| {
+        v.composer.update(cx, |input, cx| {
+            input.set_selected_range(5..13, cx);
+        });
+    });
+    window.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    window.run_until_parked();
+
+    let copied = window.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("selected"));
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "echo selected");
+        assert!(v.model.is_navigating_history());
+    });
+    window.simulate_keystrokes("down");
+    window.run_until_parked();
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value(), "draft");
+    });
+    assert!(writes.lock_recover().is_empty());
+}
+
+#[gpui_kit::test]
 async fn copy_keystroke_copies_selected_block_output_with_composer_focused(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let (view, window, _) = view_reporting_running(cx);
 
     view.update_in(window, |v, window, cx| {
+        v.composer.update(cx, |input, cx| {
+            set_command_line(input, "draft", window, cx);
+        });
         v.focus_composer(window, cx);
         start_block(v, "echo hi", cx);
         oxide_core::LockExt::lock_recover(&*v.model.blocks[0].parser).process(b"BLOCK_COPY_ME\r\n");
@@ -5074,7 +5163,8 @@ async fn copy_keystroke_copies_selected_block_output_with_composer_focused(
         .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
         .unwrap_or_default();
     assert_eq!(copied, "BLOCK_COPY_ME");
-    view.read_with(window, |v, _| {
+    view.read_with(window, |v, cx| {
+        assert_eq!(v.composer.read(cx).value().as_str(), "draft");
         assert_eq!(
             v.model.blocks[0].selection.is_none(),
             !cfg!(target_os = "macos"),
@@ -5241,7 +5331,17 @@ async fn synchronized_output_timeout_releases_an_unterminated_frame(
                 .is_some()
         );
     });
-    window.executor().advance_clock(Duration::from_millis(60));
+    // The safety flush waits the full 200 ms: a slow program must not be cut off at 50 ms.
+    window.executor().advance_clock(Duration::from_millis(50));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(
+            v.model.sync_output,
+            "an unterminated frame must not flush at 50 ms"
+        );
+        assert!(v._sync_flush_task.is_some());
+    });
+    window.executor().advance_clock(Duration::from_millis(160));
     window.run_until_parked();
     view.read_with(window, |v, _| {
         assert!(!v.model.sync_output);
@@ -5259,6 +5359,102 @@ async fn synchronized_output_timeout_releases_an_unterminated_frame(
             "NEW_FRAME"
         );
     });
+}
+
+#[gpui_kit::test]
+async fn back_to_back_sync_frames_paint_the_completed_frame_and_rearm_the_flush_timer(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, window, _) = view_reporting_running(cx);
+    view.update_in(window, |v, _, cx| {
+        start_block(v, "sync-back-to-back", cx);
+        v.process_pty_bytes(b"OLD_FRAME\r\n", cx);
+    });
+    window.run_until_parked();
+    view.update_in(window, |v, _, cx| {
+        v.process_pty_bytes(b"\x1b[?2026h\x1b[2J\x1b[HNEW_FRAME", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.sync_output);
+        assert!(v._sync_flush_task.is_some());
+        assert_eq!(
+            visible_screen(&v.model.blocks[0].parser.lock_recover()).contents(),
+            "OLD_FRAME"
+        );
+    });
+    // Frame 1's timer has not landed yet.
+    window.executor().advance_clock(Duration::from_millis(150));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.sync_output);
+    });
+    // A `?2026l` a `?2026h` in the same chunk completes frame 1 and opens frame 2.
+    view.update_in(window, |v, _, cx| {
+        // While the stream stays synchronized nothing else paints, so only the completed
+        // frame's repaint can set this.
+        v.last_output_notify = None;
+        v.process_pty_bytes(b"\x1b[?2026l\x1b[?2026h", cx);
+    });
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(v.model.sync_output, "frame 2 is still synchronized");
+        assert!(v._sync_flush_task.is_some(), "frame 2 arms its own timer");
+        assert!(
+            v.last_output_notify.is_some(),
+            "the completed frame repaints without waiting for the flush"
+        );
+        assert_eq!(
+            visible_screen(&v.model.blocks[0].parser.lock_recover()).contents(),
+            "NEW_FRAME"
+        );
+    });
+    // Frame 2's timer is fresh: 150 ms after the restart it has not landed, although 300 ms
+    // passed since frame 1 started. A stale timer would have flushed by now.
+    window.executor().advance_clock(Duration::from_millis(150));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(
+            v.model.sync_output,
+            "frame 2 must not flush 150 ms after its restart"
+        );
+    });
+    // And it lands after the full 200 ms from the restart.
+    window.executor().advance_clock(Duration::from_millis(60));
+    window.run_until_parked();
+    view.read_with(window, |v, _| {
+        assert!(!v.model.sync_output);
+        assert!(v._sync_flush_task.is_none());
+    });
+}
+
+#[test]
+fn the_output_frame_window_tracks_the_display_refresh_rate() {
+    // 60 Hz keeps the historical 16 ms window.
+    assert_eq!(
+        output_frame_window_for_refresh(Some(Duration::from_secs_f64(1.0 / 60.0))),
+        Duration::from_millis(16)
+    );
+    // 120 Hz halves it.
+    let hz120 = Duration::from_secs_f64(1.0 / 120.0);
+    assert_eq!(output_frame_window_for_refresh(Some(hz120)), hz120);
+    // 144 Hz shrinks it further.
+    let hz144 = Duration::from_secs_f64(1.0 / 144.0);
+    assert_eq!(output_frame_window_for_refresh(Some(hz144)), hz144);
+    // A display that reports no rate (X11) paces at the 120 Hz fallback.
+    assert_eq!(
+        output_frame_window_for_refresh(None),
+        DEFAULT_FALLBACK_FRAME_WINDOW
+    );
+    // Any reported rate stays within the clamp.
+    assert_eq!(
+        output_frame_window_for_refresh(Some(Duration::from_micros(1))),
+        Duration::from_micros(4_000)
+    );
+    assert_eq!(
+        output_frame_window_for_refresh(Some(Duration::from_secs(1))),
+        Duration::from_millis(16)
+    );
 }
 
 #[gpui_kit::test]

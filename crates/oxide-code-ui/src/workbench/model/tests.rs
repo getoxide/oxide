@@ -1,5 +1,6 @@
 use lsp_types::Position;
 use oxide_core::FileContent;
+use oxide_ui::preferences::{RenderWhitespaceOption, WordWrapOption};
 
 use super::*;
 use crate::preview::FileViewMode;
@@ -836,4 +837,94 @@ fn tabs_to_right_and_other_tabs_return_expected_slices() {
     assert_eq!(model.tabs_to_right(0, "a.rs"), ["b.rs", "c.rs"]);
     assert_eq!(model.tabs_to_right(0, "c.rs"), Vec::<String>::new());
     assert_eq!(model.other_tabs_in_group(0, "b.rs"), ["a.rs", "c.rs"]);
+}
+
+#[test]
+fn effective_soft_wrap_forces_wrap_on_for_long_line_tabs() {
+    // Without long lines, the setting decides.
+    assert!(!effective_soft_wrap(WordWrapOption::Off, false));
+    assert!(effective_soft_wrap(WordWrapOption::On, false));
+    assert!(effective_soft_wrap(WordWrapOption::WordWrapColumn, false));
+    assert!(effective_soft_wrap(WordWrapOption::Bounded, false));
+    // With long lines, wrap is forced on whatever the setting says.
+    assert!(effective_soft_wrap(WordWrapOption::Off, true));
+    assert!(effective_soft_wrap(WordWrapOption::On, true));
+    assert!(effective_soft_wrap(WordWrapOption::WordWrapColumn, true));
+    assert!(effective_soft_wrap(WordWrapOption::Bounded, true));
+}
+
+#[test]
+fn effective_show_whitespaces_follows_setting_selection_and_long_lines() {
+    // None hides whitespace regardless of selection.
+    assert!(!effective_show_whitespaces(
+        RenderWhitespaceOption::None,
+        false,
+        false
+    ));
+    assert!(!effective_show_whitespaces(
+        RenderWhitespaceOption::None,
+        true,
+        false
+    ));
+    // Selection shows whitespace only when there is a selection.
+    assert!(!effective_show_whitespaces(
+        RenderWhitespaceOption::Selection,
+        false,
+        false
+    ));
+    assert!(effective_show_whitespaces(
+        RenderWhitespaceOption::Selection,
+        true,
+        false
+    ));
+    // Boundary, Trailing and All show whitespace regardless of selection.
+    for setting in [
+        RenderWhitespaceOption::Boundary,
+        RenderWhitespaceOption::Trailing,
+        RenderWhitespaceOption::All,
+    ] {
+        assert!(effective_show_whitespaces(setting, false, false));
+        assert!(effective_show_whitespaces(setting, true, false));
+    }
+    // A long-line tab hides whitespace whatever the setting or selection.
+    for setting in [
+        RenderWhitespaceOption::None,
+        RenderWhitespaceOption::Selection,
+        RenderWhitespaceOption::Boundary,
+        RenderWhitespaceOption::Trailing,
+        RenderWhitespaceOption::All,
+    ] {
+        assert!(!effective_show_whitespaces(setting, false, true));
+        assert!(!effective_show_whitespaces(setting, true, true));
+    }
+}
+
+#[test]
+fn has_long_lines_is_tracked_on_load_and_edit() {
+    let mut model = WorkbenchModel::<()>::default();
+    let long_line = "x".repeat(oxide_code::brackets::LONG_LINE_GUARD_BYTES + 1);
+    let short = "fn main() {}\n";
+
+    // Loading a file with an over-guard line flags the tab; a short file does not.
+    open(&mut model, "big.log", true, &long_line);
+    open(&mut model, "small.rs", true, short);
+    assert!(model.tab("big.log").is_some_and(|t| t.has_long_lines));
+    assert!(!model.tab("small.rs").is_some_and(|t| t.has_long_lines));
+
+    // Editing a short tab into a long-line one flips the flag and reports the change.
+    let grew = model.apply_text("small.rs", &long_line).expect("edit");
+    assert!(grew.long_lines_changed);
+    assert!(model.tab("small.rs").is_some_and(|t| t.has_long_lines));
+
+    // Editing back under the guard flips it again.
+    let shrank = model.apply_text("small.rs", short).expect("edit");
+    assert!(shrank.long_lines_changed);
+    assert!(!model.tab("small.rs").is_some_and(|t| t.has_long_lines));
+
+    // An edit that stays under the guard reports no change.
+    let same = model
+        .apply_text("small.rs", "fn main() { let a = 1; }\n")
+        .expect("edit");
+    assert!(!same.long_lines_changed);
+    assert!(!model.tab("small.rs").is_some_and(|t| t.has_long_lines));
 }

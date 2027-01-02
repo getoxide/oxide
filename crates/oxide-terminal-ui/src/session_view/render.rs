@@ -73,9 +73,11 @@ impl Render for TerminalSessionView {
                 this.note_user_input(cx);
                 let m = &event.keystroke.modifiers;
                 let key = event.keystroke.key.as_str();
-                if !this.branch_popover_open
-                    && this.history_modal.is_none()
-                    && this.has_input_focus(window, cx)
+                if this.branch_popover_open || this.history_modal.is_some() {
+                    return;
+                }
+                let ctrl_only = m.control && !m.platform && !m.alt && !m.shift;
+                if this.has_input_focus(window, cx)
                     && m.shift
                     && !m.control
                     && !m.alt
@@ -87,13 +89,8 @@ impl Render for TerminalSessionView {
                         this.handle_scroll_jump_key(key, fullscreen, window, cx);
                         cx.stop_propagation();
                     }
-                } else if !this.branch_popover_open
-                    && this.history_modal.is_none()
+                } else if ctrl_only
                     && this.has_input_focus(window, cx)
-                    && m.control
-                    && !m.platform
-                    && !m.alt
-                    && !m.shift
                     && key.eq_ignore_ascii_case("d")
                     && this.model.ssh.is_some()
                     && !this.model.running
@@ -103,19 +100,36 @@ impl Render for TerminalSessionView {
                     // Send EOF to the remote shell so Ctrl-D disconnects like plain `ssh` / tmux.
                     this.write_bytes(vec![0x04], cx);
                     cx.stop_propagation();
-                } else if !this.branch_popover_open
-                    && this.history_modal.is_none()
-                    && should_copy_on_keystroke(TerminalOs::current(), &event.keystroke)
-                {
+                } else if should_copy_on_keystroke(TerminalOs::current(), &event.keystroke) {
                     let composer_has_selection =
                         this.composer.read(cx).focus_handle(cx).is_focused(window)
                             && !this.composer.read(cx).selected_range().is_empty();
-                    if !composer_has_selection && this.copy_selection(cx) {
-                        if m.control && !m.shift && !m.platform && !m.alt {
+                    if composer_has_selection {
+                        return;
+                    }
+                    if this.copy_selection(cx) {
+                        if ctrl_only {
                             this.clear_terminal_selection(cx);
                         }
                         cx.stop_propagation();
+                        return;
                     }
+                }
+
+                // Cancel an idle draft only after giving selection copy priority.
+                if ctrl_only
+                    && key.eq_ignore_ascii_case("c")
+                    && this.has_input_focus(window, cx)
+                    && !this.model.running
+                    && !this.model.fullscreen_parser_active()
+                {
+                    this.model.leave_history();
+                    this.completion = None;
+                    this.composer.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    cx.notify();
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(Self::on_key_down))

@@ -5,7 +5,7 @@
 //! marked while dragging is always the one the drop goes to.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{Bounds, Context, DragMoveEvent, ExternalPaths, Pixels, Point, Task, Window, px};
 use oxide_core::{ImportedEntry, Result};
@@ -16,11 +16,17 @@ use super::FilesView;
 /// How long a drag rests on a closed folder before the folder opens.
 const OPEN_DELAY: Duration = Duration::from_millis(700);
 /// How close to the top or bottom of the tree a drag scrolls it, and how fast. It scrolls only
-/// after resting there, so aiming at the first or last row does not move the row away.
+/// after resting there, so aiming at the first or last row does not move the row away. The speed
+/// is per second and every frame steps by the real elapsed time, so resting for a second covers
+/// the same distance at 60Hz, 144Hz and 240Hz.
 const SCROLL_DELAY: Duration = Duration::from_millis(400);
 const SCROLL_EDGE: Pixels = px(24.0);
-const SCROLL_STEP: Pixels = px(6.0);
-const SCROLL_INTERVAL: Duration = Duration::from_millis(16);
+const SCROLL_SPEED_PER_SEC: f32 = 375.0;
+/// One frame is never charged more than this, so a stalled frame cannot jump the scroll.
+const MAX_SCROLL_DT: Duration = Duration::from_millis(100);
+/// Low-frequency fallback poll while the drag is not scrolling at the edge: not every OS reports
+/// a pointer that rests, and none reports to this view that the drag left the window.
+const DRAG_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// A drag of files from the OS that is over the Files view.
 pub(super) struct FileDrag {
@@ -28,6 +34,10 @@ pub(super) struct FileDrag {
     dir: String,
     /// How long the drag has been at the top or bottom edge of the tree.
     at_edge: Duration,
+    /// When the edge scroll last stepped; the next step is charged the time since.
+    last_tick: Instant,
+    /// Whether a frame-driven edge scroll step is already queued.
+    scroll_frame_pending: bool,
     _open_folder: Option<Task<()>>,
     _follow: Task<()>,
 }
@@ -107,6 +117,8 @@ impl FilesView {
             self.file_drag = Some(FileDrag {
                 dir,
                 at_edge: Duration::ZERO,
+                last_tick: cx.background_executor().now(),
+                scroll_frame_pending: false,
                 _open_folder: open_folder,
                 _follow: Self::follow_while_dragging(window, cx),
             });
@@ -130,11 +142,12 @@ impl FilesView {
     }
 
     /// Runs for as long as the drag: not every OS reports a pointer that rests, and none reports
-    /// to this view that the drag left the window.
+    /// to this view that the drag left the window. While the drag scrolls at the edge, frames do
+    /// the stepping and this only catches a drag that left the window or rests away from it.
     fn follow_while_dragging(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |weak, cx| {
             loop {
-                cx.background_executor().timer(SCROLL_INTERVAL).await;
+                cx.background_executor().timer(DRAG_POLL_INTERVAL).await;
                 let dragging =
                     weak.update_in(cx, |this, window, cx| this.follow_file_drag(window, cx));
                 if !matches!(dragging, Ok(true)) {
@@ -158,28 +171,61 @@ impl FilesView {
     }
 
     fn scroll_at_edge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A drag that ended while a frame was queued must not keep stepping or scheduling.
+        if !cx.has_active_drag() {
+            self.file_drag = None;
+            cx.notify();
+            return;
+        }
         let position = window.mouse_position();
         let list = self.scroll_handle.0.borrow().base_handle.clone();
-        let step = edge_scroll_step(position, list.bounds());
+        let direction = edge_scroll_direction(position, list.bounds());
         let Some(drag) = &mut self.file_drag else {
             return;
         };
-        if step == px(0.0) {
+        let now = cx.background_executor().now();
+        let dt = now.saturating_duration_since(drag.last_tick);
+        drag.last_tick = now;
+        if direction == 0.0 {
             drag.at_edge = Duration::ZERO;
             return;
         }
-        drag.at_edge += SCROLL_INTERVAL;
-        if drag.at_edge < SCROLL_DELAY {
+        let step = advance_edge_scroll(&mut drag.at_edge, direction, dt);
+        if step != px(0.0) {
+            let mut offset = list.offset();
+            let scrolled = (offset.y + step).clamp(-list.max_offset().y, px(0.0));
+            if scrolled == offset.y {
+                // At the scroll limit: stop the frame loop. The fallback poll wakes it again if
+                // the pointer moves away from the edge and the direction reverses.
+                return;
+            }
+            offset.y = scrolled;
+            list.set_offset(offset);
+            cx.notify();
+        }
+        // The next frame steps again while the drag rests at the edge; the fallback poll alone is
+        // too coarse to look smooth at 144Hz or 240Hz.
+        self.schedule_edge_scroll(window, cx);
+    }
+
+    /// Queues one frame-driven edge scroll step, never more than one at a time.
+    fn schedule_edge_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.file_drag else {
+            return;
+        };
+        if drag.scroll_frame_pending {
             return;
         }
-        let mut offset = list.offset();
-        let scrolled = (offset.y + step).clamp(-list.max_offset().y, px(0.0));
-        if scrolled == offset.y {
-            return;
-        }
-        offset.y = scrolled;
-        list.set_offset(offset);
-        cx.notify();
+        drag.scroll_frame_pending = true;
+        let view = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _updated = view.update(cx, |this, cx| {
+                if let Some(drag) = &mut this.file_drag {
+                    drag.scroll_frame_pending = false;
+                }
+                this.scroll_at_edge(window, cx);
+            });
+        });
     }
 
     pub(super) fn on_drop_files(
@@ -279,16 +325,34 @@ fn import_problem(result: &Result<Vec<Result<ImportedEntry>>>) -> Option<String>
     (!problems.is_empty()).then(|| problems.join(" "))
 }
 
-fn edge_scroll_step(position: Point<Pixels>, list: Bounds<Pixels>) -> Pixels {
+/// Which way the tree should scroll while the pointer rests near an edge: up, down, or neither.
+fn edge_scroll_direction(position: Point<Pixels>, list: Bounds<Pixels>) -> f32 {
     if !list.contains(&position) {
-        px(0.0)
+        0.0
     } else if position.y < list.top() + SCROLL_EDGE {
-        SCROLL_STEP
+        1.0
     } else if position.y > list.bottom() - SCROLL_EDGE {
-        -SCROLL_STEP
+        -1.0
     } else {
-        px(0.0)
+        0.0
     }
+}
+
+/// Adds the real elapsed time to the rest at the edge and returns the pixels to scroll once the
+/// delay has passed. Clamping `dt` keeps a stalled frame from jumping the scroll; because every
+/// frame steps by its own elapsed time, the distance covered in a second is the same at any
+/// frame rate.
+fn advance_edge_scroll(at_edge: &mut Duration, direction: f32, dt: Duration) -> Pixels {
+    if direction == 0.0 {
+        *at_edge = Duration::ZERO;
+        return px(0.0);
+    }
+    let dt = dt.min(MAX_SCROLL_DT);
+    *at_edge += dt;
+    if *at_edge < SCROLL_DELAY {
+        return px(0.0);
+    }
+    px(SCROLL_SPEED_PER_SEC * direction * dt.as_secs_f32())
 }
 
 #[cfg(test)]
@@ -551,7 +615,7 @@ mod tests {
         f.view.update(cx, |fv, cx| fv.refresh(cx));
         cx.run_until_parked();
         f.frame(cx);
-        cx.executor().advance_clock(SCROLL_INTERVAL);
+        cx.executor().advance_clock(DRAG_POLL_INTERVAL);
         cx.run_until_parked();
         f.view.read_with(cx, |fv, cx| {
             assert_eq!(
@@ -614,8 +678,8 @@ mod tests {
         let before = dir_at(position, cx);
         f.drag("a.txt", position, cx);
         let rest = |time: Duration, cx: &mut gpui_kit::TestAppContext| {
-            for _ in 0..time.as_millis() / SCROLL_INTERVAL.as_millis() {
-                cx.executor().advance_clock(SCROLL_INTERVAL);
+            for _ in 0..time.as_millis() / DRAG_POLL_INTERVAL.as_millis() {
+                cx.executor().advance_clock(DRAG_POLL_INTERVAL);
                 cx.run_until_parked();
                 f.frame(cx);
             }
@@ -691,6 +755,64 @@ mod tests {
             assert_eq!(fv.importing, 0);
             assert!(fv.import_error.is_some());
         });
+    }
+
+    #[test]
+    fn edge_scroll_covers_the_same_distance_at_any_frame_rate() {
+        // Resting at the edge for a second scrolls the same distance whether the frames come at
+        // 60Hz, 144Hz or 240Hz: every frame steps by its own elapsed time.
+        for hz in [60u32, 144, 240] {
+            let dt = Duration::from_secs_f64(1.0 / f64::from(hz));
+            let mut at_edge = SCROLL_DELAY;
+            let mut total = px(0.0);
+            for _ in 0..hz {
+                total += advance_edge_scroll(&mut at_edge, -1.0, dt);
+            }
+            let scrolled = f32::from(total);
+            assert!(
+                (scrolled.abs() - SCROLL_SPEED_PER_SEC).abs() < 1.0,
+                "{hz}Hz scrolled {scrolled}px in a second, expected ±{SCROLL_SPEED_PER_SEC}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_scroll_starts_after_the_same_delay_at_any_frame_rate() {
+        for hz in [60u32, 144, 240] {
+            let dt = Duration::from_secs_f64(1.0 / f64::from(hz));
+            let mut at_edge = Duration::ZERO;
+            let mut waited = Duration::ZERO;
+            let mut first_step: Option<Duration> = None;
+            while first_step.is_none() && waited < SCROLL_DELAY * 2 {
+                let step = advance_edge_scroll(&mut at_edge, -1.0, dt);
+                waited += dt;
+                if step != px(0.0) {
+                    first_step = Some(waited);
+                }
+            }
+            let waited = first_step.expect("the drag resting at the edge never scrolls");
+            assert!(
+                waited >= SCROLL_DELAY && waited <= SCROLL_DELAY + dt,
+                "{hz}Hz started scrolling after {waited:?}, expected within one frame of \
+                 {SCROLL_DELAY:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_scroll_ignores_a_direction_of_zero() {
+        let mut at_edge = SCROLL_DELAY;
+        for _ in 0..100 {
+            assert_eq!(
+                advance_edge_scroll(&mut at_edge, 0.0, Duration::from_millis(16)),
+                px(0.0)
+            );
+            assert_eq!(
+                at_edge,
+                Duration::ZERO,
+                "a zero direction resets the rest at the edge"
+            );
+        }
     }
 
     #[test]

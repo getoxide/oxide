@@ -5,10 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use lsp_types::{Diagnostic, Position};
+use oxide_code::brackets::text_has_long_lines;
 use oxide_code::indentation::{LineEnding, detect_indentation};
 use oxide_code::languages::editor_language;
 use oxide_code::navigation::DocumentSymbolItem;
 use oxide_core::FileContent;
+use oxide_ui::preferences::{RenderWhitespaceOption, WordWrapOption};
 use serde::{Deserialize, Serialize};
 
 use crate::preview::{FileViewMode, PreviewCapability, preview_capability};
@@ -21,6 +23,33 @@ pub(super) const MIN_EDITOR_GROUP_WIDTH: f32 = 240.0;
 
 fn default_editor_split_ratio() -> f32 {
     0.5
+}
+
+/// The soft wrap a tab's editor should show. A tab with lines over the long-line guard always
+/// wraps, so a pathological file stays readable even when the setting is `Off`.
+pub(super) fn effective_soft_wrap(setting: WordWrapOption, has_long_lines: bool) -> bool {
+    has_long_lines || setting != WordWrapOption::Off
+}
+
+/// The whitespace a tab's editor should show. A tab with lines over the long-line guard always
+/// hides whitespace, because rendering it over a huge line is unreadable and expensive. Without
+/// the guard, `Selection` follows the editor's selection and every other setting except `None`
+/// shows whitespace.
+pub(super) fn effective_show_whitespaces(
+    setting: RenderWhitespaceOption,
+    has_selection: bool,
+    has_long_lines: bool,
+) -> bool {
+    if has_long_lines {
+        return false;
+    }
+    match setting {
+        RenderWhitespaceOption::None => false,
+        RenderWhitespaceOption::Selection => has_selection,
+        RenderWhitespaceOption::Boundary
+        | RenderWhitespaceOption::Trailing
+        | RenderWhitespaceOption::All => true,
+    }
 }
 
 /// Cursor and scroll position persisted per open tab and kept on the Reopen Closed Tab stack.
@@ -266,6 +295,9 @@ pub(super) struct EditorTab<B = ()> {
     pub(super) deleted_on_disk: bool,
     pub(super) binary: bool,
     pub(super) truncated: bool,
+    /// True when any line of the buffer exceeds [`oxide_code::brackets::LONG_LINE_GUARD_BYTES`].
+    /// Such tabs force soft wrap on and whitespace off, whatever the settings say.
+    pub(super) has_long_lines: bool,
     pub(super) size: u64,
     pub(super) content_fingerprint: Option<(u64, u64)>,
     pub(super) line_ending: LineEnding,
@@ -294,6 +326,9 @@ pub(super) struct TextChange {
     pub(super) dirty: bool,
     pub(super) dirty_changed: bool,
     pub(super) was_unpinned: bool,
+    /// True when the edit crossed the long-line guard in either direction, so the tab's
+    /// forced soft-wrap and whitespace options must be re-applied.
+    pub(super) long_lines_changed: bool,
 }
 
 impl<B> EditorTab<B> {
@@ -316,6 +351,7 @@ impl<B> EditorTab<B> {
             deleted_on_disk: false,
             binary: false,
             truncated: false,
+            has_long_lines: false,
             size: 0,
             content_fingerprint: None,
             line_ending: LineEnding::Lf,
@@ -364,6 +400,7 @@ impl<B> EditorTab<B> {
         self.binary = file.binary;
         self.truncated = file.truncated;
         self.size = file.size;
+        self.has_long_lines = text_has_long_lines(&file.content);
         self.line_ending = LineEnding::detect(&file.content);
         self.saved_content.clone_from(&file.content);
         self.last_text.clone_from(&file.content);
@@ -1120,11 +1157,15 @@ impl<B, I> WorkbenchModel<B, I> {
         let dirty_changed = tab.dirty != dirty;
         tab.dirty = dirty;
         tab.symbols_dirty = true;
+        let has_long_lines = text_has_long_lines(current);
+        let long_lines_changed = tab.has_long_lines != has_long_lines;
+        tab.has_long_lines = has_long_lines;
         Some(TextChange {
             previous,
             dirty,
             dirty_changed,
             was_unpinned,
+            long_lines_changed,
         })
     }
 

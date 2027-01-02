@@ -38,7 +38,10 @@ pub struct TitlebarProps<'a> {
     pub error_text: Option<&'a str>,
     pub update_available_version: Option<&'a str>,
     pub update_installing: bool,
+    /// The update is installed and its restart was cancelled: the button restarts Oxide.
     pub update_restart_ready: bool,
+    /// The restart into the update is under way, so there is nothing to press.
+    pub update_restarting: bool,
     pub update_tooltip: Option<&'a str>,
     pub menu_bar: Option<Entity<AppMenuBar>>,
     pub on_toggle_sidebar: TitlebarAction,
@@ -169,7 +172,10 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                     })
                     .when_some(props.update_available_version, |row, version| {
                         let on_update = on_click_update.clone();
-                        let label = if props.update_installing {
+                        let busy = props.update_installing || props.update_restarting;
+                        let label = if props.update_restarting {
+                            "Restarting…".to_string()
+                        } else if props.update_installing {
                             "Installing…".to_string()
                         } else if props.update_restart_ready {
                             "Restart to update".to_string()
@@ -184,10 +190,10 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                 .primary()
                                 .xsmall()
                                 .occlude()
-                                .disabled(props.update_installing)
+                                .disabled(busy)
                                 .material_loading(
                                     "titlebar-update-spinner",
-                                    props.update_installing,
+                                    busy,
                                     None,
                                     label,
                                     Size::XSmall,

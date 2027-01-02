@@ -17,9 +17,8 @@ use oxide_ui::shortcuts::{SHORTCUT_SPECS, ShortcutActionId, ShortcutsGlobal};
 
 /// Returns whether `keystroke` should copy the active terminal selection on `os`.
 ///
-/// On macOS, `Cmd+C` and `Ctrl+Shift+C` copy; bare `Ctrl+C` always sends `0x03`.
-/// On Windows and Linux, bare `Ctrl+C` also copies when a selection is active (otherwise `on_key_down`
-/// falls through and sends `0x03`).
+/// On macOS, `Cmd+C` and `Ctrl+Shift+C` copy; bare `Ctrl+C` cancels a draft or interrupts a program.
+/// On Windows and Linux, bare `Ctrl+C` also copies when a selection is active.
 pub(super) fn should_copy_on_keystroke(os: TerminalOs, keystroke: &gpui_kit::Keystroke) -> bool {
     let m = &keystroke.modifiers;
     if m.alt || !keystroke.key.eq_ignore_ascii_case("c") {

@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, IconName, WindowExt as _, h_flex};
 use gpui_kit::{
-    App, AsyncWindowContext, Context, EventEmitter, InteractiveElement as _, ParentElement as _,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
-    Window, div, px,
+    App, AsyncApp, AsyncWindowContext, Context, EventEmitter, InteractiveElement as _,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    TestSupportExt as _, Window, div, px,
 };
 use oxide_core::{GithubTarget, ProjectSummary, TerminalPlace};
 
@@ -34,6 +34,7 @@ use oxide_ui::bridge::{CoreGlobal, run_core};
 use oxide_ui::preferences::{self, MAX_FILES_FRACTION, MIN_FILES_FRACTION};
 use oxide_ui::storage::{UiStorage, keys};
 use oxide_ui::theme::OxideTheme;
+use oxide_ui::updates;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTool {
@@ -1540,9 +1541,10 @@ impl WorkspaceModel {
 
     /// Quits Oxide, first asking with an Oxide-styled confirmation modal when files have unsaved
     /// changes or programs besides the shells still run in the Terminals, since quitting ends them.
-    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// True when this request started the quit flow; false when a quit prompt is already open.
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.quit_prompt_open {
-            return;
+            return false;
         }
         self.flush_pending_layout(cx);
         let shells = self.shell_ids(|_| true);
@@ -1553,7 +1555,6 @@ impl WorkspaceModel {
             .filter_map(|t| t.running.as_ref().map(|r| r.command.clone()))
             .collect();
         let core = Arc::clone(&CoreGlobal::read(cx).core);
-        let core_after_prompt = Arc::clone(&core);
         self.quit_prompt_open = true;
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
             let (dirty_count, mut programs) = cx
@@ -1603,7 +1604,7 @@ impl WorkspaceModel {
                             m.quit_prompt_open = false;
                         });
                         // A cancelled quit also cancels the update restart that asked for it.
-                        core_after_prompt.cancel_update_restart_request();
+                        updates::cancel_restart(cx);
                     },
                 );
             });
@@ -1611,9 +1612,13 @@ impl WorkspaceModel {
                 let _cleared = this.update(cx, |m, _| {
                     m.quit_prompt_open = false;
                 });
+                // The prompt never appeared, so nothing can confirm it: cancel the update
+                // restart that asked for this quit, or a later plain quit relaunches Oxide.
+                AsyncApp::update(cx, updates::cancel_restart);
             }
         })
         .detach();
+        true
     }
 
     pub(super) fn persist_session(&self, storage: &UiStorage) {
@@ -2018,5 +2023,48 @@ mod tests {
             assert_eq!(m.files_fraction, Some(0.4));
         });
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn a_quit_prompt_that_never_opened_cancels_a_stale_update_restart(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+        // After `init_app` configures the updater, an installed update lets a quit be an
+        // update restart; a dirty file makes the quit flow ask before quitting.
+        core.set_installed_update_for_test();
+        core.set_editor_dirty("unsaved-file-1".into(), true);
+        assert!(core.request_update_restart());
+
+        let model = cx.new(WorkspaceModel::new);
+        cx.run_until_parked();
+        {
+            // A window anchors the quit task, but the model was created outside any window, so
+            // the modal open fails the way it does when the window is gone by the time it runs.
+            let (_root, window) = cx.add_window_view(|_, _| gpui_kit::Empty);
+            window.update(|win, cx| {
+                model.update(cx, |m, cx| {
+                    m.request_quit(win, cx);
+                });
+            });
+            window.cx.run_until_parked();
+        }
+
+        assert!(
+            !core.update_restart_requested_for_test(),
+            "a quit prompt that failed to open must not leave a stale restart request"
+        );
+        model.read_with(cx, |m, _| {
+            assert!(
+                !m.quit_prompt_open,
+                "the failed prompt clears the re-entrancy guard"
+            );
+        });
     }
 }

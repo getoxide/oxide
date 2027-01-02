@@ -1182,7 +1182,11 @@ fn push_text_span(
     window: &mut Window,
     out: &mut Vec<ShapedSpan>,
 ) {
-    if !line_text.trim().is_empty() && !runs.is_empty() {
+    // A row of only underlined spaces still shapes, the way `glyph_under_cursor` draws an
+    // underlined blank: the underline is the only thing worth painting.
+    if !runs.is_empty()
+        && (!line_text.trim().is_empty() || runs.iter().any(|r| r.underline.is_some()))
+    {
         let text = std::mem::take(line_text);
         let span_runs = std::mem::take(runs);
         let shaped = Rc::new(window.text_system().shape_line(
@@ -1633,10 +1637,14 @@ impl Element for TerminalGridElement {
                                 && is_custom_cell_char(ch)
                             {
                                 custom_cells.push((col, ch, fg));
-                                // Keep column alignment in the text span by emitting a space.
+                                // Keep column alignment in the text span by emitting a space. An
+                                // underlined run must not extend over the placeholder: the
+                                // underline would leak onto the geometrically drawn cell.
                                 let byte_len = 1;
                                 line_text.push(' ');
-                                if let Some(last) = runs.last_mut() {
+                                if let Some(last) =
+                                    runs.last_mut().filter(|r| r.underline.is_none())
+                                {
                                     last.len += byte_len;
                                 } else {
                                     runs.push(TextRun {
@@ -3993,6 +4001,107 @@ mod tests {
                 .collect()
         };
         assert_eq!(cols_frame2, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    /// A grid with its line cache, for tests that inspect shaped spans and painted output.
+    struct UnderlineGridHarness {
+        screen: Rc<RefCell<vt100::Screen>>,
+        line_cache: LineShapeCache,
+    }
+
+    impl gpui_kit::Render for UnderlineGridHarness {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            TerminalGridElement::new("underline-grid", Rc::clone(&self.screen))
+                .fill_height(true)
+                .line_cache(Rc::clone(&self.line_cache))
+        }
+    }
+
+    /// Widths in terminal cells of every underline painted in the last frame.
+    fn painted_underline_widths_in_cells(
+        window: &mut gpui_kit::VisualTestContext,
+        cell_width: Pixels,
+    ) -> Vec<f32> {
+        window.update(|window, _| {
+            let scale = window.scale_factor();
+            window
+                .painted_underlines()
+                .iter()
+                .map(|underline| {
+                    underline.bounds.size.width.as_f32() / scale / f32::from(cell_width)
+                })
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn underlined_spaces_still_shape_a_span_and_keep_their_underline(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::assets::register_bundled_fonts(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        let mut parser = vt100::Parser::new(nz(2), nz(20), 0);
+        parser.process(b"\x1b[4m    \x1b[0m");
+        let screen = Rc::new(RefCell::new(parser.screen().clone()));
+        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
+
+        let (_view, window) = cx.add_window_view(|_, _| UnderlineGridHarness {
+            screen: Rc::clone(&screen),
+            line_cache: Rc::clone(&line_cache),
+        });
+        window.run_until_parked();
+
+        assert!(
+            line_cache.borrow().first_shaped_span(0).is_some(),
+            "a row of only underlined spaces must still shape a span, the way the cursor's glyph draws one",
+        );
+        let cell_width = window.update(|window, cx| terminal_cell_width(window, cx));
+        let widths = painted_underline_widths_in_cells(window, cell_width);
+        assert_eq!(widths.len(), 1, "{widths:?}");
+        assert!(
+            (widths[0] - 4.0).abs() < 0.25,
+            "the underline covers all four spaces, got {:.2} cells",
+            widths[0],
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn an_underline_does_not_leak_onto_the_placeholder_of_a_custom_cell(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            oxide_ui::assets::register_bundled_fonts(cx);
+            oxide_ui::theme::apply_theme(oxide_ui::theme::Appearance::default(), cx);
+        });
+
+        let mut parser = vt100::Parser::new(nz(2), nz(20), 0);
+        parser.process("\x1b[4mhi\x1b[0m─x".as_bytes());
+        let screen = Rc::new(RefCell::new(parser.screen().clone()));
+        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
+
+        let (_view, window) = cx.add_window_view(|_, _| UnderlineGridHarness {
+            screen: Rc::clone(&screen),
+            line_cache: Rc::clone(&line_cache),
+        });
+        window.run_until_parked();
+
+        let cell_width = window.update(|window, cx| terminal_cell_width(window, cx));
+        let widths = painted_underline_widths_in_cells(window, cell_width);
+        assert_eq!(widths.len(), 1, "{widths:?}");
+        assert!(
+            (widths[0] - 2.0).abs() < 0.25,
+            "the underline stops at `hi` and never reaches the `─` cell, got {:.2} cells",
+            widths[0],
+        );
     }
 
     /// The text of every shaped span in a cached row, in paint order.

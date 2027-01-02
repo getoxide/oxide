@@ -81,7 +81,8 @@ fn downloaded_percent(operation: &UpdateOperation) -> Option<f32> {
     }
 }
 
-fn operation_text(operation: &UpdateOperation) -> Option<String> {
+fn operation_text(state: &UpdateState) -> Option<String> {
+    let operation = &state.operation;
     Some(match operation {
         UpdateOperation::Idle => return None,
         UpdateOperation::Downloading { .. } => match downloaded_percent(operation) {
@@ -89,6 +90,9 @@ fn operation_text(operation: &UpdateOperation) -> Option<String> {
             None => "Downloading update…".to_string(),
         },
         UpdateOperation::Installing => "Installing update…".to_string(),
+        UpdateOperation::Installed { .. } if state.restarting => {
+            "Update installed. Restarting Oxide…".to_string()
+        }
         UpdateOperation::Installed { staged: true } => {
             "Update staged. Restart Oxide to apply.".to_string()
         }
@@ -140,8 +144,7 @@ impl SettingsView {
             label(p, format!("Oxide {version}"))
                 .child(note_text(p, SharedString::from(check_text(&state))))
                 .children(
-                    (!development)
-                        .then(|| note_text(p, "Oxide checks at launch and every few hours.")),
+                    (!development).then(|| note_text(p, "Oxide checks at launch and every hour.")),
                 )
                 .children(last_success.map(|text| note_text(p, SharedString::from(text)))),
             controls().children(check),
@@ -181,7 +184,7 @@ impl SettingsView {
                 window,
                 cx,
             ))
-        } else if installed {
+        } else if installed && !state.restarting {
             Some(button(
                 p,
                 "updates-restart-now",
@@ -199,10 +202,7 @@ impl SettingsView {
             v_flex()
                 .w_full()
                 .gap(rems(0.625))
-                .children(
-                    operation_text(&state.operation)
-                        .map(|text| note_text(p, SharedString::from(text))),
-                )
+                .children(operation_text(&state).map(|text| note_text(p, SharedString::from(text))))
                 .children(
                     downloaded_percent(&state.operation)
                         .map(|percent| Progress::new("updates-download-progress").value(percent)),

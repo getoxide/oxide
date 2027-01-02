@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 
 mod blocks;
 pub use blocks::{
-    AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, normalize_vt_sequences,
+    AltScreenFilter, AltScreenSplit, BlockEvent, BlockParser, VtSequenceNormalizer,
+    normalize_vt_sequences,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

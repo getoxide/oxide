@@ -131,6 +131,13 @@ pub struct TerminalQueryHandler {
     pub(crate) sync_screen: Option<vt100::Screen>,
     pub(crate) sync_revision: u64,
     pub(super) sync_output_bytes: usize,
+    /// Streaming normalizer for the VT sequences `vt100` does not handle. It holds an incomplete
+    /// trailing sequence across reads, so a stream split at any boundary normalizes like a whole
+    /// one. Replaced whenever the parser is.
+    vt_normalizer: oxide_core::VtSequenceNormalizer,
+    /// Whether a `?2026l` ended a synchronized frame during the most recent process call, even
+    /// when a `?2026h` opened a new frame in the same chunk. Taken by each feed.
+    completed_sync_frame: bool,
     pub focus_reporting: bool,
     pub kitty_keyboard: KittyKeyboardStack,
     fg_rgb: (u8, u8, u8),
@@ -281,6 +288,9 @@ impl vt100::Callbacks for TerminalQueryHandler {
                                 self.sync_screen = Some(screen.clone());
                                 self.sync_output_bytes = 0;
                             } else if !enable && self.sync_output {
+                                // A `?2026l` ends the frame even when a `?2026h` in the same
+                                // chunk opens a new one: the completed frame was drawn.
+                                self.completed_sync_frame = true;
                                 self.sync_screen = None;
                                 self.sync_revision = self.sync_revision.wrapping_add(1);
                                 self.sync_output_bytes = 0;
@@ -419,14 +429,26 @@ pub(super) fn only_moves_cursor(bytes: &[u8]) -> bool {
     !bytes.is_empty()
 }
 
-/// Feeds `bytes` to `parser`. Returns the replies to the queries in them and whether the program
-/// now holds its output back (synchronized output).
+/// What one feed of a chunk of the shell's output produced.
+pub(super) struct FeedOutcome {
+    /// The replies to the queries in the chunk.
+    pub replies: Vec<u8>,
+    /// Whether the program now holds its output back (synchronized output).
+    pub sync_output: bool,
+    /// Whether a `?2026l` ended a synchronized frame in this chunk, even when a `?2026h`
+    /// opened a new frame in the same chunk.
+    pub completed_sync_frame: bool,
+}
+
+/// Feeds `bytes` to `parser`. The sequences `vt100` does not handle are normalized by the
+/// parser's own streaming normalizer, so a sequence split across reads normalizes like a whole
+/// one.
 pub(super) fn feed_parser_with_callbacks(
     parser: &mut vt100::Parser<TerminalQueryHandler>,
     bytes: &[u8],
     colors: TerminalColors,
     sync_output: bool,
-) -> (Vec<u8>, bool) {
+) -> FeedOutcome {
     // Mode 2026 is terminal-wide. If another parser entered it, capture this parser's previous
     // complete frame before its first synchronized mutation as well.
     let inherited_screen = if sync_output && !parser.callbacks().sync_output {
@@ -437,6 +459,7 @@ pub(super) fn feed_parser_with_callbacks(
     {
         let cb = parser.callbacks_mut();
         cb.replies.clear();
+        cb.completed_sync_frame = false;
         cb.fg_rgb = colors.fg;
         cb.bg_rgb = colors.bg;
         if let Some(screen) = inherited_screen {
@@ -453,7 +476,7 @@ pub(super) fn feed_parser_with_callbacks(
             cb.sync_revision = cb.sync_revision.wrapping_add(1);
         }
     }
-    let normalized = oxide_core::normalize_vt_sequences(bytes);
+    let normalized = parser.callbacks_mut().vt_normalizer.push(bytes);
     let cb = parser.callbacks_mut();
     let erased = cb.erase_scan.count(&normalized);
     if cb.sync_screen.is_none() {
@@ -471,7 +494,11 @@ pub(super) fn feed_parser_with_callbacks(
             cb.sync_output_bytes = 0;
         }
     }
-    (std::mem::take(&mut cb.replies), cb.sync_output)
+    FeedOutcome {
+        replies: std::mem::take(&mut cb.replies),
+        sync_output: cb.sync_output,
+        completed_sync_frame: std::mem::take(&mut cb.completed_sync_frame),
+    }
 }
 
 #[cfg(test)]

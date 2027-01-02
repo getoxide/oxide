@@ -70,6 +70,13 @@ describe("Windows NSIS installer template", () => {
     // Bounded retry loop when replacing the executable in case of transient file locks
     assert.match(nsi, /ClearErrors[\s\S]*File\s+"\/oname=\$\{MAINBINARYNAME\}"[\s\S]*\$\{IfNot\}\s+\$\{Errors\}/);
     assert.match(nsi, /\$R2\s*>=\s*20/);
+    // Under /P /UPDATE /R a transient lock must set ${Errors} for the retry loop instead of
+    // raising a blocking modal: the binary replacement and the uninstaller write stay inside
+    // SetOverwrite try ... SetOverwrite on
+    assert.match(
+      nsi,
+      /SetOverwrite\s+try[\s\S]*File\s+"\/oname=\$\{MAINBINARYNAME\}"[\s\S]*WriteUninstaller[\s\S]*SetOverwrite\s+on/,
+    );
   });
 });
 

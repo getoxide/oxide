@@ -81,7 +81,7 @@ A Settings switch, on by default. Oxide then reopens what was open when it quit:
 _Avoid_: Workspace restore, persistence
 
 **In-app update**:
-How Oxide updates on macOS, Windows and the Linux AppImage: the **Update** button (in the titlebar, left of the Tools panel toggle, only while a newer release exists) or the Updates group of the General page in Settings downloads, verifies, installs and restarts Oxide. See ADR-0021.
+How Oxide updates on macOS, Windows and the Linux AppImage: the **Update** button (in the titlebar, left of the Tools panel toggle, only while a newer release exists) or the Updates group of the General page in Settings downloads, verifies, installs and restarts Oxide. The restart asks first only when programs run in the Terminals or files are unsaved; if the user cancels, the button becomes *Restart to update*. See ADR-0021.
 _Avoid_: Auto-update, self-update
 
 **Updater package**:
