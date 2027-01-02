@@ -4224,6 +4224,214 @@ fn markdown_table_vertical_wheel_does_not_scroll_horizontally(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn markdown_preview_preserves_scroll_position_across_tab_switch(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-scroll-persist");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let long_md = (0..120)
+        .map(|i| format!("## Section {i}\n\nParagraph {i} with enough text to scroll.\n\n"))
+        .collect::<String>();
+    std::fs::write(repo_dir.join("long.md"), long_md).expect("write long.md");
+    std::fs::write(repo_dir.join("other.md"), "# Other\n\nShort file.\n").expect("write other.md");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (handle, wb) = open_test_window(cx, 900., 600., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("long.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Scroll down in `long.md`.
+    let before_switch = cx
+        .update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.open_markdown_link("#section-40", window, cx);
+            });
+            window.render_frame(cx);
+            wb.read(cx).active_markdown_scroll_y().expect("scroll y")
+        })
+        .unwrap();
+    assert!(
+        before_switch < -50.0,
+        "expected long.md to scroll down before switching tabs, got {before_switch}"
+    );
+
+    // Switch to another tab and render it so the previous surface is dropped.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("other.md".to_string(), true, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Switch back to `long.md`: the scroll position must be preserved.
+    let after_switch = cx
+        .update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.open_file("long.md".to_string(), true, window, cx);
+            });
+            window.render_frame(cx);
+            wb.read(cx).active_markdown_scroll_y().expect("scroll y")
+        })
+        .unwrap();
+    assert!(
+        (after_switch - before_switch).abs() < 1.0,
+        "switching tabs must preserve markdown preview scroll position: before={before_switch}, after={after_switch}"
+    );
+}
+
+#[gpui_kit::test]
+fn markdown_anchor_link_scrolls_past_scroll_mode_table(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-anchor-table");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let filler = (0..60)
+        .map(|i| format!("Line {i} of filler text before the heading.\n\n"))
+        .collect::<String>();
+    let doc = format!(
+        "# Top\n\nSee [ciclo di vita](#ciclo-di-vita).\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n{filler}## Ciclo di vita\n\nArrived.\n"
+    );
+    std::fs::write(repo_dir.join("doc.md"), doc).expect("write doc.md");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (handle, wb) = open_test_window(cx, 900., 500., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("doc.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).active_markdown_scroll_y().expect("scroll y")
+        })
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_markdown_link("#ciclo-di-vita", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let after = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).active_markdown_scroll_y().expect("scroll y")
+        })
+        .unwrap();
+    assert!(
+        after < before - 50.0,
+        "anchor link in a document with a Scroll-mode table must scroll to the heading: before={before}, after={after}"
+    );
+}
+
+#[gpui_kit::test]
+fn markdown_link_hover_shows_destination_in_bottom_left(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-link-hover");
+    std::fs::create_dir_all(repo_dir.join("docs")).expect("create docs");
+    std::fs::write(repo_dir.join("docs/A5.md"), "# A5\n").expect("write A5");
+    std::fs::write(repo_dir.join("docs/A3.md"), "[A5](./A5.md)\n").expect("write A3");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (handle, wb) = open_test_window(cx, 900., 500., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("docs/A3.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let link_point = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("markdown-link-hover-preview").is_none(),
+                "hover status pill should be hidden at rest"
+            );
+            let bounds = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .find(|t| t.text() == "A5")
+                .expect("A5 link text")
+                .bounds();
+            point(bounds.left() + px(6.0), bounds.center().y)
+        })
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.pointer_move(link_point, None, cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.render_frame(cx);
+        let pill = window
+            .try_find("markdown-link-hover-preview")
+            .expect("hover status pill should appear over link");
+        assert_eq!(pill.label(), Some("docs/A5.md"));
+    })
+    .unwrap();
+
+    // Moving away clears the pill.
+    cx.update_window(handle, |_, window, cx| {
+        window.pointer_move(point(px(10.0), px(10.0)), None, cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("markdown-link-hover-preview").is_none(),
+            "hover status pill should disappear when leaving link"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn code_workbench_folder_markdown_relative_link_opens_inside_folder(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));

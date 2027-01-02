@@ -69,16 +69,40 @@ impl CodeWorkbenchView {
                     if let Some((segment_id, source_range, _plain_title)) =
                         find_markdown_heading(&items, &segment_ids, &slug)
                     {
-                        let key = SharedString::from(format!(
-                            "code-markdown-preview:{}:{}",
-                            tab.path,
-                            segment_id.key()
-                        ));
+                        let target = if on_list {
+                            markdown_preview::resolve_markdown_heading_target(
+                                &markdown_preview::MarkdownHeadingContext {
+                                    tab_path: &tab.path,
+                                    has_metadata: !document.metadata.is_empty(),
+                                    items: &items,
+                                    segments: &segments,
+                                    segment_ids: &segment_ids,
+                                    tables_mode: self.settings.markdown_tables,
+                                    project_id: self.project_id,
+                                },
+                                segment_id,
+                                source_range.clone(),
+                            )
+                        } else {
+                            None
+                        };
+                        let (list_ix, key, local_source_range) = match target {
+                            Some((list_ix, key, local_range)) => (Some(list_ix), key, local_range),
+                            None => (
+                                None,
+                                SharedString::from(format!(
+                                    "code-markdown-preview:{}:{}",
+                                    tab.path,
+                                    segment_id.key()
+                                )),
+                                source_range,
+                            ),
+                        };
                         if let Some(state) = self.markdown_views.borrow().get(&key) {
                             // Revealing a line that already shows does nothing, but an anchor
                             // brings its heading to the top wherever it is.
                             let painted = state.read(cx).bounds_for_source_offset(
-                                source_range.start,
+                                local_source_range.start,
                                 gpui_kit::base::text::CaretAffinity::Downstream,
                             );
                             if let Some(line) = painted {
@@ -104,34 +128,28 @@ impl CodeWorkbenchView {
                                 cx.notify();
                                 return;
                             }
-                            if on_list {
-                                // The heading is not painted, so the list has to be moved to the
-                                // block that holds it before that block can be measured.
-                                let list_ix = items
-                                    .iter()
-                                    .zip(segment_ids.iter())
-                                    .position(|(_, id)| *id == segment_id)
-                                    .map(|ix| ix + usize::from(!document.metadata.is_empty()))
-                                    .unwrap_or(0);
-                                list_state.scroll_to_reveal_item(list_ix);
-                                window.refresh();
-                                cx.notify();
+                            if !on_list {
+                                let target_offset = state
+                                    .read(cx)
+                                    .rendered_text()
+                                    .range_for_source(local_source_range)
+                                    .map(|r| r.start);
+                                if let Some(offset) = target_offset {
+                                    state.update(cx, |s, cx| {
+                                        if s.reveal_range(offset..offset, cx).is_err() {}
+                                    });
+                                    cx.notify();
+                                }
                                 return;
                             }
-                            let target_offset = state
-                                .read(cx)
-                                .rendered_text()
-                                .range_for_source(source_range)
-                                .map(|r| r.start);
-                            if let Some(offset) = target_offset {
-                                state.update(
-                                    cx,
-                                    |s, cx| {
-                                        if s.reveal_range(offset..offset, cx).is_err() {}
-                                    },
-                                );
-                                cx.notify();
-                            }
+                        }
+                        if on_list && let Some(list_ix) = list_ix {
+                            // The heading is not painted (or its view was never built yet), so
+                            // the list has to be moved to the block that holds it before that
+                            // block can be measured.
+                            list_state.scroll_to_reveal_item(list_ix);
+                            window.refresh();
+                            cx.notify();
                         }
                     }
                 }

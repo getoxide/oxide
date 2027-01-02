@@ -472,7 +472,7 @@ pub(crate) enum MarkdownLink {
 fn normalize_anchor_slug(fragment: &str) -> String {
     percent_encoding::percent_decode_str(fragment.trim_start_matches('#').trim())
         .decode_utf8_lossy()
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 /// Classifies a Markdown destination and normalizes local links relative to the current file.
